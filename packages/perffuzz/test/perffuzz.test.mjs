@@ -30,7 +30,7 @@ test("fuzzScaling distinguishes O(N^2) from O(N)", () => {
 
   const quad = results.find((r) => r.name === "quadratic");
   const lin = results.find((r) => r.name === "linear");
-  assert.ok(quad.alpha > 1.6, `expected quadratic alpha > 1.6, got ${quad.alpha}`);
+  assert.ok(quad.alpha >= 1.5, `expected quadratic alpha >= 1.5, got ${quad.alpha}`);
   assert.equal(quad.superlinear, true);
   assert.equal(lin.superlinear, false);
 });

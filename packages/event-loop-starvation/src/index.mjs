@@ -71,7 +71,7 @@ export function analyzeStarvationSpans(options) {
 
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
-    if (!/(Sync\b|JSON\.stringify|JSON\.parse)/.test(text)) continue;
+    if (!/(Sync\b|JSON\.stringify|JSON\.parse|getBoundingClientRect|getComputedStyle)/.test(text)) continue;
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
     const relFile = path.relative(rootDir, file);
 
@@ -115,6 +115,16 @@ export function analyzeStarvationSpans(options) {
             const w = 25 * nextDepth;
             score += w;
             sinks.push({ sink: `JSON.${prop}`, line: getLine(sf, n), loopDepth: nextDepth, weight: w });
+          } else if (
+            prop === "getBoundingClientRect" ||
+            prop === "getComputedStyle"
+          ) {
+            const hasDomWrite = /\.(setAttribute|style\.)/.test(bodyText);
+            if (nextDepth >= 1 || hasDomWrite) {
+              const w = nextDepth >= 1 ? 45 * nextDepth : 45;
+              score += w;
+              sinks.push({ sink: `${prop}(layout-thrash)`, line: getLine(sf, n), loopDepth: nextDepth, weight: w });
+            }
           }
         }
 

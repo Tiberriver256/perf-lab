@@ -18,12 +18,19 @@ test("flags spawnSync & sync FS in loops while skipping migrations and time-slic
       }
       export async function slicedImport(paths: string[]) {
         for (const p of paths) { fs.readFileSync(p, "utf8"); await new Promise((r) => setImmediate(r)); } // OK: time-sliced
+      export function onScroll(spine: any, sentinel: any, items: any[]) {
+        const top = window.getComputedStyle(spine).top;
+        const rect = sentinel.getBoundingClientRect();
+        spine.setAttribute("data-stuck", String(rect.top < Number(top)));
+        for (const el of items) el.getBoundingClientRect();
       }\n`,
     );
 
     const res = analyzeStarvationSpans({ rootDir: dir });
-    assert.equal(res.findings.length, 1, `expected only probeRuntime, got ${JSON.stringify(res.findings)}`);
-    assert.equal(res.findings[0].fn, "probeRuntime");
+    assert.deepEqual(
+      res.findings.map((f) => f.fn).sort(),
+      ["onScroll", "probeRuntime"],
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
