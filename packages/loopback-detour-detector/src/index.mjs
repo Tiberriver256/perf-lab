@@ -5,6 +5,7 @@ import ts from "typescript";
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
   "generated", "coverage", ".git", "fixtures", "testing", "cli",
+  "test", "tests", "bench", "evals", "vendor",
 ]);
 
 const RPC_CALL_RE = /\b(sdk|services|ctx|client|api)\.[a-zA-Z0-9_.]+\.(get|list|read|fetch|output|metadata)\b/;

@@ -11,6 +11,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "generated",
   "coverage",
   ".git",
+  "test", "tests", "bench", "evals", "vendor",
 ]);
 
 function walkSourceFiles(dir, ignoreDirs, out = []) {

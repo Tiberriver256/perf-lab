@@ -5,6 +5,7 @@ import ts from "typescript";
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
   "generated", "coverage", ".git", "fixtures", "testing", "scripts",
+  "test", "tests", "bench", "evals", "vendor",
 ]);
 
 const HIGH_FREQ_FIELD_RE = /\b(scroll\w*|hover\w*|cursor\w*|mouse\w*|pointer\w*|isAtBottom|currentTime|draft\w*|streaming|activeIdx|focused\w*|isFocused|rect|position|offset[XY]?)\b/i;

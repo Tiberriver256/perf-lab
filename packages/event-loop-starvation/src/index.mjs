@@ -5,6 +5,7 @@ import ts from "typescript";
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
   "generated", "coverage", ".git", "fixtures", "testing", "cli", "scripts",
+  "test", "tests", "bench", "evals", "vendor",
 ]);
 
 const SKIP_FILE_RE = /(migrate|migration|seed|smoke|fixture|fake-|mock|cli\.|bin\.)/i;

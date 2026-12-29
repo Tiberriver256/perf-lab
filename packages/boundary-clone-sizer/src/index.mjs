@@ -5,6 +5,7 @@ import ts from "typescript";
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
   "generated", "coverage", ".git", "fixtures", "testing",
+  "test", "tests", "bench", "evals", "vendor",
 ]);
 
 function collectFiles(dir, ignoreDirs, out = []) {

@@ -348,16 +348,19 @@ export function runPerfLabScan(options) {
 
   execTool("starvation", "context", () => {
     const res = analyzeStarvationSpans({ rootDir, include });
-    return res.findings.map((f) => ({
-      tool: "starvation",
-      rule: "event-loop-starvation",
-      severity: normalizeSeverity(null, f.score),
-      score: f.score,
-      file: f.file,
-      line: f.line,
-      fn: f.fn,
-      message: `Sync starvation span (score=${f.score}): ${f.sinks.map((s) => s.sink).slice(0, 4).join(", ")}`,
-    }));
+    return res.findings.map((f) => {
+      const normScore = Math.min(95, Math.round(60 + Math.min(35, f.score / 8)));
+      return {
+        tool: "starvation",
+        rule: "event-loop-starvation",
+        severity: normalizeSeverity(null, normScore),
+        score: normScore,
+        file: f.file,
+        line: f.line,
+        fn: f.fn,
+        message: `Sync starvation span (raw=${f.score}): ${f.sinks.map((s) => s.sink).slice(0, 4).join(", ")}`,
+      };
+    });
   });
 
   execTool("io-sizing", "context", () => {

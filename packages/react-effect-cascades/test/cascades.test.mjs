@@ -17,6 +17,7 @@ test("detects unstable effect dep & sync effect cascade while ignoring guarded c
         useEffect(() => { console.log(active.length); }, [active]); // BUG: unstable-effect-dep
         useEffect(() => { setFilter(searchParams.get("q") ?? ""); }, [searchParams]); // BUG: cascades into next effect
         useEffect(() => { fetch("/api?q=" + filter); }, [filter]);
+        useEffect(() => { if (items.length === 0) return; setFilter("reset"); }, [items]); // OK: guarded by early return
         useLayoutEffect(() => { const r = el.getBoundingClientRect(); requestAnimationFrame(() => setFilter(String(r.top))); }, []); // OK
         return null;
       }\n`,

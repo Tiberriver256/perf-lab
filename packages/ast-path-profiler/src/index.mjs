@@ -13,6 +13,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "generated",
   "coverage",
   ".git",
+  "test", "tests", "bench", "evals", "vendor",
 ]);
 
 const BUILTIN_METHODS = new Set([

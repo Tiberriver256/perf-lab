@@ -5,6 +5,7 @@ import ts from "typescript";
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
   "generated", "coverage", ".git", "fixtures", "testing", "scripts",
+  "test", "tests", "bench", "evals", "vendor",
 ]);
 
 const MUTATING_RE = /\b(write|append|rename|unlink|rm|rmdir|mkdir|chmod|chown|copy|move|delete|remove|insert|update|upsert|create|save|set|put|post|patch|commit|stage|add|push|reset|checkout|install|uninstall|publish|sync|fsync|close|destroy|kill|abort|send|emit|flush|drain|migrate|promote|lock|unlock|acquire|release|waitForSelector|waitFor\w*|click|check|fill|type|press|goto|evaluate)\b/i;

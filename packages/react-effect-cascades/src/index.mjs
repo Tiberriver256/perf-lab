@@ -5,6 +5,7 @@ import ts from "typescript";
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
   "generated", "coverage", ".git", "fixtures", "testing", "scripts",
+  "test", "tests", "bench", "evals", "vendor",
 ]);
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -112,15 +113,21 @@ export function analyzeEffectCascades(options) {
                 }
               }
 
-              // Find UNCONDITIONAL top-level sync setState calls in effect body (not inside if/callbacks/promises)
+              // Find UNCONDITIONAL top-level sync setState calls in effect body (stop if guarded by early `if (...) return;`)
               const syncSetters = [];
               if (ts.isBlock(cb.body)) {
+                let guardedByEarlyReturn = false;
                 for (const st of cb.body.statements) {
+                  if (ts.isIfStatement(st) && /\breturn\b/.test(st.thenStatement.getText(sf))) {
+                    guardedByEarlyReturn = true;
+                    break;
+                  }
                   if (ts.isExpressionStatement(st) && ts.isCallExpression(st.expression) && ts.isIdentifier(st.expression.expression)) {
                     const name = st.expression.expression.text;
                     if (stateVars.has(name)) syncSetters.push(name);
                   }
                 }
+                if (guardedByEarlyReturn) syncSetters.length = 0;
               }
               const bodyText = cb.body.getText(sf);
               const isDomMeasureRaf =
