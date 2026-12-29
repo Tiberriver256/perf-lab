@@ -25,7 +25,7 @@ test("fuzzScaling distinguishes O(N^2) from O(N)", () => {
         },
       },
     ],
-    { sizes: [200, 600, 1800], runs: 3, warmup: 1, minSlowMs: 1 },
+    { sizes: [400, 1200, 3600], runs: 3, warmup: 2, minSlowMs: 2 },
   );
 
   const quad = results.find((r) => r.name === "quadratic");

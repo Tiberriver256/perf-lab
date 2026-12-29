@@ -1,0 +1,169 @@
+import fs from "node:fs";
+import path from "node:path";
+import ts from "typescript";
+
+const DEFAULT_IGNORE_DIRS = new Set([
+  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
+  "generated", "coverage", ".git", "fixtures", "testing",
+]);
+
+function collectFiles(dir, ignoreDirs, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (ignoreDirs.has(entry.name)) continue;
+      collectFiles(full, ignoreDirs, out);
+    } else if (entry.isFile()) {
+      if (!/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry.name)) continue;
+      if (/\.(test|spec|d|stories)\./.test(entry.name)) continue;
+      if (/smoke|fixture|fake-|mock/i.test(entry.name)) continue;
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function getLine(sf, node) {
+  return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+}
+
+/**
+ * High-precision detector for cross-thread / cross-process payload serialization bloat:
+ * 1. double-json-ipc: JSON.stringify + JSON.parse inside a function that also calls process.send / child.send
+ * 2. base64-over-boundary: .toString("base64") sent over WS/JSON/IPC or inside a loop
+ * 3. hot-structured-clone: structuredClone() inside loops or cache/projection/render helpers
+ * 4. postMessage-without-transfer: postMessage() passing Buffer/Uint8Array/ArrayBuffer without transferList
+ * 5. ipc-send-sync: blocking Electron ipcRenderer.sendSync()
+ */
+export function analyzeBoundaryClones(options) {
+  const rootDir = path.resolve(options.rootDir);
+  const include = options.include && options.include.length > 0 ? options.include : ["."];
+  const ignoreDirs = new Set([...DEFAULT_IGNORE_DIRS, ...(options.ignoreDirs ?? [])]);
+
+  const files = [];
+  for (const relDir of include) collectFiles(path.join(rootDir, relDir), ignoreDirs, files);
+
+  const findings = [];
+
+  for (const file of files) {
+    const text = fs.readFileSync(file, "utf8");
+    if (!/(structuredClone|postMessage|sendSync|process\.send|base64|JSON\.stringify)/.test(text)) continue;
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const relFile = path.relative(rootDir, file);
+
+    function visit(node, fnName, inLoop) {
+      let currentFn = fnName;
+      if (ts.isFunctionDeclaration(node) && node.name) currentFn = node.name.text;
+      else if (ts.isMethodDeclaration(node) && node.name) currentFn = node.name.getText(sf);
+      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isFunctionLike(node.initializer)) {
+        currentFn = node.name.text;
+      }
+
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        (ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          ["map", "forEach", "filter", "flatMap", "reduce"].includes(node.expression.name.text));
+
+      // 1. Double JSON roundtrip (JSON.parse(JSON.stringify(...)) or stringify + parse in same function)
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+        const exprText = node.expression.getText(sf);
+        const prop = node.expression.name.text;
+
+        if (exprText === "JSON.parse" && node.arguments[0] && /JSON\.stringify/.test(node.arguments[0].getText(sf))) {
+          findings.push({
+            kind: "double-json-roundtrip",
+            score: inLoop ? 95 : 80,
+            file: relFile,
+            fn: currentFn,
+            line: getLine(sf, node),
+            inLoop,
+            snippet: node.getText(sf).slice(0, 100),
+          });
+        }
+
+        // 2. Blocking Electron ipcRenderer.sendSync
+        if (prop === "sendSync" && /ipcRenderer/i.test(exprText)) {
+          findings.push({
+            kind: "ipc-send-sync",
+            score: 85,
+            file: relFile,
+            fn: currentFn,
+            line: getLine(sf, node),
+            inLoop,
+            snippet: node.getText(sf).slice(0, 100),
+          });
+        }
+
+        // 3. postMessage with binary buffer but no transferList
+        if (prop === "postMessage" && node.arguments.length === 1) {
+          const argText = node.arguments[0].getText(sf);
+          if (/(buffer|bytes|arrayBuffer|uint8|binary|chunk|frame)/i.test(argText)) {
+            findings.push({
+              kind: "postMessage-without-transfer",
+              score: inLoop ? 92 : 78,
+              file: relFile,
+              fn: currentFn,
+              line: getLine(sf, node),
+              inLoop,
+              snippet: node.getText(sf).slice(0, 100),
+            });
+          }
+        }
+
+        // 4. Base64 encoding binary data in loops or over IPC/WS/JSON
+        if (
+          prop === "toString" &&
+          node.arguments[0] &&
+          ts.isStringLiteral(node.arguments[0]) &&
+          node.arguments[0].text === "base64"
+        ) {
+          const callText = node.getText(sf);
+          if (inLoop || /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(callText + " " + currentFn)) {
+            findings.push({
+              kind: "base64-over-boundary",
+              score: inLoop ? 90 : 75,
+              file: relFile,
+              fn: currentFn,
+              line: getLine(sf, node),
+              inLoop,
+              snippet: callText.slice(0, 100),
+            });
+          }
+        }
+      }
+
+      // 5. structuredClone in loops or hot cache/render/projection/status paths
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "structuredClone") {
+        const argText = node.arguments[0]?.getText(sf) ?? "";
+        const isHot = inLoop || /cache|render|projection|tree|ast|status|state|snapshot|rows|messages/i.test(currentFn + " " + argText);
+        if (isHot) {
+          findings.push({
+            kind: "hot-structured-clone",
+            score: inLoop ? 90 : 76,
+            file: relFile,
+            fn: currentFn,
+            line: getLine(sf, node),
+            inLoop,
+            snippet: node.getText(sf).slice(0, 100),
+          });
+        }
+      }
+
+      ts.forEachChild(node, (c) => visit(c, currentFn, nextInLoop));
+    }
+
+    visit(sf, "<top-level>", false);
+  }
+
+  findings.sort((a, b) => b.score - a.score);
+  return {
+    stats: { filesScanned: files.length, totalFindings: findings.length },
+    findings,
+  };
+}

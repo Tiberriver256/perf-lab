@@ -48,10 +48,10 @@ const SUBPROCESS_SINKS = new Set([
 ]);
 
 const DB_DIRECT_METHODS = new Set([
-  "select", "insert", "update", "delete", "prepare", "execute",
+  "select", "insert", "update", "delete", "execute",
 ]);
 
-const DB_TERMINAL_METHODS = new Set(["all", "get", "run"]);
+const DB_TERMINAL_METHODS = new Set(["all", "get", "run", "first"]);
 
 const ARRAY_LOOP_METHODS = new Set([
   "map", "forEach", "filter", "reduce", "reduceRight", "flatMap", "some", "every", "find",
@@ -142,8 +142,8 @@ function detectSink(sf, node) {
     }
 
     if (SUBPROCESS_SINKS.has(prop)) {
-      if (prop === "exec" && !/(child_process|childProcess|cp|proc|shell|git|cmd)/i.test(recvText)) {
-        // Skip RegExp.exec
+      if (prop === "exec" && !/\b(child_process|childProcess|cp|proc|shell|git|cmd)\b/i.test(recvText)) {
+        // Skip RegExp.exec (including names like DIGIT_RE.exec)
       } else {
         return { category: "IO_SUBPROCESS", sinkName: `${recvText.slice(0, 20)}.${prop}`, snippet: fullText.slice(0, 100) };
       }

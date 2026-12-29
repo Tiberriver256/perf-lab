@@ -8,6 +8,12 @@ importers:
 
   .: {}
 
+  packages/abort-drop-graph:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
   packages/ast-path-profiler:
     dependencies:
       typescript:
@@ -16,7 +22,49 @@ importers:
 
   packages/async-causal-profiler: {}
 
+  packages/async-waterfall-dag:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/boundary-clone-sizer:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/event-loop-starvation:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/io-sizing-analyzer:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/lock-scope-analyzer:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/loopback-detour-detector:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
   packages/perffuzz: {}
+
+  packages/polling-storm-graph:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
 
 packages:
 

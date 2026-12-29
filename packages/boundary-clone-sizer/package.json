@@ -1,0 +1,11 @@
+{
+  "name": "@perf-lab/boundary-clone-sizer",
+  "version": "0.1.0",
+  "description": "Static analyzer for double-JSON IPC serialization, base64-over-boundary bloat, and hot structuredClone calls",
+  "type": "module",
+  "exports": { ".": "./src/index.mjs" },
+  "bin": { "boundary-clone-sizer": "./src/cli.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": { "typescript": "^5.7.0" },
+  "license": "MIT"
+}
