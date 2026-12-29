@@ -1,0 +1,11 @@
+{
+  "name": "@perf-lab/redundant-clone",
+  "version": "0.1.0",
+  "description": "Static analyzer for redundant defensive structuredClone and JSON roundtrip deep copies via AST ownership and mutation analysis",
+  "type": "module",
+  "exports": { ".": "./src/index.mjs" },
+  "bin": { "redundant-clone": "./src/cli.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": { "typescript": "^5.7.0" },
+  "license": "MIT"
+}

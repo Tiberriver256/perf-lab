@@ -1,0 +1,19 @@
+{
+  "name": "@perf-lab/v8-bytecode-scanner",
+  "version": "0.1.0",
+  "description": "Zero-execution static V8 Ignition bytecode scanner for loop allocations, runtime transitions, and deopt-inducing constructs",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "v8-bytecode-scanner": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT"
+}

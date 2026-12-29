@@ -1,0 +1,11 @@
+{
+  "name": "@perf-lab/subprocess-redundancy",
+  "version": "0.1.0",
+  "description": "Static analyzer for subprocess-for-metadata spawns and duplicate path decode/stat antipatterns",
+  "type": "module",
+  "exports": { ".": "./src/index.mjs" },
+  "bin": { "subprocess-redundancy": "./src/cli.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": { "typescript": "^5.7.0" },
+  "license": "MIT"
+}

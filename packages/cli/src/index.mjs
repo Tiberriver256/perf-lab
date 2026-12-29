@@ -7,15 +7,24 @@ import { analyzeBoundaryClones } from "@perf-lab/boundary-clone-sizer";
 import { analyzeStarvationSpans } from "@perf-lab/event-loop-starvation";
 import { analyzeIoSizing } from "@perf-lab/io-sizing-analyzer";
 import { analyzeLockScopes } from "@perf-lab/lock-scope-analyzer";
+import { analyzeLoopHoist } from "@perf-lab/loop-hoist-analyzer";
 import { analyzeLoopbackDetours } from "@perf-lab/loopback-detour-detector";
+import { analyzeOverMaterialization } from "@perf-lab/over-materialization";
 import { scanRegexRedos } from "@perf-lab/perffuzz";
 import { analyzePollingStorms } from "@perf-lab/polling-storm-graph";
+import { analyzeQuadraticScans } from "@perf-lab/quadratic-scan-detector";
 import { analyzeReactBlastRadius } from "@perf-lab/react-blast-radius";
 import { analyzeBundleLeaks } from "@perf-lab/react-bundle-leaks";
 import { analyzeEffectCascades } from "@perf-lab/react-effect-cascades";
 import { analyzeReactReflows } from "@perf-lab/react-reflow-analyzer";
 import { analyzeRenderAmplifiers } from "@perf-lab/react-render-amplifier";
+import { analyzeRedundantClones } from "@perf-lab/redundant-clone";
+import { analyzeSqlSchema } from "@perf-lab/sql-schema-auditor";
+import { analyzeStreamLifecycle } from "@perf-lab/stream-lifecycle";
+import { analyzeSubprocessRedundancy } from "@perf-lab/subprocess-redundancy";
 import { analyzeTanstackQueries } from "@perf-lab/tanstack-query-auditor";
+import { analyzeUiMountAndMotion } from "@perf-lab/ui-mount-and-motion";
+import { analyzeV8Bytecode } from "@perf-lab/v8-bytecode-scanner";
 
 const SEVERITY_RANK = { critical: 3, high: 2, medium: 1, low: 0 };
 
@@ -72,6 +81,38 @@ const RULE_FIX_HINTS = {
   "refetch-on-window-focus-override": "Remove `refetchOnWindowFocus: true` so the QueryClient's guarded/WS-aware default applies.",
   "explicit-zero-stale-time": "Remove `staleTime: 0` so the shared policy or QueryClient `staleTime` prevents redundant refetches.",
   "usequeries-inline-combine": "Wrap `combine` in `useCallback` or hoist to module scope so `QueriesObserver` doesn't recompute on every render.",
+  "map-before-filter": "Filter before mapping (`.filter(pred).map(fn)`) so discarded items never pay the transform cost.",
+  "map-before-slice": "Slice before mapping (`.slice(0, k).map(fn)`) or find first before transforming.",
+  "work-before-dedup": "Check the cache/dedup guard before running expensive encoding, hashing, or transformation work.",
+  "clone-of-fresh-parse": "Remove the redundant `structuredClone` — freshly parsed/created objects already have exclusive ownership.",
+  "clone-without-mutation": "Pass or read the original object directly instead of deep-cloning data that is never mutated.",
+  "conditional-mutation-clone": "Clone lazily inside the mutation branch (copy-on-write) instead of unconditionally on the read-only fast path.",
+  "r2-get-for-metadata": "Use `.head(key)` instead of `.get(key)` when only existence or metadata is needed.",
+  "uncancelled-fetch-body": "Call `await res.body?.cancel()` on early-return/error paths so sockets and Worker streams aren't leaked.",
+  "unbounded-error-body-read": "Read only a bounded error snippet (e.g. first 4 KiB via `getReader()`) and cancel the rest of the stream.",
+  "full-read-for-header": "Open a file descriptor (`fs.open`) and read only the header bytes instead of loading the entire file.",
+  "loop-invariant-call": "Hoist this loop-invariant call outside the loop so it executes once instead of per iteration.",
+  "loop-builtin-alloc": "Hoist `new TextEncoder()` / `new Intl.*Format()` / `new RegExp()` to module scope or outside the loop.",
+  "eager-cold-intl-format": "Lazy-initialize cold-path `Intl.*Format` instances on first use to save startup CPU.",
+  "nested-linear-scan": "Build a `Set` or `Map` once outside the loop for O(1) lookups instead of O(N²) `.includes`/`.indexOf`/`.find`.",
+  "sort-comparator-linear-scan": "Precompute an index `Map` before `.sort()` so the comparator runs in O(1) instead of O(N).",
+  "loop-storage-parse": "Read and parse `localStorage`/`sessionStorage` once outside the loop instead of per item.",
+  "unindexed-json-each": "Add a normalized projection table with a covering index instead of scanning `json_each(...)` per row.",
+  "unindexed-where-column": "Add a `CREATE INDEX` on the filtered column (or leading composite index) to avoid full-table scans.",
+  "leading-wildcard-like": "Avoid leading-wildcard `LIKE '%...'` (breaks B-tree indexes); use FTS5 or a prefix/token index.",
+  "unbatched-sql-sequence": "Batch consecutive writes/DDL statements in a single `db.batch([...])` or transaction to collapse RTTs.",
+  "repeated-same-table-select": "Combine repeated `SELECT` queries against the same table into a single grouped/conditional-aggregate query.",
+  "eager-closed-details": "Gate the `.map()` list behind controlled `open` state so closed `<details>` don't mount hidden DOM subtrees.",
+  "static-import-gated-modal": "Lazy-load gated modals/drawers/lightboxes with `React.lazy(() => import(...))` to trim initial JS.",
+  "scroll-bound-history-write": "Debounce or throttle `history.replaceState` / `setSearchParams` instead of calling it on every scroll frame.",
+  "layout-thrashing-transition": "Animate compositor-only `transform` / `opacity` instead of layout-triggering `width`/`height`/`top`/`left`.",
+  "metadata-subprocess-spawn": "Replace subprocess spawns (`git`, `wc`, `stat`) on hot paths with native `fs` reads or cached metadata.",
+  "duplicate-path-decode-or-stat": "Reuse the decoded handle / `sharp(p).clone()` / single `fs.stat` result instead of re-opening the same path.",
+  "bytecode-loop-regexp-alloc": "Hoist the RegExp outside the V8 loop so Ignition doesn't allocate/compile a RegExp on every iteration.",
+  "bytecode-loop-closure-alloc": "Avoid allocating closures capturing per-iteration `let` block contexts inside tight loops.",
+  "bytecode-loop-runtime-call": "Eliminate slow V8 `CallRuntime` transitions (e.g. `delete`, spread, `eval`) inside hot loops.",
+  "bytecode-loop-eval-or-with": "Remove `eval`/`with` — V8's Ignition emits dynamic scope lookups that block TurboFan optimization.",
+  "bytecode-loop-heavy-alloc": "Reduce per-iteration object/array/closure allocations inside tight loops or reuse pre-allocated buffers.",
 };
 
 function getFixHint(tool, rule) {
@@ -167,11 +208,20 @@ export const ANALYZER_REGISTRY = [
   { id: "polling-storms", group: "context", description: "Unbounded setInterval, refetchInterval & fs.watch" },
   { id: "starvation", group: "context", description: "Event-loop starvation & DOM layout thrash spans" },
   { id: "io-sizing", group: "context", description: "Quadratic Buffer.concat, unbounded read-then-slice, unbatched SQLite" },
+  { id: "over-materialization", group: "context", description: "Compute-before-filter, map-before-slice & work-before-dedup" },
+  { id: "redundant-clone", group: "context", description: "Redundant structuredClone on fresh parses, read-only & COW paths" },
+  { id: "stream-lifecycle", group: "context", description: "R2 get-for-metadata, uncancelled fetch bodies & header over-reads" },
+  { id: "loop-hoist", group: "context", description: "Loop-invariant call motion & hot/boot-path builtin allocations" },
+  { id: "quadratic-scans", group: "context", description: "Hidden O(N^2) collection/sort scans & in-loop storage parses" },
+  { id: "sql-schema", group: "context", description: "Schema-aware SQL/D1 full-scan, json_each & unbatched DDL auditor" },
+  { id: "subprocess-redundancy", group: "context", description: "Metadata subprocess spawns & duplicate path decode/stat calls" },
+  { id: "v8-bytecode", group: "v8", description: "Zero-exec V8 Ignition bytecode loop allocation & runtime-call scanner" },
   { id: "react-blast-radius", group: "react", description: "Context & store subscription fan-out & selector bugs" },
   { id: "react-bundle-leaks", group: "react", description: "node_modules bundle leaks & broken lazy boundaries" },
   { id: "react-effects", group: "react", description: "Unstable effect deps & sync setState cascades" },
   { id: "react-reflow", group: "react", description: "Forced sync DOM reflows, non-passive listeners & CSS transitions" },
   { id: "react-render", group: "react", description: "JSX .map() work amplifiers & Compiler-aware React.memo defeats" },
+  { id: "ui-mount-motion", group: "react", description: "Eager closed <details>, static gated modals & scroll history writes" },
   { id: "tanstack-query", group: "react", description: "TanStack Query inverted overrides & inline combine" },
 ];
 
@@ -460,6 +510,28 @@ export function runPerfLabScan(options) {
       message: f.detail,
     }));
   });
+
+  const mapStandard = (toolId, res) =>
+    res.findings.map((f) => ({
+      tool: toolId,
+      rule: f.rule,
+      severity: normalizeSeverity(f.severity, f.score),
+      score: Math.min(95, f.score),
+      file: f.file,
+      line: f.line,
+      fn: f.fn,
+      message: f.message,
+    }));
+
+  execTool("over-materialization", "context", () => mapStandard("over-materialization", analyzeOverMaterialization({ rootDir, include })));
+  execTool("redundant-clone", "context", () => mapStandard("redundant-clone", analyzeRedundantClones({ rootDir, include })));
+  execTool("stream-lifecycle", "context", () => mapStandard("stream-lifecycle", analyzeStreamLifecycle({ rootDir, include })));
+  execTool("loop-hoist", "context", () => mapStandard("loop-hoist", analyzeLoopHoist({ rootDir, include })));
+  execTool("quadratic-scans", "context", () => mapStandard("quadratic-scans", analyzeQuadraticScans({ rootDir, include })));
+  execTool("sql-schema", "context", () => mapStandard("sql-schema", analyzeSqlSchema({ rootDir, include })));
+  execTool("subprocess-redundancy", "context", () => mapStandard("subprocess-redundancy", analyzeSubprocessRedundancy({ rootDir, include })));
+  execTool("ui-mount-motion", "react", () => mapStandard("ui-mount-motion", analyzeUiMountAndMotion({ rootDir, include })));
+  execTool("v8-bytecode", "v8", () => mapStandard("v8-bytecode", analyzeV8Bytecode({ rootDir, include })));
 
   const baselineSet = new Set(options.baselineFingerprints ?? []);
   const seen = new Set();

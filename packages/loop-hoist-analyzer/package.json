@@ -1,0 +1,19 @@
+{
+  "name": "@perf-lab/loop-hoist-analyzer",
+  "version": "0.1.0",
+  "description": "Static analyzer for loop-invariant call motion (LICM), in-loop builtin allocations, and eager cold-path Intl formatters",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "loop-hoist-analyzer": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT"
+}

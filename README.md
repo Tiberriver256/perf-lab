@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml)
 
-A monorepo of **18 packages** — a unified CLI runner (`@perf-lab/cli`) plus **17 experimental performance profiling, context-switch, and React static analysis tools** for TypeScript and JavaScript codebases.
+A monorepo of **28 packages** — a unified CLI runner (`@perf-lab/cli`) plus **27 experimental performance profiling, context-switch, dataflow, SQL, React, and V8 bytecode/deopt analysis tools** for TypeScript and JavaScript codebases.
 
-Each package targets a **disjoint class of performance bugs** — spanning core profiling, OS/network/process context-switch static analysis, and deep React + `node_modules` static analysis.
+Each package targets a **disjoint class of performance bugs** — spanning core profiling, OS/network/process context-switch static analysis, dataflow & SQL schema auditing, deep React + `node_modules` analysis, and V8 Ignition bytecode + runtime IC/deopt mining.
 
 ---
 
@@ -38,6 +38,24 @@ Each package targets a **disjoint class of performance bugs** — spanning core 
 | [`@perf-lab/react-reflow-analyzer`](./packages/react-reflow-analyzer) | `pnpm react-reflow-scan` | Straight-line DOM write → layout-read forced synchronous reflows, global `window`/`document` `passive: false` `wheel`/`touchmove` listeners, and layout-triggering CSS transitions |
 | [`@perf-lab/react-render-amplifier`](./packages/react-render-amplifier) | `pnpm react-render-scan` | Sync `sessionStorage`/`localStorage.getItem()`, `JSON.stringify`/`parse`, $O(N \cdot M)$ `.find()`/`.indexOf()`, and `new RegExp` inside JSX `.map()` / render bodies (0–1 hop helpers), plus React Compiler-aware `React.memo` prop-identity defeats |
 | [`@perf-lab/tanstack-query-auditor`](./packages/tanstack-query-auditor) | `pnpm tanstack-query-scan` | Auto-gated on `node_modules/@tanstack/query-core`: resolves `QueryClient` defaults + policy spreads to catch inverted `refetchOnWindowFocus: true`, `refetchOnMount: "always"`, `staleTime: 0` overrides, and inline `useQueries` `combine` closures |
+| [`@perf-lab/ui-mount-and-motion`](./packages/ui-mount-and-motion) | `pnpm ui-mount-scan` | Eagerly mounted `.map()` inside closed `<details>`, statically imported gated modals/drawers, layout-thrashing CSS/Tailwind transitions, and un-debounced scroll-bound `history.replaceState` / `setSearchParams` |
+
+### 4. Dataflow, Resource & SQL Static Analyzers (7 packages)
+| Package | CLI Script | What It Flushes Out |
+| --- | --- | --- |
+| [`@perf-lab/over-materialization`](./packages/over-materialization) | `pnpm over-mat-scan` | Compute-before-filter (`.map().filter()`), `.map().slice()` / `.map().find()`, and expensive work computed before a dedup/cache early-return guard |
+| [`@perf-lab/redundant-clone`](./packages/redundant-clone) | `pnpm redundant-clone-scan` | `structuredClone` / JSON-roundtrip on freshly parsed/owned objects, never-mutated clones, and unconditional clones that only mutate inside a conditional branch (COW candidates) |
+| [`@perf-lab/stream-lifecycle`](./packages/stream-lifecycle) | `pnpm stream-scan` | `bucket.get()` used only for metadata (should be `.head()`), uncancelled `fetch()` bodies on early returns, unbounded error `res.text()`, and full `fs.readFile` immediately sliced to a header |
+| [`@perf-lab/loop-hoist-analyzer`](./packages/loop-hoist-analyzer) | `pnpm loop-hoist-scan` | Loop-invariant call motion (LICM), in-loop `new TextEncoder`/`Intl.*Format`/`RegExp` allocations, and eager top-level `Intl.*Format` only used on cold error paths |
+| [`@perf-lab/quadratic-scan-detector`](./packages/quadratic-scan-detector) | `pnpm quadratic-scan` | Hidden $O(N^2)$ `.includes`/`.indexOf`/`.find`/`.some` inside loops, $O(N^2 \log N)$ linear scans inside `.sort()` comparators, and `localStorage`/`sessionStorage.getItem` in loops |
+| [`@perf-lab/sql-schema-auditor`](./packages/sql-schema-auditor) | `pnpm sql-scan` | Schema-aware SQLite/D1 auditor: `json_each(col)` full scans, unindexed `WHERE` columns, leading-wildcard `LIKE '%...'`, unbatched sequential DDL/DML writes, and repeated `SELECT`s on the same table |
+| [`@perf-lab/subprocess-redundancy`](./packages/subprocess-redundancy) | `pnpm subprocess-scan` | Metadata subprocess spawns (`git ls-files`/`rev-parse`/`wc`/`stat`) on hot paths and duplicate `sharp(p)` / `fs.stat(p)` / `fs.readFile(p)` calls on the same path |
+
+### 5. V8 Engine Analyzers — Ignition Bytecode & Runtime IC/Deopt Mining (2 packages)
+| Package | Mode | CLI Script | What It Flushes Out |
+| --- | --- | --- | --- |
+| [`@perf-lab/v8-bytecode-scanner`](./packages/v8-bytecode-scanner) | **Zero-execution static** (`vm.Script` + `--no-lazy --print-bytecode`) | `pnpm v8-bytecode-scan` | Compiles JS/TS/TSX directly to V8 Ignition bytecode without running target code; detects `CreateRegExpLiteral`, `CreateClosure`+`CreateBlockContext`, `CallRuntime`, `eval`/`with`, and dense literal allocations inside real `JumpLoop` back-edges |
+| [`@perf-lab/v8-deopt-miner`](./packages/v8-deopt-miner) | **Test-suite-driven VM** (`--trace-deopt` + `--log-ic` + `--log-deopt`) | `pnpm v8-deopt-mine` | Runs any repo's existing test suite or benchmark under V8 IC/deopt logging and ranks `MEGAMORPHIC`/`GENERIC` IC sites, `wrong map`/`not a Smi` deopt loops, and `KeyedLoadIC` elements-kind downgrades with `file:line` attribution |
 
 ---
 
@@ -73,7 +91,8 @@ pnpm react-bundle-scan  -- --root /path/to/repo --entry src/main.tsx
 pnpm react-effects-scan -- --root /path/to/repo --include src
 pnpm react-reflow-scan  -- --root /path/to/repo --include src
 pnpm react-render-scan  -- --root /path/to/repo --include src
-pnpm tanstack-query-scan -- --root /path/to/repo --include src
+# Run V8 IC & deopt miner against any repo's existing test suite
+pnpm v8-deopt-mine -- --root /path/to/repo -- node --test test/*.test.mjs
 ```
 
 ## License

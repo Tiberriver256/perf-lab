@@ -1,0 +1,16 @@
+{
+  "name": "@perf-lab/v8-deopt-miner",
+  "version": "0.1.0",
+  "description": "Test-suite-driven V8 inline-cache (IC) and deoptimization miner for megamorphic sites, deopt loops, and elements-kind downgrades",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "v8-deopt-miner": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT"
+}

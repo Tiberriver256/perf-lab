@@ -1,0 +1,11 @@
+{
+  "name": "@perf-lab/sql-schema-auditor",
+  "version": "0.1.0",
+  "description": "Schema-aware static SQL / SQLite / D1 query auditor for unindexed scans, json_each, unbatched writes, and repeated table selects",
+  "type": "module",
+  "exports": { ".": "./src/index.mjs" },
+  "bin": { "sql-schema-auditor": "./src/cli.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": { "typescript": "^5.7.0" },
+  "license": "MIT"
+}

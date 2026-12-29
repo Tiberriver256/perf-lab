@@ -57,15 +57,24 @@ importers:
       '@perf-lab/lock-scope-analyzer':
         specifier: workspace:*
         version: link:../lock-scope-analyzer
+      '@perf-lab/loop-hoist-analyzer':
+        specifier: workspace:*
+        version: link:../loop-hoist-analyzer
       '@perf-lab/loopback-detour-detector':
         specifier: workspace:*
         version: link:../loopback-detour-detector
+      '@perf-lab/over-materialization':
+        specifier: workspace:*
+        version: link:../over-materialization
       '@perf-lab/perffuzz':
         specifier: workspace:*
         version: link:../perffuzz
       '@perf-lab/polling-storm-graph':
         specifier: workspace:*
         version: link:../polling-storm-graph
+      '@perf-lab/quadratic-scan-detector':
+        specifier: workspace:*
+        version: link:../quadratic-scan-detector
       '@perf-lab/react-blast-radius':
         specifier: workspace:*
         version: link:../react-blast-radius
@@ -81,9 +90,27 @@ importers:
       '@perf-lab/react-render-amplifier':
         specifier: workspace:*
         version: link:../react-render-amplifier
+      '@perf-lab/redundant-clone':
+        specifier: workspace:*
+        version: link:../redundant-clone
+      '@perf-lab/sql-schema-auditor':
+        specifier: workspace:*
+        version: link:../sql-schema-auditor
+      '@perf-lab/stream-lifecycle':
+        specifier: workspace:*
+        version: link:../stream-lifecycle
+      '@perf-lab/subprocess-redundancy':
+        specifier: workspace:*
+        version: link:../subprocess-redundancy
       '@perf-lab/tanstack-query-auditor':
         specifier: workspace:*
         version: link:../tanstack-query-auditor
+      '@perf-lab/ui-mount-and-motion':
+        specifier: workspace:*
+        version: link:../ui-mount-and-motion
+      '@perf-lab/v8-bytecode-scanner':
+        specifier: workspace:*
+        version: link:../v8-bytecode-scanner
 
   packages/event-loop-starvation:
     dependencies:
@@ -103,7 +130,19 @@ importers:
         specifier: ^5.7.0
         version: 5.9.3
 
+  packages/loop-hoist-analyzer:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
   packages/loopback-detour-detector:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/over-materialization:
     dependencies:
       typescript:
         specifier: ^5.7.0
@@ -112,6 +151,12 @@ importers:
   packages/perffuzz: {}
 
   packages/polling-storm-graph:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/quadratic-scan-detector:
     dependencies:
       typescript:
         specifier: ^5.7.0
@@ -147,11 +192,49 @@ importers:
         specifier: ^5.7.0
         version: 5.9.3
 
+  packages/redundant-clone:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/sql-schema-auditor:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/stream-lifecycle:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/subprocess-redundancy:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
   packages/tanstack-query-auditor:
     dependencies:
       typescript:
         specifier: ^5.7.0
         version: 5.9.3
+
+  packages/ui-mount-and-motion:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/v8-bytecode-scanner:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
+
+  packages/v8-deopt-miner: {}
 
 packages:
 

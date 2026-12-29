@@ -1,6 +1,6 @@
 {
   "name": "@perf-lab/cli",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Unified CLI runner for all perf-lab static analyzers with auto-detection, SARIF 2.1.0, Markdown, JSON, and baseline CI gating",
   "type": "module",
   "exports": {
@@ -20,15 +20,24 @@
     "@perf-lab/event-loop-starvation": "workspace:*",
     "@perf-lab/io-sizing-analyzer": "workspace:*",
     "@perf-lab/lock-scope-analyzer": "workspace:*",
+    "@perf-lab/loop-hoist-analyzer": "workspace:*",
     "@perf-lab/loopback-detour-detector": "workspace:*",
+    "@perf-lab/over-materialization": "workspace:*",
     "@perf-lab/perffuzz": "workspace:*",
     "@perf-lab/polling-storm-graph": "workspace:*",
+    "@perf-lab/quadratic-scan-detector": "workspace:*",
     "@perf-lab/react-blast-radius": "workspace:*",
     "@perf-lab/react-bundle-leaks": "workspace:*",
     "@perf-lab/react-effect-cascades": "workspace:*",
     "@perf-lab/react-reflow-analyzer": "workspace:*",
     "@perf-lab/react-render-amplifier": "workspace:*",
-    "@perf-lab/tanstack-query-auditor": "workspace:*"
+    "@perf-lab/redundant-clone": "workspace:*",
+    "@perf-lab/sql-schema-auditor": "workspace:*",
+    "@perf-lab/stream-lifecycle": "workspace:*",
+    "@perf-lab/subprocess-redundancy": "workspace:*",
+    "@perf-lab/tanstack-query-auditor": "workspace:*",
+    "@perf-lab/ui-mount-and-motion": "workspace:*",
+    "@perf-lab/v8-bytecode-scanner": "workspace:*"
   },
   "license": "MIT"
 }

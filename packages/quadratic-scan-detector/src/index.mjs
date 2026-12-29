@@ -1,0 +1,577 @@
+import fs from "node:fs";
+import path from "node:path";
+import ts from "typescript";
+
+export const DEFAULT_IGNORE_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  "coverage",
+  ".venv",
+  "__pycache__",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
+]);
+
+const CODE_FILE_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const SKIP_FILE_RE = /\.(test|spec)\.[^.]+$|\.d\.ts$/;
+
+const LOOP_CALLBACK_METHODS = new Set([
+  "map",
+  "filter",
+  "forEach",
+  "reduce",
+  "reduceRight",
+  "some",
+  "every",
+  "flatMap",
+  "find",
+  "findIndex",
+]);
+
+const LINEAR_SCAN_METHODS = new Set([
+  "includes",
+  "indexOf",
+  "lastIndexOf",
+  "find",
+  "findIndex",
+  "some",
+]);
+
+const CALLBACK_SCAN_METHODS = new Set(["find", "findIndex", "some"]);
+const SORT_METHODS = new Set(["sort", "toSorted"]);
+const SORT_SCAN_METHODS = new Set(["indexOf", "findIndex", "find", "includes"]);
+
+const SMALL_ARRAY_LIMIT = 8;
+
+function collectFiles(dir, ignoreDirs, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (ignoreDirs.has(entry.name)) continue;
+      collectFiles(full, ignoreDirs, out);
+    } else if (entry.isFile()) {
+      if (!CODE_FILE_RE.test(entry.name)) continue;
+      if (SKIP_FILE_RE.test(entry.name)) continue;
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function getLine(sf, node) {
+  return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+}
+
+function unwrapExpr(node) {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isTypeAssertionExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function extractBindingNames(binding, out = new Set()) {
+  if (!binding) return out;
+  if (ts.isIdentifier(binding)) {
+    out.add(binding.text);
+  } else if (ts.isObjectBindingPattern(binding) || ts.isArrayBindingPattern(binding)) {
+    for (const el of binding.elements) {
+      if (ts.isBindingElement(el)) extractBindingNames(el.name, out);
+    }
+  } else if (ts.isVariableDeclarationList(binding)) {
+    for (const decl of binding.declarations) extractBindingNames(decl.name, out);
+  } else if (ts.isBinaryExpression(binding) && binding.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    extractBindingNames(binding.left, out);
+  } else if (ts.isArrayLiteralExpression(binding)) {
+    for (const el of binding.elements) extractBindingNames(el, out);
+  } else if (ts.isObjectLiteralExpression(binding)) {
+    for (const prop of binding.properties) {
+      if (ts.isShorthandPropertyAssignment(prop)) out.add(prop.name.text);
+      else if (ts.isPropertyAssignment(prop)) extractBindingNames(prop.initializer, out);
+    }
+  }
+  return out;
+}
+
+function extractParamNames(fnNode) {
+  const names = new Set();
+  for (const param of fnNode.parameters) {
+    extractBindingNames(param.name, names);
+  }
+  return names;
+}
+
+function getRootIdentifier(expr) {
+  let cur = unwrapExpr(expr);
+  while (cur) {
+    if (ts.isIdentifier(cur)) return cur.text;
+    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+      cur = unwrapExpr(cur.expression);
+      continue;
+    }
+    break;
+  }
+  return null;
+}
+
+function isStringLiteralLike(node) {
+  const cur = unwrapExpr(node);
+  return (
+    ts.isStringLiteral(cur) ||
+    ts.isNoSubstitutionTemplateLiteral(cur) ||
+    ts.isTemplateExpression(cur)
+  );
+}
+
+function isLiteralExpr(node) {
+  const cur = unwrapExpr(node);
+  return (
+    isStringLiteralLike(cur) ||
+    ts.isNumericLiteral(cur) ||
+    cur.kind === ts.SyntaxKind.TrueKeyword ||
+    cur.kind === ts.SyntaxKind.FalseKeyword ||
+    cur.kind === ts.SyntaxKind.NullKeyword
+  );
+}
+
+function referencesAnyVar(node, targetVars, shadowed = new Set()) {
+  if (!node || targetVars.size === 0) return false;
+  let found = false;
+
+  function visit(n, currentShadow) {
+    if (found) return;
+    if (ts.isIdentifier(n)) {
+      // Ignore property name position in `obj.prop` or `{ prop: val }`
+      const parent = n.parent;
+      if (parent && ts.isPropertyAccessExpression(parent) && parent.name === n) return;
+      if (parent && ts.isPropertyAssignment(parent) && parent.name === n) return;
+      if (targetVars.has(n.text) && !currentShadow.has(n.text)) {
+        found = true;
+      }
+      return;
+    }
+    if (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n)) {
+      const nextShadow = new Set(currentShadow);
+      for (const name of extractParamNames(n)) nextShadow.add(name);
+      ts.forEachChild(n, (c) => visit(c, nextShadow));
+      return;
+    }
+    ts.forEachChild(n, (c) => visit(c, currentShadow));
+  }
+
+  visit(node, shadowed);
+  return found;
+}
+
+function containsJsonParse(node, sf) {
+  let found = false;
+  function visit(n) {
+    if (found) return;
+    if (ts.isCallExpression(n)) {
+      const callee = n.expression.getText(sf).replace(/\s+/g, "");
+      if (callee === "JSON.parse") {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, visit);
+  }
+  visit(node);
+  return found;
+}
+
+function isStorageGetItemCall(node, sf) {
+  if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return null;
+  if (node.expression.name.text !== "getItem") return null;
+  const target = node.expression.expression.getText(sf).replace(/\s+/g, "");
+  if (
+    target === "localStorage" ||
+    target === "window.localStorage" ||
+    target === "globalThis.localStorage"
+  ) {
+    return "localStorage";
+  }
+  if (
+    target === "sessionStorage" ||
+    target === "window.sessionStorage" ||
+    target === "globalThis.sessionStorage"
+  ) {
+    return "sessionStorage";
+  }
+  return null;
+}
+
+function hasJsonParseAncestor(node, stopNode, sf) {
+  let cur = node.parent;
+  while (cur && cur !== stopNode) {
+    if (ts.isCallExpression(cur)) {
+      const callee = cur.expression.getText(sf).replace(/\s+/g, "");
+      if (callee === "JSON.parse") return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function collectFileMetadata(sf) {
+  const smallConstArrays = new Set();
+  const stringVars = new Set();
+
+  function visit(node) {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      const name = node.name.text;
+      if (node.type && node.type.kind === ts.SyntaxKind.StringKeyword) {
+        stringVars.add(name);
+      }
+      if (node.initializer) {
+        const init = unwrapExpr(node.initializer);
+        if (ts.isArrayLiteralExpression(init) && init.elements.length <= SMALL_ARRAY_LIMIT) {
+          // Only treat as small constant array if declared with const
+          const list = node.parent;
+          if (ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0) {
+            smallConstArrays.add(name);
+          }
+        } else if (isStringLiteralLike(init)) {
+          stringVars.add(name);
+        }
+      }
+    } else if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
+      if (node.type && node.type.kind === ts.SyntaxKind.StringKeyword) {
+        stringVars.add(node.name.text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+  return { smallConstArrays, stringVars };
+}
+
+function analyzeFile(relFile, sf, findings) {
+  const { smallConstArrays, stringVars } = collectFileMetadata(sf);
+  const loopStack = [];
+  const sortStack = [];
+
+  function getAllLoopVars() {
+    const out = new Set();
+    for (const frame of loopStack) {
+      for (const v of frame.vars) out.add(v);
+    }
+    return out;
+  }
+
+  function isLocalToAnyLoop(name) {
+    for (const frame of loopStack) {
+      if (frame.locals.has(name)) return true;
+    }
+    return false;
+  }
+
+  function getEnclosingFnName(node, currentFn) {
+    if (ts.isFunctionDeclaration(node) && node.name) return node.name.text;
+    if (ts.isMethodDeclaration(node) && node.name) return node.name.getText(sf);
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      ts.isFunctionLike(node.initializer)
+    ) {
+      return node.name.text;
+    }
+    if (
+      ts.isPropertyAssignment(node) &&
+      node.initializer &&
+      ts.isFunctionLike(node.initializer)
+    ) {
+      return node.name.getText(sf);
+    }
+    return currentFn;
+  }
+
+  function walk(node, currentFn) {
+    const fnName = getEnclosingFnName(node, currentFn);
+
+    // Track loop-local variables & aliases inside active loops
+    if (loopStack.length > 0 && ts.isVariableDeclaration(node)) {
+      const top = loopStack[loopStack.length - 1];
+      const names = extractBindingNames(node.name);
+      for (const n of names) top.locals.add(n);
+      if (node.initializer) {
+        const allVars = getAllLoopVars();
+        if (
+          referencesAnyVar(node.initializer, allVars) ||
+          ((top.kind === "while" || top.kind === "do-while") && !isLiteralExpr(node.initializer))
+        ) {
+          for (const n of names) top.vars.add(n);
+        }
+      }
+    }
+
+    // Statement loops
+    if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+      const vars = extractBindingNames(node.initializer);
+      const kind = ts.isForOfStatement(node) ? "for..of" : "for..in";
+      walk(node.expression, fnName);
+      loopStack.push({ kind, vars, locals: new Set(vars), node });
+      walk(node.statement, fnName);
+      loopStack.pop();
+      return;
+    }
+
+    if (ts.isForStatement(node)) {
+      const vars = extractBindingNames(node.initializer);
+      if (node.initializer) walk(node.initializer, fnName);
+      if (node.condition) walk(node.condition, fnName);
+      if (node.incrementor) walk(node.incrementor, fnName);
+      loopStack.push({ kind: "for", vars, locals: new Set(vars), node });
+      walk(node.statement, fnName);
+      loopStack.pop();
+      return;
+    }
+
+    if (ts.isWhileStatement(node) || ts.isDoStatement(node)) {
+      const kind = ts.isWhileStatement(node) ? "while" : "do-while";
+      const vars = new Set();
+      // Collect identifiers referenced in the condition (e.g. `while (i < n)`)
+      function collectCondIds(n) {
+        if (ts.isIdentifier(n)) {
+          const p = n.parent;
+          if (!(p && ts.isPropertyAccessExpression(p) && p.name === n)) {
+            vars.add(n.text);
+          }
+        }
+        ts.forEachChild(n, collectCondIds);
+      }
+      collectCondIds(node.expression);
+      walk(node.expression, fnName);
+      loopStack.push({ kind, vars, locals: new Set(), node });
+      walk(node.statement, fnName);
+      loopStack.pop();
+      return;
+    }
+
+    // CallExpression checks
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const methodName = node.expression.name.text;
+      const receiver = unwrapExpr(node.expression.expression);
+
+      // Rule 3: loop-storage-parse
+      if (loopStack.length > 0) {
+        const storageKind = isStorageGetItemCall(node, sf);
+        if (storageKind) {
+          const topLoop = loopStack[loopStack.length - 1];
+          const pairedWithJsonParse =
+            hasJsonParseAncestor(node, topLoop.node, sf) || containsJsonParse(topLoop.node, sf);
+          findings.push({
+            rule: "loop-storage-parse",
+            severity: pairedWithJsonParse ? "high" : "medium",
+            score: pairedWithJsonParse ? 92 : 80,
+            file: relFile,
+            line: getLine(sf, node),
+            fn: fnName,
+            message: pairedWithJsonParse
+              ? `${storageKind}.getItem() paired with JSON.parse() inside ${topLoop.kind} loop causes repeated synchronous storage reads and parsing`
+              : `${storageKind}.getItem() called inside ${topLoop.kind} loop; hoist storage read outside the loop`,
+          });
+        }
+      }
+
+      // Rule 2: sort-comparator-linear-scan
+      let reportedSortScan = false;
+      if (sortStack.length > 0 && SORT_SCAN_METHODS.has(methodName)) {
+        const sortFrame = sortStack[sortStack.length - 1];
+        const arg0 = node.arguments[0];
+        const isSmallInlineArray =
+          ts.isArrayLiteralExpression(receiver) && receiver.elements.length <= SMALL_ARRAY_LIMIT;
+        const isStringRec = isStringLiteralLike(receiver);
+        const rootId = getRootIdentifier(receiver);
+        const isSmallConst = ts.isIdentifier(receiver) && smallConstArrays.has(receiver.text);
+        const isKnownString =
+          ts.isIdentifier(receiver) &&
+          stringVars.has(receiver.text) &&
+          !CALLBACK_SCAN_METHODS.has(methodName);
+        const isStringLiteralArgOnParam =
+          !CALLBACK_SCAN_METHODS.has(methodName) &&
+          arg0 &&
+          isStringLiteralLike(arg0) &&
+          rootId &&
+          sortFrame.params.has(rootId);
+
+        if (
+          !isSmallInlineArray &&
+          !isStringRec &&
+          !isSmallConst &&
+          !isKnownString &&
+          !isStringLiteralArgOnParam &&
+          (ts.isIdentifier(receiver) ||
+            ts.isPropertyAccessExpression(receiver) ||
+            ts.isElementAccessExpression(receiver) ||
+            ts.isArrayLiteralExpression(receiver))
+        ) {
+          reportedSortScan = true;
+          const recvText = receiver.getText(sf);
+          findings.push({
+            rule: "sort-comparator-linear-scan",
+            severity: "high",
+            score: 94,
+            file: relFile,
+            line: getLine(sf, node),
+            fn: fnName,
+            message: `Linear scan \`${recvText}.${methodName}(...)\` inside \`.${sortFrame.method}()\` comparator degrades O(N log N) sort to O(N^2 log N); precompute a Map/Set lookup table`,
+          });
+        }
+      }
+
+      // Rule 1: nested-linear-scan
+      if (!reportedSortScan && loopStack.length > 0 && LINEAR_SCAN_METHODS.has(methodName)) {
+        const isSmallInlineArray =
+          ts.isArrayLiteralExpression(receiver) && receiver.elements.length <= SMALL_ARRAY_LIMIT;
+        const isStringRec = isStringLiteralLike(receiver);
+        const isValidReceiver =
+          ts.isIdentifier(receiver) ||
+          ts.isPropertyAccessExpression(receiver) ||
+          ts.isElementAccessExpression(receiver) ||
+          (ts.isArrayLiteralExpression(receiver) && receiver.elements.length > SMALL_ARRAY_LIMIT);
+
+        if (isValidReceiver && !isSmallInlineArray && !isStringRec) {
+          const rootId = getRootIdentifier(receiver);
+          const isOuterScoped = !rootId || !isLocalToAnyLoop(rootId);
+          const isSmallConst = ts.isIdentifier(receiver) && smallConstArrays.has(receiver.text);
+          const recvText = receiver.getText(sf);
+          const isConstEnumLike = /^[A-Z][A-Z0-9_]+$/.test(recvText) || /\.options$/.test(recvText);
+          const isStringNamed =
+            !CALLBACK_SCAN_METHODS.has(methodName) &&
+            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query)$/i.test(recvText) ||
+              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output)$/i.test(recvText) ||
+              ((methodName === "indexOf" || methodName === "lastIndexOf") && node.arguments.length >= 2));
+          const isKnownString =
+            (ts.isIdentifier(receiver) &&
+              stringVars.has(receiver.text) &&
+              !CALLBACK_SCAN_METHODS.has(methodName)) ||
+            isStringNamed;
+
+          if (isOuterScoped && !isSmallConst && !isKnownString && !isConstEnumLike) {
+            const allLoopVars = getAllLoopVars();
+            const arg0 = node.arguments[0];
+            let argRefsLoopVar = false;
+
+            if (CALLBACK_SCAN_METHODS.has(methodName)) {
+              if (arg0 && (ts.isArrowFunction(arg0) || ts.isFunctionExpression(arg0))) {
+                const cbParams = extractParamNames(arg0);
+                argRefsLoopVar = referencesAnyVar(arg0.body, allLoopVars, cbParams);
+              }
+            } else if (arg0 && !isStringLiteralLike(arg0)) {
+              argRefsLoopVar = referencesAnyVar(arg0, allLoopVars);
+            }
+
+            if (argRefsLoopVar) {
+              const topLoop = loopStack[loopStack.length - 1];
+              const depthBonus = loopStack.length > 1 ? 5 : 0;
+              const baseScore = CALLBACK_SCAN_METHODS.has(methodName) ? 88 : 85;
+              const recvText = receiver.getText(sf);
+              findings.push({
+                rule: "nested-linear-scan",
+                severity: "high",
+                score: baseScore + depthBonus,
+                file: relFile,
+                line: getLine(sf, node),
+                fn: fnName,
+                message: `O(N^2) linear scan \`${recvText}.${methodName}(...)\` inside ${topLoop.kind} loop; convert \`${recvText}\` to a Set or Map before the loop`,
+              });
+            }
+          }
+        }
+      }
+
+      // Recurse into `.sort(cb)` / `.toSorted(cb)` with comparator context
+      if (
+        SORT_METHODS.has(methodName) &&
+        node.arguments[0] &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        walk(node.expression, fnName);
+        const cb = node.arguments[0];
+        sortStack.push({ method: methodName, params: extractParamNames(cb), node: cb });
+        walk(cb.body, fnName);
+        sortStack.pop();
+        for (let i = 1; i < node.arguments.length; i++) walk(node.arguments[i], fnName);
+        return;
+      }
+
+      // Recurse into array iteration callbacks (`.map`, `.filter`, `.forEach`, etc.) with loop context
+      if (
+        LOOP_CALLBACK_METHODS.has(methodName) &&
+        node.arguments[0] &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        walk(node.expression, fnName);
+        const cb = node.arguments[0];
+        const params = extractParamNames(cb);
+        loopStack.push({ kind: `.${methodName}()`, vars: params, locals: new Set(params), node: cb });
+        walk(cb.body, fnName);
+        loopStack.pop();
+        for (let i = 1; i < node.arguments.length; i++) walk(node.arguments[i], fnName);
+        return;
+      }
+    }
+
+    ts.forEachChild(node, (child) => walk(child, fnName));
+  }
+
+  walk(sf, "<top-level>");
+}
+
+export function analyzeQuadraticScans({ rootDir, include = [], ignoreDirs = [] } = {}) {
+  const resolvedRoot = path.resolve(rootDir ?? process.cwd());
+  const includeDirs = include && include.length > 0 ? include : ["."];
+  const mergedIgnore = new Set([...DEFAULT_IGNORE_DIRS, ...ignoreDirs]);
+
+  const files = [];
+  for (const relDir of includeDirs) {
+    collectFiles(path.join(resolvedRoot, relDir), mergedIgnore, files);
+  }
+
+  const findings = [];
+  for (const file of files) {
+    const text = fs.readFileSync(file, "utf8");
+    const scriptKind =
+      file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind);
+    const relFile = path.relative(resolvedRoot, file);
+    analyzeFile(relFile, sf, findings);
+  }
+
+  findings.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file) || a.line - b.line);
+
+  const byRule = {};
+  const bySeverity = {};
+  for (const f of findings) {
+    byRule[f.rule] = (byRule[f.rule] ?? 0) + 1;
+    bySeverity[f.severity] = (bySeverity[f.severity] ?? 0) + 1;
+  }
+
+  return {
+    filesScanned: files.length,
+    findings,
+    summary: {
+      total: findings.length,
+      byRule,
+      bySeverity,
+    },
+  };
+}

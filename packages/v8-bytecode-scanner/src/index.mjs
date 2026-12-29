@@ -1,0 +1,666 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORKER_PATH = path.join(__dirname, "worker.mjs");
+
+export const DEFAULT_IGNORE_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  "coverage",
+  ".venv",
+  "__pycache__",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
+]);
+
+const SOURCE_EXT_RE = /\.(js|mjs|cjs|jsx|ts|tsx|mts|cts)$/i;
+const TS_OR_JSX_EXT_RE = /\.(ts|tsx|mts|cts|jsx)$/i;
+const SKIP_FILE_RE = /\.(test|spec|d)\.[^.]+$|\.d\.ts$/i;
+
+const IGNORED_RUNTIME_CALLS = new Set([
+  "StackGuard",
+  "StackGuardWithGap",
+  "BytecodeBudgetInterrupt",
+  "BytecodeBudgetInterruptWithStackCheck",
+  "BytecodeBudgetInterrupt_Ignition",
+  "BytecodeBudgetInterruptWithStackCheck_Ignition",
+  "DeclareGlobals",
+  "ResolvePossiblyDirectEval",
+]);
+
+const HEAVY_ALLOC_MNEMONICS = new Set([
+  "CreateObjectLiteral",
+  "CreateEmptyObjectLiteral",
+  "CreateArrayLiteral",
+  "CreateEmptyArrayLiteral",
+  "CreateClosure",
+  "CreateClosureWide",
+  "CreateClosureExtraWide",
+]);
+
+const SEVERITY_RANK = { high: 3, medium: 2, low: 1 };
+
+function collectFiles(dir, ignoreDirs, maxFiles, out = []) {
+  if (!fs.existsSync(dir) || out.length >= maxFiles) return out;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (out.length >= maxFiles) break;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (ignoreDirs.has(entry.name)) continue;
+      collectFiles(full, ignoreDirs, maxFiles, out);
+    } else if (entry.isFile()) {
+      if (!SOURCE_EXT_RE.test(entry.name)) continue;
+      if (SKIP_FILE_RE.test(entry.name)) continue;
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+/**
+ * Decode Base64 VLQ source map mappings into an array indexed by 0-based generated line,
+ * holding the first 1-based original source line for that generated line.
+ */
+function buildLineMapFromSourceMap(rawSourceMapJson) {
+  if (!rawSourceMapJson) return null;
+  let sm;
+  try {
+    sm = typeof rawSourceMapJson === "string" ? JSON.parse(rawSourceMapJson) : rawSourceMapJson;
+  } catch {
+    return null;
+  }
+  if (!sm || typeof sm.mappings !== "string") return null;
+
+  const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const CHAR_TO_VAL = new Int8Array(128).fill(-1);
+  for (let i = 0; i < B64.length; i++) CHAR_TO_VAL[B64.charCodeAt(i)] = i;
+
+  const mappings = sm.mappings;
+  const lineMap = [];
+  let genLine = 0;
+  let srcLine = 0;
+  let i = 0;
+  const len = mappings.length;
+
+  function readVlq() {
+    let result = 0;
+    let shift = 0;
+    let continuation = true;
+    while (continuation && i < len) {
+      const code = mappings.charCodeAt(i++);
+      const digit = code < 128 ? CHAR_TO_VAL[code] : -1;
+      if (digit < 0) return 0;
+      continuation = (digit & 32) !== 0;
+      result += (digit & 31) << shift;
+      shift += 5;
+    }
+    const isNeg = (result & 1) === 1;
+    const val = result >> 1;
+    return isNeg ? -val : val;
+  }
+
+  while (i < len) {
+    const ch = mappings[i];
+    if (ch === ";") {
+      genLine++;
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      i++;
+      continue;
+    }
+    // Field 0: generated column (ignored for line mapping)
+    readVlq();
+    if (i < len && mappings[i] !== "," && mappings[i] !== ";") {
+      // Field 1: source index
+      readVlq();
+      // Field 2: original line delta (0-based)
+      srcLine += readVlq();
+      // Field 3: original column delta
+      if (i < len && mappings[i] !== "," && mappings[i] !== ";") readVlq();
+      // Field 4: name index delta
+      if (i < len && mappings[i] !== "," && mappings[i] !== ";") readVlq();
+      if (lineMap[genLine] === undefined) {
+        lineMap[genLine] = srcLine + 1;
+      }
+    }
+  }
+  return lineMap;
+}
+
+function buildLineStarts(code) {
+  const starts = [0];
+  for (let i = 0; i < code.length; i++) {
+    if (code.charCodeAt(i) === 10) starts.push(i + 1);
+  }
+  return starts;
+}
+
+function charOffsetToLine0(lineStarts, offset) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.max(0, hi);
+}
+
+/**
+ * Preserve exact line count by replacing a matched span with its newlines only.
+ */
+function blankPreservingNewlines(match) {
+  return match.replace(/[^\n]/g, " ");
+}
+
+/**
+ * Strip ESM import/export syntax and module-only constructs so `new vm.Script`
+ * can compile the file without executing it, while preserving 1:1 line numbers.
+ */
+function stripModuleSyntax(jsCode) {
+  let out = jsCode;
+
+  // Replace shebang on line 1 with a comment of equal length
+  if (out.startsWith("#!")) {
+    const nl = out.indexOf("\n");
+    if (nl === -1) return "//" + out.slice(2);
+    out = "//" + out.slice(2, nl) + out.slice(nl);
+  }
+
+  // Strip `import ... from '...'` (single or multi-line) and bare `import '...'`
+  out = out.replace(
+    /^[ \t]*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["'][^"'\n]+["'][ \t]*;?/gm,
+    blankPreservingNewlines,
+  );
+
+  // Strip `export * from '...'` and `export { ... } from '...'` and `export { ... };`
+  out = out.replace(
+    /^[ \t]*export\s+(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[\s\S]*?\})\s*(?:from\s+["'][^"'\n]+["'])?[ \t]*;?/gm,
+    blankPreservingNewlines,
+  );
+
+  // `export default async function` / `export default function` / `export default class`
+  out = out.replace(
+    /^([ \t]*)export\s+default\s+(?=(?:async\s+)?function\b|class\b)/gm,
+    (m, indent) => indent + " ".repeat(m.length - indent.length),
+  );
+
+  // `export default <expr>` -> `void (<expr>` (or `const __default_export__ = `)
+  out = out.replace(
+    /^([ \t]*)export\s+default\s+/gm,
+    (m, indent) => `${indent}var __default_export__ = `,
+  );
+
+  // `export const|let|var|function|async function|class` -> remove `export `
+  out = out.replace(
+    /^([ \t]*)export\s+(?=(?:async\s+)?function\b|class\b|const\b|let\b|var\b)/gm,
+    (m, indent) => indent + " ".repeat(m.length - indent.length),
+  );
+
+  // Replace `import.meta` (invalid in Script mode) with `globalThis` (no line change)
+  out = out.replace(/\bimport\.meta\b/g, "globalThis");
+
+  return out;
+}
+
+/**
+ * Prepare a JS/MJS/CJS/TS/TSX file in memory for `vm.Script` compilation.
+ */
+export function prepareSourceForV8(source, fileName) {
+  let jsCode = source;
+  let lineMap = null;
+
+  if (TS_OR_JSX_EXT_RE.test(fileName)) {
+    const transpiled = ts.transpileModule(source, {
+      fileName,
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        jsx: ts.JsxEmit.React,
+        allowJs: true,
+        sourceMap: true,
+      },
+    });
+    jsCode = transpiled.outputText;
+    // Strip inline sourceMappingURL comment if emitted
+    jsCode = jsCode.replace(/\/\/# sourceMappingURL=.*$/m, "");
+    lineMap = buildLineMapFromSourceMap(transpiled.sourceMapText);
+  }
+
+  const scriptCode = stripModuleSyntax(jsCode);
+  const lineStarts = buildLineStarts(scriptCode);
+
+  return {
+    code: scriptCode,
+    lineStarts,
+    lineMap,
+  };
+}
+
+function resolveLine(sourceEntry, charOffset) {
+  if (charOffset == null || !sourceEntry) return null;
+  let lineStarts;
+  let lineMap = null;
+
+  if (typeof sourceEntry === "string") {
+    lineStarts = buildLineStarts(sourceEntry);
+  } else if (sourceEntry && typeof sourceEntry === "object") {
+    lineStarts = sourceEntry.lineStarts ?? (sourceEntry.code ? buildLineStarts(sourceEntry.code) : null);
+    lineMap = sourceEntry.lineMap ?? null;
+  }
+  if (!lineStarts) return null;
+
+  const line0 = charOffsetToLine0(lineStarts, charOffset);
+  if (lineMap) {
+    if (lineMap[line0] !== undefined) return lineMap[line0];
+    // Search backwards briefly if this generated line had no direct mapping
+    for (let k = line0 - 1; k >= Math.max(0, line0 - 5); k--) {
+      if (lineMap[k] !== undefined) return lineMap[k];
+    }
+  }
+  return line0 + 1;
+}
+
+function findNearestCharOffset(instructions, idx) {
+  if (instructions[idx].charOffset != null) return instructions[idx].charOffset;
+  for (let i = idx - 1; i >= Math.max(0, idx - 12); i--) {
+    if (instructions[i].charOffset != null) return instructions[i].charOffset;
+  }
+  for (let i = idx + 1; i < Math.min(instructions.length, idx + 6); i++) {
+    if (instructions[i].charOffset != null) return instructions[i].charOffset;
+  }
+  return null;
+}
+
+function extractJumpLoopHeader(inst) {
+  // Format: JumpLoop [78], [0], FBV[13] (0x13e1d13a7f9c @ 4)
+  const atMatch = inst.operands.match(/@\s*(\d+)\)/);
+  if (atMatch) return Number(atMatch[1]);
+  // Fallback: JumpLoop [N], ... -> header = byteOffset - N
+  const relMatch = inst.operands.match(/\[(\d+)\]/);
+  if (relMatch) return Math.max(0, inst.byteOffset - Number(relMatch[1]));
+  return null;
+}
+
+function extractRuntimeName(operands) {
+  const m = operands.match(/\[([A-Za-z0-9_]+)\]/);
+  return m ? m[1] : null;
+}
+
+function isIgnoredRuntimeCall(name) {
+  if (!name) return true;
+  if (IGNORED_RUNTIME_CALLS.has(name)) return true;
+  if (name.startsWith("Throw")) return true;
+  return false;
+}
+
+function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
+  const { file, fn, instructions } = fnBlock;
+  if (instructions.length === 0) return;
+
+  // 1. Collect all real V8 bytecode loops from JumpLoop back-edges
+  const loops = [];
+  for (let i = 0; i < instructions.length; i++) {
+    const inst = instructions[i];
+    if (inst.mnemonic === "JumpLoop") {
+      const headerOffset = extractJumpLoopHeader(inst);
+      if (headerOffset != null && headerOffset <= inst.byteOffset) {
+        loops.push({
+          start: headerOffset,
+          end: inst.byteOffset,
+          size: inst.byteOffset - headerOffset,
+          jumpIdx: i,
+        });
+      }
+    }
+  }
+
+  function emit(rule, severity, instIdx, detail, extra = {}) {
+    const charOffset = findNearestCharOffset(instructions, instIdx);
+    const line = resolveLine(sourceEntry, charOffset);
+    const key = `${rule}|${file}|${fn}|${line ?? instructions[instIdx].byteOffset}`;
+    if (dedupKeys.has(key)) return;
+    dedupKeys.add(key);
+    findings.push({
+      rule,
+      severity,
+      file,
+      fn,
+      line,
+      byteOffset: instructions[instIdx].byteOffset,
+      detail,
+      ...extra,
+    });
+  }
+
+  // 2. Function-wide rule: bytecode-loop-eval-or-with
+  for (let i = 0; i < instructions.length; i++) {
+    const inst = instructions[i];
+    if (inst.mnemonic === "CreateWithContext") {
+      emit(
+        "bytecode-loop-eval-or-with",
+        "high",
+        i,
+        "CreateWithContext deoptimizes scope chain lookups and blocks TurboFan optimizations",
+        { mnemonic: inst.mnemonic },
+      );
+    } else if (
+      inst.mnemonic === "CallRuntime" &&
+      extractRuntimeName(inst.operands) === "ResolvePossiblyDirectEval"
+    ) {
+      emit(
+        "bytecode-loop-eval-or-with",
+        "high",
+        i,
+        "CallRuntime [ResolvePossiblyDirectEval] forces dynamic scope chain and blocks TurboFan",
+        { mnemonic: inst.mnemonic, runtimeFn: "ResolvePossiblyDirectEval" },
+      );
+    }
+  }
+
+  if (loops.length === 0) return;
+
+  // 3. Per-loop rules
+  for (const loop of loops) {
+    const loopInsts = [];
+    for (let i = 0; i < instructions.length; i++) {
+      const bo = instructions[i].byteOffset;
+      if (bo >= loop.start && bo <= loop.end) {
+        loopInsts.push({ inst: instructions[i], idx: i });
+      }
+    }
+
+    let hasBlockContext = false;
+    let hasConstruct = false;
+    const regExpGlobalIndices = [];
+    const closureIndices = [];
+    const heavyAllocIndices = [];
+
+    for (const { inst, idx } of loopInsts) {
+      const m = inst.mnemonic;
+
+      // Track CreateBlockContext + CreateClosure
+      if (m === "CreateBlockContext") {
+        hasBlockContext = true;
+      }
+      if (m === "CreateClosure" || m === "CreateClosureWide" || m === "CreateClosureExtraWide") {
+        closureIndices.push(idx);
+      }
+
+      // Rule: bytecode-loop-regexp-alloc (literal)
+      if (m === "CreateRegExpLiteral") {
+        emit(
+          "bytecode-loop-regexp-alloc",
+          "high",
+          idx,
+          `CreateRegExpLiteral inside V8 bytecode loop [${loop.start}..${loop.end}] allocates a RegExp every iteration`,
+          { mnemonic: m, loopStart: loop.start, loopEnd: loop.end },
+        );
+      }
+
+      // Track LdaGlobal ["RegExp"] + Construct
+      if (m === "LdaGlobal" && /"RegExp"/.test(inst.operands)) {
+        regExpGlobalIndices.push(idx);
+      }
+      if (m === "Construct" || m === "ConstructWithSpread") {
+        hasConstruct = true;
+      }
+
+      // Rule: bytecode-loop-runtime-call
+      if (m === "CallRuntime" || m === "CallRuntimeForPair") {
+        const rtName = extractRuntimeName(inst.operands);
+        if (!isIgnoredRuntimeCall(rtName)) {
+          emit(
+            "bytecode-loop-runtime-call",
+            "medium",
+            idx,
+            `CallRuntime [${rtName}] inside V8 bytecode loop [${loop.start}..${loop.end}] triggers a slow C++ VM runtime transition every iteration`,
+            { mnemonic: m, runtimeFn: rtName, loopStart: loop.start, loopEnd: loop.end },
+          );
+        }
+      }
+
+      // Track heavy allocations
+      if (HEAVY_ALLOC_MNEMONICS.has(m)) {
+        heavyAllocIndices.push(idx);
+      }
+    }
+
+    // Rule: bytecode-loop-regexp-alloc (new RegExp(...) inside loop)
+    if (hasConstruct && regExpGlobalIndices.length > 0) {
+      for (const idx of regExpGlobalIndices) {
+        emit(
+          "bytecode-loop-regexp-alloc",
+          "high",
+          idx,
+          `LdaGlobal ["RegExp"] + Construct inside V8 bytecode loop [${loop.start}..${loop.end}] compiles a RegExp every iteration`,
+          { mnemonic: "LdaGlobal+Construct", loopStart: loop.start, loopEnd: loop.end },
+        );
+      }
+    }
+
+    // Rule: bytecode-loop-closure-alloc (CreateClosure + CreateBlockContext in same loop)
+    if (hasBlockContext && closureIndices.length > 0) {
+      for (const idx of closureIndices) {
+        emit(
+          "bytecode-loop-closure-alloc",
+          "high",
+          idx,
+          `CreateClosure + CreateBlockContext inside V8 bytecode loop [${loop.start}..${loop.end}] allocates both a BlockContext and a JSFunction every iteration`,
+          { mnemonic: "CreateClosure+CreateBlockContext", loopStart: loop.start, loopEnd: loop.end },
+        );
+      }
+    }
+
+    // Rule: bytecode-loop-heavy-alloc (>= 3 distinct alloc instructions in tight loop < 250 bytes)
+    if (loop.size < 250 && heavyAllocIndices.length >= 3) {
+      const allocKinds = heavyAllocIndices.map((idx) => instructions[idx].mnemonic);
+      emit(
+        "bytecode-loop-heavy-alloc",
+        "medium",
+        heavyAllocIndices[0],
+        `${heavyAllocIndices.length} heap allocation instructions (${[...new Set(allocKinds)].join(", ")}) inside a tight ${loop.size}-byte V8 bytecode loop [${loop.start}..${loop.end}]`,
+        {
+          allocCount: heavyAllocIndices.length,
+          loopSize: loop.size,
+          loopStart: loop.start,
+          loopEnd: loop.end,
+        },
+      );
+    }
+  }
+}
+
+const FILE_SENTINEL_RE = /^===FILE:(.+)===$/;
+const FN_HEADER_RE = /^\[generated bytecode for function:\s*(.*?)\s*\((0x[0-9a-fA-F]+\s+<[^>]+>|[^)]+)\)\]$/;
+const INST_LINE_RE = /^\s*(?:(\d+)\s+[SE]>\s+)?0x[0-9a-fA-F]+\s+@\s+(\d+)\s+:\s+(?:[0-9a-fA-F]{2}\s+)+([A-Za-z0-9_]+)(?:\s+(.*))?$/;
+
+/**
+ * Pure parser for V8 `--no-lazy --print-bytecode` stdout.
+ *
+ * @param {string} stdout - Raw stdout containing `===FILE:<relPath>===` sentinels and Ignition bytecode blocks
+ * @param {Map<string, any> | Record<string, any>} [sourceMap] - Optional map from relPath to source string or prepared source object
+ */
+export function parseIgnitionBytecode(stdout, sourceMap = {}) {
+  const getSource = (file) => {
+    if (!sourceMap) return null;
+    if (sourceMap instanceof Map) return sourceMap.get(file) ?? null;
+    return sourceMap[file] ?? null;
+  };
+
+  const lines = stdout.split(/\r?\n/);
+  const findings = [];
+  const dedupKeys = new Set();
+  const seenFiles = new Set();
+  let functionsCompiled = 0;
+
+  let currentFile = null;
+  let currentFn = null;
+
+  function flushFunction() {
+    if (!currentFn || !currentFile) {
+      currentFn = null;
+      return;
+    }
+    analyzeFunction(currentFn, getSource(currentFile), findings, dedupKeys);
+    currentFn = null;
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    const sentinelMatch = line.match(FILE_SENTINEL_RE);
+    if (sentinelMatch) {
+      flushFunction();
+      currentFile = sentinelMatch[1];
+      seenFiles.add(currentFile);
+      continue;
+    }
+
+    if (!currentFile) continue;
+
+    const fnMatch = line.match(FN_HEADER_RE);
+    if (fnMatch) {
+      flushFunction();
+      const rawName = fnMatch[1].trim();
+      functionsCompiled++;
+      currentFn = {
+        file: currentFile,
+        fn: rawName || "<anonymous>",
+        instructions: [],
+      };
+      continue;
+    }
+
+    if (!currentFn) continue;
+
+    const instMatch = line.match(INST_LINE_RE);
+    if (instMatch) {
+      currentFn.instructions.push({
+        charOffset: instMatch[1] !== undefined ? Number(instMatch[1]) : null,
+        byteOffset: Number(instMatch[2]),
+        mnemonic: instMatch[3],
+        operands: (instMatch[4] ?? "").trim(),
+      });
+    }
+  }
+  flushFunction();
+
+  findings.sort((a, b) => {
+    const sevDiff = (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0);
+    if (sevDiff !== 0) return sevDiff;
+    const fileDiff = a.file.localeCompare(b.file);
+    if (fileDiff !== 0) return fileDiff;
+    return (a.line ?? 0) - (b.line ?? 0);
+  });
+
+  const byRule = {};
+  const bySeverity = {};
+  for (const f of findings) {
+    byRule[f.rule] = (byRule[f.rule] ?? 0) + 1;
+    bySeverity[f.severity] = (bySeverity[f.severity] ?? 0) + 1;
+  }
+
+  return {
+    filesScanned: seenFiles.size,
+    functionsCompiled,
+    findings,
+    summary: {
+      totalFindings: findings.length,
+      byRule,
+      bySeverity,
+    },
+  };
+}
+
+/**
+ * Scan JS/MJS/CJS/TS/TSX files via a single batched `node --no-lazy --print-bytecode`
+ * worker process with ZERO execution of target code.
+ */
+export function analyzeV8Bytecode(options = {}) {
+  const rootDir = path.resolve(options.rootDir ?? process.cwd());
+  const include = options.include && options.include.length > 0 ? options.include : ["."];
+  const ignoreDirs = new Set([...DEFAULT_IGNORE_DIRS, ...(options.ignoreDirs ?? [])]);
+  const maxFiles = options.maxFiles ?? 500;
+
+  const files = [];
+  for (const rel of include) {
+    const target = path.resolve(rootDir, rel);
+    if (fs.existsSync(target) && fs.statSync(target).isFile()) {
+      if (files.length < maxFiles) files.push(target);
+    } else {
+      collectFiles(target, ignoreDirs, maxFiles, files);
+    }
+  }
+
+  if (files.length === 0) {
+    return {
+      filesScanned: 0,
+      functionsCompiled: 0,
+      findings: [],
+      summary: { totalFindings: 0, byRule: {}, bySeverity: {} },
+    };
+  }
+
+  const manifest = [];
+  const sourceMap = new Map();
+
+  for (const absPath of files) {
+    let raw;
+    try {
+      raw = fs.readFileSync(absPath, "utf8");
+    } catch {
+      continue;
+    }
+    const relPath = path.relative(rootDir, absPath) || path.basename(absPath);
+    const prepared = prepareSourceForV8(raw, relPath);
+    manifest.push({ relPath, code: prepared.code });
+    sourceMap.set(relPath, prepared);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v8-bytecode-scanner-"));
+  const manifestPath = path.join(tmpDir, "manifest.json");
+  try {
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest), "utf8");
+    const proc = spawnSync(
+      process.execPath,
+      ["--no-lazy", "--print-bytecode", WORKER_PATH, manifestPath],
+      {
+        encoding: "utf8",
+        maxBuffer: 256 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    const stdout = proc.stdout ?? "";
+    const parsed = parseIgnitionBytecode(stdout, sourceMap);
+    return {
+      filesScanned: manifest.length,
+      functionsCompiled: parsed.functionsCompiled,
+      findings: parsed.findings,
+      summary: parsed.summary,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}

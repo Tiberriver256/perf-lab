@@ -1,0 +1,19 @@
+{
+  "name": "@perf-lab/stream-lifecycle",
+  "version": "0.1.0",
+  "description": "Static analyzer for uncancelled fetch streams, R2/S3 full-get for metadata, unbounded error body reads, and full-file reads for small headers",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "stream-lifecycle": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT"
+}
