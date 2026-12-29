@@ -1,6 +1,8 @@
 # perf-lab
 
-A monorepo of **17 experimental performance profiling, context-switch, and React static analysis tools** for TypeScript and JavaScript codebases.
+[![CI](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml)
+
+A monorepo of **18 packages** — a unified CLI runner (`@perf-lab/cli`) plus **17 experimental performance profiling, context-switch, and React static analysis tools** for TypeScript and JavaScript codebases.
 
 Each package targets a **disjoint class of performance bugs** — spanning core profiling, OS/network/process context-switch static analysis, and deep React + `node_modules` static analysis.
 
@@ -39,14 +41,31 @@ Each package targets a **disjoint class of performance bugs** — spanning core 
 
 ---
 
-## Quick Start
+## Quick Start (One-Command Unified Scan)
 
 ```bash
 pnpm install
 pnpm test
+
+# Auto-detect stack (React, TanStack Query, apps/packages/src) and run all relevant analyzers
+pnpm scan -- /path/to/your-repo
+
+# Generate a GitHub-ready Markdown audit report
+pnpm scan -- /path/to/your-repo --format markdown --out perf-report.md
+
+# Export SARIF 2.1.0 for GitHub Code Scanning
+pnpm scan -- /path/to/your-repo --format sarif --out perf-lab.sarif
+
+# CI gating with baselines (only fail on NEW high/critical findings)
+pnpm scan -- /path/to/your-repo --write-baseline .perf-lab-baseline.json
+pnpm scan -- /path/to/your-repo --baseline .perf-lab-baseline.json --fail-on high
+
+# Run only React or only context-switch analyzers
+pnpm scan -- /path/to/your-repo --react-only
+pnpm scan -- /path/to/your-repo --context-only
 ```
 
-Run any analyzer against any TypeScript/JavaScript/React repository:
+Or run any individual analyzer directly:
 
 ```bash
 pnpm react-blast-scan   -- --root /path/to/repo --include src

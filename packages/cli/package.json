@@ -1,0 +1,34 @@
+{
+  "name": "@perf-lab/cli",
+  "version": "0.4.0",
+  "description": "Unified CLI runner for all perf-lab static analyzers with auto-detection, SARIF 2.1.0, Markdown, JSON, and baseline CI gating",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "perf-lab": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@perf-lab/abort-drop-graph": "workspace:*",
+    "@perf-lab/ast-path-profiler": "workspace:*",
+    "@perf-lab/async-waterfall-dag": "workspace:*",
+    "@perf-lab/boundary-clone-sizer": "workspace:*",
+    "@perf-lab/event-loop-starvation": "workspace:*",
+    "@perf-lab/io-sizing-analyzer": "workspace:*",
+    "@perf-lab/lock-scope-analyzer": "workspace:*",
+    "@perf-lab/loopback-detour-detector": "workspace:*",
+    "@perf-lab/perffuzz": "workspace:*",
+    "@perf-lab/polling-storm-graph": "workspace:*",
+    "@perf-lab/react-blast-radius": "workspace:*",
+    "@perf-lab/react-bundle-leaks": "workspace:*",
+    "@perf-lab/react-effect-cascades": "workspace:*",
+    "@perf-lab/react-reflow-analyzer": "workspace:*",
+    "@perf-lab/react-render-amplifier": "workspace:*",
+    "@perf-lab/tanstack-query-auditor": "workspace:*"
+  },
+  "license": "MIT"
+}

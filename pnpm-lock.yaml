@@ -34,6 +34,57 @@ importers:
         specifier: ^5.7.0
         version: 5.9.3
 
+  packages/cli:
+    dependencies:
+      '@perf-lab/abort-drop-graph':
+        specifier: workspace:*
+        version: link:../abort-drop-graph
+      '@perf-lab/ast-path-profiler':
+        specifier: workspace:*
+        version: link:../ast-path-profiler
+      '@perf-lab/async-waterfall-dag':
+        specifier: workspace:*
+        version: link:../async-waterfall-dag
+      '@perf-lab/boundary-clone-sizer':
+        specifier: workspace:*
+        version: link:../boundary-clone-sizer
+      '@perf-lab/event-loop-starvation':
+        specifier: workspace:*
+        version: link:../event-loop-starvation
+      '@perf-lab/io-sizing-analyzer':
+        specifier: workspace:*
+        version: link:../io-sizing-analyzer
+      '@perf-lab/lock-scope-analyzer':
+        specifier: workspace:*
+        version: link:../lock-scope-analyzer
+      '@perf-lab/loopback-detour-detector':
+        specifier: workspace:*
+        version: link:../loopback-detour-detector
+      '@perf-lab/perffuzz':
+        specifier: workspace:*
+        version: link:../perffuzz
+      '@perf-lab/polling-storm-graph':
+        specifier: workspace:*
+        version: link:../polling-storm-graph
+      '@perf-lab/react-blast-radius':
+        specifier: workspace:*
+        version: link:../react-blast-radius
+      '@perf-lab/react-bundle-leaks':
+        specifier: workspace:*
+        version: link:../react-bundle-leaks
+      '@perf-lab/react-effect-cascades':
+        specifier: workspace:*
+        version: link:../react-effect-cascades
+      '@perf-lab/react-reflow-analyzer':
+        specifier: workspace:*
+        version: link:../react-reflow-analyzer
+      '@perf-lab/react-render-amplifier':
+        specifier: workspace:*
+        version: link:../react-render-amplifier
+      '@perf-lab/tanstack-query-auditor':
+        specifier: workspace:*
+        version: link:../tanstack-query-auditor
+
   packages/event-loop-starvation:
     dependencies:
       typescript:

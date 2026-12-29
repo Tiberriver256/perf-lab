@@ -1,7 +1,7 @@
 {
   "name": "perf-lab",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Experimental performance profiling, context-switch, and React static analysis tools for TypeScript/JavaScript codebases",
   "type": "module",
   "packageManager": "pnpm@9.15.0",
@@ -10,6 +10,7 @@
   },
   "scripts": {
     "test": "pnpm -r test",
+    "scan": "node packages/cli/src/cli.mjs",
     "ast-scan": "node packages/ast-path-profiler/src/cli.mjs",
     "regex-scan": "node packages/perffuzz/src/cli-regex.mjs",
     "waterfall-scan": "node packages/async-waterfall-dag/src/cli.mjs",
