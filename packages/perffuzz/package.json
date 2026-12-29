@@ -1,0 +1,16 @@
+{
+  "name": "@perf-lab/perffuzz",
+  "version": "0.1.0",
+  "description": "Complexity-guided algorithmic scaling fuzzer, mutation hill-climber, and ReDoS scanner",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "perffuzz-regex": "./src/cli-regex.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT"
+}

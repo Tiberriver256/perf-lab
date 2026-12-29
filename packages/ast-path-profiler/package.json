@@ -1,0 +1,19 @@
+{
+  "name": "@perf-lab/ast-path-profiler",
+  "version": "0.1.0",
+  "description": "Inter-procedural TypeScript AST call-graph and loop-to-sink path enumerator",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "ast-path-profiler": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT"
+}
