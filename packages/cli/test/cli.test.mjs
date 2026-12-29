@@ -27,6 +27,9 @@ test("unified perf-lab scan auto-detects React + context bugs, exports valid SAR
 
     const report = runPerfLabScan({ rootDir: dir });
     assert.equal(report.profile.hasReact, true);
+    assert.ok(report.hotspots.length >= 1);
+    assert.ok(report.findings.every((f) => typeof f.fix === "string" && f.fix.length > 10));
+    assert.ok(report.findings.some((f) => typeof f.codeLine === "string" && f.codeLine.length > 0));
     assert.ok(report.findings.some((f) => f.tool === "react-effects" && f.rule === "unstable-effect-dep"));
     assert.ok(report.findings.some((f) => f.tool === "react-render" && f.rule === "map-sync-storage"));
     assert.ok(report.findings.some((f) => f.tool === "waterfalls"));
@@ -34,9 +37,12 @@ test("unified perf-lab scan auto-detects React + context bugs, exports valid SAR
     const sarif = formatSarif(report);
     assert.equal(sarif.version, "2.1.0");
     assert.equal(sarif.runs[0].results.length, report.findings.length);
+    assert.ok(sarif.runs[0].tool.driver.rules.every((r) => r.help?.text));
 
     const md = formatMarkdown(report);
     assert.match(md, /# perf-lab Audit Report/);
+    assert.match(md, /## Top Hotspot Files/);
+    assert.match(md, /\*Fix:\*/);
 
     // Baseline suppresses all previously recorded findings
     const baselined = runPerfLabScan({

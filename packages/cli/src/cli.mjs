@@ -21,7 +21,8 @@ const opts = {
   group: null,
   format: "text",
   outFile: null,
-  limit: 30,
+  limit: 25,
+  minSeverity: "low",
   failOn: null,
   baseline: null,
   writeBaseline: null,
@@ -43,6 +44,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--format" && argv[i + 1]) opts.format = argv[++i].toLowerCase();
   else if (a === "--out" && argv[i + 1]) opts.outFile = argv[++i];
   else if (a === "--limit" && argv[i + 1]) opts.limit = Number(argv[++i]);
+  else if (a === "--min-severity" && argv[i + 1]) opts.minSeverity = argv[++i].toLowerCase();
   else if (a === "--fail-on" && argv[i + 1]) opts.failOn = argv[++i].toLowerCase();
   else if (a === "--baseline" && argv[i + 1]) opts.baseline = argv[++i];
   else if (a === "--write-baseline" && argv[i + 1]) opts.writeBaseline = argv[++i];
@@ -62,7 +64,8 @@ Options:
   --context-only            Run only context-switch / backend analyzers
   --format <fmt>            Output format: text | markdown | json | sarif (default: text)
   --out <file>              Write formatted output to a file
-  --limit <n>               Max findings printed in text/markdown (default: 30)
+  --limit <n>               Max findings printed in text/markdown (default: 25)
+  --min-severity <sev>      Filter findings >= severity (critical|high|medium|low)
   --fail-on <sev>           Exit 1 if any finding >= severity (critical|high|medium|low)
   --baseline <file>         Ignore findings present in a saved baseline JSON file
   --write-baseline <file>   Save current finding fingerprints as a baseline JSON file
@@ -89,6 +92,7 @@ const report = runPerfLabScan({
   only: opts.only,
   skip: opts.skip,
   group: opts.group,
+  minSeverity: opts.minSeverity,
   baselineFingerprints,
 });
 

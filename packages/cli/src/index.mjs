@@ -19,6 +19,90 @@ import { analyzeTanstackQueries } from "@perf-lab/tanstack-query-auditor";
 
 const SEVERITY_RANK = { critical: 3, high: 2, medium: 1, low: 0 };
 
+const RULE_FIX_HINTS = {
+  "catastrophic-backtracking": "Rewrite overlapping quantifiers/alternations into linear character classes or atomic/non-overlapping groups.",
+  "sequential-await-waterfall": "Run independent awaits concurrently via `Promise.all(...)`.",
+  "serial-await-loop": "Replace sequential `for ... of { await ... }` with `Promise.all` or bounded concurrency (e.g. pool of 4–8).",
+  "network-rpc": "Perform remote network/RPC calls outside the lock and re-acquire only for the final atomic state commit.",
+  "subprocess": "Move subprocess spawns (`git`, `npm`, etc.) outside the mutex or narrow the lock key to the minimal resource.",
+  "sync-fs-in-sqlite-tx": "Move synchronous filesystem syscalls outside the SQLite `BEGIN IMMEDIATE` transaction.",
+  "sync-fs-in-lock": "Use async `fs/promises` outside the lock or hold the lock only around the atomic rename/commit.",
+  "nested-lock": "Flatten or order lock acquisition to avoid convoying and deadlock risk.",
+  "double-json-roundtrip": "Avoid `JSON.parse(JSON.stringify(...))` before IPC/serialization; validate or clone structurally once.",
+  "base64-over-boundary": "Send binary frames (`Uint8Array`/`Buffer`) or stream chunks instead of base64-in-JSON (saves ~33% bloat + CPU).",
+  "hot-structured-clone": "Use copy-on-write or shallow copies of mutated fields instead of deep-cloning full snapshots/ASTs on every call.",
+  "postMessage-without-transfer": "Pass `[buffer.buffer]` in the `postMessage(msg, transferList)` second argument for zero-copy transfer.",
+  "ipc-send-sync": "Replace blocking `ipcRenderer.sendSync()` with async `ipcRenderer.invoke()`.",
+  "abort-drop-subprocess": "Forward `{ signal }` into `spawn`/`execFile`/`runGit` so cancelled requests kill orphaned child processes.",
+  "abort-drop-network": "Forward `{ signal }` into `fetch(..., { signal })` so disconnected callers abort in-flight HTTP requests.",
+  "abort-drop-rpc": "Forward `signal` into the downstream RPC call so cancellation propagates end-to-end.",
+  "abort-drop-disk": "Forward `{ signal }` into `fs/promises` reads/writes or check `signal.aborted` inside the loop.",
+  "n-plus-1-loopback-rpc": "Replace per-item loopback RPCs with a single batched `list({ ids })` call or bounded concurrency.",
+  "duplicate-same-block-rpc": "Reuse the already-fetched response instead of issuing the same RPC twice in one block.",
+  "unbounded-setInterval": "Add `document.visibilityState` / idle pause, overlap guard, and exponential backoff on failures.",
+  "static-refetchInterval": "Gate `refetchInterval` on active/running state (return `false` when idle or completed).",
+  "undebounced-fs-watch": "Debounce `fs.watch` callbacks (e.g. 100–250ms) to coalesce bursty writes.",
+  "event-loop-starvation": "Offload sync I/O/subprocess calls to async APIs, hoist `JSON.stringify` out of loops, or batch DOM reads before writes.",
+  "quadratic-buffer-concat": "Accumulate chunks in an array (`chunks.push(chunk)`) with a max byte cap and `Buffer.concat` once when complete.",
+  "unbounded-read-then-slice": "Pre-check `stat().size` / `Content-Length` or stream-read only the needed prefix bytes before closing/cancelling.",
+  "unbatched-sqlite-write-loop": "Wrap loop writes in a single `db.transaction(...)` / `db.batch(...)` and reuse one prepared statement.",
+  "mixed-high-freq-and-actions-context": "Split high-frequency state (scroll/hover/cursor) into its own Context separate from stable action callbacks.",
+  "unmemoized-provider-value": "Memoize the provider value with `useMemo` and avoid capturing volatile `props.*` objects inside closures.",
+  "unstable-sync-external-store-subscribe": "Wrap `subscribe` in `useCallback` or hoist to module scope so `useSyncExternalStore` doesn't churn subscriptions.",
+  "whole-state-selector": "Select only the specific fields needed (with shallow equality) instead of subscribing to the entire store/actor snapshot.",
+  "allocating-store-selector": "Return primitive/stable references or pass a shallow-equality comparator to `useSelector`.",
+  "broken-lazy-boundary": "Remove the eager static import so the dynamic `import()` code-split boundary stays intact.",
+  "heavy-eager-package": "Lazy-load this package behind `React.lazy()` / dynamic `import()` or add `sideEffects: false` to enable tree-shaking.",
+  "overlapping-libraries": "Consolidate onto a single library to eliminate duplicate bundle weight.",
+  "unstable-effect-dep": "Wrap the render-body array/object/callback in `useMemo`/`useCallback` (or compute inside the effect) so it doesn't re-run every render.",
+  "effect-cascade": "Derive state directly during render (e.g. from props/URL params) instead of syncing via `useEffect` into a second effect.",
+  "sync-set-state-in-effect": "Compute derived state during render or initialize in `useState(() => ...)` to avoid a guaranteed double-render.",
+  "forced-sync-reflow": "Batch all DOM geometry reads (`getBoundingClientRect`/`scrollWidth`) before mutating styles/attributes.",
+  "global-non-passive-listener": "Scope the listener to the target element or use `{ passive: true }` so compositor scrolling isn't blocked.",
+  "css-layout-transition": "Animate compositor-only `transform` / `opacity` instead of layout-triggering `width`/`height`/`top`/`left`.",
+  "map-sync-storage": "Read `sessionStorage`/`localStorage` once in `useMemo` (or a `Map`) outside JSX `.map()`.",
+  "map-json-serde": "Memoize formatted/serialized values per item instead of running `JSON.stringify`/`JSON.parse` inside JSX `.map()`.",
+  "map-n2-scan": "Build a `Map`/`Set` once in `useMemo` for O(1) lookups instead of `.find()`/`.indexOf()` inside JSX `.map()`.",
+  "map-heavy-helper": "Hoist or memoize the heavy helper computation outside the JSX `.map()` render loop.",
+  "map-new-regexp": "Compile `new RegExp(...)` once outside the loop (or in `useMemo`) and reset `.lastIndex = 0`.",
+  "render-new-regexp": "Hoist `new RegExp(...)` to module scope or `useMemo` so it isn't recompiled on every render.",
+  "memo-defeat-unstable-prop": "Memoize callback/object props with `useCallback`/`useMemo` so `React.memo` isn't defeated on every parent render.",
+  "memo-defeat-uncompiled-helper": "Convert the lowercase helper to a PascalCase component (or memoize its props) so React Compiler can optimize it.",
+  "refetch-on-mount-always": "Use a bounded `staleTime` with default `refetchOnMount: true` instead of `\"always\"` (which ignores `staleTime`).",
+  "refetch-on-window-focus-override": "Remove `refetchOnWindowFocus: true` so the QueryClient's guarded/WS-aware default applies.",
+  "explicit-zero-stale-time": "Remove `staleTime: 0` so the shared policy or QueryClient `staleTime` prevents redundant refetches.",
+  "usequeries-inline-combine": "Wrap `combine` in `useCallback` or hoist to module scope so `QueriesObserver` doesn't recompute on every render.",
+};
+
+function getFixHint(tool, rule) {
+  if (RULE_FIX_HINTS[rule]) return RULE_FIX_HINTS[rule];
+  const lr = rule.toLowerCase();
+  if (tool === "ast-paths") {
+    if (lr.startsWith("sqlite-")) return "Batch SQLite queries outside the loop (single `WHERE id IN (...)` or `db.batch(...)`).";
+    if (lr.startsWith("io_subprocess-")) return "Avoid spawning subprocesses inside loops; batch arguments or use bounded concurrency.";
+    if (lr.startsWith("io_fs-")) return "Use async `fs/promises` with bounded concurrency and memoize invariant parent-dir stats.";
+    if (lr.startsWith("cpu-new regexp")) return "Hoist `new RegExp(...)` outside the loop or reset `.lastIndex = 0` on a shared regex.";
+    if (lr.startsWith("cpu-")) return "Hoist/memoize repeated CPU work (`JSON.stringify`, hashing) outside nested loops.";
+  }
+  return "Review and hoist or batch this boundary crossing off the hot path.";
+}
+
+const fileLinesCache = new Map();
+function readSourceLine(rootDir, relFile, lineNum) {
+  if (!relFile || !lineNum || lineNum < 1) return null;
+  const abs = path.resolve(rootDir, relFile);
+  if (!fileLinesCache.has(abs)) {
+    try {
+      fileLinesCache.set(abs, fs.readFileSync(abs, "utf8").split("\n"));
+    } catch {
+      fileLinesCache.set(abs, null);
+    }
+  }
+  const lines = fileLinesCache.get(abs);
+  if (!lines || lineNum > lines.length) return null;
+  return lines[lineNum - 1].trim().slice(0, 120);
+}
+
 export function detectRepoProfile(rootDir) {
   const absRoot = path.resolve(rootDir);
   const candidateDirs = ["apps", "packages", "plugins", "src", "lib", "server", "client", "web"];
@@ -47,12 +131,12 @@ export function detectRepoProfile(rootDir) {
     }
   }
 
-  // Auto-detect common React entrypoints for bundle-leak analysis
   const entryCandidates = [
     "src/main.tsx",
     "src/index.tsx",
     "apps/app/src/main.tsx",
     "apps/web/src/main.tsx",
+    "packages/ui/src/KinloomApp.tsx",
     "packages/ui/src/index.ts",
   ];
   const detectedEntry = entryCandidates.find((rel) => fs.existsSync(path.join(absRoot, rel))) ?? null;
@@ -93,16 +177,19 @@ export const ANALYZER_REGISTRY = [
 
 /**
  * Run all selected perf-lab static analyzers against a repository and return a unified,
- * deduplicated, severity-ranked report.
+ * deduplicated, severity-ranked report enriched with source snippets, fix hints, and hotspot rankings.
  */
 export function runPerfLabScan(options) {
+  fileLinesCache.clear();
   const rootDir = path.resolve(options.rootDir);
   const profile = detectRepoProfile(rootDir);
   const include = options.include && options.include.length > 0 ? options.include : profile.include;
   const entry = options.entry ?? profile.detectedEntry;
   const only = options.only && options.only.length > 0 ? new Set(options.only) : null;
   const skip = new Set(options.skip ?? []);
-  const groupFilter = options.group ?? null; // "react" | "context" | null
+  const groupFilter = options.group ?? null;
+  const minSeverity = options.minSeverity ?? "low";
+  const minSevRank = SEVERITY_RANK[minSeverity] ?? 0;
 
   const shouldRun = (id, group) => {
     if (only && !only.has(id)) return false;
@@ -135,20 +222,30 @@ export function runPerfLabScan(options) {
 
   execTool("ast-paths", "context", () => {
     const res = analyzeRepo({ rootDir, include });
-    return res.paths
-      .filter((p) => p.score >= 95 && p.confidence === "exact")
-      .filter((p) => !(p.category === "IO_FS" && /(^|\/)cli\//i.test(p.rootFile)))
-      .slice(0, 30)
-      .map((p) => ({
+    // Collapse multiple sinks in the same (rootFile, rootFn, category) so one CLI loop doesn't flood Top 20
+    const seenFnCat = new Set();
+    const out = [];
+    for (const p of res.paths) {
+      if (p.score < 95 || p.confidence !== "exact") continue;
+      if (p.category === "IO_FS" && /(^|\/)(cli|scripts)\//i.test(p.rootFile)) continue;
+      if (p.category === "CPU" && /(^|\/)(cli|scripts)\//i.test(p.rootFile)) continue;
+      const key = `${p.rootFile}:${p.rootFn}:${p.category}`;
+      if (seenFnCat.has(key)) continue;
+      seenFnCat.add(key);
+      const normScore = Math.min(95, Math.round(p.score * 0.78));
+      out.push({
         tool: "ast-paths",
         rule: `${p.category.toLowerCase()}-${p.sinkName}`,
-        severity: normalizeSeverity(null, p.score >= 120 ? 95 : 85),
-        score: p.score,
+        severity: normalizeSeverity(null, normScore),
+        score: normScore,
         file: p.rootFile,
         line: p.rootLine,
         fn: p.rootFn,
         message: `${p.hopCount}-hop loop (depth ${p.totalLoopDepth}) reaches ${p.category}:${p.sinkName}`,
-      }));
+      });
+      if (out.length >= 25) break;
+    }
+    return out;
   });
 
   execTool("regex-redos", "context", () => {
@@ -157,7 +254,7 @@ export function runPerfLabScan(options) {
       tool: "regex-redos",
       rule: "catastrophic-backtracking",
       severity: f.ms >= 50 ? "critical" : "high",
-      score: Math.min(100, 85 + Math.round(f.ms / 20)),
+      score: Math.min(100, 90 + Math.round(f.ms / 25)),
       file: f.file,
       line: f.line,
       fn: "<regex>",
@@ -361,13 +458,13 @@ export function runPerfLabScan(options) {
     }));
   });
 
-  // Deduplicate by (file, line, rule) & apply optional baseline filter
   const baselineSet = new Set(options.baselineFingerprints ?? []);
   const seen = new Set();
   const findings = [];
   let baselinedCount = 0;
 
   for (const f of rawFindings) {
+    if (SEVERITY_RANK[f.severity] < minSevRank) continue;
     const fp = fingerprint(f);
     const dedupKey = `${f.file}:${f.line}:${f.rule}`;
     if (seen.has(dedupKey)) continue;
@@ -376,10 +473,32 @@ export function runPerfLabScan(options) {
       baselinedCount++;
       continue;
     }
-    findings.push({ ...f, fingerprint: fp });
+    findings.push({
+      ...f,
+      fingerprint: fp,
+      codeLine: readSourceLine(rootDir, f.file, f.line),
+      fix: getFixHint(f.tool, f.rule),
+    });
   }
 
   findings.sort((a, b) => (SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]) || (b.score - a.score));
+
+  // Compute hotspot files (files with highest combined severity weight)
+  const fileScores = new Map();
+  for (const f of findings) {
+    const cur = fileScores.get(f.file) ?? { file: f.file, count: 0, maxSeverity: "low", weight: 0, tools: new Set() };
+    cur.count++;
+    const sevWeight = f.severity === "critical" ? 60 : f.severity === "high" ? 25 : f.severity === "medium" ? 8 : 2;
+    cur.weight += sevWeight;
+    if (SEVERITY_RANK[f.severity] > SEVERITY_RANK[cur.maxSeverity]) cur.maxSeverity = f.severity;
+    cur.tools.add(f.tool);
+    fileScores.set(f.file, cur);
+  }
+  const hotspots = [...fileScores.values()]
+    .map((h) => ({ ...h, weight: h.weight + (h.tools.size - 1) * 30 }))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 10)
+    .map((h) => ({ file: h.file, count: h.count, maxSeverity: h.maxSeverity, tools: [...h.tools] }));
 
   const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
   for (const f of findings) bySeverity[f.severity]++;
@@ -388,6 +507,7 @@ export function runPerfLabScan(options) {
     rootDir,
     profile: { ...profile, include, entry },
     runs,
+    hotspots,
     summary: {
       totalFindings: findings.length,
       baselinedCount,
@@ -407,6 +527,7 @@ export function formatSarif(report) {
       rulesMap.set(ruleId, {
         id: ruleId,
         shortDescription: { text: `${f.tool}: ${f.rule}` },
+        help: { text: f.fix },
       });
     }
   }
@@ -426,12 +547,15 @@ export function formatSarif(report) {
         results: report.findings.map((f) => ({
           ruleId: `${f.tool}/${f.rule}`,
           level: levelMap[f.severity] ?? "warning",
-          message: { text: `[${f.tool}] ${f.message}` },
+          message: { text: `[${f.tool}] ${f.message}\nFix: ${f.fix}` },
           locations: [
             {
               physicalLocation: {
                 artifactLocation: { uri: f.file },
-                region: { startLine: Math.max(1, f.line || 1) },
+                region: {
+                  startLine: Math.max(1, f.line || 1),
+                  ...(f.codeLine ? { snippet: { text: f.codeLine } } : {}),
+                },
               },
             },
           ],
@@ -444,37 +568,74 @@ export function formatSarif(report) {
 
 export function formatMarkdown(report, limit = 30) {
   const { bySeverity, totalFindings, baselinedCount, totalMs } = report.summary;
+  const activeRuns = report.runs.filter((r) => r.status === "ok" && r.count > 0);
   const lines = [
     `# perf-lab Audit Report`,
     ``,
     `- **Root:** \`${report.rootDir}\``,
-    `- **Detected stack:** include=\`${report.profile.include.join(",")}\` | React=\`${report.profile.hasReact}\` | TanStack Query=\`${report.profile.hasTanstackQuery}\`${report.profile.entry ? ` | entry=\`${report.profile.entry}\`` : ""}`,
-    `- **Findings:** **${totalFindings}** (\`${bySeverity.critical}\` critical, \`${bySeverity.high}\` high, \`${bySeverity.medium}\` medium, \`${bySeverity.low}\` low)${baselinedCount ? ` — ${baselinedCount} baselined` : ""}`,
-    `- **Total scan time:** \`${totalMs} ms\``,
+    `- **Stack:** include=\`${report.profile.include.join(",")}\` | React=\`${report.profile.hasReact}\` | TanStack Query=\`${report.profile.hasTanstackQuery}\`${report.profile.entry ? ` | entry=\`${report.profile.entry}\`` : ""}`,
+    `- **Findings:** **${totalFindings}** (\`${bySeverity.critical}\` critical, \`${bySeverity.high}\` high, \`${bySeverity.medium}\` medium, \`${bySeverity.low}\` low)${baselinedCount ? ` — ${baselinedCount} baselined` : ""} in \`${totalMs} ms\``,
     ``,
+  ];
+
+  if (report.hotspots.length > 0) {
+    lines.push(`## Top Hotspot Files`, ``, `| File | Findings | Max Severity | Analyzers |`, `| --- | ---: | --- | --- |`);
+    for (const h of report.hotspots.slice(0, 8)) {
+      lines.push(`| \`${h.file}\` | ${h.count} | **${h.maxSeverity.toUpperCase()}** | ${h.tools.map((t) => `\`${t}\``).join(", ")} |`);
+    }
+    lines.push(``);
+  }
+
+  if (activeRuns.length > 0) {
+    lines.push(`## Analyzer Breakdown`, ``, `| Analyzer | Findings | Time |`, `| --- | ---: | ---: |`);
+    for (const r of activeRuns.sort((a, b) => b.count - a.count)) {
+      lines.push(`| \`${r.id}\` | ${r.count} | ${r.ms} ms |`);
+    }
+    lines.push(``);
+  }
+
+  lines.push(
     `## Top Findings`,
     ``,
-    `| # | Severity | Tool | Location | Details |`,
+    `| # | Severity | Tool | Location | Issue & Recommended Fix |`,
     `| ---: | --- | --- | --- | --- |`,
-  ];
+  );
   for (const [i, f] of report.findings.slice(0, limit).entries()) {
     const msg = f.message.replace(/\|/g, "\\|").replace(/\n/g, " ");
-    lines.push(`| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${f.file}:${f.line}\` | ${msg} |`);
+    const fix = f.fix.replace(/\|/g, "\\|");
+    const code = f.codeLine ? `<br>\`${f.codeLine.replace(/\|/g, "\\|").replace(/`/g, "'")}\`` : "";
+    lines.push(`| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${f.file}:${f.line}\` | ${msg}${code}<br>*Fix:* ${fix} |`);
   }
   return lines.join("\n") + "\n";
 }
 
-export function formatText(report, limit = 30) {
+export function formatText(report, limit = 25) {
   const { bySeverity, totalFindings, baselinedCount, totalMs } = report.summary;
+  const activeRuns = report.runs.filter((r) => r.status === "ok" && r.count > 0);
   const lines = [
     `perf-lab scan: ${report.rootDir}`,
-    `  include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery} (${totalMs}ms)`,
-    `  findings=${totalFindings} (critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}, low=${bySeverity.low})${baselinedCount ? ` baselined=${baselinedCount}` : ""}`,
-    "",
+    `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
+    `  findings: ${totalFindings} (critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}, low=${bySeverity.low})${baselinedCount ? ` | baselined=${baselinedCount}` : ""} | ${totalMs}ms`,
   ];
+
+  if (activeRuns.length > 0) {
+    const summaryParts = activeRuns.sort((a, b) => b.count - a.count).map((r) => `${r.id}:${r.count}`);
+    lines.push(`  by tool: ${summaryParts.join(", ")}`);
+  }
+
+  if (report.hotspots.length > 0) {
+    lines.push("", "Top Hotspot Files:");
+    for (const h of report.hotspots.slice(0, 5)) {
+      lines.push(`  - ${h.file} (${h.count} findings, max=${h.maxSeverity.toUpperCase()}, tools=[${h.tools.join(", ")}])`);
+    }
+  }
+
+  lines.push("", `Top ${Math.min(limit, report.findings.length)} Findings:`);
   for (const [i, f] of report.findings.slice(0, limit).entries()) {
     lines.push(`[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line} (${f.fn})`);
-    lines.push(`    ${f.message}`);
+    lines.push(`    Issue: ${f.message}`);
+    if (f.codeLine) lines.push(`    Code:  ${f.codeLine}`);
+    lines.push(`    Fix:   ${f.fix}`);
   }
   return lines.join("\n");
 }
