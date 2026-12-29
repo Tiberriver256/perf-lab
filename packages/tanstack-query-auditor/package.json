@@ -1,0 +1,11 @@
+{
+  "name": "@perf-lab/tanstack-query-auditor",
+  "version": "0.1.0",
+  "description": "Auto-gated TanStack Query static permutation auditor combining node_modules defaults, QueryClient options, and policy spreads",
+  "type": "module",
+  "exports": { ".": "./src/index.mjs" },
+  "bin": { "tanstack-query-auditor": "./src/cli.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": { "typescript": "^5.7.0" },
+  "license": "MIT"
+}

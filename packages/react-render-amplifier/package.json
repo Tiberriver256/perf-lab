@@ -1,0 +1,11 @@
+{
+  "name": "@perf-lab/react-render-amplifier",
+  "version": "0.1.0",
+  "description": "Static detector for render-body/JSX .map() work amplifiers and React Compiler-aware React.memo prop-identity defeats",
+  "type": "module",
+  "exports": { ".": "./src/index.mjs" },
+  "bin": { "react-render-amplifier": "./src/cli.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": { "typescript": "^5.7.0" },
+  "license": "MIT"
+}

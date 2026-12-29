@@ -1,8 +1,8 @@
 {
   "name": "perf-lab",
   "private": true,
-  "version": "0.2.0",
-  "description": "Experimental performance profiling and context-switch static analysis tools for TypeScript/JavaScript codebases",
+  "version": "0.3.0",
+  "description": "Experimental performance profiling, context-switch, and React static analysis tools for TypeScript/JavaScript codebases",
   "type": "module",
   "packageManager": "pnpm@9.15.0",
   "engines": {
@@ -19,7 +19,13 @@
     "loopback-scan": "node packages/loopback-detour-detector/src/cli.mjs",
     "polling-scan": "node packages/polling-storm-graph/src/cli.mjs",
     "starvation-scan": "node packages/event-loop-starvation/src/cli.mjs",
-    "io-sizing-scan": "node packages/io-sizing-analyzer/src/cli.mjs"
+    "io-sizing-scan": "node packages/io-sizing-analyzer/src/cli.mjs",
+    "react-blast-scan": "node packages/react-blast-radius/src/cli.mjs",
+    "react-bundle-scan": "node packages/react-bundle-leaks/src/cli.mjs",
+    "react-effects-scan": "node packages/react-effect-cascades/src/cli.mjs",
+    "react-reflow-scan": "node packages/react-reflow-analyzer/src/cli.mjs",
+    "react-render-scan": "node packages/react-render-amplifier/src/cli.mjs",
+    "tanstack-query-scan": "node packages/tanstack-query-auditor/src/cli.mjs"
   },
   "license": "MIT"
 }

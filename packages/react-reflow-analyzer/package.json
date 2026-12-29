@@ -1,0 +1,11 @@
+{
+  "name": "@perf-lab/react-reflow-analyzer",
+  "version": "0.1.0",
+  "description": "Static detector for forced synchronous DOM reflows, global non-passive wheel/touch listeners, and layout-triggering CSS transitions",
+  "type": "module",
+  "exports": { ".": "./src/index.mjs" },
+  "bin": { "react-reflow-analyzer": "./src/cli.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "dependencies": { "typescript": "^5.7.0" },
+  "license": "MIT"
+}

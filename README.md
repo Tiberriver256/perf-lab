@@ -1,31 +1,41 @@
 # perf-lab
 
-A monorepo of **11 experimental performance profiling and context-switch static analysis tools** for TypeScript and JavaScript codebases.
+A monorepo of **17 experimental performance profiling, context-switch, and React static analysis tools** for TypeScript and JavaScript codebases.
 
-Each package targets a **disjoint class of performance bugs** — focusing heavily on **context switches and boundary crossings** (Thread ↔ Thread, Process ↔ Process, Process ↔ Disk, Process ↔ Network) that flat CPU flamegraphs and manual code review routinely miss.
+Each package targets a **disjoint class of performance bugs** — spanning core profiling, OS/network/process context-switch static analysis, and deep React + `node_modules` static analysis.
 
 ---
 
 ## Packages
 
-### Core Profiling Suite
+### 1. Core Profiling Suite (3 packages)
 | Package | Technique | What It Finds |
 | --- | --- | --- |
 | [`@perf-lab/ast-path-profiler`](./packages/ast-path-profiler) | Inter-procedural AST call-graph path enumeration | Multi-hop (0–4 hops) loops into SQLite/DB N+1 storms, serial `await` subprocess/fs waterfalls, sync I/O inside `.map()`, nested-loop CPU sinks |
 | [`@perf-lab/perffuzz`](./packages/perffuzz) | Complexity-guided scaling fuzzer, mutation hill-climber & ReDoS scanner | Superlinear algorithmic blowups ($O(N^2)$, $O(N^2 \log N)$), worst-case inputs, and catastrophic backtracking regexes |
 | [`@perf-lab/async-causal-profiler`](./packages/async-causal-profiler) | Coz-style async critical-path & causal elasticity profiler | Real-world latency bottlenecks with elasticity $E = \Delta T_{\text{total}} / \Delta T_{\text{span}}$, sync SQLite attribution, and counterfactual parallelization speedups |
 
-### Context-Switch Static Analyzers (Hardened for Low False Positives)
+### 2. Context-Switch Static Analyzers (8 packages)
 | Package | Boundary | CLI Script | What It Flushes Out |
 | --- | --- | --- | --- |
-| [`@perf-lab/async-waterfall-dag`](./packages/async-waterfall-dag) | Process ↔ Disk / Net / Subproc | `pnpm waterfall-scan` | Sequential independent read-only `await` chains and parallelizable `for ... of { await ... }` loops (filters ordered mutations & early-exit searches) |
-| [`@perf-lab/lock-scope-analyzer`](./packages/lock-scope-analyzer) | Thread ↔ Thread / Disk / Net | `pnpm lock-scan` | Locks, mutexes, and SQLite `BEGIN IMMEDIATE` transactions held across network RPCs, subprocesses, sync FS, or nested locks (skips process-lifetime singletons) |
-| [`@perf-lab/boundary-clone-sizer`](./packages/boundary-clone-sizer) | Thread ↔ Thread / Process ↔ Process | `pnpm clone-scan` | Double `JSON.stringify`+`JSON.parse` IPC roundtrips, base64-over-boundary bloat, hot-path `structuredClone`, `postMessage` missing `transferList`, and `ipcRenderer.sendSync` |
-| [`@perf-lab/abort-drop-graph`](./packages/abort-drop-graph) | Process ↔ Disk / Net / Subproc | `pnpm abort-scan` | Dropped `AbortSignal` before `fetch`, `spawn`/`runGit`, `readFile`, or RPC calls (tracks options-object carriers, `signal: undefined` detached cleanup, and skips non-cancellable `fs.stat`) |
-| [`@perf-lab/loopback-detour-detector`](./packages/loopback-detour-detector) | Process ↔ Network → Same Process | `pnpm loopback-scan` | N+1 loopback/SDK RPC loops and duplicate same-block RPCs (skips pagination loops, `/health` polls, and mutually exclusive `if/else` branches) |
-| [`@perf-lab/polling-storm-graph`](./packages/polling-storm-graph) | Process ↔ Disk / Net / Subproc | `pnpm polling-scan` | Unbounded `setInterval`, static `refetchInterval`, and un-debounced `fs.watch` callbacks (skips visibility-guarded, backoff-guarded, and heartbeat timers) |
-| [`@perf-lab/event-loop-starvation`](./packages/event-loop-starvation) | Thread ↔ Thread / Async | `pnpm starvation-scan` | Uninterrupted synchronous stretches (`spawnSync`, sync FS in loops, `JSON.parse`/`stringify` in loops) in long-running servers/daemons (skips CLI, migrations, and time-sliced loops) |
-| [`@perf-lab/io-sizing-analyzer`](./packages/io-sizing-analyzer) | Process ↔ Disk / Process ↔ Process | `pnpm io-sizing-scan` | Quadratic `Buffer.concat` in `socket.on("data")`, unbounded `readFile`/`response.text()` followed by `.slice()`, and unbatched SQLite write loops outside transactions (skips `tx` helpers & `/proc/` reads) |
+| [`@perf-lab/async-waterfall-dag`](./packages/async-waterfall-dag) | Process ↔ Disk / Net / Subproc | `pnpm waterfall-scan` | Sequential independent read-only `await` chains and parallelizable `for ... of { await ... }` loops |
+| [`@perf-lab/lock-scope-analyzer`](./packages/lock-scope-analyzer) | Thread ↔ Thread / Disk / Net | `pnpm lock-scan` | Locks, mutexes, and SQLite `BEGIN IMMEDIATE` transactions held across network RPCs, subprocesses, sync FS, or nested locks |
+| [`@perf-lab/boundary-clone-sizer`](./packages/boundary-clone-sizer) | Thread ↔ Thread / Process ↔ Process | `pnpm clone-scan` | Double `JSON.stringify`+`JSON.parse` IPC roundtrips, base64-over-boundary bloat, hot-path `structuredClone`, `postMessage` missing `transferList`, `ipcRenderer.sendSync` |
+| [`@perf-lab/abort-drop-graph`](./packages/abort-drop-graph) | Process ↔ Disk / Net / Subproc | `pnpm abort-scan` | Dropped `AbortSignal` before `fetch`, `spawn`/`runGit`, `readFile`, or RPC calls |
+| [`@perf-lab/loopback-detour-detector`](./packages/loopback-detour-detector) | Process ↔ Network → Same Process | `pnpm loopback-scan` | N+1 loopback/SDK RPC loops and duplicate same-block RPCs |
+| [`@perf-lab/polling-storm-graph`](./packages/polling-storm-graph) | Process ↔ Disk / Net / Subproc | `pnpm polling-scan` | Unbounded `setInterval`, static `refetchInterval`, and un-debounced `fs.watch` callbacks |
+| [`@perf-lab/event-loop-starvation`](./packages/event-loop-starvation) | Thread ↔ Thread / Async | `pnpm starvation-scan` | Uninterrupted sync stretches (`spawnSync`, sync FS/JSON in loops) and DOM layout thrashing |
+| [`@perf-lab/io-sizing-analyzer`](./packages/io-sizing-analyzer) | Process ↔ Disk / Process ↔ Process | `pnpm io-sizing-scan` | Quadratic `Buffer.concat` in `socket.on("data")`, unbounded `readFile`/`response.text()` followed by `.slice()`, unbatched SQLite write loops |
+
+### 3. React & `node_modules` Static Analyzers (6 packages)
+| Package | CLI Script | What It Flushes Out |
+| --- | --- | --- |
+| [`@perf-lab/react-blast-radius`](./packages/react-blast-radius) | `pnpm react-blast-scan` | High-fan-out Contexts mixing high-frequency state with stable actions (compiler-proof), unmemoized providers capturing `props.*`, inline `useSyncExternalStore` subscribe churn, whole-state/allocating `useSelector` |
+| [`@perf-lab/react-bundle-leaks`](./packages/react-bundle-leaks) | `pnpm react-bundle-scan` | Walks ES module graphs deep into `node_modules` (reading `exports`, `sideEffects`, and disk byte sizes) to catch broken lazy boundaries, heavy non-core eager packages, and overlapping libraries |
+| [`@perf-lab/react-effect-cascades`](./packages/react-effect-cascades) | `pnpm react-effects-scan` | Unstable non-primitive render variables in `useEffect` deps (100% precision), unconditional sync `setState`-in-effect double renders, and sync effect-to-effect cascades |
+| [`@perf-lab/react-reflow-analyzer`](./packages/react-reflow-analyzer) | `pnpm react-reflow-scan` | Straight-line DOM write → layout-read forced synchronous reflows, global `window`/`document` `passive: false` `wheel`/`touchmove` listeners, and layout-triggering CSS transitions |
+| [`@perf-lab/react-render-amplifier`](./packages/react-render-amplifier) | `pnpm react-render-scan` | Sync `sessionStorage`/`localStorage.getItem()`, `JSON.stringify`/`parse`, $O(N \cdot M)$ `.find()`/`.indexOf()`, and `new RegExp` inside JSX `.map()` / render bodies (0–1 hop helpers), plus React Compiler-aware `React.memo` prop-identity defeats |
+| [`@perf-lab/tanstack-query-auditor`](./packages/tanstack-query-auditor) | `pnpm tanstack-query-scan` | Auto-gated on `node_modules/@tanstack/query-core`: resolves `QueryClient` defaults + policy spreads to catch inverted `refetchOnWindowFocus: true`, `refetchOnMount: "always"`, `staleTime: 0` overrides, and inline `useQueries` `combine` closures |
 
 ---
 
@@ -36,22 +46,16 @@ pnpm install
 pnpm test
 ```
 
-Run any static analyzer against any TypeScript/JavaScript repository:
+Run any analyzer against any TypeScript/JavaScript/React repository:
 
 ```bash
-pnpm waterfall-scan  -- --root /path/to/repo --include apps,packages,plugins
-pnpm lock-scan       -- --root /path/to/repo --include apps,packages,plugins
-pnpm clone-scan      -- --root /path/to/repo --include apps,packages,plugins
-pnpm abort-scan      -- --root /path/to/repo --include apps,packages,plugins
-pnpm loopback-scan   -- --root /path/to/repo --include apps,packages,plugins
-pnpm polling-scan    -- --root /path/to/repo --include apps,packages,plugins
-pnpm starvation-scan -- --root /path/to/repo --include apps,packages,plugins
-pnpm io-sizing-scan  -- --root /path/to/repo --include apps,packages,plugins
-pnpm ast-scan        -- --root /path/to/repo --include apps,packages,plugins
-pnpm regex-scan      -- --root /path/to/repo --include apps,packages,plugins
+pnpm react-blast-scan   -- --root /path/to/repo --include src
+pnpm react-bundle-scan  -- --root /path/to/repo --entry src/main.tsx
+pnpm react-effects-scan -- --root /path/to/repo --include src
+pnpm react-reflow-scan  -- --root /path/to/repo --include src
+pnpm react-render-scan  -- --root /path/to/repo --include src
+pnpm tanstack-query-scan -- --root /path/to/repo --include src
 ```
-
-Every CLI supports `--root <dir>`, `--include <a,b,c>`, `--limit <n>`, and `--json <file>`.
 
 ## License
 
