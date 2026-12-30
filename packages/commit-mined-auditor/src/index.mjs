@@ -13,9 +13,13 @@ const SKIP_DIRS = new Set([
   ".cache",
   "out",
   "target",
+  "vendor",
+  "third_party",
+  "compiled",
 ]);
 
 const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
+const MINIFIED_FILE_RE = /\.min\.[cm]?js$/i;
 const CSS_EXT_RE = /\.css$/i;
 const TEST_FILE_RE =
   /(?:\.(?:test|spec|e2e|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|testing|fixtures|__fixtures__|e2e|\.ladle)\/)/i;
@@ -83,7 +87,11 @@ function walkFiles(rootDir, { include = null, includeTests = false } = {}) {
         const abs = path.join(dir, ent.name);
         const rel = path.relative(absRoot, abs).replaceAll("\\", "/");
         if (!includeTests && TEST_FILE_RE.test(rel)) continue;
-        if (CODE_EXT_RE.test(ent.name) && !ent.name.endsWith(".d.ts")) {
+        if (
+          CODE_EXT_RE.test(ent.name) &&
+          !ent.name.endsWith(".d.ts") &&
+          !MINIFIED_FILE_RE.test(ent.name)
+        ) {
           codeFiles.push({ file: abs, relPath: rel });
         } else if (CSS_EXT_RE.test(ent.name)) {
           cssFiles.push({ file: abs, relPath: rel });
@@ -2883,6 +2891,350 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSpliceInLoop(sf, []);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 49: unconditional-structured-clone-before-guard (Next.js #103639)
+  // Flags `const x = structuredClone(...)` / `JSON.parse(JSON.stringify(...))`
+  // followed in the same block by an early-exit `if (...) return/throw` that
+  // never references `x`.
+  // -------------------------------------------------------------------------
+  if (/\bstructuredClone\s*\(|JSON\.parse\s*\(\s*JSON\.stringify\s*\(/.test(sourceText)) {
+    const isDeepCloneExpr = (expr) => {
+      if (!expr || !ts.isCallExpression(expr)) return false;
+      if (ts.isIdentifier(expr.expression) && expr.expression.text === "structuredClone") {
+        return true;
+      }
+      if (
+        ts.isPropertyAccessExpression(expr.expression) &&
+        ts.isIdentifier(expr.expression.expression) &&
+        expr.expression.expression.text === "JSON" &&
+        expr.expression.name.text === "parse" &&
+        expr.arguments.length === 1 &&
+        ts.isCallExpression(expr.arguments[0]) &&
+        ts.isPropertyAccessExpression(expr.arguments[0].expression) &&
+        ts.isIdentifier(expr.arguments[0].expression.expression) &&
+        expr.arguments[0].expression.expression.text === "JSON" &&
+        expr.arguments[0].expression.name.text === "stringify"
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const alwaysExits = (stmt) => {
+      if (!stmt) return false;
+      if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true;
+      if (ts.isBlock(stmt) && stmt.statements.length > 0) {
+        const last = stmt.statements[stmt.statements.length - 1];
+        return ts.isReturnStatement(last) || ts.isThrowStatement(last);
+      }
+      return false;
+    };
+
+    const scanCloneGuards = (node) => {
+      if (ts.isBlock(node) && node.statements.length >= 2) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const st = stmts[i];
+          if (!ts.isVariableStatement(st) || st.declarationList.declarations.length !== 1) continue;
+          const decl = st.declarationList.declarations[0];
+          if (
+            !ts.isIdentifier(decl.name) ||
+            !decl.initializer ||
+            !isDeepCloneExpr(decl.initializer)
+          ) {
+            continue;
+          }
+          const varName = decl.name.text;
+          const idRe = new RegExp(`\\b${varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+          for (let j = i + 1; j < stmts.length; j++) {
+            const next = stmts[j];
+            if (ts.isIfStatement(next) && !next.elseStatement && alwaysExits(next.thenStatement)) {
+              if (!idRe.test(next.getText(sf))) {
+                push(
+                  "unconditional-structured-clone-before-guard",
+                  "medium",
+                  decl.initializer,
+                  `Deep clone \`${varName}\` runs before an early-exit guard that never uses it.`,
+                  "Move the `structuredClone(...)` call after all early-return guards so fast-path exits do zero cloning.",
+                );
+                break;
+              }
+            }
+            if (idRe.test(next.getText(sf))) break;
+          }
+        }
+      }
+      ts.forEachChild(node, scanCloneGuards);
+    };
+    scanCloneGuards(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 50: buffer-alloc-zero-fill-before-overwrite (Next.js #103969)
+  // Flags `const buf = Buffer.alloc(dynamicLen)` when a subsequent loop in the
+  // same block overwrites `buf` via `buf.set(..., offset)` or `.copy(buf, offset)`.
+  // -------------------------------------------------------------------------
+  if (/\bBuffer\.alloc\s*\(/.test(sourceText)) {
+    const scanBufferAlloc = (node) => {
+      if (ts.isBlock(node) && node.statements.length >= 2) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const st = stmts[i];
+          if (!ts.isVariableStatement(st) || st.declarationList.declarations.length !== 1) continue;
+          const decl = st.declarationList.declarations[0];
+          if (
+            !ts.isIdentifier(decl.name) ||
+            !decl.initializer ||
+            !ts.isCallExpression(decl.initializer)
+          ) {
+            continue;
+          }
+          const call = decl.initializer;
+          if (
+            !ts.isPropertyAccessExpression(call.expression) ||
+            !ts.isIdentifier(call.expression.expression) ||
+            call.expression.expression.text !== "Buffer" ||
+            call.expression.name.text !== "alloc" ||
+            call.arguments.length !== 1 ||
+            (!ts.isIdentifier(call.arguments[0]) &&
+              !ts.isPropertyAccessExpression(call.arguments[0]))
+          ) {
+            continue;
+          }
+          const bufName = decl.name.text;
+          const escBuf = bufName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const overwriteRe = new RegExp(
+            `(?:\\b${escBuf}\\.set\\s*\\(|\\.copy\\s*\\(\\s*${escBuf}\\b)`,
+          );
+          const offsetAdvanceRe = /\+=\s*[\w$.[\]!]+(?:\.(?:byteLength|length))\b/;
+          const readBeforeRe = new RegExp(`\\b${escBuf}\\b`);
+          for (let j = i + 1; j < Math.min(stmts.length, i + 5); j++) {
+            const next = stmts[j];
+            if (isLoopStatement(next)) {
+              const loopText = next.getText(sf);
+              if (
+                overwriteRe.test(loopText) &&
+                offsetAdvanceRe.test(loopText) &&
+                !/\bcontinue\b/.test(loopText)
+              ) {
+                push(
+                  "buffer-alloc-zero-fill-before-overwrite",
+                  "medium",
+                  call,
+                  `\`Buffer.alloc(${call.arguments[0].getText(sf)})\` zero-fills memory immediately before a chunk-copy loop overwrites it.`,
+                  "Use `Buffer.allocUnsafe(totalLength)` when every byte is overwritten by the chunk-copy loop, and add a 1-chunk passthrough (`if (chunks.length === 1) return chunks[0]`).",
+                );
+              }
+              break;
+            }
+            if (readBeforeRe.test(next.getText(sf))) break;
+          }
+        }
+      }
+      ts.forEachChild(node, scanBufferAlloc);
+    };
+    scanBufferAlloc(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 51: unconditional-decode-uri-in-loop (Next.js #103709)
+  // Flags `decodeURIComponent(x)` / `decodeURI(x)` inside a loop without a
+  // `%` fast-path guard (`includes('%')` / `indexOf('%')`).
+  // -------------------------------------------------------------------------
+  if (/\bdecodeURI(?:Component)?\s*\(/.test(sourceText)) {
+    const PERCENT_GUARD_RE =
+      /\.includes\s*\(\s*["'`]%["'`]\s*\)|\.indexOf\s*\(\s*["'`]%["'`]\s*\)|\/%\/\.test\s*\(|===\s*(?:37|0x25)\b/;
+    const scanDecodeInLoop = (n, loopNode, fnNode) => {
+      const nextFn =
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+          ? n
+          : fnNode;
+
+      let nextLoop = loopNode;
+      if (isLoopStatement(n)) {
+        nextLoop = n;
+      } else if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        LOOP_HOFS.has(n.expression.name.text) &&
+        n.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+      ) {
+        // Scan the callback body with `n` as the enclosing loop
+        ts.forEachChild(n.expression, (c) => scanDecodeInLoop(c, loopNode, nextFn));
+        scanDecodeInLoop(n.arguments[0], n, nextFn);
+        for (let a = 1; a < n.arguments.length; a++) {
+          scanDecodeInLoop(n.arguments[a], loopNode, nextFn);
+        }
+        return;
+      }
+
+      if (
+        nextLoop &&
+        ts.isCallExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        (n.expression.text === "decodeURIComponent" || n.expression.text === "decodeURI") &&
+        n.arguments.length >= 1 &&
+        !ts.isStringLiteral(n.arguments[0]) &&
+        !ts.isNoSubstitutionTemplateLiteral(n.arguments[0])
+      ) {
+        // Skip early-return inside a non-HOF loop (executes at most once on match)
+        let isSingleReturnInForLoop = false;
+        if (isLoopStatement(nextLoop)) {
+          let cur = n.parent;
+          while (cur && cur !== nextLoop) {
+            if (ts.isReturnStatement(cur)) {
+              isSingleReturnInForLoop = true;
+              break;
+            }
+            if (
+              ts.isArrowFunction(cur) ||
+              ts.isFunctionExpression(cur) ||
+              ts.isFunctionDeclaration(cur)
+            ) {
+              break;
+            }
+            cur = cur.parent;
+          }
+        }
+        const loopText = nextLoop.getText(sf);
+        const fnText = nextFn ? nextFn.getText(sf) : "";
+        if (
+          !isSingleReturnInForLoop &&
+          !PERCENT_GUARD_RE.test(loopText) &&
+          !PERCENT_GUARD_RE.test(fnText)
+        ) {
+          push(
+            "unconditional-decode-uri-in-loop",
+            "medium",
+            n,
+            `\`${n.expression.text}(...)\` runs unconditionally inside a loop without a \`%\` fast-path check.`,
+            "Guard with `val.includes('%') ? decodeURIComponent(val) : val` so ASCII segments skip V8's percent-decoding builtin.",
+          );
+        }
+      }
+
+      ts.forEachChild(n, (c) => scanDecodeInLoop(c, nextLoop, nextFn));
+    };
+    scanDecodeInLoop(sf, null, null);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 52: flush-headers-before-write (Next.js #103710)
+  // Flags synchronous `res.flushHeaders()` immediately followed in the same
+  // block (no `await` in between) by `res.write(...)` or `res.end(...)`.
+  // -------------------------------------------------------------------------
+  if (/\.flushHeaders\s*\(/.test(sourceText)) {
+    const containsAwait = (node) => {
+      let found = false;
+      const walk = (c) => {
+        if (found) return;
+        if (ts.isAwaitExpression(c)) {
+          found = true;
+          return;
+        }
+        if (ts.isArrowFunction(c) || ts.isFunctionExpression(c) || ts.isFunctionDeclaration(c)) {
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return found;
+    };
+
+    const scanFlushHeaders = (node) => {
+      if (ts.isBlock(node) && node.statements.length >= 2) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const st = stmts[i];
+          if (!ts.isExpressionStatement(st) || !ts.isCallExpression(st.expression)) continue;
+          const call = st.expression;
+          if (
+            !ts.isPropertyAccessExpression(call.expression) ||
+            call.expression.name.text !== "flushHeaders" ||
+            call.arguments.length !== 0
+          ) {
+            continue;
+          }
+          const recvText = call.expression.expression.getText(sf);
+          const escRecv = recvText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const writeRe = new RegExp(`\\b${escRecv}\\.(?:write|end)\\s*\\(`);
+          for (let j = i + 1; j < stmts.length; j++) {
+            const next = stmts[j];
+            if (containsAwait(next) || ts.isReturnStatement(next) || ts.isThrowStatement(next)) {
+              break;
+            }
+            if (writeRe.test(next.getText(sf))) {
+              push(
+                "flush-headers-before-write",
+                "medium",
+                call,
+                `\`${recvText}.flushHeaders()\` runs synchronously right before \`${recvText}.write()/end()\`, forcing an extra header syscall instead of coalescing headers with the first chunk.`,
+                "Remove the eager `flushHeaders()` call before synchronous writes so Node coalesces the status line, headers, and first body chunk into one write.",
+              );
+              break;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanFlushHeaders);
+    };
+    scanFlushHeaders(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 53: text-encoder-alloc-in-function (Next.js #103969)
+  // Flags `new TextEncoder()` allocated inside a function body instead of
+  // hoisted to module scope (TextEncoder is stateless per WHATWG spec).
+  // -------------------------------------------------------------------------
+  if (/\bnew\s+TextEncoder\s*\(/.test(sourceText)) {
+    const scanTextEncoder = (n, inFn, inCtor) => {
+      const isCtor = ts.isConstructorDeclaration(n);
+      const isFn =
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n) ||
+        ts.isGetAccessorDeclaration(n) ||
+        ts.isSetAccessorDeclaration(n);
+      const nextInFn = inFn || isFn;
+      const nextInCtor = inCtor || isCtor;
+
+      if (
+        nextInFn &&
+        !nextInCtor &&
+        ts.isNewExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        n.expression.text === "TextEncoder" &&
+        (!n.arguments || n.arguments.length === 0)
+      ) {
+        // Skip lazy module-level singleton assignments (`if (!enc) enc = new TextEncoder()`, `enc ??= new TextEncoder()`, `this.enc = new TextEncoder()`)
+        const p = n.parent;
+        const isLazyCacheAssign =
+          ts.isBinaryExpression(p) &&
+          (p.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+            p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
+            p.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken) &&
+          (ts.isIdentifier(p.left) || ts.isPropertyAccessExpression(p.left));
+        if (!isLazyCacheAssign) {
+          push(
+            "text-encoder-alloc-in-function",
+            "medium",
+            n,
+            "`new TextEncoder()` is allocated inside a function body on every call; `TextEncoder` is stateless and can be shared.",
+            "Hoist `const encoder = new TextEncoder()` to module scope and reuse it across calls.",
+          );
+        }
+      }
+
+      ts.forEachChild(n, (c) => scanTextEncoder(c, nextInFn, nextInCtor));
+    };
+    scanTextEncoder(sf, false, false);
+  }
+
   return findings;
 }
 
@@ -2929,9 +3281,18 @@ export function analyzeCommitMinedPatterns({ rootDir, include = null, includeTes
   for (const { file, relPath } of codeFiles) {
     let text;
     try {
+      const stat = fs.statSync(file);
+      if (stat.size > 512 * 1024) continue;
       text = fs.readFileSync(file, "utf8");
     } catch {
       continue;
+    }
+    if (text.length > 8192) {
+      let newlines = 0;
+      for (let i = 0; i < text.length; i++) {
+        if (text.charCodeAt(i) === 10) newlines++;
+      }
+      if (text.length / (newlines + 1) > 400) continue;
     }
     findings.push(...analyzeCodeFile(text, file, relPath));
   }

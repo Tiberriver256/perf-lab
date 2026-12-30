@@ -912,3 +912,124 @@ export function removeFirstMatch(items: number[], target: number) {
     },
   );
 });
+
+test("detects Next.js-mined structuredClone, Buffer.alloc, decodeURI, flushHeaders, and TextEncoder rules with zero FP", () => {
+  withTempRepo(
+    {
+      "nextjs-bad.ts": `
+export function handleRewrites(parsedUrl: { pathname: string }, rewrites: string[]) {
+  const cloned = structuredClone(parsedUrl);
+  if (rewrites.length === 0) {
+    return parsedUrl;
+  }
+  cloned.pathname = rewrites[0]!;
+  return cloned;
+}
+
+export function concatChunks(chunks: Uint8Array[], totalBytes: number) {
+  const out = Buffer.alloc(totalBytes);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i]!, offset);
+    offset += chunks[i]!.byteLength;
+  }
+  return out;
+}
+
+export function decodeSegments(segments: string[]) {
+  return segments.map((seg) => decodeURIComponent(seg));
+}
+
+export function sendChunk(res: { flushHeaders(): void; write(c: string): void }, chunk: string) {
+  res.flushHeaders();
+  res.write(chunk);
+}
+
+export function encodeLine(text: string) {
+  return new TextEncoder().encode(text);
+}
+`,
+      "nextjs-good.ts": `
+const sharedEncoder = new TextEncoder();
+
+export function handleRewritesFast(parsedUrl: { pathname: string }, rewrites: string[]) {
+  if (rewrites.length === 0) {
+    return parsedUrl;
+  }
+  const cloned = structuredClone(parsedUrl);
+  cloned.pathname = rewrites[0]!;
+  return cloned;
+}
+
+export function concatChunksFast(chunks: Uint8Array[], totalBytes: number) {
+  if (chunks.length === 1) return chunks[0]!;
+  const out = Buffer.allocUnsafe(totalBytes);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i]!, offset);
+    offset += chunks[i]!.byteLength;
+  }
+  return out;
+}
+
+export function decodeSegmentsFast(segments: string[]) {
+  return segments.map((seg) => (seg.includes("%") ? decodeURIComponent(seg) : seg));
+}
+
+export async function sendSse(
+  res: { flushHeaders(): void; write(c: string): void },
+  nextEvent: () => Promise<string>,
+) {
+  res.flushHeaders();
+  const data = await nextEvent();
+  res.write(data);
+}
+
+export function encodeLineFast(text: string) {
+  return sharedEncoder.encode(text);
+}
+
+let lazyEncoder: TextEncoder | undefined;
+export function encodeLazyFast(text: string) {
+  return (lazyEncoder ??= new TextEncoder()).encode(text);
+}
+
+export function drawCircleBitmap() {
+  const bitmap = Buffer.alloc(16 * 16 * 4);
+  for (let y = 0; y < 16; y++) {
+    for (let x = 0; x < 16; x++) {
+      if ((x - 7.5) ** 2 + (y - 7.5) ** 2 > 56) continue;
+      bitmap.set([60, 70, 230, 255], (y * 16 + x) * 4);
+    }
+  }
+  return bitmap;
+}
+
+export function findCookie(cookies: string[], name: string) {
+  for (const c of cookies) {
+    if (c.startsWith(name + "=")) {
+      return decodeURIComponent(c.slice(name.length + 1));
+    }
+  }
+  return undefined;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("nextjs-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("nextjs-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("unconditional-structured-clone-before-guard"), true);
+      assert.equal(rules.has("buffer-alloc-zero-fill-before-overwrite"), true);
+      assert.equal(rules.has("unconditional-decode-uri-in-loop"), true);
+      assert.equal(rules.has("flush-headers-before-write"), true);
+      assert.equal(rules.has("text-encoder-alloc-in-function"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
