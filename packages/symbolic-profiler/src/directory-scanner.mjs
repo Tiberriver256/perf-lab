@@ -478,6 +478,17 @@ export function computeBottleneckRiskScore(profileResult) {
   };
 }
 
+const WORKSPACE_ROOT_DIRS = new Set(["apps", "packages", "plugins", "libs", "tooling", "services"]);
+
+function bucketKeyForRelPath(relPath) {
+  const parts = String(relPath ?? "").replaceAll("\\", "/").split("/");
+  if (parts.length <= 1) return ".";
+  if (WORKSPACE_ROOT_DIRS.has(parts[0]) && parts.length >= 3) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return parts[0];
+}
+
 function selectTargetsBalanced(targets, maxTargets, priorityFiles = []) {
   const byComplexity = (a, b) => (b.complexityScore ?? 0) - (a.complexityScore ?? 0);
 
@@ -509,9 +520,9 @@ function selectTargetsBalanced(targets, maxTargets, priorityFiles = []) {
   const pool = [...remaining, ...prioritized.slice(priorityCap)];
   const buckets = new Map();
   for (const t of pool) {
-    const topDir = t.relPath.includes("/") ? t.relPath.split("/")[0] : ".";
-    if (!buckets.has(topDir)) buckets.set(topDir, []);
-    buckets.get(topDir).push(t);
+    const bucket = bucketKeyForRelPath(t.relPath);
+    if (!buckets.has(bucket)) buckets.set(bucket, []);
+    buckets.get(bucket).push(t);
   }
   for (const q of buckets.values()) q.sort(byComplexity);
   if (buckets.size <= 1) {
@@ -690,7 +701,9 @@ async function runTargetsInWorkerPool({
       worker.on("error", onError);
       worker.on("exit", onExit);
 
-      const targetPlatform = /\.(?:tsx|jsx)$/i.test(target.file) ? "browser" : "node";
+      // Use Node platform in directory sweeps even for .tsx/.jsx (Node mode still transforms JSX
+      // and stubs CSS/assets, while avoiding 2,000+ module node_modules browser bundles).
+      const targetPlatform = "node";
       worker.send({
         type: "profile",
         id: reqId,
@@ -931,7 +944,9 @@ export async function scanDirectory({
         }
         const target = groupedSeqTargets[i];
         const t0 = performance.now();
-        const targetPlatform = /\.(?:tsx|jsx)$/i.test(target.file) ? "browser" : "node";
+        // Use Node platform in directory sweeps even for .tsx/.jsx (Node mode still transforms JSX
+      // and stubs CSS/assets, while avoiding 2,000+ module node_modules browser bundles).
+      const targetPlatform = "node";
         onProgress?.({
           phase: "target:start",
           index: i + 1,

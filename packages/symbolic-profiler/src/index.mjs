@@ -324,6 +324,7 @@ async function prepareAndSearchTarget({
   bundle = "auto",
   instrumentWorkspace = true,
   reuseFileBundle = false,
+  fastSweep = false,
   repoRoot,
   platform = "node",
   external = [],
@@ -369,7 +370,7 @@ async function prepareAndSearchTarget({
       external.length === 0 &&
       Object.keys(stubs ?? {}).length === 0;
     const bundleCacheKey = canReuseBundle
-      ? `${path.resolve(file)}\0${platform}\0${instrumentWorkspace ? 1 : 0}\0${repoRoot ?? ""}`
+      ? `${path.resolve(file)}\0${platform}\0${instrumentWorkspace ? 1 : 0}\0${fastSweep ? 1 : 0}\0${repoRoot ?? ""}`
       : null;
     const cachedBundle = bundleCacheKey ? FILE_BUNDLE_CACHE.get(bundleCacheKey) : null;
 
@@ -392,34 +393,69 @@ async function prepareAndSearchTarget({
         platform,
         external,
         stubs,
+        externalizeNodeModules: fastSweep && platform === "node",
       };
       if (instrumentWorkspace) {
-        bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
-        // Extract only the workspace files that actually survived tree-shaking so dead barrel
-        // re-exports are never AST-instrumented.
-        let allowlist = null;
-        const outKeys = Object.keys(bundleInfo.metafile?.outputs ?? {});
-        if (outKeys.length > 0) {
-          const outInputs = bundleInfo.metafile.outputs[outKeys[0]]?.inputs ?? {};
-          const usedWs = new Set();
-          for (const [relPath, info] of Object.entries(outInputs)) {
-            const norm = relPath.replaceAll("\\", "/");
-            if (info?.bytesInOutput > 0 && !/(?:^|\/)node_modules(?:\/|$)/.test(norm)) {
-              usedWs.add(norm);
+        if (fastSweep) {
+          // Fast sweep mode: instrument the entry file + its direct relative local helpers
+          // (depth 1, max 6 files) so Go<->Node IPC stays tiny while still catching superlinear
+          // loops inside sibling helpers.
+          const resolvedRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(file);
+          const absEntry = path.resolve(file);
+          const relEntry = path.relative(resolvedRoot, absEntry).replaceAll("\\", "/");
+          const entryAllowlist = new Set([relEntry]);
+          const resolveDir = path.dirname(absEntry);
+          const wsPkgs = discoverWorkspacePackages(resolvedRoot);
+          const relImportRe = /(?:import|export)\s+[^'"]*?\s+from\s+['"](\.[^'"]+)['"]/g;
+          let m;
+          while ((m = relImportRe.exec(resolvedSource)) !== null && entryAllowlist.size < 7) {
+            const dep = resolveWorkspaceSpecifier(m[1], resolveDir, {
+              repoRoot: resolvedRoot,
+              workspacePackages: wsPkgs,
+              platform,
+            });
+            if (dep && !/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(dep)) {
+              entryAllowlist.add(path.relative(resolvedRoot, dep).replaceAll("\\", "/"));
             }
           }
-          // Always include the entry file itself
-          const relEntry = path.relative(bundleInfo.repoRoot, path.resolve(file)).replaceAll("\\", "/");
-          usedWs.add(relEntry);
-          if (usedWs.size > 0) allowlist = usedWs;
+          [bundleInfo, instBundleInfo] = await Promise.all([
+            bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false }),
+            bundleSlice({
+              ...commonBundleOpts,
+              instrumentWorkspace: true,
+              instrumentAllowlist: entryAllowlist,
+            }),
+          ]);
+          instSource = instBundleInfo.bundledCode;
+          preInstrumented = instBundleInfo.instrumented;
+        } else {
+          bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
+          // Extract only the workspace files that actually survived tree-shaking so dead barrel
+          // re-exports are never AST-instrumented.
+          let allowlist = null;
+          const outKeys = Object.keys(bundleInfo.metafile?.outputs ?? {});
+          if (outKeys.length > 0) {
+            const outInputs = bundleInfo.metafile.outputs[outKeys[0]]?.inputs ?? {};
+            const usedWs = new Set();
+            for (const [relPath, info] of Object.entries(outInputs)) {
+              const norm = relPath.replaceAll("\\", "/");
+              if (info?.bytesInOutput > 0 && !/(?:^|\/)node_modules(?:\/|$)/.test(norm)) {
+                usedWs.add(norm);
+              }
+            }
+            // Always include the entry file itself
+            const relEntry = path.relative(bundleInfo.repoRoot, path.resolve(file)).replaceAll("\\", "/");
+            usedWs.add(relEntry);
+            if (usedWs.size > 0) allowlist = usedWs;
+          }
+          instBundleInfo = await bundleSlice({
+            ...commonBundleOpts,
+            instrumentWorkspace: true,
+            instrumentAllowlist: allowlist,
+          });
+          instSource = instBundleInfo.bundledCode;
+          preInstrumented = instBundleInfo.instrumented;
         }
-        instBundleInfo = await bundleSlice({
-          ...commonBundleOpts,
-          instrumentWorkspace: true,
-          instrumentAllowlist: allowlist,
-        });
-        instSource = instBundleInfo.bundledCode;
-        preInstrumented = instBundleInfo.instrumented;
       } else {
         bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
         instSource = bundleInfo.bundledCode;
@@ -427,7 +463,10 @@ async function prepareAndSearchTarget({
       execSource = bundleInfo.bundledCode;
       execFilename = `bundle:${path.basename(file)}.cjs`;
       precompiled = true;
-      extraTypeSources = collectImportedTypeSources(file, { repoRoot: bundleInfo.repoRoot });
+      extraTypeSources = collectImportedTypeSources(file, {
+        repoRoot: bundleInfo.repoRoot,
+        ...(fastSweep ? { maxDepth: 2, maxFiles: 24 } : {}),
+      });
 
       if (bundleCacheKey) {
         if (FILE_BUNDLE_CACHE.size >= MAX_FILE_BUNDLE_CACHE) {
@@ -468,12 +507,14 @@ async function prepareAndSearchTarget({
     extraGlobals,
     ioBoundary: instIoBoundary,
     preInstrumented,
+    resolveFrom: file ?? null,
   });
   const raw = loadUninstrumentedModule(execSource, execFilename, {
     mocks,
     extraGlobals,
     precompiled,
     ioBoundary: rawIoBoundary,
+    resolveFrom: file ?? null,
   });
 
   let instFn;
@@ -840,6 +881,7 @@ export async function profileTarget({
     bundle,
     instrumentWorkspace,
     reuseFileBundle,
+    fastSweep,
     repoRoot,
     platform,
     external,

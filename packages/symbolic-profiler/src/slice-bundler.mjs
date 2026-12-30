@@ -12,6 +12,67 @@ let diskAstCacheReady = false;
 let diskAstCacheHits = 0;
 const importedTypeSourcesCache = new Map();
 const MAX_TYPE_SOURCES_CACHE = 128;
+const parsedTypeFileCache = new Map();
+const MAX_PARSED_TYPE_FILES = 2048;
+
+function escapeRegexLiteral(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function getParsedTypeFile(absFile) {
+  if (parsedTypeFileCache.has(absFile)) {
+    return parsedTypeFileCache.get(absFile);
+  }
+  let text;
+  try {
+    text = fs.readFileSync(absFile, "utf8");
+  } catch {
+    return null;
+  }
+  const hasTypes = /\b(?:interface|type|enum)\s+[A-Za-z_$]/.test(text);
+  const sf = ts.createSourceFile(
+    absFile,
+    text,
+    ts.ScriptTarget.ES2022,
+    false,
+    scriptKindForFilename(absFile),
+  );
+  const imports = [];
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const names = [];
+      const bindings = stmt.importClause?.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          names.push(el.propertyName?.text ?? el.name.text);
+        }
+      }
+      imports.push({ kind: "import", spec: stmt.moduleSpecifier.text, names });
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      stmt.moduleSpecifier &&
+      ts.isStringLiteral(stmt.moduleSpecifier)
+    ) {
+      const exports = [];
+      if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+          exports.push({
+            exported: el.name.text,
+            local: el.propertyName?.text ?? el.name.text,
+          });
+        }
+      }
+      imports.push({ kind: "export", spec: stmt.moduleSpecifier.text, exports });
+    }
+  }
+  const entry = { text, hasTypes, imports };
+  if (parsedTypeFileCache.size >= MAX_PARSED_TYPE_FILES) {
+    const oldest = parsedTypeFileCache.keys().next().value;
+    if (oldest !== undefined) parsedTypeFileCache.delete(oldest);
+  }
+  parsedTypeFileCache.set(absFile, entry);
+  return entry;
+}
 
 const NODE_BUILTINS = new Set([
   ...builtinModules,
@@ -632,57 +693,28 @@ export function collectImportedTypeSources(
   while (queue.length > 0 && extraTypeSources.length < maxFiles) {
     const { file, depth } = queue.shift();
     if (depth >= maxDepth) continue;
-    let text;
-    try {
-      text = fs.readFileSync(file, "utf8");
-    } catch {
-      continue;
-    }
-
-    const sf = ts.createSourceFile(
-      file,
-      text,
-      ts.ScriptTarget.ES2022,
-      false,
-      scriptKindForFilename(file),
-    );
+    const parsed = getParsedTypeFile(file);
+    if (!parsed) continue;
 
     const resolveDir = path.dirname(file);
     const prioritized = [];
     const regular = [];
 
-    for (const stmt of sf.statements) {
-      let spec = null;
+    for (const item of parsed.imports) {
       let isPriority = false;
-      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
-        spec = stmt.moduleSpecifier.text;
-        const bindings = stmt.importClause?.namedBindings;
-        if (bindings && ts.isNamedImports(bindings)) {
-          for (const el of bindings.elements) {
-            wantedNames.add(el.propertyName?.text ?? el.name.text);
-          }
-        }
+      if (item.kind === "import") {
+        for (const n of item.names) wantedNames.add(n);
         isPriority = depth === 0;
-      } else if (
-        ts.isExportDeclaration(stmt) &&
-        stmt.moduleSpecifier &&
-        ts.isStringLiteral(stmt.moduleSpecifier)
-      ) {
-        spec = stmt.moduleSpecifier.text;
-        if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
-          for (const el of stmt.exportClause.elements) {
-            const exported = el.name.text;
-            const local = el.propertyName?.text ?? exported;
-            if (wantedNames.has(exported) || wantedNames.has(local)) {
-              isPriority = true;
-              wantedNames.add(local);
-            }
+      } else if (item.kind === "export") {
+        for (const ex of item.exports) {
+          if (wantedNames.has(ex.exported) || wantedNames.has(ex.local)) {
+            isPriority = true;
+            wantedNames.add(ex.local);
           }
         }
       }
-      if (!spec) continue;
 
-      const resolved = resolveWorkspaceSpecifier(spec, resolveDir, {
+      const resolved = resolveWorkspaceSpecifier(item.spec, resolveDir, {
         repoRoot: root,
         workspacePackages,
       });
@@ -694,23 +726,20 @@ export function collectImportedTypeSources(
     }
 
     for (const resolved of [...prioritized, ...regular]) {
-      try {
-        const depText = fs.readFileSync(resolved, "utf8");
-        if (/\b(?:interface|type|enum)\s+[A-Za-z_$]/.test(depText)) {
-          extraTypeSources.push({
-            filename: path.relative(root, resolved).replaceAll("\\", "/"),
-            sourceText: depText,
-          });
-          if (extraTypeSources.length >= maxFiles) break;
-        }
-        const nextEntry = { file: resolved, depth: depth + 1 };
-        if (prioritized.includes(resolved)) {
-          queue.unshift(nextEntry);
-        } else {
-          queue.push(nextEntry);
-        }
-      } catch {
-        // ignore unreadable files
+      const depParsed = getParsedTypeFile(resolved);
+      if (!depParsed) continue;
+      if (depParsed.hasTypes) {
+        extraTypeSources.push({
+          filename: path.relative(root, resolved).replaceAll("\\", "/"),
+          sourceText: depParsed.text,
+        });
+        if (extraTypeSources.length >= maxFiles) break;
+      }
+      const nextEntry = { file: resolved, depth: depth + 1 };
+      if (prioritized.includes(resolved)) {
+        queue.unshift(nextEntry);
+      } else {
+        queue.push(nextEntry);
       }
     }
   }
@@ -958,6 +987,7 @@ export async function bundleSlice({
   instrumentEntry = true,
   useAstCache = true,
   externalizeDynamicImports = platform === "node",
+  externalizeNodeModules = false,
 }) {
   if (!entryFile) {
     throw new Error("bundleSlice requires `entryFile`");
@@ -1085,14 +1115,33 @@ export async function bundleSlice({
           return { path: resolved };
         }
 
+        // In fast Node sweep mode, keep third-party node_modules bare packages external so
+        // esbuild doesn't crawl and emit 2,000+ node_modules files per target.
+        if (
+          externalizeNodeModules &&
+          platform === "node" &&
+          !args.path.startsWith(".") &&
+          !path.isAbsolute(args.path)
+        ) {
+          return { path: args.path, external: true };
+        }
+
         return null;
       });
 
       // Selective workspace-only instrumentation: instrument user/workspace files during
       // onLoad while leaving node_modules (and optional tree-shaken dead files) uninstrumented
-      // at native V8 speed!
+      // at native V8 speed! When a small allowlist is provided, narrow the esbuild regex filter
+      // so non-allowlisted files never even cross the Go<->Node IPC bridge.
       if (instrumentWorkspace) {
-        build.onLoad({ filter: /\.(?:[cm]?[jt]sx?)$/, namespace: "file" }, (args) => {
+        let onLoadFilter = /\.(?:[cm]?[jt]sx?)$/;
+        if (instrumentAllowlist && instrumentAllowlist.size > 0 && instrumentAllowlist.size <= 16) {
+          const basenames = [
+            ...new Set([...instrumentAllowlist].map((p) => escapeRegexLiteral(path.basename(p)))),
+          ];
+          onLoadFilter = new RegExp(`(?:^|[\\\\/])(?:${basenames.join("|")})$`);
+        }
+        build.onLoad({ filter: onLoadFilter, namespace: "file" }, (args) => {
           if (isNodeModulesPath(args.path)) {
             skippedNodeModulesCount++;
             return null;

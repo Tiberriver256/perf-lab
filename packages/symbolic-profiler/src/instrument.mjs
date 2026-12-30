@@ -528,7 +528,11 @@ const PROMISE_COMBINATOR_PATCH_CODE = `
 })();
 `;
 
-function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = false, filename = "target.ts" } = {}) {
+function makeSandboxGlobals(
+  mocks = {},
+  extraGlobals = {},
+  { isolatePromise = false, filename = "target.ts", resolveFrom = null } = {},
+) {
   const exportsObj = {};
   const moduleObj = { exports: exportsObj };
   const resolvedMocks = extraGlobals.__mocks ?? mocks;
@@ -537,6 +541,14 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
       ? path.resolve(filename)
       : path.resolve(process.cwd(), String(filename || "target.ts").replace(/[^a-zA-Z0-9._/-]/g, "_"));
   const resolvedDirname = path.dirname(resolvedFilename);
+  let targetRequire = null;
+  if (resolveFrom) {
+    try {
+      targetRequire = createRequire(path.resolve(resolveFrom));
+    } catch {
+      targetRequire = null;
+    }
+  }
   const wrapSafeCallback = (fn, args) => {
     if (typeof fn !== "function") return () => {};
     return () => {
@@ -643,6 +655,13 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
     ...(typeof globalThis.EventTarget === "function" ? { EventTarget: globalThis.EventTarget } : {}),
     require: (spec) => {
       if (resolvedMocks && resolvedMocks[spec]) return resolvedMocks[spec];
+      if (targetRequire) {
+        try {
+          return targetRequire(spec);
+        } catch {
+          // fall back to profiler's own require
+        }
+      }
       return defaultRequire(spec);
     },
     process: safeProcess,
@@ -1017,6 +1036,7 @@ export function loadInstrumentedModule(sourceText, filename = "target.ts", optio
   const { ctx, moduleObj } = makeSandboxGlobals(mergedMocks, mergedGlobals, {
     isolatePromise: true,
     filename,
+    resolveFrom: options.resolveFrom ?? null,
   });
   new vm.Script(PROMISE_COMBINATOR_PATCH_CODE, { filename: "sym-promise-patch.js" }).runInContext(ctx);
   new vm.Script(code, { filename }).runInContext(ctx);
@@ -1061,7 +1081,10 @@ export function loadUninstrumentedModule(sourceText, filename = "target.ts", opt
       }).outputText;
   const mergedMocks = ioBoundary ? { ...ioBoundary.mocks, ...mocks } : mocks;
   const mergedGlobals = ioBoundary ? { ...ioBoundary.globals, ...extraGlobals } : extraGlobals;
-  const { ctx, moduleObj } = makeSandboxGlobals(mergedMocks, mergedGlobals, { filename });
+  const { ctx, moduleObj } = makeSandboxGlobals(mergedMocks, mergedGlobals, {
+    filename,
+    resolveFrom: options.resolveFrom ?? null,
+  });
   new vm.Script(code, { filename }).runInContext(ctx);
   return globalName ? ctx[globalName] : moduleObj.exports;
 }
