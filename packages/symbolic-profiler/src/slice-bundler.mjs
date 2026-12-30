@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
+import * as swc from "@swc/core";
 import esbuild from "esbuild";
 import ts from "typescript";
 import {
@@ -17,7 +18,9 @@ import {
 const hostRequire = createRequire(import.meta.url);
 
 const DISK_AST_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-ast-cache-v2");
+const DISK_CJS_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-cjs-swc-v1");
 let diskAstCacheReady = false;
+let diskCjsCacheReady = false;
 let diskAstCacheHits = 0;
 const importedTypeSourcesCache = new Map();
 const MAX_TYPE_SOURCES_CACHE = 128;
@@ -1578,25 +1581,91 @@ export function createWorkspaceModuleLoader({
     return helpers;
   }
 
+  function readDiskCjsCache(key) {
+    try {
+      const filePath = path.join(DISK_CJS_CACHE_DIR, `${key}.cjs`);
+      if (!fs.existsSync(filePath)) return null;
+      return fs.readFileSync(filePath, "utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  function writeDiskCjsCache(key, cjsCode) {
+    try {
+      if (!diskCjsCacheReady) {
+        fs.mkdirSync(DISK_CJS_CACHE_DIR, { recursive: true });
+        diskCjsCacheReady = true;
+      }
+      const finalPath = path.join(DISK_CJS_CACHE_DIR, `${key}.cjs`);
+      if (fs.existsSync(finalPath)) return;
+      const tmpPath = `${finalPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      fs.writeFileSync(tmpPath, cjsCode);
+      try {
+        fs.renameSync(tmpPath, finalPath);
+      } catch {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // best-effort disk cache
+    }
+  }
+
   function transpileToCjsScript(code, absFile) {
     const t0 = performance.now();
-    const loader = loaderForExt(absFile);
-    const out = esbuild.transformSync(code, {
-      loader,
-      format: "cjs",
-      jsx: "automatic",
-      target: "es2022",
-      sourcefile: absFile,
-      define: {
-        "import.meta.url": JSON.stringify(pathToFileURL(absFile).href),
-        "import.meta.dirname": JSON.stringify(path.dirname(absFile)),
-        "import.meta.filename": JSON.stringify(absFile),
-        "import.meta.env": "__SYM_IMPORT_META_ENV__",
-      },
-      logLevel: "silent",
-    });
+    const cacheKey = useAstCache ? hashSourceContent(absFile, code) : null;
+    let cjsCode = cacheKey ? readDiskCjsCache(cacheKey) : null;
+    if (cjsCode === null) {
+      const loader = loaderForExt(absFile);
+      const isTs = loader === "ts" || loader === "tsx";
+      const isJsx = loader === "tsx" || loader === "jsx";
+      let inputCode = code;
+      if (inputCode.includes("import.meta")) {
+        const metaUrl = JSON.stringify(pathToFileURL(absFile).href);
+        const metaDir = JSON.stringify(path.dirname(absFile));
+        const metaFile = JSON.stringify(absFile);
+        inputCode = inputCode
+          .replace(/\bimport\.meta\.url\b/g, metaUrl)
+          .replace(/\bimport\.meta\.dirname\b/g, metaDir)
+          .replace(/\bimport\.meta\.filename\b/g, metaFile)
+          .replace(/\bimport\.meta\.env\b/g, "__SYM_IMPORT_META_ENV__")
+          .replace(
+            /\bimport\.meta\b/g,
+            `({ url: ${metaUrl}, dirname: ${metaDir}, filename: ${metaFile}, env: __SYM_IMPORT_META_ENV__ })`,
+          );
+      }
+      const out = swc.transformSync(inputCode, {
+        filename: absFile,
+        swcrc: false,
+        configFile: false,
+        sourceMaps: false,
+        jsc: {
+          target: "es2022",
+          parser: isTs
+            ? { syntax: "typescript", tsx: isJsx, decorators: true }
+            : { syntax: "ecmascript", jsx: isJsx, decorators: true },
+          ...(isJsx
+            ? {
+                transform: {
+                  react: { runtime: "automatic" },
+                },
+              }
+            : {}),
+        },
+        module: {
+          type: "commonjs",
+          ignoreDynamic: true,
+        },
+      });
+      cjsCode = out.code;
+      if (cacheKey) writeDiskCjsCache(cacheKey, cjsCode);
+    }
     stats.transpileMs += performance.now() - t0;
-    const wrapped = `(function(exports, require, module, __filename, __dirname) {\n${out.code}\n})`;
+    const wrapped = `(function(exports, require, module, __filename, __dirname) {\n${cjsCode}\n})`;
     return new vm.Script(wrapped, { filename: absFile });
   }
 

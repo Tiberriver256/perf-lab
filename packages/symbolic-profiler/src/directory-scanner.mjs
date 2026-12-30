@@ -674,7 +674,7 @@ async function runTargetsInWorkerPool({
     return w;
   };
 
-  const runOneOnWorker = (worker, target, reqId) =>
+  const runOneOnWorker = (worker, target, reqId, timeoutMs = perTargetTimeoutMs) =>
     new Promise((resolve) => {
       const t0 = performance.now();
       let settled = false;
@@ -719,11 +719,11 @@ async function runTargetsInWorkerPool({
         finish({
           ok: false,
           timedOut: true,
-          error: `Target profiling timed out after ${perTargetTimeoutMs}ms`,
+          error: `Target profiling timed out after ${timeoutMs}ms`,
           durationMs: +(performance.now() - t0).toFixed(1),
           needsRespawn: true,
         });
-      }, perTargetTimeoutMs);
+      }, timeoutMs);
 
       worker.on("message", onMessage);
       worker.on("error", onError);
@@ -750,6 +750,7 @@ async function runTargetsInWorkerPool({
 
   const runSlot = async (slotId) => {
     let worker = spawnWorker();
+    let isColdWorker = true;
     try {
       while (!aborted && !signal?.aborted) {
         const startIdx = nextGroupIdx;
@@ -771,8 +772,21 @@ async function runTargetsInWorkerPool({
               elapsedMs: +(performance.now() - startAll).toFixed(1),
             });
 
-            const res = await runOneOnWorker(worker, target, `${slotId}:${gIdx}:${tIdx}`);
+            // Give a fresh worker extra grace on its first target so large shared module graphs
+            // (e.g. 400+ workspace modules in apps/app) finish warming sharedRawModules once
+            // instead of getting killed and respawned cold in a loop.
+            const effectiveTimeoutMs =
+              isColdWorker && perTargetTimeoutMs >= 1000
+                ? Math.max(perTargetTimeoutMs, 15000)
+                : perTargetTimeoutMs;
+            const res = await runOneOnWorker(
+              worker,
+              target,
+              `${slotId}:${gIdx}:${tIdx}`,
+              effectiveTimeoutMs,
+            );
             if (res.abortedBySignal || aborted) break;
+            if (!res.needsRespawn) isColdWorker = false;
 
             completed++;
             if (res.ok) {
@@ -816,6 +830,7 @@ async function runTargetsInWorkerPool({
             if (res.needsRespawn && !aborted && hasMore) {
               activeWorkers.delete(worker);
               worker = spawnWorker();
+              isColdWorker = true;
             }
           }
         }
