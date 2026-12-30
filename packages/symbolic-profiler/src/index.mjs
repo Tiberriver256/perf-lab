@@ -528,12 +528,18 @@ function extractExportParamSignature(sourceText, exportName) {
   }
 
   const esc = escapeRe(exportName);
-  const patterns = [
-    new RegExp(`\\bfunction\\s+${esc}\\s*(?:<[^>]*>\\s*)?\\(`),
-    new RegExp(
-      `\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(?:async\\s+)?(?:function\\s*)?(?:<[^>]*>\\s*)?\\(`,
-    ),
-  ];
+  const patterns =
+    exportName === "default"
+      ? [
+          /\bexport\s+default\s+(?:async\s+)?function(?:\s+[A-Za-z0-9_$]+)?\s*(?:<[^>]*>\s*)?\(/,
+          /\bexport\s+default\s+(?:async\s+)?(?:<[^>]*>\s*)?\(/,
+        ]
+      : [
+          new RegExp(`\\bfunction\\s+${esc}\\s*(?:<[^>]*>\\s*)?\\(`),
+          new RegExp(
+            `\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(?:async\\s+)?(?:function\\s*)?(?:<[^>]*>\\s*)?\\(`,
+          ),
+        ];
   for (const re of patterns) {
     const m = re.exec(sourceText);
     if (m) {
@@ -676,7 +682,7 @@ async function prepareAndSearchTarget({
 
   const hasMocks = mocks && Object.keys(mocks).length > 0;
   const isHookTarget =
-    (isReactHookName(exportName) ||
+    (isReactHookName(exportName, resolvedFilename, resolvedSource) ||
       isReactComponentExport(exportName, resolvedFilename, resolvedSource)) &&
     !(mocks && "react" in mocks);
   const instHookDispatcher = isHookTarget

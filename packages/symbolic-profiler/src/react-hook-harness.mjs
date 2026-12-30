@@ -6,8 +6,25 @@ const MAX_CASCADE_RENDERS = 8;
 /**
  * Returns true if `exportName` follows the React Hook naming convention (`useXxx`).
  */
-export function isReactHookName(exportName) {
-  return typeof exportName === "string" && /^use[A-Z]/.test(exportName);
+function basenameWithoutExt(filename) {
+  if (typeof filename !== "string" || !filename) return "";
+  const base = filename.split(/[\\/]/).pop() ?? "";
+  return base.replace(/\.[^.]+$/, "");
+}
+
+export function isReactHookName(exportName, filename = null, sourceText = null) {
+  if (typeof exportName !== "string") return false;
+  if (/^use[A-Z]/.test(exportName)) return true;
+  if (exportName === "default") {
+    if (/^use[A-Z]/.test(basenameWithoutExt(filename))) return true;
+    if (
+      typeof sourceText === "string" &&
+      /\bexport\s+default\s+(?:async\s+)?function\s+use[A-Z]/.test(sourceText)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const REACT_HOOK_CALL_RE =
@@ -18,7 +35,9 @@ const REACT_HOOK_CALL_RE =
  * or a PascalCase export in a `.ts`/`.js` file whose source invokes React hooks.
  */
 export function isReactComponentExport(exportName, filename, sourceText = null) {
-  if (typeof exportName !== "string" || !/^[A-Z][A-Za-z0-9_$]*$/.test(exportName)) {
+  if (typeof exportName !== "string") return false;
+  const effectiveName = exportName === "default" ? basenameWithoutExt(filename) : exportName;
+  if (!/^[A-Z][A-Za-z0-9_$]*$/.test(effectiveName)) {
     return false;
   }
   if (typeof filename === "string" && /\.[jt]sx$/i.test(filename)) {

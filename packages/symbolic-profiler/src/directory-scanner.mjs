@@ -306,11 +306,11 @@ export function discoverExportedFunctions(file, sourceText) {
   const localFunctions = new Map();
   const localClasses = new Map();
 
-  function addExport(name, node, isAsync) {
+  function addExport(name, node, isAsync, localName = name) {
     if (!name || seenNames.has(name)) return;
     seenNames.add(name);
     const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
-    const complexity = scoreExportComplexity(node, name);
+    const complexity = scoreExportComplexity(node, localName);
     exportsFound.push({
       exportName: name,
       line: line + 1,
@@ -323,24 +323,32 @@ export function discoverExportedFunctions(file, sourceText) {
   for (const stmt of sf.statements) {
     if (hasModifier(stmt, ts.SyntaxKind.DeclareKeyword)) continue;
 
-    if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt.name) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.body) {
       const isExport = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+      const isDefault = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword);
       const isAsync = hasModifier(stmt, ts.SyntaxKind.AsyncKeyword);
-      if (isExport) {
+      if (isExport && isDefault) {
+        addExport("default", stmt, isAsync, stmt.name?.text ?? "default");
+      } else if (isExport && stmt.name) {
         addExport(stmt.name.text, stmt, isAsync);
-      } else {
+      } else if (stmt.name) {
         localFunctions.set(stmt.name.text, { node: stmt, isAsync });
       }
       continue;
     }
 
-    if (ts.isClassDeclaration(stmt) && stmt.name) {
+    if (ts.isClassDeclaration(stmt)) {
       const isExport = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
-      if (isExport) {
+      const isDefault = hasModifier(stmt, ts.SyntaxKind.DefaultKeyword);
+      if (isExport && isDefault) {
+        for (const m of collectPublicClassMethods(stmt, "default", sf)) {
+          addExport(m.exportName, m.node, m.isAsync);
+        }
+      } else if (isExport && stmt.name) {
         for (const m of collectPublicClassMethods(stmt, stmt.name.text, sf)) {
           addExport(m.exportName, m.node, m.isAsync);
         }
-      } else {
+      } else if (stmt.name) {
         localClasses.set(stmt.name.text, stmt);
       }
       continue;
@@ -360,6 +368,28 @@ export function discoverExportedFunctions(file, sourceText) {
             localFunctions.set(decl.name.text, { node: decl, isAsync });
           }
         }
+      }
+      continue;
+    }
+
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      const expr = unwrapInitializer(stmt.expression);
+      if (!expr) continue;
+      if (ts.isIdentifier(expr)) {
+        const local = localFunctions.get(expr.text);
+        if (local) {
+          addExport("default", local.node, local.isAsync, expr.text);
+          continue;
+        }
+        const localClass = localClasses.get(expr.text);
+        if (localClass) {
+          for (const m of collectPublicClassMethods(localClass, "default", sf)) {
+            addExport(m.exportName, m.node, m.isAsync);
+          }
+        }
+      } else if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+        const isAsync = hasModifier(expr, ts.SyntaxKind.AsyncKeyword);
+        addExport("default", expr, isAsync, expr.name?.text ?? "default");
       }
       continue;
     }

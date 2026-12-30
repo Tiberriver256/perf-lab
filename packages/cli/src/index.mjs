@@ -408,6 +408,11 @@ export const ANALYZER_REGISTRY = [
     description: "TanStack Query inverted overrides & inline combine",
   },
   {
+    id: "commit-mined",
+    group: "core",
+    description: "Commit-mined real-world perf & leak anti-patterns",
+  },
+  {
     id: "symbolic-profiler",
     group: "symbolic",
     description: "Concolic + V8-calibrated scaling exponent (α) & serial I/O waterfall profiler",

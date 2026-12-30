@@ -387,4 +387,59 @@ export function recursiveSum(n: number): number { return n <= 0 ? 0 : n + recurs
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("discovers and profiles default-exported functions, export assignments, and default classes", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-dir-default-"));
+    try {
+      const fnDeclPath = path.join(dir, "defaultFn.ts");
+      fs.writeFileSync(
+        fnDeclPath,
+        `
+export default function countPairs(items: number[]) {
+  let total = 0;
+  for (let i = 0; i < items.length; i++) {
+    for (let j = i + 1; j < items.length; j++) {
+      total += items[i] + items[j];
+    }
+  }
+  return total;
+}
+`,
+      );
+      const assignPath = path.join(dir, "defaultAssign.ts");
+      fs.writeFileSync(
+        assignPath,
+        `
+function sumItems(items: number[]) {
+  let sum = 0;
+  for (const x of items) sum += x;
+  return sum;
+}
+export default sumItems;
+`,
+      );
+
+      assert.deepEqual(
+        discoverExportedFunctions(fnDeclPath).map((e) => e.exportName),
+        ["default"],
+      );
+      assert.deepEqual(
+        discoverExportedFunctions(assignPath).map((e) => e.exportName),
+        ["default"],
+      );
+
+      const report = await scanDirectory({
+        dir,
+        largeN: 100,
+        smallNs: [8, 16, 32],
+        calibrationDurationMs: 30,
+      });
+      assert.equal(report.targetsProfiled, 2);
+      assert.equal(report.targetsFailed, 0);
+      assert.equal(report.ranked[0].exportName, "default");
+      assert.equal(report.ranked[0].isSuperlinear, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -146,6 +146,10 @@ test("runFullPerfLabScan combines static + symbolic profiling, surfaces superlin
     const parsed = JSON.parse(jsonOut);
     assert.ok(parsed.symbolic);
     assert.equal(parsed.symbolic.targetsProfiled, 1);
+
+    // Every executed static analyzer is registered in ANALYZER_REGISTRY so progress totals match
+    const listOut = execFileSync(process.execPath, [CLI_PATH, "--list"], { encoding: "utf8" });
+    assert.match(listOut, /^commit-mined\s+/m);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
