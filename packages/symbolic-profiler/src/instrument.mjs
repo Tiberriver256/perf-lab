@@ -570,6 +570,33 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
     if (typeof fn !== "function") return;
     queueMicrotask(wrapSafeCallback(fn, []));
   };
+  const silentStream = {
+    isTTY: false,
+    write: () => true,
+    end: () => {},
+    on: () => silentStream,
+    once: () => silentStream,
+    off: () => silentStream,
+  };
+  const silentConsole = {
+    log: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+    debug: () => {},
+    trace: () => {},
+    dir: () => {},
+    table: () => {},
+    time: () => {},
+    timeEnd: () => {},
+    timeLog: () => {},
+    group: () => {},
+    groupCollapsed: () => {},
+    groupEnd: () => {},
+    assert: () => {},
+    count: () => {},
+    countReset: () => {},
+  };
   const safeProcess = {
     env: { ...process.env },
     cwd: () => process.cwd(),
@@ -581,8 +608,8 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
     argv: [],
     nextTick: (fn, ...args) => process.nextTick(wrapSafeCallback(fn, args)),
     hrtime: process.hrtime,
-    stdout: process.stdout,
-    stderr: process.stderr,
+    stdout: silentStream,
+    stderr: silentStream,
     emitWarning: () => {},
     on() {
       return safeProcess;
@@ -666,7 +693,7 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
     TextEncoder,
     TextDecoder,
     performance,
-    console,
+    console: silentConsole,
     setTimeout: safeSetTimeout,
     clearTimeout,
     queueMicrotask: safeQueueMicrotask,

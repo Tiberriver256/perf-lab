@@ -26,6 +26,8 @@ const opts = {
   failOn: null,
   baseline: null,
   writeBaseline: null,
+  includeTests: false,
+  testsOnly: false,
   listTools: false,
   help: false,
 };
@@ -48,6 +50,8 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--fail-on" && argv[i + 1]) opts.failOn = argv[++i].toLowerCase();
   else if (a === "--baseline" && argv[i + 1]) opts.baseline = argv[++i];
   else if (a === "--write-baseline" && argv[i + 1]) opts.writeBaseline = argv[++i];
+  else if (a === "--include-tests") opts.includeTests = true;
+  else if (a === "--tests-only") opts.testsOnly = true;
   else if (!a.startsWith("-")) opts.rootDir = a;
 }
 
@@ -69,6 +73,8 @@ Options:
   --fail-on <sev>           Exit 1 if any finding >= severity (critical|high|medium|low)
   --baseline <file>         Ignore findings present in a saved baseline JSON file
   --write-baseline <file>   Save current finding fingerprints as a baseline JSON file
+  --include-tests           Include test/spec files in results (excluded by default)
+  --tests-only              Scan only test/spec files (for hunting slow test suites)
   --list                    List all available analyzers`);
   process.exit(0);
 }
@@ -94,6 +100,8 @@ const report = runPerfLabScan({
   group: opts.group,
   minSeverity: opts.minSeverity,
   baselineFingerprints,
+  includeTests: opts.includeTests,
+  testsOnly: opts.testsOnly,
 });
 
 if (opts.writeBaseline) {

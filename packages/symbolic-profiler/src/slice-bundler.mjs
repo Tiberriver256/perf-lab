@@ -870,6 +870,7 @@ export async function bundleSlice({
   instrumentAllowlist = null,
   instrumentEntry = true,
   useAstCache = true,
+  externalizeDynamicImports = platform === "node",
 }) {
   if (!entryFile) {
     throw new Error("bundleSlice requires `entryFile`");
@@ -968,6 +969,12 @@ export async function bundleSlice({
       // Node built-ins + explicit externals + relative .js->.ts + workspace packages
       build.onResolve({ filter: /.*/ }, (args) => {
         if (args.kind === "entry-point") return null;
+
+        // Keep lazy dynamic import() boundaries external in Node mode so unused lazy subgraphs
+        // (e.g. CLI/server bootstrap loaders) don't bloat small slices into 1,000+ module monoliths.
+        if (externalizeDynamicImports && args.kind === "dynamic-import") {
+          return { path: args.path, external: true };
+        }
 
         // Node built-ins stay external
         if (args.path.startsWith("node:") || NODE_BUILTINS.has(args.path)) {

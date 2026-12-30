@@ -26,6 +26,8 @@ export function parseArgs(argv) {
     perTargetTimeoutMs: 15000,
     include: [],
     exclude: [],
+    includeTests: false,
+    testsOnly: false,
     multiPath: false,
     compareChromium: false,
     format: "text",
@@ -70,7 +72,9 @@ export function parseArgs(argv) {
           .map((s) => s.trim())
           .filter(Boolean),
       );
-    } else if (arg === "--multi-path") opts.multiPath = true;
+    } else if (arg === "--include-tests") opts.includeTests = true;
+    else if (arg === "--tests-only") opts.testsOnly = true;
+    else if (arg === "--multi-path") opts.multiPath = true;
     else if (arg === "--compare-chromium") opts.compareChromium = true;
     else if (arg === "--format" && argv[i + 1]) opts.format = argv[++i];
     else if (arg === "--bundle") opts.bundle = true;
@@ -304,6 +308,8 @@ Options:
   --timeout-ms <ms>       Per-target timeout in --dir mode (default: 15000)
   --include <a,b>         Comma-separated path filters to include in --dir mode
   --exclude <a,b>         Comma-separated path filters to exclude in --dir mode
+  --include-tests         Include test/spec files in --dir sweeps (excluded by default)
+  --tests-only            Sweep only test/spec files in --dir mode
   --file <path>           Path to JS/TS/JSX/TSX source file
   --export <name>         Exported function or React component name to profile
   --mode <mode>           Execution mode: auto | function | react | browser-route (default: auto)
@@ -350,6 +356,8 @@ export async function runCli(argv = process.argv.slice(2)) {
       perTargetTimeoutMs: opts.perTargetTimeoutMs,
       include: opts.include.length > 0 ? opts.include : undefined,
       exclude: opts.exclude.length > 0 ? opts.exclude : undefined,
+      includeTests: opts.includeTests,
+      testsOnly: opts.testsOnly,
       bundle: opts.bundle,
       external: opts.external,
     });

@@ -533,12 +533,22 @@ export function runPerfLabScan(options) {
   execTool("ui-mount-motion", "react", () => mapStandard("ui-mount-motion", analyzeUiMountAndMotion({ rootDir, include })));
   execTool("v8-bytecode", "v8", () => mapStandard("v8-bytecode", analyzeV8Bytecode({ rootDir, include })));
 
+  const isTestFile = (relFile) =>
+    /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i.test(
+      String(relFile ?? "").replaceAll("\\", "/"),
+    );
+  const includeTests = Boolean(options.includeTests);
+  const testsOnly = Boolean(options.testsOnly);
+
   const baselineSet = new Set(options.baselineFingerprints ?? []);
   const seen = new Set();
   const findings = [];
   let baselinedCount = 0;
 
   for (const f of rawFindings) {
+    const fileIsTest = isTestFile(f.file);
+    if (testsOnly && !fileIsTest) continue;
+    if (!includeTests && !testsOnly && fileIsTest) continue;
     if (SEVERITY_RANK[f.severity] < minSevRank) continue;
     const fp = fingerprint(f);
     const dedupKey = `${f.file}:${f.line}:${f.rule}`;

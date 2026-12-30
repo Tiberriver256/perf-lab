@@ -15,8 +15,9 @@ const SKIP_DIRS = new Set([
 ]);
 
 const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs)$/i;
-const SKIP_FILE_RE =
-  /(?:\.(?:test|spec)\.|(?:\.d\.(?:ts|mts|cts))$|^(?:schema|types)\.ts$)/i;
+const TEST_FILE_RE =
+  /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i;
+const ALWAYS_SKIP_FILE_RE = /(?:\.d\.(?:ts|mts|cts)$|^(?:schema|types)\.ts$)/i;
 
 function normalizeMatcherList(pattern) {
   if (!pattern) return [];
@@ -55,7 +56,10 @@ function matchesAny(relPath, matchers) {
  * Recursively discover source files under `dir`, skipping tests, specs, declarations,
  * build directories, and schema/types files.
  */
-export function discoverSourceFiles(dir, { include, exclude } = {}) {
+export function discoverSourceFiles(
+  dir,
+  { include, exclude, includeTests = false, testsOnly = false } = {},
+) {
   const absDir = path.resolve(dir);
   if (!fs.existsSync(absDir)) {
     throw new Error(`Directory not found: ${absDir}`);
@@ -75,10 +79,13 @@ export function discoverSourceFiles(dir, { include, exclude } = {}) {
       }
       if (!entry.isFile()) continue;
       if (!SOURCE_EXT_RE.test(entry.name)) continue;
-      if (SKIP_FILE_RE.test(entry.name)) continue;
+      if (ALWAYS_SKIP_FILE_RE.test(entry.name)) continue;
 
       const absFile = path.join(currentDir, entry.name);
       const relPath = path.relative(absDir, absFile).replaceAll("\\", "/");
+      const isTest = TEST_FILE_RE.test(relPath);
+      if (testsOnly && !isTest) continue;
+      if (!includeTests && !testsOnly && isTest) continue;
       if (includeMatchers.length > 0 && !matchesAny(relPath, includeMatchers)) continue;
       if (excludeMatchers.length > 0 && matchesAny(relPath, excludeMatchers)) continue;
       files.push({ file: absFile, relPath });
@@ -378,9 +385,8 @@ function runWithTimeout(promiseFactory, timeoutMs) {
       err.code = "ETIMEDOUT";
       reject(err);
     }, timeoutMs);
-    if (typeof timer.unref === "function") {
-      timer.unref();
-    }
+    // Keep the timeout timer ref'd until promiseFactory() settles (clearTimeout always runs on settlement),
+    // so unsettled Promises (e.g., server-boot entrypoints) reject with ETIMEDOUT instead of exiting Node with code 13.
 
     Promise.resolve()
       .then(() => promiseFactory())
@@ -413,6 +419,8 @@ export async function scanDirectory({
   perTargetTimeoutMs = 15000,
   include,
   exclude,
+  includeTests = false,
+  testsOnly = false,
   smallNs = [8, 16, 32],
   maxSteps = 20,
   calibrationDurationMs = 40,
@@ -423,7 +431,7 @@ export async function scanDirectory({
   const startAll = performance.now();
   const absDir = path.resolve(dir);
   const resolvedRepoRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absDir);
-  const sourceFiles = discoverSourceFiles(absDir, { include, exclude });
+  const sourceFiles = discoverSourceFiles(absDir, { include, exclude, includeTests, testsOnly });
 
   const discoveredTargets = [];
   for (const { file, relPath } of sourceFiles) {
