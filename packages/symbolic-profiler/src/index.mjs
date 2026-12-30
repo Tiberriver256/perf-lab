@@ -76,6 +76,12 @@ import {
   profileBrowserRoute,
   serializePropsForBrowser,
 } from "./browser-bundle-profiler.mjs";
+import {
+  computeBottleneckRiskScore,
+  discoverExportedFunctions,
+  discoverSourceFiles,
+  scanDirectory,
+} from "./directory-scanner.mjs";
 
 export {
   instrumentSource,
@@ -138,6 +144,10 @@ export {
   createBrowserPool,
   profileBrowserRoute,
   serializePropsForBrowser,
+  computeBottleneckRiskScore,
+  discoverExportedFunctions,
+  discoverSourceFiles,
+  scanDirectory,
 };
 
 function isIoBoundaryInstance(val) {

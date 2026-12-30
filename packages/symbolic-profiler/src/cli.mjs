@@ -7,6 +7,7 @@ import {
   profileMultiPath,
   profileReactComponent,
   profileTarget,
+  scanDirectory,
 } from "./index.mjs";
 
 const VALID_MODES = new Set(["auto", "function", "react", "browser-route"]);
@@ -14,12 +15,17 @@ const VALID_FORMATS = new Set(["text", "markdown", "json"]);
 
 export function parseArgs(argv) {
   const opts = {
+    dir: null,
     file: null,
     exportName: null,
     mode: "auto",
     seed: null,
     smallNs: [16, 32, 64],
     largeN: null,
+    maxTargets: 40,
+    perTargetTimeoutMs: 15000,
+    include: [],
+    exclude: [],
     multiPath: false,
     compareChromium: false,
     format: "text",
@@ -33,6 +39,7 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
+    else if (arg === "--dir" && argv[i + 1]) opts.dir = argv[++i];
     else if (arg === "--file" && argv[i + 1]) opts.file = argv[++i];
     else if (arg === "--export" && argv[i + 1]) opts.exportName = argv[++i];
     else if (arg === "--mode" && argv[i + 1]) opts.mode = argv[++i];
@@ -45,6 +52,24 @@ export function parseArgs(argv) {
     } else if (arg === "--large-n" && argv[i + 1]) {
       const raw = argv[++i];
       opts.largeN = raw === "auto" ? "auto" : Number(raw);
+    } else if (arg === "--max-targets" && argv[i + 1]) {
+      opts.maxTargets = Number(argv[++i]);
+    } else if (arg === "--timeout-ms" && argv[i + 1]) {
+      opts.perTargetTimeoutMs = Number(argv[++i]);
+    } else if (arg === "--include" && argv[i + 1]) {
+      opts.include.push(
+        ...argv[++i]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+    } else if (arg === "--exclude" && argv[i + 1]) {
+      opts.exclude.push(
+        ...argv[++i]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
     } else if (arg === "--multi-path") opts.multiPath = true;
     else if (arg === "--compare-chromium") opts.compareChromium = true;
     else if (arg === "--format" && argv[i + 1]) opts.format = argv[++i];
@@ -210,10 +235,75 @@ export function formatMarkdown(result, { resolvedMode, multiPath }) {
   return lines.join("\n");
 }
 
+export function formatDirectoryText(report) {
+  const lines = [];
+  lines.push(`Directory Sweep: ${report.dir}`);
+  lines.push(
+    `Scanned: ${report.filesScanned} files | Discovered: ${report.targetsDiscovered} exports | Profiled: ${report.targetsProfiled} | Failed: ${report.targetsFailed}`,
+  );
+  lines.push(
+    `Summary (N=${report.summary.largeN}): superlinear=${report.summary.superlinearCount}, serialWaterfalls=${report.summary.serialWaterfallCount}, highRisk=${report.summary.highRiskCount}, duration=${report.summary.totalDurationMs}ms`,
+  );
+  if (report.ranked.length > 0) {
+    lines.push("");
+    lines.push("Top Ranked Bottlenecks:");
+    for (const r of report.ranked.slice(0, 20)) {
+      const hotspot = r.topHotspot ? `${r.topHotspot.fn}(${r.topHotspot.pct}%)` : "-";
+      const reasons = r.reasons.length > 0 ? ` [${r.reasons.join("; ")}]` : "";
+      lines.push(
+        `  #${r.rank} [${r.riskTier.toUpperCase()} ${r.riskScore}] ${r.relPath}:${r.line}#${r.exportName} | alpha=${r.globalAlpha} | io=${r.ioPattern}(depth=${r.serialAwaitDepth}) | wall=${r.predictedTotalWallMs}ms cpu=${r.predictedCpuMs}ms | top=${hotspot}${reasons}`,
+      );
+    }
+  }
+  if (report.summary.failures.length > 0) {
+    lines.push("");
+    lines.push(`Failed Targets (${report.summary.failures.length}):`);
+    for (const f of report.summary.failures.slice(0, 10)) {
+      lines.push(`  - ${f.relPath}:${f.line}#${f.exportName}: ${f.error}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export function formatDirectoryMarkdown(report) {
+  const lines = [];
+  lines.push(`# Symbolic Directory Sweep: \`${report.dir}\``);
+  lines.push("");
+  lines.push("| Metric | Value |");
+  lines.push("| --- | --- |");
+  lines.push(`| Files Scanned | ${report.filesScanned} |`);
+  lines.push(`| Exports Discovered | ${report.targetsDiscovered} |`);
+  lines.push(`| Targets Profiled | ${report.targetsProfiled} |`);
+  lines.push(`| Targets Failed | ${report.targetsFailed} |`);
+  lines.push(`| Superlinear CPU (>=1.35) | ${report.summary.superlinearCount} |`);
+  lines.push(`| Serial I/O Waterfalls | ${report.summary.serialWaterfallCount} |`);
+  lines.push(`| Large N | ${report.summary.largeN} |`);
+  lines.push("");
+  lines.push("## Ranked Bottlenecks");
+  lines.push("");
+  lines.push("| Rank | Risk | Target | Alpha | I/O Pattern | Projected CPU (ms) | Projected Wall (ms) | Top Hotspot | Reasons |");
+  lines.push("| ---: | --- | --- | ---: | --- | ---: | ---: | --- | --- |");
+  for (const r of report.ranked.slice(0, 25)) {
+    const hotspot = r.topHotspot ? `\`${r.topHotspot.fn}\` (${r.topHotspot.pct}%)` : "-";
+    const reasons = r.reasons.length > 0 ? r.reasons.join("; ") : "-";
+    lines.push(
+      `| ${r.rank} | **${r.riskTier}** (${r.riskScore}) | \`${r.relPath}:${r.line}#${r.exportName}\` | ${r.globalAlpha} | \`${r.ioPattern}\` | ${r.predictedCpuMs} | ${r.predictedTotalWallMs} | ${hotspot} | ${reasons} |`,
+    );
+  }
+  return lines.join("\n");
+}
+
 function usageText() {
-  return `Usage: symbolic-profiler --file <path> --export <name> [options]
+  return `Usage:
+  symbolic-profiler --file <path> --export <name> [options]
+  symbolic-profiler --dir <path> [options]
 
 Options:
+  --dir <path>            Sweep a directory of JS/TS files and rank exported functions
+  --max-targets <n>       Maximum exported functions to profile in --dir mode (default: 40)
+  --timeout-ms <ms>       Per-target timeout in --dir mode (default: 15000)
+  --include <a,b>         Comma-separated path filters to include in --dir mode
+  --exclude <a,b>         Comma-separated path filters to exclude in --dir mode
   --file <path>           Path to JS/TS/JSX/TSX source file
   --export <name>         Exported function or React component name to profile
   --mode <mode>           Execution mode: auto | function | react | browser-route (default: auto)
@@ -234,13 +324,9 @@ Options:
 
 export async function runCli(argv = process.argv.slice(2)) {
   const opts = parseArgs(argv);
-  if (opts.help || !opts.file || !opts.exportName) {
+  if (opts.help || (!opts.dir && (!opts.file || !opts.exportName))) {
     console.log(usageText());
     return opts.help ? 0 : 1;
-  }
-  if (!VALID_MODES.has(opts.mode)) {
-    console.error(`Invalid --mode "${opts.mode}". Expected one of: auto, function, react, browser-route.`);
-    return 1;
   }
   if (!VALID_FORMATS.has(opts.format)) {
     console.error(`Invalid --format "${opts.format}". Expected one of: text, markdown, json.`);
@@ -248,6 +334,40 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   if (opts.largeN !== null && opts.largeN !== "auto" && (!Number.isFinite(opts.largeN) || opts.largeN <= 0)) {
     console.error(`Invalid --large-n "${opts.largeN}". Expected a positive number or "auto".`);
+    return 1;
+  }
+
+  if (opts.dir) {
+    if (!Number.isFinite(opts.maxTargets) || opts.maxTargets <= 0) {
+      console.error(`Invalid --max-targets "${opts.maxTargets}". Expected a positive number.`);
+      return 1;
+    }
+    const report = await scanDirectory({
+      dir: path.resolve(opts.dir),
+      ...(opts.repoRoot ? { repoRoot: path.resolve(opts.repoRoot) } : {}),
+      largeN: typeof opts.largeN === "number" ? opts.largeN : 200,
+      maxTargets: opts.maxTargets,
+      perTargetTimeoutMs: opts.perTargetTimeoutMs,
+      include: opts.include.length > 0 ? opts.include : undefined,
+      exclude: opts.exclude.length > 0 ? opts.exclude : undefined,
+      bundle: opts.bundle,
+      external: opts.external,
+    });
+    if (opts.jsonOut) {
+      fs.writeFileSync(path.resolve(opts.jsonOut), JSON.stringify(report, null, 2));
+    }
+    if (opts.format === "json") {
+      console.log(JSON.stringify(report, null, 2));
+    } else if (opts.format === "markdown") {
+      console.log(formatDirectoryMarkdown(report));
+    } else {
+      console.log(formatDirectoryText(report));
+    }
+    return 0;
+  }
+
+  if (!VALID_MODES.has(opts.mode)) {
+    console.error(`Invalid --mode "${opts.mode}". Expected one of: auto, function, react, browser-route.`);
     return 1;
   }
 

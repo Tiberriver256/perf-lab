@@ -1,7 +1,7 @@
 {
   "name": "perf-lab",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Experimental performance profiling, context-switch, React, SQL, and V8 bytecode/deopt analysis tools for TypeScript/JavaScript codebases",
   "type": "module",
   "packageManager": "pnpm@9.15.0",

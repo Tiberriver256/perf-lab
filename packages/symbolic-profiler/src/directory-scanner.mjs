@@ -1,0 +1,489 @@
+import fs from "node:fs";
+import path from "node:path";
+import ts from "typescript";
+import { profileTarget } from "./index.mjs";
+import { detectRepoRoot } from "./slice-bundler.mjs";
+
+const SKIP_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  ".git",
+  ".next",
+  "coverage",
+  ".turbo",
+]);
+
+const SOURCE_EXT_RE = /\.(ts|tsx|js|mjs)$/i;
+const SKIP_FILE_RE =
+  /(?:\.(?:test|spec)\.|(?:\.d\.(?:ts|mts|cts))$|^(?:schema|types)\.ts$)/i;
+
+function normalizeMatcherList(pattern) {
+  if (!pattern) return [];
+  const items = Array.isArray(pattern) ? pattern : [pattern];
+  return items
+    .filter((item) => item !== null && item !== undefined && item !== "")
+    .map((item) => {
+      if (item instanceof RegExp) return item;
+      const str = String(item);
+      if (/[*?]/.test(str)) {
+        const escaped = str
+          .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+          .replace(/\*\*/g, "___GLOBSTAR___")
+          .replace(/\*/g, "[^/]*")
+          .replace(/\?/g, "[^/]")
+          .replace(/___GLOBSTAR___/g, ".*");
+        return new RegExp(escaped, "i");
+      }
+      return str.toLowerCase();
+    });
+}
+
+function matchesAny(relPath, matchers) {
+  const norm = relPath.replaceAll("\\", "/");
+  const lower = norm.toLowerCase();
+  return matchers.some((m) => {
+    if (m instanceof RegExp) return m.test(norm);
+    if (m.endsWith("/") && !m.startsWith("/")) {
+      return lower.startsWith(m) || lower.includes(`/${m}`);
+    }
+    return lower.includes(m);
+  });
+}
+
+/**
+ * Recursively discover source files under `dir`, skipping tests, specs, declarations,
+ * build directories, and schema/types files.
+ */
+export function discoverSourceFiles(dir, { include, exclude } = {}) {
+  const absDir = path.resolve(dir);
+  if (!fs.existsSync(absDir)) {
+    throw new Error(`Directory not found: ${absDir}`);
+  }
+  const includeMatchers = normalizeMatcherList(include);
+  const excludeMatchers = normalizeMatcherList(exclude);
+  const files = [];
+
+  function walk(currentDir) {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        walk(path.join(currentDir, entry.name));
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!SOURCE_EXT_RE.test(entry.name)) continue;
+      if (SKIP_FILE_RE.test(entry.name)) continue;
+
+      const absFile = path.join(currentDir, entry.name);
+      const relPath = path.relative(absDir, absFile).replaceAll("\\", "/");
+      if (includeMatchers.length > 0 && !matchesAny(relPath, includeMatchers)) continue;
+      if (excludeMatchers.length > 0 && matchesAny(relPath, excludeMatchers)) continue;
+      files.push({ file: absFile, relPath });
+    }
+  }
+
+  walk(absDir);
+  return files;
+}
+
+function hasModifier(node, kind) {
+  return Boolean(node.modifiers?.some((m) => m.kind === kind));
+}
+
+function unwrapInitializer(expr) {
+  let cur = expr;
+  while (cur) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isNonNullExpression(cur)
+    ) {
+      cur = cur.expression;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+/**
+ * Parse a TS/TSX/JS/MJS file and return all exported function declarations,
+ * async function declarations, and `export const fn = (...) =>` / `function(...)` bindings.
+ */
+export function discoverExportedFunctions(file, sourceText) {
+  const code = sourceText !== undefined ? sourceText : fs.readFileSync(file, "utf8");
+  const scriptKind = file.endsWith(".tsx")
+    ? ts.ScriptKind.TSX
+    : file.endsWith(".ts")
+      ? ts.ScriptKind.TS
+      : ts.ScriptKind.JS;
+  const sf = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, scriptKind);
+
+  const exportsFound = [];
+  const seenNames = new Set();
+  const localFunctions = new Map();
+
+  function addExport(name, node, isAsync) {
+    if (!name || seenNames.has(name)) return;
+    seenNames.add(name);
+    const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+    exportsFound.push({
+      exportName: name,
+      line: line + 1,
+      isAsync: Boolean(isAsync),
+    });
+  }
+
+  for (const stmt of sf.statements) {
+    if (hasModifier(stmt, ts.SyntaxKind.DeclareKeyword)) continue;
+
+    if (ts.isFunctionDeclaration(stmt) && stmt.body && stmt.name) {
+      const isExport = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+      const isAsync = hasModifier(stmt, ts.SyntaxKind.AsyncKeyword);
+      if (isExport) {
+        addExport(stmt.name.text, stmt, isAsync);
+      } else {
+        localFunctions.set(stmt.name.text, { node: stmt, isAsync });
+      }
+      continue;
+    }
+
+    if (ts.isVariableStatement(stmt)) {
+      const isExport = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        const init = unwrapInitializer(decl.initializer);
+        if (!init) continue;
+        if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+          const isAsync = hasModifier(init, ts.SyntaxKind.AsyncKeyword);
+          if (isExport) {
+            addExport(decl.name.text, decl, isAsync);
+          } else {
+            localFunctions.set(decl.name.text, { node: decl, isAsync });
+          }
+        }
+      }
+      continue;
+    }
+
+    if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      for (const spec of stmt.exportClause.elements) {
+        const localName = (spec.propertyName ?? spec.name).text;
+        const exportedName = spec.name.text;
+        const local = localFunctions.get(localName);
+        if (local) {
+          addExport(exportedName, local.node, local.isAsync);
+        }
+      }
+    }
+  }
+
+  return exportsFound;
+}
+
+/**
+ * Compute a Bottleneck Risk Score prioritizing:
+ * 1. Superlinear CPU scaling (globalAlpha >= 1.35)
+ * 2. Serial I/O waterfalls (ioPattern === "serial-waterfall", ioAlpha >= 0.8, serialAwaitDepth >= 4)
+ * 3. Highest projected large-N wall / CPU latency
+ */
+export function computeBottleneckRiskScore(profileResult) {
+  const globalAlpha = Number(profileResult?.scaling?.globalAlpha ?? 0);
+  const globalR2 = Number(profileResult?.scaling?.globalR2 ?? 0);
+  const io = profileResult?.ioBreakdown ?? {};
+  const ioPattern = io.ioPattern ?? "none";
+  const ioAlpha = Number(io.ioAlpha ?? 0);
+  const serialAwaitDepth = Number(io.serialAwaitDepth ?? 0);
+  const predictedCpuMs = Number(
+    profileResult?.projection?.predictedCpuMs ?? profileResult?.projection?.predictedLargeMs ?? 0,
+  );
+  const predictedIoWallMs = Number(
+    profileResult?.projection?.predictedIoWallMs ?? io.predictedIoWallMs ?? 0,
+  );
+  const predictedTotalWallMs = Number(
+    profileResult?.projection?.predictedTotalWallMs ??
+      io.predictedTotalWallMs ??
+      predictedCpuMs,
+  );
+
+  const isSuperlinear = Number.isFinite(globalAlpha) && globalAlpha >= 1.35;
+  const isSerialWaterfall =
+    ioPattern === "serial-waterfall" &&
+    Number.isFinite(ioAlpha) &&
+    ioAlpha >= 0.8 &&
+    serialAwaitDepth >= 4;
+
+  let riskScore = 0;
+  const reasons = [];
+
+  if (isSuperlinear) {
+    const excess = Math.min(2.0, globalAlpha - 1.35);
+    const superlinearPts = 120 + excess * 80;
+    const cpuTieBreak = Math.min(35, Math.log10(1 + Math.max(0, predictedCpuMs)) * 14);
+    riskScore += superlinearPts + cpuTieBreak;
+    reasons.push(`superlinear-cpu (alpha=${globalAlpha.toFixed(2)})`);
+  }
+
+  if (isSerialWaterfall) {
+    const waterfallPts =
+      75 +
+      Math.min(30, ioAlpha * 18) +
+      Math.min(20, Math.log2(1 + serialAwaitDepth) * 4);
+    riskScore += waterfallPts;
+    reasons.push(`serial-io-waterfall (ioAlpha=${ioAlpha.toFixed(2)}, depth=${serialAwaitDepth})`);
+  }
+
+  const peakLatencyMs = Math.max(0, predictedTotalWallMs, predictedCpuMs);
+  const latencyPts = Math.min(60, Math.log10(1 + peakLatencyMs) * 18);
+  riskScore += latencyPts;
+  if (peakLatencyMs >= 10) {
+    reasons.push(`projected-wall (${peakLatencyMs.toFixed(2)}ms)`);
+  }
+
+  let riskTier = "low";
+  if (isSuperlinear || (isSerialWaterfall && predictedTotalWallMs >= 100)) {
+    riskTier = "critical";
+  } else if (isSerialWaterfall || peakLatencyMs >= 50) {
+    riskTier = "high";
+  } else if (peakLatencyMs >= 5 || globalAlpha >= 1.1) {
+    riskTier = "medium";
+  }
+
+  return {
+    riskScore: +riskScore.toFixed(2),
+    riskTier,
+    isSuperlinear,
+    isSerialWaterfall,
+    reasons,
+    predictedCpuMs,
+    predictedIoWallMs,
+    predictedTotalWallMs,
+  };
+}
+
+function selectTargetsBalanced(targets, maxTargets) {
+  if (!Number.isFinite(maxTargets) || maxTargets <= 0 || targets.length <= maxTargets) {
+    return targets;
+  }
+  const buckets = new Map();
+  for (const t of targets) {
+    const topDir = t.relPath.includes("/") ? t.relPath.split("/")[0] : ".";
+    if (!buckets.has(topDir)) buckets.set(topDir, []);
+    buckets.get(topDir).push(t);
+  }
+  if (buckets.size <= 1) {
+    return targets.slice(0, maxTargets);
+  }
+  const queues = [...buckets.values()];
+  const selected = [];
+  let idx = 0;
+  while (selected.length < maxTargets) {
+    let addedInRound = false;
+    for (const q of queues) {
+      if (idx < q.length && selected.length < maxTargets) {
+        selected.push(q[idx]);
+        addedInRound = true;
+      }
+    }
+    if (!addedInRound) break;
+    idx++;
+  }
+  return selected;
+}
+
+function runWithTimeout(promiseFactory, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(`Target profiling timed out after ${timeoutMs}ms`);
+      err.code = "ETIMEDOUT";
+      reject(err);
+    }, timeoutMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+
+    Promise.resolve()
+      .then(() => promiseFactory())
+      .then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+  });
+}
+
+/**
+ * Sweep a directory of JS/TS files, discover exported functions, profile each with
+ * per-target error/timeout isolation, and rank results by Bottleneck Risk Score.
+ */
+export async function scanDirectory({
+  dir,
+  repoRoot,
+  largeN = 200,
+  maxTargets = 40,
+  perTargetTimeoutMs = 15000,
+  include,
+  exclude,
+  smallNs = [8, 16, 32],
+  maxSteps = 20,
+  calibrationDurationMs = 40,
+  bundle = "auto",
+  external = [],
+  profileFn = profileTarget,
+}) {
+  const startAll = performance.now();
+  const absDir = path.resolve(dir);
+  const resolvedRepoRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absDir);
+  const sourceFiles = discoverSourceFiles(absDir, { include, exclude });
+
+  const discoveredTargets = [];
+  for (const { file, relPath } of sourceFiles) {
+    let exportsInFile = [];
+    try {
+      exportsInFile = discoverExportedFunctions(file);
+    } catch {
+      continue;
+    }
+    for (const exp of exportsInFile) {
+      discoveredTargets.push({
+        file,
+        relPath,
+        exportName: exp.exportName,
+        line: exp.line,
+        isAsync: exp.isAsync,
+      });
+    }
+  }
+
+  const targetsToRun = selectTargetsBalanced(discoveredTargets, maxTargets);
+
+  const ranked = [];
+  const failures = [];
+
+  for (const target of targetsToRun) {
+    const t0 = performance.now();
+    try {
+      const result = await runWithTimeout(
+        () =>
+          profileFn({
+            file: target.file,
+            exportName: target.exportName,
+            repoRoot: resolvedRepoRoot,
+            bundle,
+            external,
+            smallNs,
+            largeN,
+            maxSteps,
+            calibrationDurationMs,
+          }),
+        perTargetTimeoutMs,
+      );
+
+      const risk = computeBottleneckRiskScore(result);
+      const hotspots = (result.projection?.hotspots ?? []).slice(0, 5);
+      ranked.push({
+        rank: 0,
+        file: target.file,
+        relPath: target.relPath,
+        exportName: target.exportName,
+        line: target.line,
+        isAsync: target.isAsync,
+        riskScore: risk.riskScore,
+        riskTier: risk.riskTier,
+        isSuperlinear: risk.isSuperlinear,
+        isSerialWaterfall: risk.isSerialWaterfall,
+        reasons: risk.reasons,
+        globalAlpha: Number(result.scaling?.globalAlpha ?? 0),
+        globalR2: Number(result.scaling?.globalR2 ?? 0),
+        ioPattern: result.ioBreakdown?.ioPattern ?? "none",
+        ioAlpha: Number(result.ioBreakdown?.ioAlpha ?? 0),
+        serialAwaitDepth: Number(result.ioBreakdown?.serialAwaitDepth ?? 0),
+        totalIoOps: Number(result.ioBreakdown?.totalIoOps ?? 0),
+        predictedCpuMs: +risk.predictedCpuMs.toFixed(4),
+        predictedIoWallMs: +risk.predictedIoWallMs.toFixed(4),
+        predictedTotalWallMs: +risk.predictedTotalWallMs.toFixed(4),
+        wallAlpha: Number(result.projection?.wallAlpha ?? result.ioBreakdown?.wallAlpha ?? 0),
+        calN: result.calibration?.calN ?? smallNs[smallNs.length - 1],
+        largeN: result.projection?.largeN ?? largeN,
+        topHotspot: hotspots[0] ?? null,
+        hotspots,
+        pathsExplored: result.concolic?.pathsExplored ?? 0,
+        slowPathGain: result.concolic?.slowPathGain ?? 0,
+        durationMs: +(performance.now() - t0).toFixed(1),
+      });
+    } catch (err) {
+      failures.push({
+        file: target.file,
+        relPath: target.relPath,
+        exportName: target.exportName,
+        line: target.line,
+        timedOut: err?.code === "ETIMEDOUT",
+        error: String(err?.message ?? err),
+        durationMs: +(performance.now() - t0).toFixed(1),
+      });
+    }
+  }
+
+  ranked.sort((a, b) => {
+    if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
+    if (b.predictedTotalWallMs !== a.predictedTotalWallMs) {
+      return b.predictedTotalWallMs - a.predictedTotalWallMs;
+    }
+    return a.relPath.localeCompare(b.relPath) || a.exportName.localeCompare(b.exportName);
+  });
+
+  ranked.forEach((entry, idx) => {
+    entry.rank = idx + 1;
+  });
+
+  const superlinearCount = ranked.filter((r) => r.isSuperlinear).length;
+  const serialWaterfallCount = ranked.filter((r) => r.isSerialWaterfall).length;
+  const highRiskCount = ranked.filter(
+    (r) => r.riskTier === "critical" || r.riskTier === "high",
+  ).length;
+  const maxGlobalAlpha = ranked.reduce((m, r) => Math.max(m, r.globalAlpha), 0);
+  const maxPredictedWallMs = ranked.reduce((m, r) => Math.max(m, r.predictedTotalWallMs), 0);
+
+  return {
+    dir: absDir,
+    filesScanned: sourceFiles.length,
+    targetsDiscovered: discoveredTargets.length,
+    targetsProfiled: ranked.length,
+    targetsFailed: failures.length,
+    ranked,
+    summary: {
+      largeN,
+      maxTargets,
+      truncatedByMaxTargets: discoveredTargets.length > targetsToRun.length,
+      superlinearCount,
+      serialWaterfallCount,
+      highRiskCount,
+      maxGlobalAlpha: +maxGlobalAlpha.toFixed(3),
+      maxPredictedWallMs: +maxPredictedWallMs.toFixed(4),
+      totalDurationMs: +(performance.now() - startAll).toFixed(1),
+      failures,
+    },
+  };
+}

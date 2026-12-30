@@ -456,6 +456,7 @@ export function createBrowserGlobals(overrides = {}) {
     HTMLElement: MockHTMLElement,
     SVGElement: MockSVGElement,
     Event: MockEvent,
+    EventTarget: typeof globalThis.EventTarget === "function" ? globalThis.EventTarget : MockNode,
     CustomEvent: MockCustomEvent,
     MouseEvent: MockMouseEvent,
     KeyboardEvent: MockKeyboardEvent,
@@ -510,6 +511,7 @@ export function createBrowserGlobals(overrides = {}) {
     HTMLElement: MockHTMLElement,
     SVGElement: MockSVGElement,
     Event: MockEvent,
+    EventTarget: typeof globalThis.EventTarget === "function" ? globalThis.EventTarget : MockNode,
     CustomEvent: MockCustomEvent,
     MouseEvent: MockMouseEvent,
     KeyboardEvent: MockKeyboardEvent,
@@ -532,6 +534,78 @@ export function createBrowserGlobals(overrides = {}) {
   };
 
   return globals;
+}
+
+/**
+ * Patch React 18/19 shared internals inside Node VM SSR so browser-only components
+ * calling `useSyncExternalStore(subscribe, getSnapshot)` without `getServerSnapshot`
+ * fall back to `getSnapshot` instead of throwing React error #407.
+ */
+export function patchReactSsrUseSyncExternalStore(ReactMod) {
+  if (!ReactMod || typeof ReactMod !== "object") return;
+
+  function wrapDispatcher(dispatcher) {
+    if (
+      dispatcher &&
+      typeof dispatcher === "object" &&
+      typeof dispatcher.useSyncExternalStore === "function" &&
+      !dispatcher.useSyncExternalStore.__symSsrFallback
+    ) {
+      const orig = dispatcher.useSyncExternalStore;
+      const wrapped = function useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot) {
+        return orig.call(this, subscribe, getSnapshot, getServerSnapshot ?? getSnapshot);
+      };
+      wrapped.__symSsrFallback = true;
+      try {
+        dispatcher.useSyncExternalStore = wrapped;
+      } catch {
+        // ignore frozen dispatcher
+      }
+    }
+    return dispatcher;
+  }
+
+  // React 19: __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.H
+  const r19 = ReactMod.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  if (r19 && typeof r19 === "object" && !r19.__symHookedH) {
+    let currentH = wrapDispatcher(r19.H);
+    try {
+      Object.defineProperty(r19, "H", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return currentH;
+        },
+        set(next) {
+          currentH = wrapDispatcher(next);
+        },
+      });
+      r19.__symHookedH = true;
+    } catch {
+      // ignore non-configurable internals
+    }
+  }
+
+  // React 18: __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher.current
+  const r18 = ReactMod.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED?.ReactCurrentDispatcher;
+  if (r18 && typeof r18 === "object" && !r18.__symHookedCurrent) {
+    let currentDisp = wrapDispatcher(r18.current);
+    try {
+      Object.defineProperty(r18, "current", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return currentDisp;
+        },
+        set(next) {
+          currentDisp = wrapDispatcher(next);
+        },
+      });
+      r18.__symHookedCurrent = true;
+    } catch {
+      // ignore non-configurable internals
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +807,8 @@ export async function profileReactComponent({
 
   const instReact = inst.exports.__SYM_REACT__;
   const rawReact = raw.__SYM_REACT__;
+  patchReactSsrUseSyncExternalStore(instReact);
+  patchReactSsrUseSyncExternalStore(rawReact);
   const instRenderFn =
     renderMode === "string"
       ? inst.exports.__SYM_RENDER_TO_STRING__

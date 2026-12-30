@@ -1,3 +1,5 @@
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { createRequire } from "node:module";
 import ts from "typescript";
@@ -5,6 +7,13 @@ import { collectFunctionDefUse, extractSymbolicExpr } from "./constraint-solver.
 import { IO_PROMISE_META } from "./io-boundary.mjs";
 
 const defaultRequire = createRequire(import.meta.url);
+
+function normalizeTranspileFilename(filename) {
+  if (typeof filename !== "string") return "target.ts";
+  if (filename.endsWith(".mjs")) return `${filename.slice(0, -4)}.js`;
+  if (filename.endsWith(".mts")) return `${filename.slice(0, -4)}.ts`;
+  return filename;
+}
 
 function hasAsyncModifier(node) {
   return Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
@@ -498,7 +507,7 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
       module: ts.ModuleKind.CommonJS,
       esModuleInterop: true,
     },
-    fileName: filename,
+    fileName: normalizeTranspileFilename(filename),
   });
 
   return { code: transpiled.outputText, branchMeta, awaitMeta, fnMeta, bodyRegexes };
@@ -519,19 +528,55 @@ const PROMISE_COMBINATOR_PATCH_CODE = `
 })();
 `;
 
-function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = false } = {}) {
+function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = false, filename = "target.ts" } = {}) {
   const exportsObj = {};
   const moduleObj = { exports: exportsObj };
   const resolvedMocks = extraGlobals.__mocks ?? mocks;
+  const resolvedFilename =
+    typeof filename === "string" && filename.length > 0 && !filename.includes(":")
+      ? path.resolve(filename)
+      : path.resolve(process.cwd(), String(filename || "target.ts").replace(/[^a-zA-Z0-9._/-]/g, "_"));
+  const resolvedDirname = path.dirname(resolvedFilename);
+  const safeProcess = {
+    env: { ...process.env },
+    cwd: () => process.cwd(),
+    platform: process.platform,
+    arch: process.arch,
+    version: process.version,
+    versions: process.versions,
+    pid: process.pid,
+    argv: [],
+    nextTick: (fn, ...args) => process.nextTick(fn, ...args),
+    hrtime: process.hrtime,
+    stdout: process.stdout,
+    stderr: process.stderr,
+    emitWarning: () => {},
+  };
   const sandbox = {
     exports: exportsObj,
     module: moduleObj,
+    __filename: resolvedFilename,
+    __dirname: resolvedDirname,
+    __SYM_IMPORT_META_URL__: pathToFileURL(resolvedFilename).href,
+    ...(typeof globalThis.EventTarget === "function" ? { EventTarget: globalThis.EventTarget } : {}),
     require: (spec) => {
       if (resolvedMocks && resolvedMocks[spec]) return resolvedMocks[spec];
       return defaultRequire(spec);
     },
+    process: safeProcess,
     URL,
     URLSearchParams,
+    ...(typeof AbortController !== "undefined" ? { AbortController } : {}),
+    ...(typeof AbortSignal !== "undefined" ? { AbortSignal } : {}),
+    ...(typeof Headers !== "undefined" ? { Headers } : {}),
+    ...(typeof Request !== "undefined" ? { Request } : {}),
+    ...(typeof Response !== "undefined" ? { Response } : {}),
+    ...(typeof atob !== "undefined" ? { atob } : {}),
+    ...(typeof btoa !== "undefined" ? { btoa } : {}),
+    ...(typeof globalThis.crypto !== "undefined" ? { crypto: globalThis.crypto } : {}),
+    ...(typeof setImmediate !== "undefined" ? { setImmediate, clearImmediate } : {}),
+    setInterval,
+    clearInterval,
     Set,
     Map,
     WeakMap,
@@ -886,6 +931,7 @@ export function loadInstrumentedModule(sourceText, filename = "target.ts", optio
 
   const { ctx, moduleObj } = makeSandboxGlobals(mergedMocks, mergedGlobals, {
     isolatePromise: true,
+    filename,
   });
   new vm.Script(PROMISE_COMBINATOR_PATCH_CODE, { filename: "sym-promise-patch.js" }).runInContext(ctx);
   new vm.Script(code, { filename }).runInContext(ctx);
@@ -926,11 +972,11 @@ export function loadUninstrumentedModule(sourceText, filename = "target.ts", opt
           module: ts.ModuleKind.CommonJS,
           esModuleInterop: true,
         },
-        fileName: filename,
+        fileName: normalizeTranspileFilename(filename),
       }).outputText;
   const mergedMocks = ioBoundary ? { ...ioBoundary.mocks, ...mocks } : mocks;
   const mergedGlobals = ioBoundary ? { ...ioBoundary.globals, ...extraGlobals } : extraGlobals;
-  const { ctx, moduleObj } = makeSandboxGlobals(mergedMocks, mergedGlobals);
+  const { ctx, moduleObj } = makeSandboxGlobals(mergedMocks, mergedGlobals, { filename });
   new vm.Script(code, { filename }).runInContext(ctx);
   return globalName ? ctx[globalName] : moduleObj.exports;
 }

@@ -12,6 +12,68 @@ const NODE_BUILTINS = new Set([
 ]);
 
 const workspaceCache = new Map();
+const tsconfigPathsCache = new Map();
+
+function loadTsconfigPathsForDir(startDir, repoRoot) {
+  const absStart = path.resolve(startDir);
+  const absRoot = repoRoot ? path.resolve(repoRoot) : null;
+  if (tsconfigPathsCache.has(absStart)) {
+    return tsconfigPathsCache.get(absStart);
+  }
+
+  let dir = absStart;
+  let result = null;
+  while (true) {
+    const cfgPath = path.join(dir, "tsconfig.json");
+    if (fileExists(cfgPath)) {
+      try {
+        const parsed = ts.readConfigFile(cfgPath, (p) => fs.readFileSync(p, "utf8"));
+        const opts = parsed?.config?.compilerOptions;
+        if (opts && opts.paths && typeof opts.paths === "object") {
+          const baseDir = opts.baseUrl ? path.resolve(dir, opts.baseUrl) : dir;
+          result = { baseDir, paths: opts.paths };
+          break;
+        }
+      } catch {
+        // ignore malformed tsconfig
+      }
+    }
+    if (absRoot && dir === absRoot) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  tsconfigPathsCache.set(absStart, result);
+  return result;
+}
+
+function resolveTsconfigPathAlias(specifier, resolveDir, repoRoot) {
+  const cfg = loadTsconfigPathsForDir(resolveDir, repoRoot);
+  if (!cfg) return null;
+  for (const [pattern, targets] of Object.entries(cfg.paths)) {
+    if (!Array.isArray(targets) || targets.length === 0) continue;
+    if (pattern.includes("*")) {
+      const starIdx = pattern.indexOf("*");
+      const prefix = pattern.slice(0, starIdx);
+      const suffix = pattern.slice(starIdx + 1);
+      if (specifier.startsWith(prefix) && specifier.endsWith(suffix)) {
+        const matched = specifier.slice(prefix.length, specifier.length - suffix.length);
+        for (const t of targets) {
+          const substituted = String(t).replace("*", matched);
+          const resolved = resolveFileWithTsExtensions(path.resolve(cfg.baseDir, substituted));
+          if (resolved) return resolved;
+        }
+      }
+    } else if (specifier === pattern) {
+      for (const t of targets) {
+        const resolved = resolveFileWithTsExtensions(path.resolve(cfg.baseDir, String(t)));
+        if (resolved) return resolved;
+      }
+    }
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------------------
 // Content-Hashed AST Instrumentation Cache
@@ -407,6 +469,12 @@ export function resolveWorkspaceSpecifier(
     }
   }
 
+  // TypeScript tsconfig.json `paths` alias (e.g. `@/*` -> `./src/*`)
+  if (resolveDir) {
+    const aliasResolved = resolveTsconfigPathAlias(specifier, resolveDir, repoRoot);
+    if (aliasResolved) return aliasResolved;
+  }
+
   return null;
 }
 
@@ -468,7 +536,7 @@ export function hasLocalOrWorkspaceImports(sourceText, filename = "target.ts") {
  */
 export function collectImportedTypeSources(
   entryFile,
-  { repoRoot, maxDepth = 2, maxFiles = 24 } = {},
+  { repoRoot, maxDepth = 3, maxFiles = 128 } = {},
 ) {
   const absEntry = path.resolve(entryFile);
   const root = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absEntry);
@@ -477,6 +545,7 @@ export function collectImportedTypeSources(
   const visited = new Set([absEntry]);
   const queue = [{ file: absEntry, depth: 0 }];
   const extraTypeSources = [];
+  const wantedNames = new Set();
 
   while (queue.length > 0 && extraTypeSources.length < maxFiles) {
     const { file, depth } = queue.shift();
@@ -497,16 +566,37 @@ export function collectImportedTypeSources(
     );
 
     const resolveDir = path.dirname(file);
+    const prioritized = [];
+    const regular = [];
+
     for (const stmt of sf.statements) {
       let spec = null;
+      let isPriority = false;
       if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
         spec = stmt.moduleSpecifier.text;
+        const bindings = stmt.importClause?.namedBindings;
+        if (bindings && ts.isNamedImports(bindings)) {
+          for (const el of bindings.elements) {
+            wantedNames.add(el.propertyName?.text ?? el.name.text);
+          }
+        }
+        isPriority = depth === 0;
       } else if (
         ts.isExportDeclaration(stmt) &&
         stmt.moduleSpecifier &&
         ts.isStringLiteral(stmt.moduleSpecifier)
       ) {
         spec = stmt.moduleSpecifier.text;
+        if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+          for (const el of stmt.exportClause.elements) {
+            const exported = el.name.text;
+            const local = el.propertyName?.text ?? exported;
+            if (wantedNames.has(exported) || wantedNames.has(local)) {
+              isPriority = true;
+              wantedNames.add(local);
+            }
+          }
+        }
       }
       if (!spec) continue;
 
@@ -518,14 +608,25 @@ export function collectImportedTypeSources(
       if (!/\.(ts|tsx|mts|cts|d\.ts)$/.test(resolved)) continue;
 
       visited.add(resolved);
+      (isPriority ? prioritized : regular).push(resolved);
+    }
+
+    for (const resolved of [...prioritized, ...regular]) {
       try {
         const depText = fs.readFileSync(resolved, "utf8");
-        extraTypeSources.push({
-          filename: path.relative(root, resolved).replaceAll("\\", "/"),
-          sourceText: depText,
-        });
-        if (extraTypeSources.length >= maxFiles) break;
-        queue.push({ file: resolved, depth: depth + 1 });
+        if (/\b(?:interface|type|enum)\s+[A-Za-z_$]/.test(depText)) {
+          extraTypeSources.push({
+            filename: path.relative(root, resolved).replaceAll("\\", "/"),
+            sourceText: depText,
+          });
+          if (extraTypeSources.length >= maxFiles) break;
+        }
+        const nextEntry = { file: resolved, depth: depth + 1 };
+        if (prioritized.includes(resolved)) {
+          queue.unshift(nextEntry);
+        } else {
+          queue.push(nextEntry);
+        }
       } catch {
         // ignore unreadable files
       }
@@ -925,7 +1026,9 @@ export async function bundleSlice({
     conditions ?? (isBrowser ? ["browser", "import", "module", "default"] : undefined);
   const resolvedDefine = isBrowser
     ? { "process.env.NODE_ENV": '"production"', ...define }
-    : { ...define };
+    : format === "cjs"
+      ? { "import.meta.url": "__SYM_IMPORT_META_URL__", ...define }
+      : { ...define };
 
   const resolvedGlobalName = format === "iife" ? (globalName ?? "__PERF_LAB_SLICE__") : globalName;
 

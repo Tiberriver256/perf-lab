@@ -21,7 +21,10 @@ import {
   collectImportedTypeSources,
   detectRepoRoot,
 } from "./slice-bundler.mjs";
-import { createBrowserGlobals } from "./react-harness.mjs";
+import {
+  createBrowserGlobals,
+  patchReactSsrUseSyncExternalStore,
+} from "./react-harness.mjs";
 
 const DEFAULT_GLOBAL_NAME = "__PERF_LAB_SLICE__";
 
@@ -589,6 +592,34 @@ export async function captureChromiumProfile({
             }
 
             if (mode === "staticMarkup") {
+              const ReactMod = slice.__SYM_REACT__;
+              const wrapDisp = (d) => {
+                if (d && typeof d === "object" && typeof d.useSyncExternalStore === "function" && !d.useSyncExternalStore.__symSsrFallback) {
+                  const orig = d.useSyncExternalStore;
+                  const fn = function useSyncExternalStore(sub, snap, serverSnap) {
+                    return orig.call(this, sub, snap, serverSnap ?? snap);
+                  };
+                  fn.__symSsrFallback = true;
+                  try { d.useSyncExternalStore = fn; } catch {}
+                }
+                return d;
+              };
+              const r19 = ReactMod?.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+              if (r19 && typeof r19 === "object" && !r19.__symHookedH) {
+                let cur = wrapDisp(r19.H);
+                try {
+                  Object.defineProperty(r19, "H", { configurable: true, enumerable: true, get() { return cur; }, set(v) { cur = wrapDisp(v); } });
+                  r19.__symHookedH = true;
+                } catch {}
+              }
+              const r18 = ReactMod?.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED?.ReactCurrentDispatcher;
+              if (r18 && typeof r18 === "object" && !r18.__symHookedCurrent) {
+                let cur = wrapDisp(r18.current);
+                try {
+                  Object.defineProperty(r18, "current", { configurable: true, enumerable: true, get() { return cur; }, set(v) { cur = wrapDisp(v); } });
+                  r18.__symHookedCurrent = true;
+                } catch {}
+              }
               const renderFn = slice.__SYM_RENDER_TO_STATIC_MARKUP__;
               const invokeOnce = () => {
                 let last = "";
@@ -1189,6 +1220,8 @@ export async function profileBrowserRoute({
 
   const instReact = inst.exports.__SYM_REACT__;
   const rawReact = raw.__SYM_REACT__;
+  patchReactSsrUseSyncExternalStore(instReact);
+  patchReactSsrUseSyncExternalStore(rawReact);
   const instRenderFn =
     renderMode === "string"
       ? inst.exports.__SYM_RENDER_TO_STRING__

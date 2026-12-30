@@ -11,10 +11,16 @@ function isNonTargetFrame(node) {
   if (!node?.callFrame) return true;
   const name = node.callFrame.functionName || "(anonymous)";
   if (IGNORED_V8_FRAMES.has(name)) return true;
+  if (name === "captureRealV8Profile" || name.startsWith("captureRealV8Profile.")) return true;
   const url = node.callFrame.url || "";
   if (
     url.startsWith("node:inspector") ||
     url.startsWith("node:internal/perf/") ||
+    url.startsWith("node:internal/process/task_queues") ||
+    url.startsWith("node:internal/validators") ||
+    url.startsWith("node:internal/errors") ||
+    url.endsWith("/symbolic-profiler/src/index.mjs") ||
+    url.endsWith("\\symbolic-profiler\\src\\index.mjs") ||
     url.endsWith("/v8-projector.mjs") ||
     url.endsWith("\\v8-projector.mjs") ||
     url.endsWith("/shape-synthesizer.mjs") ||

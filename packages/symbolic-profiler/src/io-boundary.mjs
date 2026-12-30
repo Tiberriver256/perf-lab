@@ -418,6 +418,23 @@ export function createIoBoundary(options = {}) {
       recordOp("fs", "fs.realpathSync", filePath, config.defaultDiskMs);
       return String(filePath);
     },
+    mkdtempSync(prefix) {
+      recordOp("fs", "fs.mkdtempSync", prefix, config.defaultDiskMs);
+      return `${String(prefix ?? "/tmp/sym-")}000000`;
+    },
+    mkdirSync(dirPath) {
+      recordOp("fs", "fs.mkdirSync", dirPath, config.defaultDiskMs);
+      return undefined;
+    },
+    writeFileSync(filePath) {
+      recordOp("fs", "fs.writeFileSync", filePath, config.defaultDiskMs);
+    },
+    rmSync(targetPath) {
+      recordOp("fs", "fs.rmSync", targetPath, config.defaultDiskMs);
+    },
+    unlinkSync(filePath) {
+      recordOp("fs", "fs.unlinkSync", filePath, config.defaultDiskMs);
+    },
   };
 
   // -------------------------------------------------------------------------
@@ -520,10 +537,83 @@ export function createIoBoundary(options = {}) {
     );
   }
 
+  const SUB_CLIENT_METHOD_RE =
+    /(?:Api|API|Client|Service|Session|Connection|Pool|Store|Repo|Repository|Bucket|Table|Collection|Channel|Manager|Namespace|Endpoint)$/;
+  const COLLECTION_METHOD_RE =
+    /^(?:list|search|findMany|findAll|scan|getAll|fetchAll|queryAll)|^(?:get|fetch|query|find|load|read|select)[A-Z][A-Za-z0-9]*s$/;
+  const SINGLE_READ_METHOD_RE =
+    /^(?:get|fetch|query|find|load|read|describe|lookup|resolve)/i;
+  const EXACT_DB_METHODS = new Set([
+    "all",
+    "first",
+    "run",
+    "raw",
+    "batch",
+    "query",
+    "execute",
+    "list",
+    "head",
+    "get",
+    "put",
+    "delete",
+    "del",
+    "remove",
+  ]);
+
+  function synthesizeRecursiveSdkResult(clientName, method, args, proxyOpts, depth) {
+    if (typeof dbFixtures === "function") {
+      const custom = dbFixtures(clientName, method, args);
+      if (custom !== undefined) return custom;
+    } else if (dbFixtures && typeof dbFixtures === "object") {
+      const key = `${clientName}.${method}`;
+      if (key in dbFixtures) {
+        const val = dbFixtures[key];
+        return typeof val === "function" ? val(...args) : val;
+      }
+      if (method in dbFixtures) {
+        const val = dbFixtures[method];
+        return typeof val === "function" ? val(...args) : val;
+      }
+    }
+
+    const m = String(method);
+    if (EXACT_DB_METHODS.has(m)) {
+      return synthesizeDbResult(clientName, m, args);
+    }
+    const maxDepth = proxyOpts.maxDepth ?? 4;
+    if (SUB_CLIENT_METHOD_RE.test(m) && depth < maxDepth) {
+      return createClientProxy(`${clientName}.${m}`, {
+        ...proxyOpts,
+        recursive: true,
+        _depth: depth + 1,
+      });
+    }
+    if (COLLECTION_METHOD_RE.test(m)) {
+      return [
+        { id: 1, key: "item_1", name: "item_1", value: "sym_1" },
+        { id: 2, key: "item_2", name: "item_2", value: "sym_2" },
+      ];
+    }
+    if (SINGLE_READ_METHOD_RE.test(m)) {
+      return {
+        ok: true,
+        id: 1,
+        key: "item_1",
+        name: "item_1",
+        value: "sym_1",
+        items: [{ id: 1, key: "item_1", name: "item_1", value: "sym_1" }],
+      };
+    }
+    return synthesizeDbResult(clientName, m, args);
+  }
+
   function createClientProxy(clientName = "db", proxyOpts = {}) {
     const latencyOverride = proxyOpts.latencyMs ?? null;
     const overrides = proxyOpts.methods ?? {};
     const disabledMethods = new Set(proxyOpts.disabledMethods ?? []);
+    const recursive = Boolean(proxyOpts.recursive);
+    const depth = proxyOpts._depth ?? 0;
+    const maxDepth = proxyOpts.maxDepth ?? 4;
 
     return new Proxy(
       {},
@@ -548,11 +638,41 @@ export function createIoBoundary(options = {}) {
               return makeTrackedIoPromise(entry, () => handler(...args));
             };
           }
-          return (...args) => {
+          if (recursive && /(?:Url|URL|Href|Uri|URI|Endpoint)$/.test(method)) {
+            return "https://example.com/sym-org";
+          }
+          const invokeMethod = (...args) => {
             const lat = latencyOverride ?? config.defaultDbMs;
             const entry = recordOp("db", `${clientName}.${method}`, args[0] ?? method, lat);
-            return makeTrackedIoPromise(entry, () => synthesizeDbResult(clientName, method, args));
+            return makeTrackedIoPromise(entry, () =>
+              recursive
+                ? synthesizeRecursiveSdkResult(clientName, method, args, proxyOpts, depth)
+                : synthesizeDbResult(clientName, method, args),
+            );
           };
+          if (!recursive || depth >= maxDepth) {
+            return invokeMethod;
+          }
+          // Support namespace-chained SDKs such as `octokit.rest.issues.list(...)` and `prisma.user.findMany(...)`.
+          const subClient = createClientProxy(`${clientName}.${method}`, {
+            ...proxyOpts,
+            recursive: true,
+            _depth: depth + 1,
+          });
+          return new Proxy(invokeMethod, {
+            get(fnTarget, subProp) {
+              if (
+                subProp === "then" ||
+                typeof subProp === "symbol" ||
+                subProp in Function.prototype ||
+                subProp === "length" ||
+                subProp === "name"
+              ) {
+                return Reflect.get(fnTarget, subProp);
+              }
+              return subClient[subProp];
+            },
+          });
         },
       },
     );

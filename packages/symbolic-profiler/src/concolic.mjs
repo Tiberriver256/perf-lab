@@ -333,7 +333,10 @@ export function concolicSearch(
     const item = queue.shift();
 
     const { firstBranches, pathSig, record } = evaluateRecord(item.input, discovered.length);
-    if (visitedPaths.has(pathSig)) continue;
+    if (visitedPaths.has(pathSig)) {
+      if (isBetter(record, best)) best = record;
+      continue;
+    }
     visitedPaths.add(pathSig);
 
     discovered.push(record);
@@ -499,7 +502,10 @@ export async function concolicSearchAsync(
     const item = queue.shift();
 
     const { firstBranches, pathSig, record } = await evaluateRecord(item.input, discovered.length);
-    if (visitedPaths.has(pathSig)) continue;
+    if (visitedPaths.has(pathSig)) {
+      if (isBetter(record, best)) best = record;
+      continue;
+    }
     visitedPaths.add(pathSig);
 
     discovered.push(record);

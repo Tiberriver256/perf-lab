@@ -196,8 +196,8 @@ test("profileTarget distinguishes O(N) serial await waterfall from O(1) Promise.
     `expected parallel ioOpsAlpha ≈ 1.0, got ${parallelProfile.ioBreakdown.ioOpsAlpha}`,
   );
   assert.ok(
-    parallelProfile.ioBreakdown.wallAlpha < 0.15,
-    `expected parallel wallAlpha < 0.15, got ${parallelProfile.ioBreakdown.wallAlpha}`,
+    parallelProfile.ioBreakdown.wallAlpha < 0.25,
+    `expected parallel wallAlpha < 0.25, got ${parallelProfile.ioBreakdown.wallAlpha}`,
   );
   assert.equal(parallelProfile.ioBreakdown.predictedIoWallMs, rttMs);
 

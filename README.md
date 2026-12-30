@@ -96,6 +96,8 @@ pnpm react-render-scan  -- --root /path/to/repo --include src
 pnpm v8-deopt-mine -- --root /path/to/repo -- node --test test/*.test.mjs
 # Reconstruct a projected Chrome DevTools .cpuprofile for a TS function or React route
 pnpm symbolic-profile -- --file /path/to/file.ts --export targetFn --large-n auto --format markdown --out /tmp/target.cpuprofile
+# Sweep a directory of JS/TS files and rank exported functions by bottleneck risk
+pnpm symbolic-profile -- --dir /path/to/src --max-targets 40 --format markdown
 ```
 
 ## License
