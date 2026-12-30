@@ -820,3 +820,95 @@ export class CleanWidget extends Disposable {
     },
   );
 });
+
+test("detects TanStack/table-mined Map double-lookup, heavy sort comparator, loop concat, and loop splice with zero FP", () => {
+  withTempRepo(
+    {
+      "table-bad.ts": `
+export function countFacets(values: string[]) {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i]!;
+    if (counts.has(v)) {
+      counts.set(v, (counts.get(v) ?? 0) + 1);
+    } else {
+      counts.set(v, 1);
+    }
+  }
+  return counts;
+}
+
+export function sortByTimestamp(rows: Array<{ createdAt: string }>) {
+  return rows.slice().sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+}
+
+export function flattenChunks(chunks: number[][]) {
+  let out: number[] = [];
+  for (const chunk of chunks) {
+    out = out.concat(chunk);
+  }
+  return out;
+}
+
+export function pruneNegative(items: number[]) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i]! < 0) {
+      items.splice(i, 1);
+    }
+  }
+  return items;
+}
+`,
+      "table-good.ts": `
+export function countFacetsFast(values: string[]) {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i]!;
+    const prev = counts.get(v);
+    counts.set(v, prev === undefined ? 1 : prev + 1);
+  }
+  return counts;
+}
+
+export function sortByTimestampFast(rows: Array<{ createdAt: string }>) {
+  const keyed = rows.map((r) => ({ r, ts: Date.parse(r.createdAt) }));
+  keyed.sort((a, b) => a.ts - b.ts);
+  return keyed.map((k) => k.r);
+}
+
+export function flattenChunksFast(chunks: number[][]) {
+  const out: number[] = [];
+  for (const chunk of chunks) {
+    for (let i = 0; i < chunk.length; i++) out.push(chunk[i]!);
+  }
+  return out;
+}
+
+export function removeFirstMatch(items: number[], target: number) {
+  for (let i = 0; i < items.length; i++) {
+    if (items[i] === target) {
+      items.splice(i, 1);
+      break;
+    }
+  }
+  return items;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("table-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("table-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("map-has-get-set-double-lookup"), true);
+      assert.equal(rules.has("sort-comparator-heavy-alloc"), true);
+      assert.equal(rules.has("array-concat-in-loop"), true);
+      assert.equal(rules.has("array-splice-in-loop"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

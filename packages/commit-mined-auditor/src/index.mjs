@@ -2481,6 +2481,408 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanTraceStringify(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 45: map-has-get-set-double-lookup (TanStack/table #6369 createFacetedUniqueValues)
+  // Flags `if (map.has(k)) { ... map.get(k) ... }` inside a loop where the branch also
+  // updates/mutates the same key (`.set(k, ...)` or `.get(k).push/add/set`), performing
+  // redundant Map hash lookups instead of a single `const prev = map.get(k)`.
+  // -------------------------------------------------------------------------
+  if (
+    /\.has\s*\(/.test(sourceText) &&
+    /\.get\s*\(/.test(sourceText) &&
+    /\.set\s*\(/.test(sourceText)
+  ) {
+    const MUTATING_COLLECTION_METHODS = new Set(["push", "add", "set", "unshift"]);
+    const isLoopNode = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const isLoopHofCall = (n) =>
+      ts.isCallExpression(n) &&
+      ts.isPropertyAccessExpression(n.expression) &&
+      LOOP_HOFS.has(n.expression.name.text);
+
+    const extractHasCall = (expr) => {
+      let cur = expr;
+      let negated = false;
+      while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      if (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.ExclamationToken) {
+        negated = true;
+        cur = cur.operand;
+        while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      }
+      if (
+        ts.isCallExpression(cur) &&
+        ts.isPropertyAccessExpression(cur.expression) &&
+        cur.expression.name.text === "has" &&
+        cur.arguments.length === 1 &&
+        !ts.isCallExpression(cur.arguments[0])
+      ) {
+        return {
+          negated,
+          recv: cur.expression.expression.getText(sf),
+          key: cur.arguments[0].getText(sf),
+        };
+      }
+      return null;
+    };
+
+    const inspectBranch = (node, recv, key) => {
+      let hasGet = false;
+      let hasSet = false;
+      let hasMutatingGet = false;
+      const walk = (c) => {
+        if (!c) return;
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          c.arguments.length >= 1
+        ) {
+          const method = c.expression.name.text;
+          const rText = c.expression.expression.getText(sf);
+          const kText = c.arguments[0].getText(sf);
+          if (rText === recv && kText === key) {
+            if (method === "get" && c.arguments.length === 1) {
+              hasGet = true;
+              let parent = c.parent;
+              while (
+                parent &&
+                (ts.isNonNullExpression(parent) || ts.isParenthesizedExpression(parent))
+              ) {
+                parent = parent.parent;
+              }
+              if (
+                parent &&
+                ts.isPropertyAccessExpression(parent) &&
+                MUTATING_COLLECTION_METHODS.has(parent.name.text) &&
+                parent.parent &&
+                ts.isCallExpression(parent.parent)
+              ) {
+                hasMutatingGet = true;
+              }
+            } else if (method === "set" && c.arguments.length === 2) {
+              hasSet = true;
+            }
+          }
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return { hasGet, hasSet, hasMutatingGet };
+    };
+
+    const scanMapDoubleLookup = (n, inLoop) => {
+      if (!n) return;
+      const nextLoop = inLoop || isLoopNode(n) || isLoopHofCall(n);
+      if (inLoop && ts.isIfStatement(n)) {
+        const info = extractHasCall(n.expression);
+        if (info) {
+          const hitBranch = info.negated ? n.elseStatement : n.thenStatement;
+          const missBranch = info.negated ? n.thenStatement : n.elseStatement;
+          if (hitBranch) {
+            const hit = inspectBranch(hitBranch, info.recv, info.key);
+            const miss = missBranch
+              ? inspectBranch(missBranch, info.recv, info.key)
+              : { hasGet: false, hasSet: false, hasMutatingGet: false };
+            if (hit.hasGet && (hit.hasSet || (hit.hasMutatingGet && miss.hasSet))) {
+              push(
+                "map-has-get-set-double-lookup",
+                "medium",
+                n,
+                `\`${info.recv}.has(${info.key})\` followed by \`${info.recv}.get(${info.key})\` inside a loop performs redundant hash lookups on every iteration.`,
+                `Read once via \`const prev = ${info.recv}.get(${info.key})\` and branch on \`prev !== undefined\`.`,
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanMapDoubleLookup(c, nextLoop));
+    };
+    scanMapDoubleLookup(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 46: sort-comparator-heavy-alloc (TanStack/table #6707 & #6371 sortFns)
+  // Flags expensive allocations/parsing (`new Date(...)`, `Date.parse(...)`,
+  // `JSON.stringify(...)`, `JSON.parse(...)`, `new URL(...)`, `.split(...)`)
+  // on comparator parameters inside `.sort((a, b) => ...)` / `.toSorted(...)`.
+  // -------------------------------------------------------------------------
+  if (/\.(?:sort|toSorted)\s*\(/.test(sourceText)) {
+    const collectParamNames = (fn) => {
+      const names = new Set();
+      for (const p of fn.parameters) {
+        if (ts.isIdentifier(p.name)) names.add(p.name.text);
+        else if (ts.isObjectBindingPattern(p.name) || ts.isArrayBindingPattern(p.name)) {
+          for (const el of p.name.elements) {
+            if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) names.add(el.name.text);
+          }
+        }
+      }
+      return names;
+    };
+
+    const usesAnyParam = (node, paramNames) => {
+      let used = false;
+      const walk = (c) => {
+        if (!c || used) return;
+        if (ts.isIdentifier(c) && paramNames.has(c.text)) {
+          if (
+            !(ts.isPropertyAccessExpression(c.parent) && c.parent.name === c) &&
+            !(ts.isPropertyAssignment(c.parent) && c.parent.name === c)
+          ) {
+            used = true;
+            return;
+          }
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return used;
+    };
+
+    const scanSortComparator = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        (n.expression.name.text === "sort" || n.expression.name.text === "toSorted") &&
+        n.arguments.length >= 1
+      ) {
+        const cb = n.arguments[0];
+        if ((ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && cb.parameters.length >= 2) {
+          const paramNames = collectParamNames(cb);
+          if (paramNames.size > 0) {
+            let reported = false;
+            const walkBody = (c) => {
+              if (!c || reported) return;
+              if (
+                c !== cb &&
+                (ts.isArrowFunction(c) || ts.isFunctionExpression(c) || ts.isFunctionDeclaration(c))
+              ) {
+                return;
+              }
+              let desc = null;
+              if (
+                ts.isNewExpression(c) &&
+                ts.isIdentifier(c.expression) &&
+                (c.expression.text === "Date" || c.expression.text === "URL") &&
+                c.arguments?.length &&
+                usesAnyParam(c, paramNames)
+              ) {
+                desc = `new ${c.expression.text}(...)`;
+              } else if (
+                ts.isCallExpression(c) &&
+                ts.isPropertyAccessExpression(c.expression) &&
+                ts.isIdentifier(c.expression.expression) &&
+                ((c.expression.expression.text === "Date" && c.expression.name.text === "parse") ||
+                  (c.expression.expression.text === "JSON" &&
+                    (c.expression.name.text === "stringify" ||
+                      c.expression.name.text === "parse"))) &&
+                c.arguments.length >= 1 &&
+                usesAnyParam(c, paramNames)
+              ) {
+                desc = `${c.expression.expression.text}.${c.expression.name.text}(...)`;
+              } else if (
+                ts.isCallExpression(c) &&
+                ts.isPropertyAccessExpression(c.expression) &&
+                c.expression.name.text === "split" &&
+                usesAnyParam(c.expression.expression, paramNames)
+              ) {
+                desc = ".split(...)";
+              }
+              if (desc) {
+                reported = true;
+                push(
+                  "sort-comparator-heavy-alloc",
+                  "high",
+                  c,
+                  `\`${desc}\` inside \`.${n.expression.name.text}()\` comparator runs O(N log N) times, repeatedly parsing/allocating the same elements.`,
+                  "Precompute sort keys once in O(N) (Schwartzian transform / Map) before sorting.",
+                );
+                return;
+              }
+              ts.forEachChild(c, walkBody);
+            };
+            walkBody(cb.body);
+          }
+        }
+      }
+      ts.forEachChild(n, scanSortComparator);
+    };
+    scanSortComparator(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 47: array-concat-in-loop
+  // Flags `acc = acc.concat(...)` inside a loop where `acc` is declared outside the loop,
+  // causing O(N^2) array copying and GC churn instead of `acc.push(...)`.
+  // -------------------------------------------------------------------------
+  if (/\.concat\s*\(/.test(sourceText)) {
+    const collectLocalDecls = (node) => {
+      const locals = new Set();
+      const walk = (c) => {
+        if (!c) return;
+        if (ts.isVariableDeclaration(c) && ts.isIdentifier(c.name)) {
+          locals.add(c.name.text);
+        }
+        if (
+          c !== node &&
+          (ts.isArrowFunction(c) || ts.isFunctionExpression(c) || ts.isFunctionDeclaration(c))
+        ) {
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return locals;
+    };
+
+    const isImmediateExitAfter = (stmt) => {
+      const parent = stmt.parent;
+      if (!parent || !ts.isBlock(parent)) return false;
+      const idx = parent.statements.indexOf(stmt);
+      if (idx < 0 || idx + 1 >= parent.statements.length) return false;
+      const next = parent.statements[idx + 1];
+      return ts.isBreakStatement(next) || ts.isReturnStatement(next);
+    };
+
+    const scanConcatInLoop = (n, loopLocalsStack) => {
+      if (!n) return;
+      const isLoop =
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n);
+      if (isLoop) {
+        const body = n.statement;
+        const locals = collectLocalDecls(body);
+        loopLocalsStack.push(locals);
+        ts.forEachChild(n, (c) => scanConcatInLoop(c, loopLocalsStack));
+        loopLocalsStack.pop();
+        return;
+      }
+      if (
+        loopLocalsStack.length > 0 &&
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(n.left) &&
+        ts.isCallExpression(n.right) &&
+        ts.isPropertyAccessExpression(n.right.expression) &&
+        n.right.expression.name.text === "concat" &&
+        ts.isIdentifier(n.right.expression.expression) &&
+        n.right.expression.expression.text === n.left.text
+      ) {
+        const varName = n.left.text;
+        const isDeclaredInsideLoop = loopLocalsStack.some((set) => set.has(varName));
+        const enclosingStmt = ts.isExpressionStatement(n.parent) ? n.parent : null;
+        if (!isDeclaredInsideLoop && !(enclosingStmt && isImmediateExitAfter(enclosingStmt))) {
+          push(
+            "array-concat-in-loop",
+            "high",
+            n,
+            `\`${varName} = ${varName}.concat(...)\` inside a loop copies the entire array on every iteration, degrading O(N) accumulation to O(N^2).`,
+            `Mutate in place with \`${varName}.push(...)\` (or a nested push loop for large chunks).`,
+          );
+        }
+      }
+      ts.forEachChild(n, (c) => scanConcatInLoop(c, loopLocalsStack));
+    };
+    scanConcatInLoop(sf, []);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 48: array-splice-in-loop
+  // Flags `arr.splice(...)` inside a loop without an immediate `break`/`return`
+  // when `arr` is declared outside the loop, causing O(N^2) element shifting.
+  // -------------------------------------------------------------------------
+  if (/\.splice\s*\(/.test(sourceText)) {
+    const collectLocalDecls = (node) => {
+      const locals = new Set();
+      const walk = (c) => {
+        if (!c) return;
+        if (ts.isVariableDeclaration(c) && ts.isIdentifier(c.name)) {
+          locals.add(c.name.text);
+        }
+        if (
+          c !== node &&
+          (ts.isArrowFunction(c) || ts.isFunctionExpression(c) || ts.isFunctionDeclaration(c))
+        ) {
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return locals;
+    };
+
+    const hasExitInSameBlock = (node) => {
+      let cur = node;
+      while (cur && !ts.isStatement(cur)) cur = cur.parent;
+      if (!cur || !cur.parent) return false;
+      if (ts.isBlock(cur.parent)) {
+        const stmts = cur.parent.statements;
+        const idx = stmts.indexOf(cur);
+        for (let i = idx + 1; i < stmts.length; i++) {
+          if (ts.isBreakStatement(stmts[i]) || ts.isReturnStatement(stmts[i])) return true;
+        }
+      }
+      return false;
+    };
+
+    const scanSpliceInLoop = (n, loopLocalsStack) => {
+      if (!n) return;
+      const isLoop =
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n);
+      if (isLoop) {
+        const locals = collectLocalDecls(n.statement);
+        loopLocalsStack.push(locals);
+        ts.forEachChild(n, (c) => scanSpliceInLoop(c, loopLocalsStack));
+        loopLocalsStack.pop();
+        return;
+      }
+      if (
+        loopLocalsStack.length > 0 &&
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "splice" &&
+        n.arguments.length >= 2
+      ) {
+        const recv = n.expression.expression;
+        const rootId = ts.isIdentifier(recv) ? recv.text : null;
+        const isDeclaredInsideLoop = rootId
+          ? loopLocalsStack.some((set) => set.has(rootId))
+          : false;
+        // Skip `splice(0, arr.length)` full-clear idioms
+        const isFullClear =
+          ts.isNumericLiteral(n.arguments[0]) &&
+          Number(n.arguments[0].text) === 0 &&
+          n.arguments.length === 2 &&
+          ts.isPropertyAccessExpression(n.arguments[1]) &&
+          n.arguments[1].name.text === "length" &&
+          n.arguments[1].expression.getText(sf) === recv.getText(sf);
+        if (!isDeclaredInsideLoop && !isFullClear && !hasExitInSameBlock(n)) {
+          push(
+            "array-splice-in-loop",
+            "high",
+            n,
+            `\`${recv.getText(sf)}.splice(...)\` inside a loop shifts all trailing elements on every iteration, causing O(N^2) work.`,
+            "Compact in place with a two-pointer write index (`arr[write++] = arr[read]; arr.length = write`) or build a filtered array in one pass.",
+          );
+        }
+      }
+      ts.forEachChild(n, (c) => scanSpliceInLoop(c, loopLocalsStack));
+    };
+    scanSpliceInLoop(sf, []);
+  }
+
   return findings;
 }
 
