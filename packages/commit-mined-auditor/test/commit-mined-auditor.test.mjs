@@ -19,7 +19,7 @@ function withTempRepo(files, fn) {
   }
 }
 
-test("detects all 20 commit-mined anti-patterns accurately", () => {
+test("detects all 29 commit-mined anti-patterns accurately", () => {
   withTempRepo(
     {
       "src/bad.ts": `
@@ -149,6 +149,77 @@ export function findLastAssistantBad(messages: { role: string }[]) {
   }
   return lastAssistant;
 }
+
+const sessionStatsBad = new Map<string, number>();
+export function recordSessionStatBad(id: string) {
+  sessionStatsBad.set(id, 1);
+}
+
+export function startFlushBad(db: { exec: (s: string) => void }) {
+  setInterval(() => {
+    db.exec("BEGIN IMMEDIATE");
+    db.exec("DELETE FROM spans WHERE ts < 10");
+  }, 1000);
+}
+
+export function parseStdinBad(buffer: string) {
+  let pos = 0;
+  const out = [];
+  while (pos < buffer.length) {
+    const remaining = buffer.slice(pos);
+    out.push(remaining[0]);
+    pos++;
+  }
+  return out;
+}
+
+export function attachThrashBad(el: HTMLElement) {
+  el.addEventListener("pointermove", (e) => {
+    document.elementFromPoint(e.clientX, e.clientY);
+  });
+}
+
+export async function compactSplitBad(a: () => Promise<string>, b: () => Promise<string>) {
+  const summary = await generateSummary(a);
+  const prefix = await generatePrefix(b);
+  return summary + prefix;
+}
+declare function generateSummary(fn: () => Promise<string>): Promise<string>;
+declare function generatePrefix(fn: () => Promise<string>): Promise<string>;
+
+export function hashThreadPrefixBad(messages: unknown[]) {
+  return JSON.stringify(messages, (_k, v) => v);
+}
+
+export async function hashFilesBad(files: string[], readFile: (p: string) => Promise<string>) {
+  const hashes = [];
+  for (const file of files) {
+    const content = await readFile(file);
+    hashes.push(content.length);
+  }
+  return hashes;
+}
+
+export class SessionTimerBad {
+  #closed = false;
+  async start(subscribe: () => Promise<void>) {
+    await subscribe();
+    setInterval(() => {}, 5000);
+  }
+  close() {
+    this.#closed = true;
+  }
+}
+
+export function scanJsonlBad(lines: string[]) {
+  const out = [];
+  for (const line of lines) {
+    const entry = JSON.parse(line);
+    if (entry.type !== "message") continue;
+    out.push(entry);
+  }
+  return out;
+}
 `,
       "src/List.tsx": `
 export function useQueryKeyBad(params: Record<string, unknown>) {
@@ -189,11 +260,20 @@ export function MoveLevel({ items, entries }: { items: string[]; entries: [strin
       assert.equal(res.summary.byRule["unmemoized-map-index-in-render"], 1);
       assert.equal(res.summary.byRule["hot-render-param-serialization"], 1);
       assert.equal(res.summary.byRule["forward-scan-for-last-match"], 1);
+      assert.equal(res.summary.byRule["idle-interval-write-tx"], 1);
+      assert.equal(res.summary.byRule["loop-slice-from-cursor"], 1);
+      assert.equal(res.summary.byRule["pointermove-layout-thrash"], 1);
+      assert.equal(res.summary.byRule["serial-independent-awaits"], 1);
+      assert.equal(res.summary.byRule["hot-history-stringify"], 1);
+      assert.equal(res.summary.byRule["serial-fs-loop"], 1);
+      assert.equal(res.summary.byRule["async-start-timer-leak"], 1);
+      assert.equal(res.summary.byRule["unbounded-session-cache"], 1);
+      assert.equal(res.summary.byRule["jsonl-parse-before-filter"], 1);
     },
   );
 });
 
-test("produces zero false positives on the fixed versions of all 20 patterns", () => {
+test("produces zero false positives on the fixed versions of all 29 patterns", () => {
   withTempRepo(
     {
       "src/good.ts": `
@@ -307,6 +387,71 @@ export function findLastAssistantGood(messages: { role: string }[]) {
     }
   }
   return lastAssistant;
+}
+
+const sessionStatsGood = new Map<string, number>();
+export function recordSessionStatGood(id: string) {
+  sessionStatsGood.set(id, 1);
+  sessionStatsGood.delete(id);
+}
+
+export function startFlushGood(db: { exec: (s: string) => void }, batch: unknown[]) {
+  setInterval(() => {
+    if (batch.length === 0) return;
+    db.exec("BEGIN IMMEDIATE");
+    db.exec("DELETE FROM spans WHERE ts < 10");
+  }, 1000);
+}
+
+export function parseStdinGood(buffer: string) {
+  let pos = 0;
+  const out = [];
+  while (pos < buffer.length) {
+    out.push(buffer.charCodeAt(pos));
+    pos++;
+  }
+  return out;
+}
+
+export function attachThrashGood(el: HTMLElement) {
+  let raf = 0;
+  el.addEventListener("pointermove", (e) => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      document.elementFromPoint(e.clientX, e.clientY);
+    });
+  });
+}
+
+export async function compactSplitGood(a: () => Promise<string>, b: () => Promise<string>) {
+  const [summary, prefix] = await Promise.all([generateSummaryGood(a), generatePrefixGood(b)]);
+  return summary + prefix;
+}
+declare function generateSummaryGood(fn: () => Promise<string>): Promise<string>;
+declare function generatePrefixGood(fn: () => Promise<string>): Promise<string>;
+
+export class SessionTimerGood {
+  #closed = false;
+  async start(subscribe: () => Promise<void>) {
+    await subscribe();
+    if (this.#closed) return;
+    setInterval(() => {}, 5000);
+  }
+  close() {
+    this.#closed = true;
+  }
+}
+
+export function scanJsonlGood(lines: string[]) {
+  const out = [];
+  for (const line of lines) {
+    if (!line.includes('"message"')) continue;
+    const entry = JSON.parse(line);
+    if (entry.type !== "message") continue;
+    out.push(entry);
+  }
+  return out;
 }
 `,
       "src/List.tsx": `

@@ -834,6 +834,316 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // Rule 21: idle-interval-write-tx (Pi swarm #2: telemetry-sqlite/index.ts)
+    // Flags `setInterval(...)` callbacks that open a SQLite write transaction
+    // (`BEGIN IMMEDIATE`/`BEGIN EXCLUSIVE`) or run `DELETE FROM` without an
+    // emptiness guard (`length === 0` / `size === 0`) before writing.
+    // -----------------------------------------------------------------------
+    if (
+      ts.isCallExpression(node) &&
+      ((ts.isIdentifier(node.expression) && node.expression.text === "setInterval") ||
+        (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "setInterval")) &&
+      node.arguments.length >= 1
+    ) {
+      const cb = node.arguments[0];
+      if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+        const cbText = cb.getText(sf);
+        const hasWriteTx = /\bBEGIN\s+(?:IMMEDIATE|EXCLUSIVE)\b|\bDELETE\s+FROM\b/i.test(cbText);
+        const hasEmptyGuard =
+          /if\s*\([^)]*(?:\.length\s*===?\s*0|\.size\s*===?\s*0|!\s*[\w$.]+\.(?:length|size))\b[^)]*\)\s*(?:\{[^}]*)?\breturn\b/.test(
+            cbText,
+          );
+        if (hasWriteTx && !hasEmptyGuard) {
+          push(
+            "idle-interval-write-tx",
+            "high",
+            node,
+            "`setInterval` opens a SQLite write transaction or runs `DELETE FROM` on every tick without an early-return emptiness check.",
+            "Skip opening a write transaction when pending batches are empty and throttle retention `DELETE`s to a longer interval.",
+          );
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 22: loop-slice-from-cursor (Pi swarm #3: stdin-buffer.ts)
+    // Flags per-character/byte `while`/`for` parser loops that call
+    // `buf.slice(cursor)` (1-arg) or `buf.slice(0, cursor)` on every step (O(N^2)).
+    // -----------------------------------------------------------------------
+    if (ts.isWhileStatement(node) || ts.isForStatement(node)) {
+      const condText = node.condition ? node.condition.getText(sf) : node.expression ? node.expression.getText(sf) : "";
+      const bodyText = node.statement.getText(sf);
+      const incText = ts.isForStatement(node) && node.incrementor ? node.incrementor.getText(sf) : "";
+      // Match `<cursor> < <buf>.length` or `<cursor> <= <buf>.length`
+      const cmp = condText.match(/\b([a-zA-Z_$]\w*)\s*<=?\s*([\w$.]+)\.length\b/);
+      if (cmp) {
+        const cursor = cmp[1];
+        const bufExpr = cmp[2];
+        const looksLikeTextBuf = /(?:buf|buffer|remaining|input|text|data|chunk|str|line|raw)/i.test(bufExpr);
+        const escapedBuf = bufExpr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const escapedCur = cursor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        // Must step cursor incrementally (`pos++`, `++pos`, `pos += 1`), not whole-chunk `read += done.read`
+        const stepRe = new RegExp(`(?:\\b${escapedCur}\\s*(?:\\+\\+|\\+=\\s*1\\b)|\\+\\+\\s*${escapedCur}\\b)`);
+        const isIncrementalStep = stepRe.test(incText) || stepRe.test(bodyText);
+        const oneArgSlice = new RegExp(`\\b${escapedBuf}\\.slice\\(\\s*${escapedCur}\\s*\\)`);
+        const prefixSlice = new RegExp(`\\b${escapedBuf}\\.slice\\(\\s*0\\s*,\\s*${escapedCur}\\s*\\)`);
+        // Ignore terminal tail flushes like `if (open === -1) { result += input.slice(pos); break; }` or `return buf.slice(pos)`
+        const isOnlyExitFlush = new RegExp(
+          `(?:\\breturn\\b[^;\\n]*${escapedBuf}\\.slice\\(\\s*(?:0\\s*,\\s*)?${escapedCur}\\s*\\)|${escapedBuf}\\.slice\\(\\s*${escapedCur}\\s*\\)[^;\\n]*;\\s*\\b(?:break|return)\\b)`,
+        );
+        if (
+          looksLikeTextBuf &&
+          isIncrementalStep &&
+          (oneArgSlice.test(bodyText) || prefixSlice.test(bodyText)) &&
+          !isOnlyExitFlush.test(bodyText)
+        ) {
+          push(
+            "loop-slice-from-cursor",
+            "high",
+            node,
+            `Parser loop calls \`${bufExpr}.slice(...)\` using loop cursor \`${cursor}\` on every iteration (O(N^2) on large inputs/pastes).`,
+            "Track cursor offsets directly (`charCodeAt` / `indexOf(delim, pos)`) and slice only when extracting a complete token.",
+          );
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 23: pointermove-layout-thrash (Pi swarm #5: pane-splits.tsx / pane-drag.ts)
+    // Flags raw `pointermove`/`mousemove` handlers that call `elementFromPoint`
+    // or `getBoundingClientRect` without `requestAnimationFrame` coalescing.
+    // -----------------------------------------------------------------------
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "addEventListener" &&
+      node.arguments.length >= 2 &&
+      (ts.isStringLiteral(node.arguments[0]) || ts.isNoSubstitutionTemplateLiteral(node.arguments[0])) &&
+      (node.arguments[0].text === "pointermove" || node.arguments[0].text === "mousemove")
+    ) {
+      const cb = node.arguments[1];
+      if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+        const cbText = cb.getText(sf);
+        if (
+          /\b(?:elementFromPoint|getBoundingClientRect)\s*\(/.test(cbText) &&
+          !/\brequestAnimationFrame\b/.test(cbText)
+        ) {
+          push(
+            "pointermove-layout-thrash",
+            "high",
+            cb,
+            "Raw `pointermove`/`mousemove` handler calls layout-forcing `elementFromPoint`/`getBoundingClientRect` on every pixel without `requestAnimationFrame` coalescing.",
+            "Coalesce hit-testing/geometry reads to `requestAnimationFrame` (or cache rects on pointerdown/ResizeObserver).",
+          );
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 24: serial-independent-awaits (Pi swarm #6: compaction.ts)
+    // Flags consecutive `const a = await readOrGen1(); const b = await readOrGen2();`
+    // where both are read/fetch/generate calls and the 2nd does not reference `a`.
+    // -----------------------------------------------------------------------
+    if (ts.isBlock(node) && node.statements.length >= 2) {
+      const PURE_READ_CALL_RE =
+        /\b(?:readFile|readdir|stat|lstat|fetch|generate\w*|summarize\w*|load\w*|list\w*|find\w*|get\w*|resolve\w*|query\w*|count\w*)\s*\(/;
+      const SIDE_EFFECT_RE =
+        /\b(?:write|delete|remove|rm|mkdir|unlink|create|insert|update|save|set|put|post|patch|commit|close|open|start|stop|connect|flush|send|emit|exec|run|spawn|kill|lock|unlock|acquire|release|sleep|wait|delay|ensure|init|setup|apply|migrate)\w*\s*\(/i;
+
+      for (let i = 0; i < node.statements.length - 1; i++) {
+        const s1 = node.statements[i];
+        const s2 = node.statements[i + 1];
+        if (!ts.isVariableStatement(s1) || !ts.isVariableStatement(s2)) continue;
+        if (s1.declarationList.declarations.length !== 1 || s2.declarationList.declarations.length !== 1) continue;
+        const d1 = s1.declarationList.declarations[0];
+        const d2 = s2.declarationList.declarations[0];
+        if (!d1.initializer || !ts.isAwaitExpression(d1.initializer)) continue;
+        if (!d2.initializer || !ts.isAwaitExpression(d2.initializer)) continue;
+        if (!ts.isCallExpression(d1.initializer.expression) || !ts.isCallExpression(d2.initializer.expression)) continue;
+
+        const call1Text = d1.initializer.expression.getText(sf);
+        const call2Text = d2.initializer.expression.getText(sf);
+        if (!PURE_READ_CALL_RE.test(call1Text) || !PURE_READ_CALL_RE.test(call2Text)) continue;
+        if (SIDE_EFFECT_RE.test(call1Text) || SIDE_EFFECT_RE.test(call2Text)) continue;
+
+        // Collect all bound identifier names from d1.name
+        const boundNames = [];
+        function collectBindings(nameNode) {
+          if (ts.isIdentifier(nameNode)) boundNames.push(nameNode.text);
+          else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+            for (const el of nameNode.elements) {
+              if (ts.isBindingElement(el)) collectBindings(el.name);
+            }
+          }
+        }
+        collectBindings(d1.name);
+        if (boundNames.length === 0) continue;
+
+        const dependsOnFirst = boundNames.some((b) => new RegExp(`\\b${b.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(call2Text));
+        if (!dependsOnFirst) {
+          push(
+            "serial-independent-awaits",
+            "medium",
+            s2,
+            "Two independent read/generate `await` calls run sequentially, doubling wall-clock latency.",
+            "Run both independent async calls concurrently with `const [a, b] = await Promise.all([...])`.",
+          );
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 25: hot-history-stringify (Pi swarm #7: anthropic-messages.ts)
+    // Flags `JSON.stringify(messages, replacer)` or `JSON.stringify(messages)`
+    // inside a hash/key/prefix/cache/digest function (O(N^2) over session length).
+    // -----------------------------------------------------------------------
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === "JSON" &&
+      node.expression.name.text === "stringify" &&
+      node.arguments.length >= 1
+    ) {
+      const arg0Text = node.arguments[0].getText(sf);
+      const isHistoryArg = /^(?:messages|history|conversation|turns|transcript|prefixMessages|allMessages)$/i.test(
+        arg0Text,
+      );
+      const hasReplacer =
+        node.arguments.length >= 2 &&
+        node.arguments[1].kind !== ts.SyntaxKind.NullKeyword &&
+        node.arguments[1].kind !== ts.SyntaxKind.UndefinedKeyword;
+      const inHashFn = Boolean(
+        ctx.fnName && /(?:hash|key|digest|prefix|cache|fingerprint|signature)/i.test(ctx.fnName),
+      );
+      if (isHistoryArg && (hasReplacer || inHashFn)) {
+        push(
+          "hot-history-stringify",
+          "high",
+          node,
+          `\`JSON.stringify(${arg0Text}, ...)\` re-serializes the full conversation history (O(N^2) across turns in long/image-heavy sessions).`,
+          "Cache per-message normalized digests in a `WeakMap` keyed by message object identity and hash incrementally.",
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 26: serial-fs-loop (Pi swarm #14: base-code-changes.ts)
+    // Flags `for (... of files)` loops that serially `await` readFile/esbuild/build
+    // with no early `break`/`return` and no writes/mutations.
+    // -----------------------------------------------------------------------
+    if (ts.isForOfStatement(node)) {
+      const iterText = node.expression.getText(sf);
+      const bodyText = node.statement.getText(sf);
+      const isSmallLiteralIter = ts.isArrayLiteralExpression(node.expression) && node.expression.elements.length <= 4;
+      const hasSerialReadOrBuild =
+        /\bawait\s+(?:[\w$.]+\.)?(?:readFile|esbuildBuild|build|transform|bundle)\s*\(/.test(bodyText);
+      const hasEarlyExit = /\b(?:break|return)\b/.test(bodyText);
+      const hasWriteOrMutate = /\b(?:writeFile|mkdir|rm|unlink|rename|appendFile|copyFile|chmod)\s*\(/.test(bodyText);
+      if (!isSmallLiteralIter && hasSerialReadOrBuild && !hasEarlyExit && !hasWriteOrMutate && !/^\[/.test(iterText)) {
+        push(
+          "serial-fs-loop",
+          "medium",
+          node,
+          "Loop serially awaits `readFile`/build calls one file at a time instead of running with bounded concurrency.",
+          "Process independent files with bounded concurrency (e.g. a worker pool of 8 or `Promise.all`).",
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 27: async-start-timer-leak (Pi swarm #16: text-session.ts)
+    // Flags async functions/methods that directly `await` and then directly call
+    // `setInterval(...)` (not in nested closures) without checking a lifecycle
+    // closed/disposed/stopped flag in between.
+    // -----------------------------------------------------------------------
+    if (
+      (ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)) &&
+      node.body &&
+      ts.isBlock(node.body) &&
+      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+    ) {
+      let lastDirectAwaitPos = -1;
+      let directIntervalNode = null;
+      function scanOwnScope(n) {
+        if (!n) return;
+        if (
+          n !== node.body &&
+          (ts.isFunctionDeclaration(n) ||
+            ts.isFunctionExpression(n) ||
+            ts.isArrowFunction(n) ||
+            ts.isMethodDeclaration(n))
+        ) {
+          return; // Do not descend into nested functions/closures
+        }
+        if (ts.isAwaitExpression(n)) {
+          if (directIntervalNode === null) lastDirectAwaitPos = Math.max(lastDirectAwaitPos, n.getEnd());
+        } else if (
+          ts.isCallExpression(n) &&
+          ((ts.isIdentifier(n.expression) && n.expression.text === "setInterval") ||
+            (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "setInterval"))
+        ) {
+          if (directIntervalNode === null) directIntervalNode = n;
+        }
+        ts.forEachChild(n, scanOwnScope);
+      }
+      scanOwnScope(node.body);
+      if (directIntervalNode && lastDirectAwaitPos >= 0 && lastDirectAwaitPos < directIntervalNode.getStart(sf)) {
+        const between = sourceText.slice(lastDirectAwaitPos, directIntervalNode.getStart(sf));
+        const hasCloseGuard = /\b(?:closed|disposed|stopped|aborted|destroyed|cancelled|canceled)\b/i.test(between);
+        const fileHasLifecycleFlag = /\b(?:#?closed|#?disposed|#?stopped|#?destroyed)\b/.test(sourceText);
+        if (!hasCloseGuard && fileHasLifecycleFlag) {
+          push(
+            "async-start-timer-leak",
+            "high",
+            directIntervalNode,
+            "`setInterval(...)` is started after an `await` without re-checking the closed/disposed flag — early `close()` permanently leaks the timer.",
+            "Re-check `if (this.#closed) return;` (and release handles acquired before the await) immediately before calling `setInterval`.",
+          );
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 29: jsonl-parse-before-filter (Pi swarm #19: session-manager.ts)
+    // Flags JSONL line loops that call `JSON.parse(line)` and immediately
+    // `continue` on `parsed.type !== ...` without pre-filtering the raw string.
+    // -----------------------------------------------------------------------
+    if (ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node)) {
+      const bodyText = node.statement.getText(sf);
+      const parseMatch = bodyText.match(
+        /\b(?:const|let)\s+([a-zA-Z_$]\w*)\s*(?::[^=]+)?=\s*JSON\.parse\(\s*([a-zA-Z_$]\w*)\s*\)/,
+      );
+      if (parseMatch) {
+        const parsedVar = parseMatch[1];
+        const lineVar = parseMatch[2];
+        const parseIdx = parseMatch.index ?? 0;
+        const beforeParse = bodyText.slice(0, parseIdx);
+        const afterParse = bodyText.slice(parseIdx + parseMatch[0].length);
+        const escapedParsed = parsedVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const escapedLine = lineVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const skipsByType = new RegExp(
+          `if\\s*\\([^)]*\\b${escapedParsed}\\.(?:type|kind|role)\\s*!==?[^)]*\\)\\s*(?:\\{[^}]*)?\\bcontinue\\b`,
+        ).test(afterParse);
+        const hasRawPrefilter = new RegExp(
+          `\\b${escapedLine}\\.(?:includes|startsWith|indexOf)\\s*\\(`,
+        ).test(beforeParse);
+        if (skipsByType && !hasRawPrefilter) {
+          push(
+            "jsonl-parse-before-filter",
+            "medium",
+            node,
+            `\`JSON.parse(${lineVar})\` parses every JSONL line (including multi-MB entries) before skipping on \`${parsedVar}.type\`/\`kind\`/\`role\`.`,
+            `Pre-filter \`${lineVar}\` with a cheap string check (e.g. \`${lineVar}.includes(...)\`) before calling \`JSON.parse\`.`,
+          );
+        }
+      }
+    }
+
     // Recurse with updated loop / sort / function / React context
     const isTsx = /\.tsx$|\.jsx$/i.test(filePath);
     if (isLoopStatement(node)) {
@@ -883,6 +1193,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const isHook = Boolean(fnName && /^use[A-Z]/.test(fnName));
       const nextCtx = {
         ...ctx,
+        fnName: fnName ?? ctx.fnName,
         inFunction: true,
         inReactComponent: isComponent ? true : ctx.inReactComponent,
         inReactHook: isHook ? true : ctx.inReactHook,
@@ -895,6 +1206,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   }
 
   visit(sf, {
+    fnName: null,
     inLoop: false,
     inSort: false,
     inFunction: false,
@@ -903,6 +1215,43 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     inUseMemo: false,
     inCallback: false,
   });
+
+  // -------------------------------------------------------------------------
+  // Rule 28: unbounded-session-cache (Pi swarm #17: openai-codex-responses.ts)
+  // Flags module-level `new Map()` / `new Set()` keyed by unbounded per-entity
+  // runtime IDs (session/thread/request/client/connection/stats/fallback/trace)
+  // that are mutated via `.set`/`.add` with no `.delete`/`.clear` (including
+  // via helper calls like `forgetExpired(map)`).
+  // -------------------------------------------------------------------------
+  const fileHasAnyDeleteOrClear = /\.(?:delete|clear)\s*\(/.test(sourceText);
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isNewExpression(decl.initializer)) continue;
+      if (!ts.isIdentifier(decl.initializer.expression)) continue;
+      const ctor = decl.initializer.expression.text;
+      if (ctor !== "Map" && ctor !== "Set") continue;
+      // Ignore constant lookup tables initialized with static elements
+      if (decl.initializer.arguments && decl.initializer.arguments.length > 0) continue;
+      const name = decl.name.text;
+      if (!/(?:session|thread|request|client|connection|stats|fallback|trace|socket|peer)/i.test(name)) continue;
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const mutates = new RegExp(`\\b${escaped}\\.(?:set|add)\\s*\\(`).test(sourceText);
+      const evicts = new RegExp(`\\b${escaped}\\.(?:delete|clear)\\s*\\(`).test(sourceText);
+      // Skip if passed into a helper in this file that performs `.delete()`/`.clear()` (e.g. `forgetExpired(map, now)`)
+      const passedToEvictHelper =
+        fileHasAnyDeleteOrClear && new RegExp(`\\w+\\([^)]*\\b${escaped}\\b[^)]*\\)`).test(sourceText);
+      if (mutates && !evicts && !passedToEvictHelper) {
+        push(
+          "unbounded-session-cache",
+          "high",
+          decl,
+          `Module-level \`${name}\` (${ctor}) grows monotonically via \`.set()\`/\`.add()\` with no \`.delete()\` or \`.clear()\` anywhere in this module.`,
+          `Delete entries on session/request teardown and/or enforce a bounded LRU cap on \`${name}\`.`,
+        );
+      }
+    }
+  }
 
   if (abortAdds.length > 0 && !hasAbortRemove) {
     for (const addNode of abortAdds) {
