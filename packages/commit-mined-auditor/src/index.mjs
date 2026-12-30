@@ -3724,6 +3724,593 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanDescriptorRoundtrip(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 58: set-from-array-in-loop (Excalidraw #12180 84e3f5a4, #12183 74423812)
+  // Flags rebuilding `new Set(outer)` / `new Map(outer)` (or `.map()` /
+  // `Array.from(outer, ...)` / `Object.keys|values|entries(outer)`) inside a
+  // loop when `outer` is loop-invariant and the Set/Map is only read (`.has` /
+  // `.get` / `.size`) without mutation or escape — turning O(N) into O(N*M).
+  // -------------------------------------------------------------------------
+  if (/\bnew\s+(?:Set|Map)\s*\(/.test(sourceText)) {
+    const ITER_LOOP_HOFS = new Set([
+      "forEach",
+      "map",
+      "filter",
+      "reduce",
+      "reduceRight",
+      "some",
+      "every",
+      "find",
+      "findIndex",
+      "flatMap",
+    ]);
+    const MUTATING_METHODS = new Set([
+      "push",
+      "pop",
+      "shift",
+      "unshift",
+      "splice",
+      "sort",
+      "reverse",
+      "fill",
+      "copyWithin",
+      "set",
+      "add",
+      "delete",
+      "clear",
+    ]);
+    const READONLY_COLLECTION_PROPS = new Set(["has", "get", "size"]);
+
+    const unwrapParens = (expr) => {
+      let cur = expr;
+      while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur))) {
+        cur = cur.expression;
+      }
+      return cur;
+    };
+
+    const extractCollectionSourceIdent = (arg) => {
+      const cur = unwrapParens(arg);
+      if (!cur) return null;
+      if (ts.isIdentifier(cur)) return cur.text;
+      if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+        const recv = unwrapParens(cur.expression.expression);
+        const method = cur.expression.name.text;
+        if (
+          ts.isIdentifier(recv) &&
+          (method === "map" ||
+            method === "filter" ||
+            method === "keys" ||
+            method === "values" ||
+            method === "entries")
+        ) {
+          return recv.text;
+        }
+        if (
+          ts.isIdentifier(recv) &&
+          ((recv.text === "Array" && method === "from") ||
+            (recv.text === "Object" &&
+              (method === "keys" || method === "values" || method === "entries"))) &&
+          cur.arguments.length >= 1
+        ) {
+          const first = unwrapParens(cur.arguments[0]);
+          if (ts.isIdentifier(first)) return first.text;
+        }
+      }
+      return null;
+    };
+
+    const collectDeclaredInNode = (root) => {
+      const names = new Set();
+      const addBinding = (binding) => {
+        if (!binding) return;
+        if (ts.isIdentifier(binding)) {
+          names.add(binding.text);
+        } else if (ts.isObjectBindingPattern(binding) || ts.isArrayBindingPattern(binding)) {
+          for (const el of binding.elements) {
+            if (ts.isBindingElement(el)) addBinding(el.name);
+          }
+        }
+      };
+      const walk = (node) => {
+        if (!node) return;
+        if (ts.isVariableDeclaration(node)) addBinding(node.name);
+        else if (ts.isParameter(node)) addBinding(node.name);
+        else if (ts.isFunctionDeclaration(node) && node.name) names.add(node.name.text);
+        ts.forEachChild(node, walk);
+      };
+      walk(root);
+      return names;
+    };
+
+    const isIdentMutatedInNode = (root, identName) => {
+      let mutated = false;
+      const walk = (node) => {
+        if (!node || mutated) return;
+        if (
+          ts.isBinaryExpression(node) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+          ts.isIdentifier(node.left) &&
+          node.left.text === identName
+        ) {
+          mutated = true;
+          return;
+        }
+        if (
+          ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          ts.isIdentifier(node.expression.expression) &&
+          node.expression.expression.text === identName &&
+          MUTATING_METHODS.has(node.expression.name.text)
+        ) {
+          mutated = true;
+          return;
+        }
+        ts.forEachChild(node, walk);
+      };
+      walk(root);
+      return mutated;
+    };
+
+    const isReadOnlyNonEscapingVar = (loopNode, declNode, varName) => {
+      let readOnlyHits = 0;
+      let unsafeUse = false;
+      const walk = (node) => {
+        if (!node || unsafeUse) return;
+        if (node === declNode.name) return;
+        if (ts.isIdentifier(node) && node.text === varName) {
+          const parent = node.parent;
+          if (
+            parent &&
+            ts.isPropertyAccessExpression(parent) &&
+            parent.expression === node &&
+            READONLY_COLLECTION_PROPS.has(parent.name.text)
+          ) {
+            readOnlyHits += 1;
+            return;
+          }
+          // Skip property name position (`obj.s`)
+          if (parent && ts.isPropertyAccessExpression(parent) && parent.name === node) {
+            return;
+          }
+          unsafeUse = true;
+          return;
+        }
+        ts.forEachChild(node, walk);
+      };
+      walk(loopNode);
+      return !unsafeUse && readOnlyHits > 0;
+    };
+
+    const scanSetInLoop = (n, loopStack) => {
+      if (!n) return;
+      if (
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n)
+      ) {
+        ts.forEachChild(n, (c) => scanSetInLoop(c, [...loopStack, n]));
+        return;
+      }
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ITER_LOOP_HOFS.has(n.expression.name.text) &&
+        n.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+      ) {
+        const cb = n.arguments[0];
+        scanSetInLoop(n.expression, loopStack);
+        scanSetInLoop(cb, [...loopStack, cb]);
+        for (let i = 1; i < n.arguments.length; i++) {
+          scanSetInLoop(n.arguments[i], loopStack);
+        }
+        return;
+      }
+      if (
+        loopStack.length > 0 &&
+        ts.isNewExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        (n.expression.text === "Set" || n.expression.text === "Map") &&
+        n.arguments &&
+        n.arguments.length === 1
+      ) {
+        const srcName = extractCollectionSourceIdent(n.arguments[0]);
+        const innerLoop = loopStack[loopStack.length - 1];
+        if (srcName) {
+          const declaredInLoop = loopStack.some((lp) => collectDeclaredInNode(lp).has(srcName));
+          if (!declaredInLoop && !isIdentMutatedInNode(innerLoop, srcName)) {
+            const parent = n.parent;
+            const isInlineRead =
+              parent &&
+              ts.isPropertyAccessExpression(parent) &&
+              parent.expression === n &&
+              READONLY_COLLECTION_PROPS.has(parent.name.text);
+            const isReadOnlyLocal =
+              parent &&
+              ts.isVariableDeclaration(parent) &&
+              parent.initializer === n &&
+              ts.isIdentifier(parent.name) &&
+              isReadOnlyNonEscapingVar(innerLoop, parent, parent.name.text);
+
+            if (isInlineRead || isReadOnlyLocal) {
+              push(
+                "set-from-array-in-loop",
+                "high",
+                n,
+                `\`new ${n.expression.text}(${srcName}...)\` rebuilds a lookup collection on every loop iteration from a loop-invariant source (O(N * M)).`,
+                `Hoist \`new ${n.expression.text}(...)\` before the loop (or cache it in a WeakMap keyed by \`${srcName}\`) so each iteration does O(1) lookup.`,
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanSetInLoop(c, loopStack));
+    };
+    scanSetInLoop(sf, []);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 59: object-spread-accumulate-in-loop (Excalidraw #12692 2c3dcc06)
+  // Flags `acc = { ...acc, ... }` inside a `for`/`for..of`/`for..in`/`while`
+  // loop where `acc` is declared outside the loop and the branch does not
+  // immediately exit (`break`/`return`). Copies all keys on every iteration -> O(N^2).
+  // -------------------------------------------------------------------------
+  if (/\{\s*\.\.\./.test(sourceText)) {
+    const collectLoopDecls = (root) => {
+      const names = new Set();
+      const addBinding = (b) => {
+        if (!b) return;
+        if (ts.isIdentifier(b)) names.add(b.text);
+        else if (ts.isObjectBindingPattern(b) || ts.isArrayBindingPattern(b)) {
+          for (const el of b.elements) if (ts.isBindingElement(el)) addBinding(el.name);
+        }
+      };
+      const walk = (node) => {
+        if (!node) return;
+        if (ts.isVariableDeclaration(node)) addBinding(node.name);
+        ts.forEachChild(node, walk);
+      };
+      walk(root);
+      return names;
+    };
+
+    const isSingleShotBranch = (stmt) => {
+      if (!stmt || !stmt.parent || !ts.isBlock(stmt.parent)) return false;
+      const stmts = stmt.parent.statements;
+      const idx = stmts.indexOf(stmt);
+      if (idx === -1) return false;
+      for (let i = idx + 1; i < stmts.length; i++) {
+        if (ts.isBreakStatement(stmts[i]) || ts.isReturnStatement(stmts[i])) return true;
+      }
+      return false;
+    };
+
+    const scanObjectSpreadLoop = (n, loopStack) => {
+      if (!n) return;
+      if (
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n)
+      ) {
+        ts.forEachChild(n, (c) => scanObjectSpreadLoop(c, [...loopStack, n]));
+        return;
+      }
+      if (ts.isFunctionLike(n) && !ts.isSourceFile(n)) {
+        // Reset loop stack inside nested function boundaries
+        ts.forEachChild(n, (c) => scanObjectSpreadLoop(c, []));
+        return;
+      }
+      if (
+        loopStack.length > 0 &&
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(n.left) &&
+        ts.isObjectLiteralExpression(n.right)
+      ) {
+        const accName = n.left.text;
+        const spreadsSelf = n.right.properties.some(
+          (p) =>
+            ts.isSpreadAssignment(p) &&
+            ts.isIdentifier(p.expression) &&
+            p.expression.text === accName,
+        );
+        // Require a growing key set: either a computed property `[k]: v` or a second
+        // spread `...other`. Updating fixed static fields (`{ ...totals, count: x }`)
+        // is O(1) keys per iteration, not O(N^2).
+        const growsKeySet = n.right.properties.some(
+          (p) =>
+            (ts.isPropertyAssignment(p) && ts.isComputedPropertyName(p.name)) ||
+            (ts.isSpreadAssignment(p) &&
+              !(ts.isIdentifier(p.expression) && p.expression.text === accName)),
+        );
+        if (spreadsSelf && growsKeySet) {
+          const declaredInLoop = loopStack.some((lp) => collectLoopDecls(lp).has(accName));
+          const exprStmt = n.parent && ts.isExpressionStatement(n.parent) ? n.parent : null;
+          if (!declaredInLoop && !isSingleShotBranch(exprStmt)) {
+            push(
+              "object-spread-accumulate-in-loop",
+              "high",
+              n,
+              `\`${accName} = { ...${accName}, ... }\` inside a loop shallow-copies every accumulated key on each iteration (O(N^2) allocations).`,
+              `Clone \`${accName}\` once before the loop (\`const next = { ...${accName} }\`), mutate properties in place inside the loop, and assign once afterward.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanObjectSpreadLoop(c, loopStack));
+    };
+    scanObjectSpreadLoop(sf, []);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 60: wasm-delete-without-finally (Excalidraw #12755 f4e5226a)
+  // Flags 0-argument `.delete()` calls (Emscripten/WASM C++ heap deallocation;
+  // Map/Set/Headers.delete always require 1 key argument) outside a `finally`
+  // block when the file has a WASM/Emscripten signal and fallible work precedes it.
+  // -------------------------------------------------------------------------
+  if (
+    /\.delete\s*\(\s*\)/.test(sourceText) &&
+    /\b(?:wasm|emscripten|embind|WebAssembly|woff2|canvaskit|opencv|tree-sitter|onnx|yoga)\b/i.test(
+      sourceText,
+    )
+  ) {
+    const CLEANUP_FN_RE =
+      /(?:dispose|destroy|cleanup|cleanUp|free|close|release|teardown|unmount|delete)/i;
+    const NON_WASM_RECEIVER_RE = /^(?:cursor|file|entry|record|row|doc|item|req|request|tx)$/i;
+
+    const isInsideFinallyOfEnclosingFn = (node) => {
+      let cur = node.parent;
+      while (cur && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
+        if (cur.parent && ts.isTryStatement(cur.parent) && cur.parent.finallyBlock === cur) {
+          return true;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const getEnclosingFunction = (node) => {
+      let cur = node.parent;
+      while (cur && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
+        cur = cur.parent;
+      }
+      return cur && ts.isFunctionLike(cur) ? cur : null;
+    };
+
+    const getEnclosingFnName = (fnNode) => {
+      if (!fnNode) return "";
+      if (fnNode.name && ts.isIdentifier(fnNode.name)) return fnNode.name.text;
+      if (
+        fnNode.parent &&
+        ts.isVariableDeclaration(fnNode.parent) &&
+        ts.isIdentifier(fnNode.parent.name)
+      ) {
+        return fnNode.parent.name.text;
+      }
+      if (
+        fnNode.parent &&
+        ts.isPropertyAssignment(fnNode.parent) &&
+        ts.isIdentifier(fnNode.parent.name)
+      ) {
+        return fnNode.parent.name.text;
+      }
+      return "";
+    };
+
+    const hasFallibleWorkBefore = (fnNode, callNode) => {
+      let found = false;
+      const callStart = callNode.getStart(sf);
+      const walk = (node) => {
+        if (!node || found) return;
+        if (node.getStart(sf) >= callStart) return;
+        if (
+          ts.isForStatement(node) ||
+          ts.isForOfStatement(node) ||
+          ts.isForInStatement(node) ||
+          ts.isWhileStatement(node) ||
+          ts.isReturnStatement(node) ||
+          ts.isThrowStatement(node) ||
+          ts.isNewExpression(node) ||
+          (ts.isCallExpression(node) && node !== callNode)
+        ) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(node, walk);
+      };
+      if (fnNode.body) walk(fnNode.body);
+      return found;
+    };
+
+    const scanWasmDelete = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        n.arguments.length === 0 &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "delete" &&
+        ts.isIdentifier(n.expression.expression) &&
+        !NON_WASM_RECEIVER_RE.test(n.expression.expression.text)
+      ) {
+        const fnNode = getEnclosingFunction(n);
+        const fnName = getEnclosingFnName(fnNode);
+        if (
+          fnNode &&
+          !CLEANUP_FN_RE.test(fnName) &&
+          !isInsideFinallyOfEnclosingFn(n) &&
+          hasFallibleWorkBefore(fnNode, n)
+        ) {
+          push(
+            "wasm-delete-without-finally",
+            "high",
+            n,
+            `0-argument \`${n.expression.expression.text}.delete()\` (WASM/native heap free) is called outside a \`finally\` block, leaking linear memory on any thrown error or early return.`,
+            `Wrap the use of \`${n.expression.expression.text}\` in \`try { ... } finally { ${n.expression.expression.text}.delete(); }\`.`,
+          );
+        }
+      }
+      ts.forEachChild(n, scanWasmDelete);
+    };
+    scanWasmDelete(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 61: canvas-create-in-loop (Excalidraw #8267 bd7b778f, #13106 9743fa54)
+  // Flags creating a throwaway `document.createElement("canvas")` or
+  // `new OffscreenCanvas(...)` inside a loop when the canvas variable never
+  // escapes the loop (not returned, pushed, stored, or appended to the DOM).
+  // -------------------------------------------------------------------------
+  if (/(?:createElement\s*\(\s*["']canvas["']\s*\)|new\s+OffscreenCanvas\s*\()/.test(sourceText)) {
+    const ITER_LOOP_HOFS = new Set([
+      "forEach",
+      "map",
+      "filter",
+      "reduce",
+      "reduceRight",
+      "flatMap",
+    ]);
+    const ESCAPE_METHODS = new Set([
+      "push",
+      "unshift",
+      "set",
+      "add",
+      "appendChild",
+      "append",
+      "prepend",
+      "insertBefore",
+      "replaceChild",
+      "replaceWith",
+      "resolve",
+    ]);
+
+    const isCanvasCreateExpr = (expr) => {
+      if (!expr) return false;
+      if (
+        ts.isNewExpression(expr) &&
+        ts.isIdentifier(expr.expression) &&
+        expr.expression.text === "OffscreenCanvas"
+      ) {
+        return true;
+      }
+      if (
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        expr.expression.name.text === "createElement" &&
+        expr.arguments.length >= 1 &&
+        ts.isStringLiteral(expr.arguments[0]) &&
+        expr.arguments[0].text === "canvas"
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const canvasVarEscapesLoop = (loopNode, declNode, varName) => {
+      let escapes = false;
+      const walk = (node) => {
+        if (!node || escapes) return;
+        if (node === declNode.name) return;
+        if (ts.isIdentifier(node) && node.text === varName) {
+          const parent = node.parent;
+          if (!parent) return;
+          if (ts.isPropertyAccessExpression(parent) && parent.name === node) return;
+          if (ts.isPropertyAccessExpression(parent) && parent.expression === node) return;
+          if (
+            ts.isReturnStatement(parent) ||
+            ts.isArrayLiteralExpression(parent) ||
+            ts.isPropertyAssignment(parent) ||
+            ts.isShorthandPropertyAssignment(parent) ||
+            ts.isSpreadElement(parent)
+          ) {
+            escapes = true;
+            return;
+          }
+          if (
+            ts.isBinaryExpression(parent) &&
+            parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            parent.right === node
+          ) {
+            escapes = true;
+            return;
+          }
+          if (ts.isCallExpression(parent) && parent.arguments.includes(node)) {
+            if (
+              ts.isPropertyAccessExpression(parent.expression) &&
+              ESCAPE_METHODS.has(parent.expression.name.text)
+            ) {
+              escapes = true;
+              return;
+            }
+            if (ts.isIdentifier(parent.expression) && parent.expression.text === "resolve") {
+              escapes = true;
+              return;
+            }
+          }
+        }
+        ts.forEachChild(node, walk);
+      };
+      walk(loopNode);
+      return escapes;
+    };
+
+    const scanCanvasInLoop = (n, loopStack) => {
+      if (!n) return;
+      if (
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n)
+      ) {
+        ts.forEachChild(n, (c) => scanCanvasInLoop(c, [...loopStack, n]));
+        return;
+      }
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ITER_LOOP_HOFS.has(n.expression.name.text) &&
+        n.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+      ) {
+        const cb = n.arguments[0];
+        scanCanvasInLoop(n.expression, loopStack);
+        scanCanvasInLoop(cb, [...loopStack, cb]);
+        for (let i = 1; i < n.arguments.length; i++) {
+          scanCanvasInLoop(n.arguments[i], loopStack);
+        }
+        return;
+      }
+      if (loopStack.length > 0 && isCanvasCreateExpr(n)) {
+        const innerLoop = loopStack[loopStack.length - 1];
+        const parent = n.parent;
+        if (
+          parent &&
+          ts.isVariableDeclaration(parent) &&
+          parent.initializer === n &&
+          ts.isIdentifier(parent.name)
+        ) {
+          if (!canvasVarEscapesLoop(innerLoop, parent, parent.name.text)) {
+            push(
+              "canvas-create-in-loop",
+              "high",
+              n,
+              `Allocating a throwaway \`${n.getText(sf)}\` inside a loop creates a new 2D/GPU backing store on every iteration.`,
+              "Hoist a single scratch canvas outside the loop (or cache it per element/worker) and clear/resize it between iterations.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanCanvasInLoop(c, loopStack));
+    };
+    scanCanvasInLoop(sf, []);
+  }
+
   return findings;
 }
 

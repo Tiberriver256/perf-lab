@@ -1176,3 +1176,173 @@ export function injectSsrFlagFast(options: Record<string, any> | undefined, ssr:
     },
   );
 });
+
+test("Excalidraw-mined rules (Rules 58-61): Set-in-loop, object-spread-in-loop, wasm-delete, canvas-in-loop", () => {
+  withTempRepo(
+    {
+      "excalidraw-bad.ts": `
+// Rule 58: set-from-array-in-loop (Excalidraw #12180 / #12183)
+export function updateBound(changed: { id: string }[], all: { id: string }[]) {
+  const hits: string[] = [];
+  for (const el of all) {
+    const ids = new Set(changed.map((c) => c.id));
+    if (ids.has(el.id)) {
+      hits.push(el.id);
+    }
+  }
+  return hits;
+}
+
+export function checkInlineSet(changed: string[], all: string[]) {
+  return all.filter((id) => new Set(changed).has(id));
+}
+
+// Rule 59: object-spread-accumulate-in-loop (Excalidraw #12692)
+export function selectGroups(elements: { groupId?: string }[], state: Record<string, any>) {
+  let nextState = state;
+  for (const el of elements) {
+    if (el.groupId) {
+      nextState = { ...nextState, [el.groupId]: true };
+    }
+  }
+  return nextState;
+}
+
+export function mergeGroupState(items: Record<string, any>[], init: Record<string, any>) {
+  let acc = init;
+  for (const item of items) {
+    acc = { ...acc, ...item };
+  }
+  return acc;
+}
+
+// Rule 60: wasm-delete-without-finally (Excalidraw #12755)
+// woff2 wasm vector conversion
+export function convertWasmVector(vector: { size(): number; get(i: number): number; delete(): void }) {
+  const arr: number[] = [];
+  for (let i = 0; i < vector.size(); i++) {
+    arr.push(vector.get(i));
+  }
+  vector.delete();
+  return new Uint8Array(arr);
+}
+
+// Rule 61: canvas-create-in-loop (Excalidraw #8267 / #13106)
+export function renderLabels(ctx: CanvasRenderingContext2D, labels: string[]) {
+  for (const label of labels) {
+    const tempCanvas = document.createElement("canvas");
+    tempCanvas.width = 200;
+    tempCanvas.height = 40;
+    const tempCtx = tempCanvas.getContext("2d")!;
+    tempCtx.fillText(label, 0, 20);
+    ctx.drawImage(tempCanvas, 0, 0);
+  }
+}
+`,
+      "excalidraw-good.ts": `
+// Rule 58 fixed: hoisted Set + mutated/escaping Set are allowed
+export function updateBoundFast(changed: { id: string }[], all: { id: string }[]) {
+  const ids = new Set(changed.map((c) => c.id));
+  const hits: string[] = [];
+  for (const el of all) {
+    if (ids.has(el.id)) hits.push(el.id);
+  }
+  return hits;
+}
+
+export function clonePerIterationSet(base: string[], items: string[]) {
+  const results: Set<string>[] = [];
+  for (const item of items) {
+    const copy = new Set(base);
+    copy.add(item);
+    results.push(copy);
+  }
+  return results;
+}
+
+// Rule 59 fixed: fixed-field struct update & mutated local clone
+export function sumTotals(items: { count: number }[]) {
+  let totals = { count: 0, seen: 0 };
+  for (const item of items) {
+    totals = { ...totals, count: totals.count + item.count, seen: totals.seen + 1 };
+  }
+  return totals;
+}
+
+export function selectGroupsFast(elements: { groupId?: string }[], state: Record<string, any>) {
+  const nextState = { ...state };
+  for (const el of elements) {
+    if (el.groupId) nextState[el.groupId] = true;
+  }
+  return nextState;
+}
+
+// Rule 60 fixed: wrapped in try/finally + non-WASM cursor.delete()
+// woff2 wasm vector conversion
+export function convertWasmVectorSafe(vector: { size(): number; get(i: number): number; delete(): void }) {
+  try {
+    const arr: number[] = [];
+    for (let i = 0; i < vector.size(); i++) {
+      arr.push(vector.get(i));
+    }
+    return new Uint8Array(arr);
+  } finally {
+    vector.delete();
+  }
+}
+
+export function deleteIdbRow(cursor: { delete(): void }) {
+  const ok = Boolean(cursor);
+  if (ok) cursor.delete();
+}
+
+// Rule 61 fixed: hoisted scratch canvas & escaping cached canvases
+export function renderLabelsFast(ctx: CanvasRenderingContext2D, labels: string[]) {
+  const tempCanvas = document.createElement("canvas");
+  tempCanvas.width = 200;
+  tempCanvas.height = 40;
+  const tempCtx = tempCanvas.getContext("2d")!;
+  for (const label of labels) {
+    tempCtx.clearRect(0, 0, 200, 40);
+    tempCtx.fillText(label, 0, 20);
+    ctx.drawImage(tempCanvas, 0, 0);
+  }
+}
+
+export function buildTileCache(tiles: number[]) {
+  const cache = new Map<number, HTMLCanvasElement>();
+  for (const tile of tiles) {
+    const c = document.createElement("canvas");
+    cache.set(tile, c);
+  }
+  return cache;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("excalidraw-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("excalidraw-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("set-from-array-in-loop"), true);
+      assert.equal(rules.has("object-spread-accumulate-in-loop"), true);
+      assert.equal(rules.has("wasm-delete-without-finally"), true);
+      assert.equal(rules.has("canvas-create-in-loop"), true);
+      assert.equal(
+        badFindings.filter((f) => f.rule === "set-from-array-in-loop").length,
+        2,
+        "should detect both local read-only Set and inline Set in loop",
+      );
+      assert.equal(
+        badFindings.filter((f) => f.rule === "object-spread-accumulate-in-loop").length,
+        2,
+        "should detect both computed-key and dynamic-spread accumulation in loop",
+      );
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
