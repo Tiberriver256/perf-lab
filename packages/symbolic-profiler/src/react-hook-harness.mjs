@@ -647,6 +647,125 @@ export function createReactHookMock(dispatcher, resolveFrom = null) {
     }
   }
 
+  const createElement =
+    typeof realReact.createElement === "function"
+      ? realReact.createElement.bind(realReact)
+      : (type, props, ...children) => {
+          const nextProps = props ? { ...props } : {};
+          if (children.length === 1) nextProps.children = children[0];
+          else if (children.length > 1) nextProps.children = children;
+          return {
+            $$typeof: REACT_ELEMENT,
+            type,
+            key: props?.key ?? null,
+            ref: props?.ref ?? null,
+            props: nextProps,
+          };
+        };
+
+  const cloneElement =
+    typeof realReact.cloneElement === "function"
+      ? realReact.cloneElement.bind(realReact)
+      : (element, props, ...children) => {
+          const baseProps = element?.props ? { ...element.props } : {};
+          const mergedProps = props ? { ...baseProps, ...props } : baseProps;
+          if (children.length === 1) mergedProps.children = children[0];
+          else if (children.length > 1) mergedProps.children = children;
+          return {
+            ...element,
+            key: props?.key ?? element?.key ?? null,
+            ref: props?.ref ?? element?.ref ?? null,
+            props: mergedProps,
+          };
+        };
+
+  const isValidElement =
+    typeof realReact.isValidElement === "function"
+      ? realReact.isValidElement.bind(realReact)
+      : (obj) => Boolean(obj && typeof obj === "object" && "$$typeof" in obj);
+
+  const forwardRef =
+    typeof realReact.forwardRef === "function"
+      ? realReact.forwardRef.bind(realReact)
+      : (render) => {
+          const wrapped = (props, ref) =>
+            typeof render === "function" ? render(props, ref) : null;
+          wrapped.$$typeof = REACT_FORWARD_REF;
+          wrapped.render = render;
+          return wrapped;
+        };
+
+  const memo =
+    typeof realReact.memo === "function"
+      ? realReact.memo.bind(realReact)
+      : (component, compare = null) => {
+          if (typeof component === "function") {
+            const wrapped = (...args) => component(...args);
+            wrapped.$$typeof = REACT_MEMO;
+            wrapped.type = component;
+            wrapped.compare = compare;
+            return wrapped;
+          }
+          return { $$typeof: REACT_MEMO, type: component, compare };
+        };
+
+  const createRef =
+    typeof realReact.createRef === "function"
+      ? realReact.createRef.bind(realReact)
+      : () => ({ current: null });
+
+  const toChildArray = (children) => {
+    if (children == null || typeof children === "boolean") return [];
+    const flat = [];
+    const walk = (item) => {
+      if (item == null || typeof item === "boolean") return;
+      if (Array.isArray(item)) {
+        for (const sub of item) walk(sub);
+      } else {
+        flat.push(item);
+      }
+    };
+    walk(children);
+    return flat;
+  };
+
+  const Children = realReact.Children ?? {
+    map(children, fn, ctx) {
+      if (children == null) return children;
+      return toChildArray(children).map((c, i) => fn.call(ctx, c, i));
+    },
+    forEach(children, fn, ctx) {
+      toChildArray(children).forEach((c, i) => fn.call(ctx, c, i));
+    },
+    count(children) {
+      return toChildArray(children).length;
+    },
+    only(children) {
+      const arr = toChildArray(children);
+      if (arr.length !== 1) throw new Error("React.Children.only expected a single React element");
+      return arr[0];
+    },
+    toArray: toChildArray,
+  };
+
+  class FallbackComponent {
+    constructor(props, context) {
+      this.props = props ?? {};
+      this.context = context;
+      this.state = null;
+      this.refs = {};
+    }
+    setState(partial, cb) {
+      const next = typeof partial === "function" ? partial(this.state, this.props) : partial;
+      this.state = next && typeof next === "object" ? { ...this.state, ...next } : next;
+      if (typeof cb === "function") cb();
+    }
+    forceUpdate(cb) {
+      if (typeof cb === "function") cb();
+    }
+  }
+  FallbackComponent.prototype.isReactComponent = {};
+
   const createContext =
     typeof realReact.createContext === "function"
       ? realReact.createContext.bind(realReact)
@@ -659,7 +778,28 @@ export function createReactHookMock(dispatcher, resolveFrom = null) {
         });
 
   const mock = {
+    version: "19.0.0-sym",
+    Fragment: REACT_FRAGMENT,
+    StrictMode: REACT_FRAGMENT,
+    Suspense: REACT_FRAGMENT,
+    Profiler: REACT_FRAGMENT,
+    Component: FallbackComponent,
+    PureComponent: FallbackComponent,
+    startTransition: (fn) => {
+      if (typeof fn === "function") fn();
+    },
+    lazy: (factory) => ({ $$typeof: Symbol.for("react.lazy"), _init: factory }),
+    cache: (fn) => fn,
+    use: (val) =>
+      val && typeof val === "object" && "_currentValue" in val ? val._currentValue : val,
     ...realReact,
+    createElement,
+    cloneElement,
+    isValidElement,
+    forwardRef,
+    memo,
+    createRef,
+    Children,
     createContext,
     ...dispatcher.hooks,
   };
@@ -669,6 +809,8 @@ export function createReactHookMock(dispatcher, resolveFrom = null) {
 
 const REACT_FRAGMENT = Symbol.for("react.fragment");
 const REACT_ELEMENT = Symbol.for("react.transitional.element");
+const REACT_FORWARD_REF = Symbol.for("react.forward_ref");
+const REACT_MEMO = Symbol.for("react.memo");
 
 /**
  * Lightweight JSX runtime mock (`react/jsx-runtime` & `react/jsx-dev-runtime`) so `.tsx`/`.jsx`

@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createIoBoundary, profileTarget } from "../src/index.mjs";
+import {
+  createIoBoundary,
+  createReactHookDispatcher,
+  createReactHookMock,
+  profileTarget,
+} from "../src/index.mjs";
 
 test("profileTarget auto-profiles React Hooks with full mount + effect + re-render lifecycle and catches O(N^2) useMemo", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-hook-test-"));
@@ -181,4 +186,27 @@ export function SummaryPanel(props: { items: Array<{ id: string; group: string }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("createReactHookMock provides forwardRef, memo, createElement, Children, and createRef fallbacks", () => {
+  const dispatcher = createReactHookDispatcher();
+  const mock = createReactHookMock(dispatcher);
+
+  assert.equal(typeof mock.forwardRef, "function");
+  assert.equal(typeof mock.memo, "function");
+  assert.equal(typeof mock.createElement, "function");
+  assert.equal(typeof mock.cloneElement, "function");
+  assert.equal(typeof mock.isValidElement, "function");
+  assert.equal(typeof mock.createRef, "function");
+  assert.equal(typeof mock.Children?.toArray, "function");
+  assert.equal(mock.default, mock);
+
+  const Forwarded = mock.forwardRef((props, ref) => ({ props, ref }));
+  const Memoized = mock.memo(Forwarded);
+  assert.equal(typeof Forwarded, "function");
+  assert.equal(typeof Memoized, "function");
+
+  const el = mock.createElement("div", { id: "a" }, "hello");
+  assert.equal(mock.isValidElement(el), true);
+  assert.deepEqual(mock.createRef(), { current: null });
 });

@@ -14,6 +14,11 @@ import {
   instrumentSource,
   runPromiseCombinatorPatch,
 } from "./instrument.mjs";
+import {
+  createJsxRuntimeMock,
+  createReactHookDispatcher,
+  createReactHookMock,
+} from "./react-hook-harness.mjs";
 
 const hostRequire = createRequire(import.meta.url);
 
@@ -420,6 +425,46 @@ export function discoverWorkspacePackages(repoRoot) {
     }
   }
 
+  // Also inspect package.json `workspaces` (array or `{ packages: [...] }`)
+  const rootPkgPath = path.join(absRoot, "package.json");
+  if (fileExists(rootPkgPath)) {
+    try {
+      const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, "utf8"));
+      const wsList = Array.isArray(rootPkg?.workspaces)
+        ? rootPkg.workspaces
+        : Array.isArray(rootPkg?.workspaces?.packages)
+          ? rootPkg.workspaces.packages
+          : [];
+      for (const pattern of wsList) {
+        if (typeof pattern !== "string" || pattern.startsWith("!")) continue;
+        const clean = pattern.replace(/^\.\//, "").replace(/\/+$/, "");
+        const base = clean.split("*")[0].replace(/\/+$/, "");
+        if (base && !candidateRoots.includes(base)) candidateRoots.push(base);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function registerPackageDir(pkgDir) {
+    const pkgJsonPath = path.join(pkgDir, "package.json");
+    if (!fileExists(pkgJsonPath)) return false;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+      if (pkg?.name && typeof pkg.name === "string") {
+        packages.set(pkg.name, {
+          name: pkg.name,
+          dir: pkgDir,
+          pkg,
+        });
+        return true;
+      }
+    } catch {
+      // ignore invalid package.json
+    }
+    return false;
+  }
+
   for (const relBase of candidateRoots) {
     const baseDir = path.join(absRoot, relBase);
     if (!dirExists(baseDir)) continue;
@@ -432,19 +477,19 @@ export function discoverWorkspacePackages(repoRoot) {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const pkgDir = path.join(baseDir, entry.name);
-      const pkgJsonPath = path.join(pkgDir, "package.json");
-      if (!fileExists(pkgJsonPath)) continue;
-      try {
-        const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
-        if (pkg?.name && typeof pkg.name === "string") {
-          packages.set(pkg.name, {
-            name: pkg.name,
-            dir: pkgDir,
-            pkg,
-          });
+      if (registerPackageDir(pkgDir)) continue;
+      // Support scoped workspace directories like `packages/@react-aria/*` or `packages/@scope/*`
+      if (entry.name.startsWith("@")) {
+        let scopedEntries;
+        try {
+          scopedEntries = fs.readdirSync(pkgDir, { withFileTypes: true });
+        } catch {
+          continue;
         }
-      } catch {
-        // ignore invalid package.json
+        for (const scoped of scopedEntries) {
+          if (!scoped.isDirectory()) continue;
+          registerPackageDir(path.join(pkgDir, scoped.name));
+        }
       }
     }
   }
@@ -1506,6 +1551,64 @@ export function createWorkspaceModuleLoader({
   const resolveCache = new Map(); // `${dir}\0${spec}` -> absPath | null
   const dirRequireCache = new Map(); // dir -> createRequire(absFile)
   const directHelpersCache = new Map(); // absFile -> string[]
+  let fallbackReactMock = null;
+  let fallbackJsxRuntimeMock = null;
+
+  function getFallbackReactModule(spec) {
+    if (spec === "react") {
+      if (!fallbackReactMock) {
+        fallbackReactMock = createReactHookMock(createReactHookDispatcher());
+      }
+      return fallbackReactMock;
+    }
+    if (spec === "react/jsx-runtime" || spec === "react/jsx-dev-runtime") {
+      if (!fallbackJsxRuntimeMock) {
+        fallbackJsxRuntimeMock = createJsxRuntimeMock();
+      }
+      return fallbackJsxRuntimeMock;
+    }
+    return null;
+  }
+
+  function tryResolveGlobImport(spec, dir) {
+    if (!spec || !spec.includes("*") || !spec.startsWith(".")) return null;
+    const slashIdx = spec.lastIndexOf("/");
+    const dirPart = slashIdx >= 0 ? spec.slice(0, slashIdx) : ".";
+    const filePattern = slashIdx >= 0 ? spec.slice(slashIdx + 1) : spec;
+    const absDir = path.resolve(dir, dirPart);
+    const patternRe = new RegExp(
+      `^${filePattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`,
+    );
+    const map = {};
+    if (dirExists(absDir)) {
+      let entries;
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        entries = [];
+      }
+      for (const ent of entries) {
+        if (!ent.isFile() || !patternRe.test(ent.name)) continue;
+        const absFile = path.join(absDir, ent.name);
+        const key = ent.name.replace(/\.[^.]+$/, "");
+        if (ent.name.endsWith(".json")) {
+          let parsed = jsonCache.get(absFile);
+          if (parsed === undefined) {
+            try {
+              parsed = JSON.parse(readSourceCached(absFile));
+            } catch {
+              parsed = {};
+            }
+            jsonCache.set(absFile, parsed);
+          }
+          map[key] = parsed;
+        } else {
+          map[key] = absFile;
+        }
+      }
+    }
+    return { default: map, ...map };
+  }
 
   // Shared uninstrumented VM context + evaluated module cache so pure workspace
   // dependencies (types, schemas, utils, barrels) are evaluated ONCE per worker
@@ -1890,6 +1993,9 @@ export function createWorkspaceModuleLoader({
         return loadSharedRawModule(resolved, root, activeStubs);
       }
 
+      const globMod = tryResolveGlobImport(spec, dir);
+      if (globMod) return globMod;
+
       const targetReq = getDirRequire(absFile);
       if (targetReq) {
         try {
@@ -1902,11 +2008,19 @@ export function createWorkspaceModuleLoader({
           try {
             return hostRequire(spec);
           } catch {
+            const reactFallback = getFallbackReactModule(spec);
+            if (reactFallback) return reactFallback;
             throw err;
           }
         }
       }
-      return hostRequire(spec);
+      try {
+        return hostRequire(spec);
+      } catch (err) {
+        const reactFallback = getFallbackReactModule(spec);
+        if (reactFallback) return reactFallback;
+        throw err;
+      }
     };
 
     try {
@@ -2125,6 +2239,9 @@ export function createWorkspaceModuleLoader({
           return loadFileInSandbox(resolved);
         }
 
+        const globMod = tryResolveGlobImport(spec, dir);
+        if (globMod) return globMod;
+
         const targetReq = getDirRequire(absFile);
         if (targetReq) {
           try {
@@ -2138,11 +2255,19 @@ export function createWorkspaceModuleLoader({
             try {
               return hostRequire(spec);
             } catch {
+              const reactFallback = getFallbackReactModule(spec);
+              if (reactFallback) return reactFallback;
               throw err;
             }
           }
         }
-        return hostRequire(spec);
+        try {
+          return hostRequire(spec);
+        } catch (err) {
+          const reactFallback = getFallbackReactModule(spec);
+          if (reactFallback) return reactFallback;
+          throw err;
+        }
       };
 
       const useHostRealm = Object.keys(extraGlobals).length === 0;

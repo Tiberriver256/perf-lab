@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   bundleSlice,
   collectImportedTypeSources,
+  createWorkspaceModuleLoader,
   detectRepoRoot,
   discoverWorkspacePackages,
   hasLocalOrWorkspaceImports,
@@ -231,3 +233,49 @@ test(
     );
   },
 );
+
+test("discoverWorkspacePackages resolves scoped packages/@scope/* directories", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-scoped-ws-"));
+  try {
+    fs.writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "mono", workspaces: ["packages/*", "packages/@*/*"] }),
+    );
+    const scopedPkgDir = path.join(dir, "packages/@acme/widget");
+    fs.mkdirSync(path.join(scopedPkgDir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(scopedPkgDir, "package.json"),
+      JSON.stringify({ name: "@acme/widget", main: "src/index.ts" }),
+    );
+    fs.writeFileSync(path.join(scopedPkgDir, "src/index.ts"), "export const x = 1;\n");
+
+    const pkgs = discoverWorkspacePackages(dir);
+    assert.ok(pkgs.has("@acme/widget"), "expected @acme/widget to be discovered");
+    assert.equal(pkgs.get("@acme/widget")?.dir, scopedPkgDir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("createWorkspaceModuleLoader resolves relative glob JSON imports (e.g. ../intl/*.json)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-glob-import-"));
+  try {
+    fs.mkdirSync(path.join(dir, "intl"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "glob-test" }));
+    fs.writeFileSync(path.join(dir, "intl/en-US.json"), JSON.stringify({ hello: "Hello" }));
+    fs.writeFileSync(path.join(dir, "intl/fr-FR.json"), JSON.stringify({ hello: "Bonjour" }));
+    const entry = path.join(dir, "src/index.ts");
+    fs.writeFileSync(
+      entry,
+      `import messages from "../intl/*.json";\nexport function getGreeting(locale: string) { return messages[locale]?.hello ?? ""; }\n`,
+    );
+
+    const loader = createWorkspaceModuleLoader({ repoRoot: dir });
+    const exports = loader.loadUninstrumented(entry);
+    assert.equal(exports.getGreeting("en-US"), "Hello");
+    assert.equal(exports.getGreeting("fr-FR"), "Bonjour");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
