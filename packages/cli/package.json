@@ -17,6 +17,7 @@
     "@perf-lab/ast-path-profiler": "workspace:*",
     "@perf-lab/async-waterfall-dag": "workspace:*",
     "@perf-lab/boundary-clone-sizer": "workspace:*",
+    "@perf-lab/commit-mined-auditor": "workspace:*",
     "@perf-lab/event-loop-starvation": "workspace:*",
     "@perf-lab/io-sizing-analyzer": "workspace:*",
     "@perf-lab/lock-scope-analyzer": "workspace:*",

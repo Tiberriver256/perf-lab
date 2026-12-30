@@ -1,0 +1,19 @@
+{
+  "name": "@perf-lab/commit-mined-auditor",
+  "version": "0.1.0",
+  "description": "High-precision static performance scanners reverse-engineered from real merged performance fixes (bounded string scans, stream buffer rescans, Intl hot allocations, spread-push/while-shift, AbortSignal leaks, TTL Map full scans, and infinite vsync CSS animations)",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "commit-mined-auditor": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT"
+}

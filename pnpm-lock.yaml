@@ -48,6 +48,9 @@ importers:
       '@perf-lab/boundary-clone-sizer':
         specifier: workspace:*
         version: link:../boundary-clone-sizer
+      '@perf-lab/commit-mined-auditor':
+        specifier: workspace:*
+        version: link:../commit-mined-auditor
       '@perf-lab/event-loop-starvation':
         specifier: workspace:*
         version: link:../event-loop-starvation
@@ -114,6 +117,12 @@ importers:
       '@perf-lab/v8-bytecode-scanner':
         specifier: workspace:*
         version: link:../v8-bytecode-scanner
+
+  packages/commit-mined-auditor:
+    dependencies:
+      typescript:
+        specifier: ^5.7.0
+        version: 5.9.3
 
   packages/event-loop-starvation:
     dependencies:

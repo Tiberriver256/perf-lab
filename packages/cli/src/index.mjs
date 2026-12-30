@@ -5,6 +5,7 @@ import { analyzeAbortDrops } from "@perf-lab/abort-drop-graph";
 import { analyzeRepo } from "@perf-lab/ast-path-profiler";
 import { analyzeAsyncWaterfalls } from "@perf-lab/async-waterfall-dag";
 import { analyzeBoundaryClones } from "@perf-lab/boundary-clone-sizer";
+import { analyzeCommitMinedPatterns } from "@perf-lab/commit-mined-auditor";
 import { analyzeStarvationSpans } from "@perf-lab/event-loop-starvation";
 import { analyzeIoSizing } from "@perf-lab/io-sizing-analyzer";
 import { analyzeLockScopes } from "@perf-lab/lock-scope-analyzer";
@@ -549,6 +550,7 @@ export function runPerfLabScan(options) {
   execTool("subprocess-redundancy", "context", () => mapStandard("subprocess-redundancy", analyzeSubprocessRedundancy({ rootDir, include })));
   execTool("ui-mount-motion", "react", () => mapStandard("ui-mount-motion", analyzeUiMountAndMotion({ rootDir, include })));
   execTool("v8-bytecode", "v8", () => mapStandard("v8-bytecode", analyzeV8Bytecode({ rootDir, include })));
+  execTool("commit-mined", "core", () => mapStandard("commit-mined", analyzeCommitMinedPatterns({ rootDir, include })));
 
   const isTestFile = (relFile) =>
     /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i.test(
