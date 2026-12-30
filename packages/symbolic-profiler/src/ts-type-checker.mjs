@@ -213,20 +213,91 @@ function unwrapPromiseType(checker, type) {
   return { isPromise: false, inner: null };
 }
 
+const MAX_SCHEMA_NODES = 400;
+const MAX_OBJECT_PROPS = 48;
+const MAX_SCHEMA_DEPTH = 6;
+const OPAQUE_BUILTIN_TYPES = new Set([
+  "CanvasRenderingContext2D",
+  "OffscreenCanvasRenderingContext2D",
+  "CanvasGradient",
+  "CanvasPattern",
+  "OffscreenCanvas",
+  "Document",
+  "Window",
+  "Node",
+  "Element",
+  "EventTarget",
+  "Event",
+  "UIEvent",
+  "PointerEvent",
+  "MouseEvent",
+  "KeyboardEvent",
+  "TouchEvent",
+  "WheelEvent",
+  "FocusEvent",
+  "ClipboardEvent",
+  "DragEvent",
+  "DOMRect",
+  "DOMRectReadOnly",
+  "DOMMatrix",
+  "DOMMatrixReadOnly",
+  "DOMPoint",
+  "Path2D",
+  "ImageData",
+  "ImageBitmap",
+  "TextMetrics",
+  "Blob",
+  "File",
+  "FileList",
+  "Worker",
+  "MessagePort",
+  "ShadowRoot",
+  "Range",
+  "Selection",
+  "Storage",
+  "Location",
+  "History",
+  "Navigator",
+  "MutationObserver",
+  "ResizeObserver",
+  "IntersectionObserver",
+  "AbortController",
+  "ReadableStream",
+  "WritableStream",
+  "TransformStream",
+  "Headers",
+  "Request",
+  "Response",
+  "FormData",
+  "URL",
+  "URLSearchParams",
+]);
+const OPAQUE_WEBIDL_PREFIX_RE =
+  /^(?:HTML|SVG|CSS|WebGL|RTC|MIDI|Audio|Media|Performance|IDB|Gamepad|XR|GPU)[A-Z]\w+$/;
+
 /**
  * Convert a resolved `ts.Type` from TypeScript's `TypeChecker` into `@perf-lab/symbolic-profiler`'s
  * schema IR. Handles primitives, literals, discriminated unions, arrays, tuples, Map, Set, Date,
  * RegExp, Iterable, AsyncIterable, functions, classes, mapped types, `ReturnType<typeof ...>`,
  * `Static<typeof ...>`, `z.infer<typeof ...>`, and async/sync client interfaces natively.
  */
-export function tsTypeToSchema(checker, type, location, seen = new Set(), depth = 0) {
-  if (!type || depth > 10 || seen.size >= 6) return { kind: "unknown" };
+export function tsTypeToSchema(
+  checker,
+  type,
+  location,
+  seen = new Set(),
+  depth = 0,
+  budget = { nodes: 0, maxNodes: MAX_SCHEMA_NODES },
+) {
+  if (!type || depth > MAX_SCHEMA_DEPTH || seen.size >= 6) return { kind: "unknown" };
+  if (budget.nodes >= budget.maxNodes) return { kind: "unknown" };
+  budget.nodes += 1;
 
   const flags = type.flags;
   if (flags & ts.TypeFlags.TypeParameter) {
     const constraint = checker.getBaseConstraintOfType(type);
     if (constraint && constraint !== type) {
-      return tsTypeToSchema(checker, constraint, location, seen, depth + 1);
+      return tsTypeToSchema(checker, constraint, location, seen, depth + 1, budget);
     }
     return { kind: "unknown" };
   }
@@ -290,7 +361,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
       return nullable ? { kind: "null" } : { kind: "undefined" };
     }
     if (nonNullish.length === 1) {
-      const inner = tsTypeToSchema(checker, nonNullish[0], location, seen, depth + 1);
+      const inner = tsTypeToSchema(checker, nonNullish[0], location, seen, depth + 1, budget);
       return {
         ...inner,
         ...(optional ? { optional: true } : {}),
@@ -310,7 +381,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     }
     const members = nonNullish
       .slice(0, 12)
-      .map((m) => tsTypeToSchema(checker, m, location, seen, depth + 1));
+      .map((m) => tsTypeToSchema(checker, m, location, seen, depth + 1, budget));
     const literals = members.filter((m) => m.kind === "literal").map((m) => m.value);
     return { kind: "union", members, literals, optional, nullable };
   }
@@ -325,12 +396,15 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     return {
       kind: "promise",
       inner: prom.inner
-        ? tsTypeToSchema(checker, prom.inner, location, seen, depth + 1)
+        ? tsTypeToSchema(checker, prom.inner, location, seen, depth + 1, budget)
         : { kind: "undefined" },
     };
   }
   if (symName === "ReactNode" || symName === "ReactElement" || symName === "Element") {
     return { kind: "react-node" };
+  }
+  if (symName && (OPAQUE_BUILTIN_TYPES.has(symName) || OPAQUE_WEBIDL_PREFIX_RE.test(symName))) {
+    return { kind: "object", name: symName, props: {}, incomplete: true };
   }
   if (symName === "AbortSignal") {
     return {
@@ -365,7 +439,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     const typeArgs = checker.getTypeArguments(type);
     return {
       kind: "tuple",
-      elements: typeArgs.map((t) => tsTypeToSchema(checker, t, location, seen, depth + 1)),
+      elements: typeArgs.map((t) => tsTypeToSchema(checker, t, location, seen, depth + 1, budget)),
     };
   }
   if (checker.isArrayType(type) || symName === "ReadonlyArray") {
@@ -374,7 +448,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     return {
       kind: "array",
       element: elemType
-        ? tsTypeToSchema(checker, elemType, location, seen, depth + 1)
+        ? tsTypeToSchema(checker, elemType, location, seen, depth + 1, budget)
         : { kind: "unknown" },
     };
   }
@@ -382,15 +456,15 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     const typeArgs = checker.getTypeArguments?.(type) ?? [];
     return {
       kind: "map",
-      key: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1),
-      value: tsTypeToSchema(checker, typeArgs[1], location, seen, depth + 1),
+      key: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1, budget),
+      value: tsTypeToSchema(checker, typeArgs[1], location, seen, depth + 1, budget),
     };
   }
   if (symName === "Set" || symName === "ReadonlySet") {
     const typeArgs = checker.getTypeArguments?.(type) ?? [];
     return {
       kind: "set",
-      element: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1),
+      element: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1, budget),
     };
   }
   if (
@@ -404,7 +478,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     const typeArgs = checker.getTypeArguments?.(type) ?? [];
     return {
       kind: "array",
-      element: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1),
+      element: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1, budget),
     };
   }
   if (
@@ -415,7 +489,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     const typeArgs = checker.getTypeArguments?.(type) ?? [];
     return {
       kind: "async-iterable",
-      element: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1),
+      element: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1, budget),
     };
   }
 
@@ -426,8 +500,8 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     const retType = callSigs[0].getReturnType();
     const prom = unwrapPromiseType(checker, retType);
     const retSchema = prom.isPromise
-      ? tsTypeToSchema(checker, prom.inner, location, seen, depth + 1)
-      : tsTypeToSchema(checker, retType, location, seen, depth + 1);
+      ? tsTypeToSchema(checker, prom.inner, location, seen, depth + 1, budget)
+      : tsTypeToSchema(checker, retType, location, seen, depth + 1, budget);
     return { kind: "function", isAsync: prom.isPromise, returnSchema: retSchema };
   }
 
@@ -444,7 +518,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     return {
       kind: "record",
       key: { kind: "string" },
-      value: tsTypeToSchema(checker, stringIndexType, location, nextSeen, depth + 1),
+      value: tsTypeToSchema(checker, stringIndexType, location, nextSeen, depth + 1, budget),
     };
   }
 
@@ -455,8 +529,14 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     const syncMethods = [];
     let hasAsyncIterator = false;
     let hasSyncIterator = false;
+    let truncatedProps = false;
+    let propCount = 0;
 
     for (const propSym of typeProps) {
+      if (budget.nodes >= budget.maxNodes || propCount >= MAX_OBJECT_PROPS) {
+        truncatedProps = true;
+        break;
+      }
       const propName = propSym.getName();
       if (propName === "__@asyncIterator" || propName.includes("asyncIterator")) {
         hasAsyncIterator = true;
@@ -486,6 +566,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
         continue;
       }
 
+      propCount += 1;
       const propCallSigs = propType.getCallSignatures();
       if (propCallSigs.length > 0) {
         const retType = propCallSigs[0].getReturnType();
@@ -494,10 +575,17 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
           asyncMethods.push({
             name: propName,
             optional,
-            returnSchema: tsTypeToSchema(checker, prom.inner, location, nextSeen, depth + 1),
+            returnSchema: tsTypeToSchema(
+              checker,
+              prom.inner,
+              location,
+              nextSeen,
+              depth + 1,
+              budget,
+            ),
           });
         } else {
-          const retSchema = tsTypeToSchema(checker, retType, location, nextSeen, depth + 1);
+          const retSchema = tsTypeToSchema(checker, retType, location, nextSeen, depth + 1, budget);
           syncMethods.push({ name: propName, optional, returnSchema: retSchema });
           props[propName] = {
             schema: { kind: "function", returnSchema: retSchema },
@@ -506,7 +594,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
         }
       } else {
         props[propName] = {
-          schema: tsTypeToSchema(checker, propType, location, nextSeen, depth + 1),
+          schema: tsTypeToSchema(checker, propType, location, nextSeen, depth + 1, budget),
           optional,
         };
       }
@@ -525,18 +613,19 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     }
 
     const hasUninstantiatedMember =
-      type.isIntersection() &&
-      type.types.some(
-        (m) =>
-          (m.flags &
-            (ts.TypeFlags.Conditional |
-              ts.TypeFlags.IndexedAccess |
-              ts.TypeFlags.TypeParameter |
-              ts.TypeFlags.Substitution |
-              ts.TypeFlags.Any |
-              ts.TypeFlags.Unknown)) !==
-          0,
-      );
+      truncatedProps ||
+      (type.isIntersection() &&
+        type.types.some(
+          (m) =>
+            (m.flags &
+              (ts.TypeFlags.Conditional |
+                ts.TypeFlags.IndexedAccess |
+                ts.TypeFlags.TypeParameter |
+                ts.TypeFlags.Substitution |
+                ts.TypeFlags.Any |
+                ts.TypeFlags.Unknown)) !==
+            0,
+        ));
 
     return {
       kind: "object",
@@ -571,6 +660,7 @@ export function inferParameterSchemasWithChecker(filePath, exportName, { repoRoo
 
     const params = [];
     const paramNames = [];
+    const budget = { nodes: 0, maxNodes: MAX_SCHEMA_NODES };
 
     for (let i = 0; i < fnNode.parameters.length; i++) {
       const p = fnNode.parameters[i];
@@ -592,7 +682,7 @@ export function inferParameterSchemasWithChecker(filePath, exportName, { repoRoo
       }
 
       const paramType = checker.getTypeAtLocation(p);
-      let schema = tsTypeToSchema(checker, paramType, p);
+      let schema = tsTypeToSchema(checker, paramType, p, new Set(), 0, budget);
       if (optional && schema.kind !== "undefined") {
         schema = { ...schema, optional: true };
       }
