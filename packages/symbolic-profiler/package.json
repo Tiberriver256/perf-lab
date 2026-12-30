@@ -10,7 +10,7 @@
     "symbolic-profiler": "./src/cli.mjs"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
   },
   "dependencies": {
     "esbuild": "^0.24.0",

@@ -823,7 +823,8 @@ export function createSourceMapMapper(sourceMap, { repoRoot, entryFile } = {}) {
 
 const INLINE_SOURCEMAP_RE = /\n\/\/# sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)\s*$/;
 const STYLE_EXT_RE = /\.(?:css|scss|sass|less)$/i;
-const ASSET_EXT_RE = /\.(?:svg|png|jpe?g|webp|gif|ico|avif|woff2?|ttf|eot|otf)$/i;
+const ASSET_EXT_RE = /\.(?:md|mdx|svg|png|jpe?g|webp|gif|ico|avif|woff2?|ttf|eot|otf)$/i;
+const VITE_ASSET_QUERY_RE = /(?:^|&)(?:raw|url|inline)(?:=|&|$)/i;
 
 function loaderForExt(filePath) {
   const ext = path.extname(filePath).toLowerCase();
@@ -864,7 +865,7 @@ export async function bundleSlice({
   nodePaths = [],
   external = [],
   stubs = {},
-  stubAssets = platform === "browser",
+  stubAssets = true,
   instrumentWorkspace = false,
   instrumentAllowlist = null,
   instrumentEntry = true,
@@ -933,16 +934,19 @@ export async function bundleSlice({
         });
       }
 
-      // Automatic CSS / CSS Modules & static asset stubbing for browser bundles
+      // Automatic CSS / CSS Modules, Vite ?raw/?url/?inline, & static asset stubbing
+      // (enabled for both browser and node bundles when files transitively import frontend assets)
       if (stubAssets) {
         build.onResolve({ filter: /.*/ }, (args) => {
           if (args.kind === "entry-point") return null;
-          const cleanPath = args.path.split("?")[0];
+          const queryIdx = args.path.indexOf("?");
+          const cleanPath = queryIdx >= 0 ? args.path.slice(0, queryIdx) : args.path;
+          const query = queryIdx >= 0 ? args.path.slice(queryIdx + 1) : "";
           if (STYLE_EXT_RE.test(cleanPath)) {
             stubbedStylesCount++;
             return { path: args.path, namespace: "sym-style-stub" };
           }
-          if (ASSET_EXT_RE.test(cleanPath)) {
+          if (VITE_ASSET_QUERY_RE.test(query) || ASSET_EXT_RE.test(cleanPath)) {
             stubbedAssetsCount++;
             return { path: args.path, namespace: "sym-asset-stub" };
           }

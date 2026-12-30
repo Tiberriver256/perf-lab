@@ -29,6 +29,7 @@ import {
   isMultiArg,
   makeBatch,
   makeMultiArg,
+  synthesizeConstructorArgs,
   BATCH_SYMBOL,
   MULTI_ARG_SYMBOL,
 } from "./shape-synthesizer.mjs";
@@ -58,7 +59,9 @@ import {
 import {
   IO_PROMISE_META,
   computeIoWallTimeModel,
+  createFluentDbProxy,
   createIoBoundary,
+  createLoggerProxy,
   createSymbolicClientProxy,
   detectAsyncOrIoSource,
 } from "./io-boundary.mjs";
@@ -82,6 +85,83 @@ import {
   discoverSourceFiles,
   scanDirectory,
 } from "./directory-scanner.mjs";
+import {
+  createElement,
+  createHookRuntime,
+  createSyntheticItems,
+  estimateRetainedSize,
+  profileReactInteractions,
+  profileStatefulSequence,
+  synthesizeStoreState,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "./interaction-driver.mjs";
+import {
+  PLAN_CLASSIFICATIONS,
+  classifyQueryPlan,
+  createSqliteBackedDbProxy,
+  createSqlitePlanAuditor,
+  extractDdlStatements,
+  loadMigrationsFromDir,
+  recommendIndexesForQuery,
+} from "./sqlite-plan-auditor.mjs";
+import {
+  computePriorWeightedRisk,
+  createByteWeightedIoModel,
+  inferCardinalityPrior,
+  trackPayloadPressure,
+} from "./payload-and-cardinality.mjs";
+import {
+  CORE_BLINK_METRICS,
+  DEFAULT_BLINK_THRESHOLDS,
+  NETWORK_PROFILES,
+  analyzeBlinkMetrics,
+  analyzeCssCost,
+  captureBlinkMetrics,
+  compareNetworkProfiles,
+  modelBundleNetworkWaterfall,
+  normalizeCdpMetrics,
+} from "./blink-css-profiler.mjs";
+import {
+  createGeneratorTraceCollector,
+  createHeterogeneousArray,
+  createSymbolicStream,
+  createWorkerBoundaryStubs,
+  describeArrayPolymorphism,
+  detectNativeAndWasmDeps,
+  estimateStructuredCloneBytes,
+  instrumentGeneratorAware,
+  modelNativeScaling,
+  profileModuleColdStart,
+} from "./runtime-extensions.mjs";
+import {
+  captureV8HeapProfile,
+  extractHeapProfileHotspots,
+  projectHeapPressure,
+} from "./heap-and-ic-profiler.mjs";
+import {
+  crc32,
+  discoverFactoryRoutes,
+  synthesizeFormattedPayload,
+  synthesizeFromZodAst,
+  synthesizeFromZodSchema,
+} from "./zod-and-format-synth.mjs";
+import {
+  createDeterministicSandbox,
+  createMulberry32,
+  extractInterproceduralConstraints,
+  prioritizeBranches,
+  solveBitwiseConstraint,
+  solveDateConstraint,
+  solveFloatConvergence,
+  synthesizeRelationalGraph,
+} from "./advanced-solver.mjs";
 
 export {
   instrumentSource,
@@ -108,6 +188,7 @@ export {
   isMultiArg,
   makeBatch,
   makeMultiArg,
+  synthesizeConstructorArgs,
   BATCH_SYMBOL,
   MULTI_ARG_SYMBOL,
   IntervalDomain,
@@ -131,7 +212,9 @@ export {
   resolveWorkspaceSpecifier,
   IO_PROMISE_META,
   computeIoWallTimeModel,
+  createFluentDbProxy,
   createIoBoundary,
+  createLoggerProxy,
   createSymbolicClientProxy,
   detectAsyncOrIoSource,
   composeProfiles,
@@ -148,6 +231,72 @@ export {
   discoverExportedFunctions,
   discoverSourceFiles,
   scanDirectory,
+  // Blind Spots #1 & #19: Post-mount UI interactions, stateful sequences & store synthesis
+  createElement,
+  createHookRuntime,
+  createSyntheticItems,
+  estimateRetainedSize,
+  profileReactInteractions,
+  profileStatefulSequence,
+  synthesizeStoreState,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  // Blind Spots #2, #4 & #5: Real SQLite query plans, payload/byte pressure & cardinality priors
+  PLAN_CLASSIFICATIONS,
+  classifyQueryPlan,
+  createSqliteBackedDbProxy,
+  createSqlitePlanAuditor,
+  extractDdlStatements,
+  loadMigrationsFromDir,
+  recommendIndexesForQuery,
+  computePriorWeightedRisk,
+  createByteWeightedIoModel,
+  inferCardinalityPrior,
+  trackPayloadPressure,
+  // Blind Spots #3, #18 & #20: Blink CDP layout/style metrics, network waterfall & CSS cost
+  CORE_BLINK_METRICS,
+  DEFAULT_BLINK_THRESHOLDS,
+  NETWORK_PROFILES,
+  analyzeBlinkMetrics,
+  analyzeCssCost,
+  captureBlinkMetrics,
+  compareNetworkProfiles,
+  modelBundleNetworkWaterfall,
+  normalizeCdpMetrics,
+  // Blind Spots #7–#12: Generators/streams, Worker/IPC stubs, V8 HeapProfiler, megamorphism, cold-start & native/WASM
+  createGeneratorTraceCollector,
+  createHeterogeneousArray,
+  createSymbolicStream,
+  createWorkerBoundaryStubs,
+  describeArrayPolymorphism,
+  detectNativeAndWasmDeps,
+  estimateStructuredCloneBytes,
+  instrumentGeneratorAware,
+  modelNativeScaling,
+  profileModuleColdStart,
+  captureV8HeapProfile,
+  extractHeapProfileHotspots,
+  projectHeapPressure,
+  // Blind Spots #6 & #13–#17: Zod/format synthesis, factory routes, inter-procedural & specialized solvers, relational graphs & deterministic sandbox
+  crc32,
+  discoverFactoryRoutes,
+  synthesizeFormattedPayload,
+  synthesizeFromZodAst,
+  synthesizeFromZodSchema,
+  createDeterministicSandbox,
+  createMulberry32,
+  extractInterproceduralConstraints,
+  prioritizeBranches,
+  solveBitwiseConstraint,
+  solveDateConstraint,
+  solveFloatConvergence,
+  synthesizeRelationalGraph,
 };
 
 function isIoBoundaryInstance(val) {
@@ -282,8 +431,52 @@ async function prepareAndSearchTarget({
     ioBoundary: rawIoBoundary,
   });
 
-  const instFn = inst.exports[exportName];
-  const rawFn = raw[exportName];
+  let instFn;
+  let rawFn;
+  if (exportName.includes(".")) {
+    const dotIdx = exportName.indexOf(".");
+    const className = exportName.slice(0, dotIdx);
+    const methodName = exportName.slice(dotIdx + 1);
+    const InstClass = inst.exports[className];
+    const RawClass = raw[className];
+    if (typeof InstClass !== "function" || typeof RawClass !== "function") {
+      throw new Error(`Exported class "${className}" not found in ${resolvedFilename}`);
+    }
+    if (typeof InstClass[methodName] === "function" && typeof RawClass[methodName] === "function") {
+      instFn = InstClass[methodName].bind(InstClass);
+      rawFn = RawClass[methodName].bind(RawClass);
+    } else {
+      const instCtorArgs = synthesizeConstructorArgs({
+        sourceText: resolvedSource,
+        filename: resolvedFilename,
+        className,
+        extraTypeSources,
+        ioBoundary: instIoBoundary,
+      });
+      const rawCtorArgs = synthesizeConstructorArgs({
+        sourceText: resolvedSource,
+        filename: resolvedFilename,
+        className,
+        extraTypeSources,
+        ioBoundary: rawIoBoundary,
+      });
+      const instInstance = new InstClass(...instCtorArgs);
+      const rawInstance = new RawClass(...rawCtorArgs);
+      if (
+        typeof instInstance?.[methodName] !== "function" ||
+        typeof rawInstance?.[methodName] !== "function"
+      ) {
+        throw new Error(
+          `Method "${methodName}" not found on class "${className}" in ${resolvedFilename}`,
+        );
+      }
+      instFn = instInstance[methodName].bind(instInstance);
+      rawFn = rawInstance[methodName].bind(rawInstance);
+    }
+  } else {
+    instFn = inst.exports[exportName];
+    rawFn = raw[exportName];
+  }
   if (typeof instFn !== "function" || typeof rawFn !== "function") {
     throw new Error(`Export "${exportName}" not found or not a function in ${resolvedFilename}`);
   }
@@ -320,8 +513,13 @@ async function prepareAndSearchTarget({
   };
 
   // Filter bodyRegexes to those belonging to exportName or module helpers (exclude unrelated exports)
+  const targetFnShortName = exportName.includes(".") ? exportName.split(".").pop() : exportName;
   const relevantBodyRegexes = (inst.bodyRegexes ?? []).filter(
-    (r) => !r.fnName || r.fnName === exportName || !(r.fnName in raw),
+    (r) =>
+      !r.fnName ||
+      r.fnName === exportName ||
+      r.fnName === targetFnShortName ||
+      !(r.fnName in raw),
   );
 
   // 1. Concolic search (async-aware) from trivial seed (plus any synthesized or explicit variants)

@@ -1,5 +1,9 @@
 import ts from "typescript";
-import { createSymbolicClientProxy } from "./io-boundary.mjs";
+import {
+  createFluentDbProxy,
+  createLoggerProxy,
+  createSymbolicClientProxy,
+} from "./io-boundary.mjs";
 
 export const MULTI_ARG_SYMBOL = Symbol.for("@perf-lab/symbolic-profiler/multi-arg");
 export const BATCH_SYMBOL = Symbol.for("@perf-lab/symbolic-profiler/batch");
@@ -155,6 +159,46 @@ function findTargetFunctionInfo(sf, exportName, seenNames = new Set()) {
   if (seenNames.has(exportName)) return { fnNode: null, propsTypeNode: null };
   seenNames.add(exportName);
 
+  if (typeof exportName === "string" && exportName.includes(".")) {
+    const dotIdx = exportName.indexOf(".");
+    const className = exportName.slice(0, dotIdx);
+    const memberName = exportName.slice(dotIdx + 1);
+    for (const stmt of sf.statements) {
+      let classNode = null;
+      if (ts.isClassDeclaration(stmt) && stmt.name?.text === className) {
+        classNode = stmt;
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (
+            ts.isIdentifier(decl.name) &&
+            decl.name.text === className &&
+            decl.initializer &&
+            ts.isClassExpression(decl.initializer)
+          ) {
+            classNode = decl.initializer;
+            break;
+          }
+        }
+      }
+      if (!classNode) continue;
+      for (const member of classNode.members) {
+        if (memberName === "constructor") {
+          if (ts.isConstructorDeclaration(member) && member.body) {
+            return { fnNode: member, propsTypeNode: null };
+          }
+        } else if (
+          ts.isMethodDeclaration(member) &&
+          member.body &&
+          getPropertyNameText(member.name) === memberName
+        ) {
+          return { fnNode: member, propsTypeNode: null };
+        }
+      }
+      return { fnNode: null, propsTypeNode: null };
+    }
+    return { fnNode: null, propsTypeNode: null };
+  }
+
   for (const stmt of sf.statements) {
     if (exportName === "default") {
       if (
@@ -268,11 +312,16 @@ function collectMembersIntoSchema(members, decls, sf, seen, { name = null, props
           returnSchema: prom.innerType ? typeNodeToSchema(prom.innerType, decls, sf, seen) : { kind: "unknown" },
         });
       } else {
+        const retSchema = member.type ? typeNodeToSchema(member.type, decls, sf, seen) : { kind: "undefined" };
         syncMethods.push({
           name: methodName,
           optional: Boolean(member.questionToken),
-          returnSchema: member.type ? typeNodeToSchema(member.type, decls, sf, seen) : { kind: "unknown" },
+          returnSchema: retSchema,
         });
+        props[methodName] = {
+          schema: { kind: "function", returnSchema: retSchema },
+          optional: Boolean(member.questionToken),
+        };
       }
       continue;
     }
@@ -694,6 +743,12 @@ const NON_CLIENT_EXTERNAL_TYPES = new Set([
 
 const EXTERNAL_SDK_CLIENT_RE =
   /(?:Api|API|Client|Connection|Conn|Pool|Db|DB|Database|Store|Repo|Repository|Service|Sdk|SDK|Session|Driver|Adapter|Octokit|Prisma|Redis|Knex|Mongo|Dynamo|Bucket|Queue|Transport|Channel|Provider|Manager)$/;
+const SYNC_DB_TYPE_RE =
+  /^(?:DbConnection|DbQueryConnection|Drizzle.*|BetterSQLite.*|SqliteDatabase|Database|Transaction)$/i;
+const LOGGER_TYPE_RE = /^(?:Logger|Log|PinoLogger|ConsolaInstance|.*Logger)$/;
+const DB_PARAM_NAME_RE = /^(?:db|tx|conn|connection|store)$/i;
+const LOGGER_PARAM_NAME_RE = /^(?:logger|log)$/i;
+const FLUENT_DB_METHOD_RE = /^(?:select|insert|update|delete|transaction)$/;
 
 function rootIdentifierOfExpr(expr) {
   let cur = expr;
@@ -859,35 +914,62 @@ export function inferParameterSchemas(
   const bodyHints = collectBodyHints(sf, fnNode, allHintNames);
   const isAsyncFn = Boolean(fnNode.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
 
-  // Promote unresolved PascalCase external SDK client types (e.g. WebApi, Octokit,
-  // PrismaClient, S3Client) to recursive async-client proxies — including inside
-  // union types (e.g. `WebApi | ToolContext`) and object parameter properties.
-  function promoteExternalSdkClients(schema, hint, depth = 0) {
+  // Promote unresolved external DB / Logger / Store types (even in synchronous functions!)
+  // and PascalCase external SDK client types (e.g. WebApi, Octokit, PrismaClient, S3Client)
+  // including inside union types and object parameter properties.
+  function promoteExternalSdkClients(schema, hint, depth = 0, paramName = null) {
     if (!schema || depth > 4) return schema;
-    if (schema.kind === "external") {
+    if (schema.kind === "external" || schema.kind === "unknown") {
       const rawTypeName = schema.name ?? "";
       const shortName = rawTypeName.includes(".") ? rawTypeName.split(".").pop() : rawTypeName;
-      if (!/^[A-Z][A-Za-z0-9_$]*$/.test(shortName) || NON_CLIENT_EXTERNAL_TYPES.has(shortName)) {
+      if (shortName && NON_CLIENT_EXTERNAL_TYPES.has(shortName)) {
         return schema;
       }
-      const hasMethodCalls = (hint?.methods?.size ?? 0) > 0;
-      const looksLikeClient = EXTERNAL_SDK_CLIENT_RE.test(shortName);
-      if ((isAsyncFn && (looksLikeClient || hasMethodCalls)) || (hasMethodCalls && looksLikeClient)) {
+      if (
+        (shortName && LOGGER_TYPE_RE.test(shortName)) ||
+        (paramName && LOGGER_PARAM_NAME_RE.test(paramName))
+      ) {
         return {
-          kind: "async-client",
-          name: shortName,
-          recursive: true,
-          asyncMethods: [],
-          syncMethods: [],
-          props: {},
+          kind: "logger",
+          name: shortName || paramName || "logger",
           ...(schema.optional ? { optional: true } : {}),
         };
+      }
+      const hasFluentHint = hint?.methods ? [...hint.methods].some((m) => FLUENT_DB_METHOD_RE.test(m)) : false;
+      if (
+        (shortName && SYNC_DB_TYPE_RE.test(shortName)) ||
+        (paramName && DB_PARAM_NAME_RE.test(paramName) && (!isAsyncFn || hasFluentHint))
+      ) {
+        return {
+          kind: "fluent-db",
+          name: shortName || paramName || "db",
+          ...(schema.optional ? { optional: true } : {}),
+        };
+      }
+      if (schema.kind === "external" && /^[A-Z][A-Za-z0-9_$]*$/.test(shortName)) {
+        const hasMethodCalls = (hint?.methods?.size ?? 0) > 0;
+        const looksLikeClient = EXTERNAL_SDK_CLIENT_RE.test(shortName);
+        if ((isAsyncFn && (looksLikeClient || hasMethodCalls)) || (hasMethodCalls && looksLikeClient)) {
+          return {
+            kind: "async-client",
+            name: shortName,
+            recursive: true,
+            asyncMethods: [],
+            syncMethods: [],
+            props: {},
+            ...(schema.optional ? { optional: true } : {}),
+          };
+        }
       }
       return schema;
     }
     if (schema.kind === "union" && Array.isArray(schema.members)) {
-      const promotedMembers = schema.members.map((m) => promoteExternalSdkClients(m, hint, depth + 1));
-      const clientMember = promotedMembers.find((m) => m?.kind === "async-client");
+      const promotedMembers = schema.members.map((m) =>
+        promoteExternalSdkClients(m, hint, depth + 1, paramName),
+      );
+      const clientMember = promotedMembers.find(
+        (m) => m?.kind === "async-client" || m?.kind === "fluent-db" || m?.kind === "logger",
+      );
       if (clientMember) {
         return {
           ...clientMember,
@@ -898,11 +980,22 @@ export function inferParameterSchemas(
       return { ...schema, members: promotedMembers };
     }
     if (schema.kind === "object" && schema.props) {
+      if (
+        Object.keys(schema.props).length === 0 &&
+        ((schema.name && LOGGER_TYPE_RE.test(schema.name)) ||
+          (paramName && LOGGER_PARAM_NAME_RE.test(paramName)))
+      ) {
+        return {
+          kind: "logger",
+          name: schema.name || paramName || "logger",
+          ...(schema.optional ? { optional: true } : {}),
+        };
+      }
       const nextProps = {};
       for (const [k, entry] of Object.entries(schema.props)) {
         nextProps[k] = {
           ...entry,
-          schema: promoteExternalSdkClients(entry.schema, null, depth + 1),
+          schema: promoteExternalSdkClients(entry.schema, null, depth + 1, k),
         };
       }
       return { ...schema, props: nextProps };
@@ -911,7 +1004,7 @@ export function inferParameterSchemas(
   }
 
   for (const p of params) {
-    p.schema = promoteExternalSdkClients(p.schema, bodyHints.get(p.name));
+    p.schema = promoteExternalSdkClients(p.schema, bodyHints.get(p.name), 0, p.name);
   }
 
   return { exportName, found: true, isAsync: isAsyncFn, params, paramNames, bodyHints };
@@ -1283,6 +1376,8 @@ function schemaNeedsDiscovery(schema) {
   if (!schema) return true;
   if (
     schema.kind === "async-client" ||
+    schema.kind === "fluent-db" ||
+    schema.kind === "logger" ||
     schema.kind === "function" ||
     schema.kind === "react-node" ||
     schema.kind === "recursive-ref"
@@ -1346,9 +1441,23 @@ export function hasAsyncClientSchema(schema) {
   return false;
 }
 
+function buildFluentDbProxyFromSchema(schema, { propName = null, ioBoundary = null } = {}) {
+  const clientName = schema.name ?? propName ?? "db";
+  if (ioBoundary && typeof ioBoundary.createFluentDbProxy === "function") {
+    return ioBoundary.createFluentDbProxy(clientName);
+  }
+  return createFluentDbProxy(clientName);
+}
+
 function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null) {
   if (schema?.kind === "async-client") {
     return buildAsyncClientProxyFromSchema(schema, { propName: tagPrefix, ioBoundary });
+  }
+  if (schema?.kind === "fluent-db") {
+    return buildFluentDbProxyFromSchema(schema, { propName: tagPrefix, ioBoundary });
+  }
+  if (schema?.kind === "logger") {
+    return createLoggerProxy();
   }
   if (!schema || schema.kind === "unknown" || schema.kind === "external") {
     const tag = schema?.name ? `ext:${schema.name}` : tagPrefix;
@@ -1487,6 +1596,12 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
 
   if (schema.kind === "async-client") {
     return buildAsyncClientProxyFromSchema(schema, { propName, ioBoundary, mode: "active" });
+  }
+  if (schema.kind === "fluent-db") {
+    return buildFluentDbProxyFromSchema(schema, { propName, ioBoundary });
+  }
+  if (schema.kind === "logger") {
+    return createLoggerProxy();
   }
 
   if (mode === "minimal") {
@@ -2257,6 +2372,33 @@ export function createGenericScaler({ inst = null, instFn = null, paramSchemas =
 // ---------------------------------------------------------------------------
 // 5. End-to-end Zero-Hint Synthesizer Entry Point
 // ---------------------------------------------------------------------------
+
+/**
+ * Synthesize constructor arguments for an exported class using TypeScript AST
+ * parameter inference plus automatic SDK / DB / Logger proxying.
+ */
+export function synthesizeConstructorArgs({
+  sourceText,
+  filename = "target.ts",
+  className,
+  extraTypeSources = [],
+  ioBoundary = null,
+}) {
+  const inferred = inferParameterSchemas(sourceText, filename, `${className}.constructor`, {
+    extraTypeSources,
+  });
+  if (!inferred.found || inferred.params.length === 0) {
+    return [];
+  }
+  return inferred.params.map((p) =>
+    generateValueFromSchema(p.schema, {
+      mode: "active",
+      propName: p.name,
+      hint: inferred.bodyHints.get(p.name) ?? null,
+      ioBoundary,
+    }),
+  );
+}
 
 /**
  * Automatically infer parameter shapes (via TypeScript AST + recursive Proxy probing),

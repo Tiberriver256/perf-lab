@@ -537,6 +537,39 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
       ? path.resolve(filename)
       : path.resolve(process.cwd(), String(filename || "target.ts").replace(/[^a-zA-Z0-9._/-]/g, "_"));
   const resolvedDirname = path.dirname(resolvedFilename);
+  const wrapSafeCallback = (fn, args) => {
+    if (typeof fn !== "function") return () => {};
+    return () => {
+      try {
+        const ret = fn(...args);
+        if (ret && typeof ret.catch === "function") ret.catch(() => {});
+      } catch {
+        // Swallow uncaught errors from sandbox timers/microtasks so host sweeps never crash.
+      }
+    };
+  };
+  const safeSetTimeout = (fn, delay, ...args) => {
+    const handle = setTimeout(wrapSafeCallback(fn, args), delay);
+    if (handle && typeof handle.unref === "function") handle.unref();
+    return handle;
+  };
+  const safeSetInterval = (fn, delay, ...args) => {
+    const handle = setInterval(wrapSafeCallback(fn, args), delay);
+    if (handle && typeof handle.unref === "function") handle.unref();
+    return handle;
+  };
+  const safeSetImmediate =
+    typeof setImmediate === "function"
+      ? (fn, ...args) => {
+          const handle = setImmediate(wrapSafeCallback(fn, args));
+          if (handle && typeof handle.unref === "function") handle.unref();
+          return handle;
+        }
+      : undefined;
+  const safeQueueMicrotask = (fn) => {
+    if (typeof fn !== "function") return;
+    queueMicrotask(wrapSafeCallback(fn, []));
+  };
   const safeProcess = {
     env: { ...process.env },
     cwd: () => process.cwd(),
@@ -546,11 +579,31 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
     versions: process.versions,
     pid: process.pid,
     argv: [],
-    nextTick: (fn, ...args) => process.nextTick(fn, ...args),
+    nextTick: (fn, ...args) => process.nextTick(wrapSafeCallback(fn, args)),
     hrtime: process.hrtime,
     stdout: process.stdout,
     stderr: process.stderr,
     emitWarning: () => {},
+    on() {
+      return safeProcess;
+    },
+    once() {
+      return safeProcess;
+    },
+    off() {
+      return safeProcess;
+    },
+    addListener() {
+      return safeProcess;
+    },
+    removeListener() {
+      return safeProcess;
+    },
+    removeAllListeners() {
+      return safeProcess;
+    },
+    listeners: () => [],
+    emit: () => false,
   };
   const sandbox = {
     exports: exportsObj,
@@ -558,6 +611,8 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
     __filename: resolvedFilename,
     __dirname: resolvedDirname,
     __SYM_IMPORT_META_URL__: pathToFileURL(resolvedFilename).href,
+    ...(typeof globalThis.Event === "function" ? { Event: globalThis.Event } : {}),
+    ...(typeof globalThis.CustomEvent === "function" ? { CustomEvent: globalThis.CustomEvent } : {}),
     ...(typeof globalThis.EventTarget === "function" ? { EventTarget: globalThis.EventTarget } : {}),
     require: (spec) => {
       if (resolvedMocks && resolvedMocks[spec]) return resolvedMocks[spec];
@@ -574,8 +629,8 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
     ...(typeof atob !== "undefined" ? { atob } : {}),
     ...(typeof btoa !== "undefined" ? { btoa } : {}),
     ...(typeof globalThis.crypto !== "undefined" ? { crypto: globalThis.crypto } : {}),
-    ...(typeof setImmediate !== "undefined" ? { setImmediate, clearImmediate } : {}),
-    setInterval,
+    ...(safeSetImmediate ? { setImmediate: safeSetImmediate, clearImmediate } : {}),
+    setInterval: safeSetInterval,
     clearInterval,
     Set,
     Map,
@@ -612,12 +667,15 @@ function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = fa
     TextDecoder,
     performance,
     console,
-    setTimeout,
+    setTimeout: safeSetTimeout,
     clearTimeout,
-    queueMicrotask,
+    queueMicrotask: safeQueueMicrotask,
     structuredClone,
     ...extraGlobals,
   };
+  if (!("global" in sandbox)) {
+    sandbox.global = sandbox;
+  }
   if (!isolatePromise && !("Promise" in extraGlobals)) {
     sandbox.Promise = Promise;
   }

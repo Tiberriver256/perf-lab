@@ -165,7 +165,7 @@ function makeSyntheticStat(entry = {}) {
  */
 export function detectAsyncOrIoSource(sourceText) {
   if (typeof sourceText !== "string") return false;
-  return /\b(?:async\s+function|async\s*\(|async\s+[A-Za-z_$][\w$]*\s*=>|\bawait\b|Promise\.all|fetch\s*\(|node:fs|fs\/promises)\b/.test(
+  return /\b(?:async\s+function|async\s*\(|async\s+[A-Za-z_$][\w$]*\s*=>|\bawait\b|Promise\.all|fetch\s*\(|node:fs|fs\/promises|DbConnection|DbQueryConnection|Drizzle|BetterSQLite)\b|\.(?:select|insert|update|delete|transaction)\s*\(/.test(
     sourceText,
   );
 }
@@ -386,6 +386,16 @@ export function createIoBoundary(options = {}) {
     },
   };
 
+  function invokeFsCallback(args, fn) {
+    const cb = typeof args[args.length - 1] === "function" ? args[args.length - 1] : null;
+    try {
+      const val = fn();
+      if (cb) queueMicrotask(() => cb(null, val));
+    } catch (err) {
+      if (cb) queueMicrotask(() => cb(err));
+    }
+  }
+
   const fsSync = {
     promises: fsPromises,
     readFileSync(filePath, opts) {
@@ -393,19 +403,48 @@ export function createIoBoundary(options = {}) {
       recordOp("fs", "fs.readFileSync", filePath, config.defaultDiskMs);
       return defaultReadFileContent(filePath, enc);
     },
+    readFile(filePath, optsOrCb, maybeCb) {
+      const opts = typeof optsOrCb === "function" ? undefined : optsOrCb;
+      const enc = typeof opts === "string" ? opts : opts?.encoding;
+      invokeFsCallback([optsOrCb, maybeCb], () => {
+        recordOp("fs", "fs.readFile", filePath, config.defaultDiskMs);
+        return defaultReadFileContent(filePath, enc);
+      });
+    },
     statSync(filePath) {
       const fixture = lookupFsFixture(filePath);
       recordOp("fs", "fs.statSync", filePath, config.defaultDiskMs);
       return makeSyntheticStat(fixture && typeof fixture === "object" ? fixture : {});
+    },
+    stat(filePath, ...rest) {
+      invokeFsCallback(rest, () => {
+        const fixture = lookupFsFixture(filePath);
+        recordOp("fs", "fs.stat", filePath, config.defaultDiskMs);
+        return makeSyntheticStat(fixture && typeof fixture === "object" ? fixture : {});
+      });
     },
     lstatSync(filePath) {
       const fixture = lookupFsFixture(filePath);
       recordOp("fs", "fs.lstatSync", filePath, config.defaultDiskMs);
       return makeSyntheticStat(fixture && typeof fixture === "object" ? fixture : {});
     },
+    lstat(filePath, ...rest) {
+      invokeFsCallback(rest, () => {
+        const fixture = lookupFsFixture(filePath);
+        recordOp("fs", "fs.lstat", filePath, config.defaultDiskMs);
+        return makeSyntheticStat(fixture && typeof fixture === "object" ? fixture : {});
+      });
+    },
     readdirSync(dirPath, opts) {
       recordOp("fs", "fs.readdirSync", dirPath, config.defaultDiskMs);
       return defaultReaddirContent(dirPath, opts);
+    },
+    readdir(dirPath, optsOrCb, maybeCb) {
+      const opts = typeof optsOrCb === "function" ? undefined : optsOrCb;
+      invokeFsCallback([optsOrCb, maybeCb], () => {
+        recordOp("fs", "fs.readdir", dirPath, config.defaultDiskMs);
+        return defaultReaddirContent(dirPath, opts);
+      });
     },
     existsSync(filePath) {
       recordOp("fs", "fs.existsSync", filePath, config.defaultDiskMs);
@@ -414,26 +453,86 @@ export function createIoBoundary(options = {}) {
     accessSync(filePath) {
       recordOp("fs", "fs.accessSync", filePath, config.defaultDiskMs);
     },
+    access(filePath, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.access", filePath, config.defaultDiskMs);
+        return undefined;
+      });
+    },
     realpathSync(filePath) {
       recordOp("fs", "fs.realpathSync", filePath, config.defaultDiskMs);
       return String(filePath);
+    },
+    realpath(filePath, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.realpath", filePath, config.defaultDiskMs);
+        return String(filePath);
+      });
     },
     mkdtempSync(prefix) {
       recordOp("fs", "fs.mkdtempSync", prefix, config.defaultDiskMs);
       return `${String(prefix ?? "/tmp/sym-")}000000`;
     },
+    mkdtemp(prefix, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.mkdtemp", prefix, config.defaultDiskMs);
+        return `${String(prefix ?? "/tmp/sym-")}000000`;
+      });
+    },
     mkdirSync(dirPath) {
       recordOp("fs", "fs.mkdirSync", dirPath, config.defaultDiskMs);
       return undefined;
     },
+    mkdir(dirPath, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.mkdir", dirPath, config.defaultDiskMs);
+        return undefined;
+      });
+    },
     writeFileSync(filePath) {
       recordOp("fs", "fs.writeFileSync", filePath, config.defaultDiskMs);
+    },
+    writeFile(filePath, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.writeFile", filePath, config.defaultDiskMs);
+        return undefined;
+      });
     },
     rmSync(targetPath) {
       recordOp("fs", "fs.rmSync", targetPath, config.defaultDiskMs);
     },
+    rm(targetPath, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.rm", targetPath, config.defaultDiskMs);
+        return undefined;
+      });
+    },
     unlinkSync(filePath) {
       recordOp("fs", "fs.unlinkSync", filePath, config.defaultDiskMs);
+    },
+    unlink(filePath, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.unlink", filePath, config.defaultDiskMs);
+        return undefined;
+      });
+    },
+    renameSync(oldPath) {
+      recordOp("fs", "fs.renameSync", oldPath, config.defaultDiskMs);
+    },
+    rename(oldPath, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.rename", oldPath, config.defaultDiskMs);
+        return undefined;
+      });
+    },
+    copyFileSync(src) {
+      recordOp("fs", "fs.copyFileSync", src, config.defaultDiskMs);
+    },
+    copyFile(src, ...rest) {
+      invokeFsCallback(rest, () => {
+        recordOp("fs", "fs.copyFile", src, config.defaultDiskMs);
+        return undefined;
+      });
     },
   };
 
@@ -678,6 +777,150 @@ export function createIoBoundary(options = {}) {
     );
   }
 
+  const FLUENT_CHAIN_METHODS = new Set([
+    "select",
+    "selectDistinct",
+    "from",
+    "where",
+    "innerJoin",
+    "leftJoin",
+    "rightJoin",
+    "fullJoin",
+    "crossJoin",
+    "orderBy",
+    "groupBy",
+    "having",
+    "limit",
+    "offset",
+    "insert",
+    "values",
+    "update",
+    "set",
+    "delete",
+    "returning",
+    "onConflictDoNothing",
+    "onConflictDoUpdate",
+    "prepare",
+    "bind",
+    "as",
+    "with",
+    "$with",
+    "query",
+    "for",
+  ]);
+
+  function makeSyntheticRow(index = 0) {
+    const id = `row_${index}`;
+    return {
+      id,
+      key: id,
+      name: id,
+      title: id,
+      value: "synthetic",
+      status: "active",
+      count: 1,
+      changes: 1,
+      seq: index + 1,
+      createdAt: 1700000000000 + index * 1000,
+      updatedAt: 1700000000000 + index * 1000,
+    };
+  }
+
+  function createFluentDbProxy(clientName = "db", proxyOpts = {}) {
+    const latencyOverride = proxyOpts.latencyMs ?? null;
+    let lastOp = "query";
+
+    const fluentProxy = new Proxy(
+      {},
+      {
+        get(_target, prop) {
+          if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {
+            return undefined;
+          }
+          const method = String(prop);
+          if (method === "$client") {
+            return fluentProxy;
+          }
+          if (method === "transaction") {
+            return (cb) => {
+              const lat = latencyOverride ?? config.defaultDbMs;
+              recordOp("db", `${clientName}.transaction`, lastOp, lat);
+              return typeof cb === "function" ? cb(fluentProxy) : undefined;
+            };
+          }
+          if (method === "all") {
+            return () => {
+              const lat = latencyOverride ?? config.defaultDbMs;
+              recordOp("db", `${clientName}.all`, lastOp, lat);
+              return [makeSyntheticRow(0), makeSyntheticRow(1)];
+            };
+          }
+          if (method === "get" || method === "first") {
+            return () => {
+              const lat = latencyOverride ?? config.defaultDbMs;
+              recordOp("db", `${clientName}.${method}`, lastOp, lat);
+              return makeSyntheticRow(0);
+            };
+          }
+          if (method === "run" || method === "exec") {
+            return () => {
+              const lat = latencyOverride ?? config.defaultDbMs;
+              recordOp("db", `${clientName}.${method}`, lastOp, lat);
+              return { changes: 1, lastInsertRowid: 1 };
+            };
+          }
+          if (method === "execute") {
+            return () => {
+              const lat = latencyOverride ?? config.defaultDbMs;
+              recordOp("db", `${clientName}.execute`, lastOp, lat);
+              return [makeSyntheticRow(0)];
+            };
+          }
+          if (method === "raw") {
+            return () => {
+              const lat = latencyOverride ?? config.defaultDbMs;
+              recordOp("db", `${clientName}.raw`, lastOp, lat);
+              return [["row_0", "synthetic"]];
+            };
+          }
+          if (method === "pragma") {
+            return () => {
+              const lat = latencyOverride ?? config.defaultDbMs;
+              recordOp("db", `${clientName}.pragma`, lastOp, lat);
+              return [];
+            };
+          }
+          if (FLUENT_CHAIN_METHODS.has(method)) {
+            return (..._args) => {
+              lastOp = method;
+              return fluentProxy;
+            };
+          }
+          const fallbackFn = (..._args) => {
+            lastOp = method;
+            return fluentProxy;
+          };
+          return new Proxy(fallbackFn, {
+            get(fnTarget, subProp) {
+              if (
+                subProp === "then" ||
+                typeof subProp === "symbol" ||
+                subProp in Function.prototype ||
+                subProp === "length" ||
+                subProp === "name"
+              ) {
+                return Reflect.get(fnTarget, subProp);
+              }
+              return fluentProxy[subProp];
+            },
+          });
+        },
+      },
+    );
+
+    return fluentProxy;
+  }
+
   function getStats() {
     let totalLatencyMs = 0;
     for (const k of Object.keys(byKind)) {
@@ -704,6 +947,7 @@ export function createIoBoundary(options = {}) {
     fsPromises,
     fs: fsSync,
     createClientProxy,
+    createFluentDbProxy,
     mocks,
     globals: { fetch: symbolicFetch },
     attachClockBridge,
@@ -718,6 +962,39 @@ export function createIoBoundary(options = {}) {
 export function createSymbolicClientProxy(name = "db", options = {}) {
   const boundary = options.boundary ?? createIoBoundary(options);
   return boundary.createClientProxy(name, options);
+}
+
+/**
+ * Standalone helper for creating a synchronous fluent ORM/DB proxy (Drizzle, better-sqlite3).
+ */
+export function createFluentDbProxy(name = "db", options = {}) {
+  const boundary = options.boundary ?? createIoBoundary(options);
+  return boundary.createFluentDbProxy(name, options);
+}
+
+/**
+ * Silent no-op Logger proxy (`info`, `warn`, `error`, `debug`, `trace`, `child`).
+ */
+export function createLoggerProxy() {
+  const noop = () => undefined;
+  const logger = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {
+          return undefined;
+        }
+        const name = String(prop);
+        if (name === "child" || name === "withPrefix" || name === "scope") {
+          return () => logger;
+        }
+        if (name === "level") return "silent";
+        if (name === "isLevelEnabled") return () => false;
+        return noop;
+      },
+    },
+  );
+  return logger;
 }
 
 /**

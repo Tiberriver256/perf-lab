@@ -14,7 +14,7 @@ const SKIP_DIRS = new Set([
   ".turbo",
 ]);
 
-const SOURCE_EXT_RE = /\.(ts|tsx|js|mjs)$/i;
+const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs)$/i;
 const SKIP_FILE_RE =
   /(?:\.(?:test|spec)\.|(?:\.d\.(?:ts|mts|cts))$|^(?:schema|types)\.ts$)/i;
 
@@ -111,9 +111,54 @@ function unwrapInitializer(expr) {
   return cur;
 }
 
+function isTinyGetterMethod(member) {
+  if (!member.body || member.parameters.length > 0) return false;
+  if (member.body.statements.length !== 1) return false;
+  const stmt = member.body.statements[0];
+  if (!ts.isReturnStatement(stmt) || !stmt.expression) return false;
+  const expr = stmt.expression;
+  if (ts.isIdentifier(expr) || ts.isLiteralExpression(expr)) return true;
+  if (
+    ts.isPropertyAccessExpression(expr) &&
+    expr.expression.kind === ts.SyntaxKind.ThisKeyword
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function collectPublicClassMethods(classNode, className, sf) {
+  const methods = [];
+  if (hasModifier(classNode, ts.SyntaxKind.AbstractKeyword)) return methods;
+  for (const member of classNode.members) {
+    if (!ts.isMethodDeclaration(member) || !member.body) continue;
+    if (
+      hasModifier(member, ts.SyntaxKind.PrivateKeyword) ||
+      hasModifier(member, ts.SyntaxKind.ProtectedKeyword)
+    ) {
+      continue;
+    }
+    if (ts.isPrivateIdentifier(member.name)) continue;
+    const methodName = ts.isIdentifier(member.name)
+      ? member.name.text
+      : ts.isStringLiteral(member.name)
+        ? member.name.text
+        : null;
+    if (!methodName || methodName === "constructor") continue;
+    if (isTinyGetterMethod(member)) continue;
+    methods.push({
+      exportName: `${className}.${methodName}`,
+      node: member,
+      isAsync: hasModifier(member, ts.SyntaxKind.AsyncKeyword),
+    });
+  }
+  return methods;
+}
+
 /**
  * Parse a TS/TSX/JS/MJS file and return all exported function declarations,
- * async function declarations, and `export const fn = (...) =>` / `function(...)` bindings.
+ * async function declarations, `export const fn = (...) =>` / `function(...)` bindings,
+ * and public methods on exported classes (`ClassName.methodName`).
  */
 export function discoverExportedFunctions(file, sourceText) {
   const code = sourceText !== undefined ? sourceText : fs.readFileSync(file, "utf8");
@@ -121,12 +166,15 @@ export function discoverExportedFunctions(file, sourceText) {
     ? ts.ScriptKind.TSX
     : file.endsWith(".ts")
       ? ts.ScriptKind.TS
-      : ts.ScriptKind.JS;
+      : file.endsWith(".jsx")
+        ? ts.ScriptKind.JSX
+        : ts.ScriptKind.JS;
   const sf = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, scriptKind);
 
   const exportsFound = [];
   const seenNames = new Set();
   const localFunctions = new Map();
+  const localClasses = new Map();
 
   function addExport(name, node, isAsync) {
     if (!name || seenNames.has(name)) return;
@@ -149,6 +197,18 @@ export function discoverExportedFunctions(file, sourceText) {
         addExport(stmt.name.text, stmt, isAsync);
       } else {
         localFunctions.set(stmt.name.text, { node: stmt, isAsync });
+      }
+      continue;
+    }
+
+    if (ts.isClassDeclaration(stmt) && stmt.name) {
+      const isExport = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+      if (isExport) {
+        for (const m of collectPublicClassMethods(stmt, stmt.name.text, sf)) {
+          addExport(m.exportName, m.node, m.isAsync);
+        }
+      } else {
+        localClasses.set(stmt.name.text, stmt);
       }
       continue;
     }
@@ -183,6 +243,13 @@ export function discoverExportedFunctions(file, sourceText) {
         const local = localFunctions.get(localName);
         if (local) {
           addExport(exportedName, local.node, local.isAsync);
+          continue;
+        }
+        const localClass = localClasses.get(localName);
+        if (localClass) {
+          for (const m of collectPublicClassMethods(localClass, exportedName, sf)) {
+            addExport(m.exportName, m.node, m.isAsync);
+          }
         }
       }
     }
@@ -382,68 +449,81 @@ export async function scanDirectory({
   const ranked = [];
   const failures = [];
 
-  for (const target of targetsToRun) {
-    const t0 = performance.now();
-    try {
-      const result = await runWithTimeout(
-        () =>
-          profileFn({
-            file: target.file,
-            exportName: target.exportName,
-            repoRoot: resolvedRepoRoot,
-            bundle,
-            external,
-            smallNs,
-            largeN,
-            maxSteps,
-            calibrationDurationMs,
-          }),
-        perTargetTimeoutMs,
-      );
+  const swallowSweepAsyncError = () => {
+    // Isolate fire-and-forget async rejections or timer errors spawned by target code.
+  };
+  process.on("unhandledRejection", swallowSweepAsyncError);
+  process.on("uncaughtException", swallowSweepAsyncError);
 
-      const risk = computeBottleneckRiskScore(result);
-      const hotspots = (result.projection?.hotspots ?? []).slice(0, 5);
-      ranked.push({
-        rank: 0,
-        file: target.file,
-        relPath: target.relPath,
-        exportName: target.exportName,
-        line: target.line,
-        isAsync: target.isAsync,
-        riskScore: risk.riskScore,
-        riskTier: risk.riskTier,
-        isSuperlinear: risk.isSuperlinear,
-        isSerialWaterfall: risk.isSerialWaterfall,
-        reasons: risk.reasons,
-        globalAlpha: Number(result.scaling?.globalAlpha ?? 0),
-        globalR2: Number(result.scaling?.globalR2 ?? 0),
-        ioPattern: result.ioBreakdown?.ioPattern ?? "none",
-        ioAlpha: Number(result.ioBreakdown?.ioAlpha ?? 0),
-        serialAwaitDepth: Number(result.ioBreakdown?.serialAwaitDepth ?? 0),
-        totalIoOps: Number(result.ioBreakdown?.totalIoOps ?? 0),
-        predictedCpuMs: +risk.predictedCpuMs.toFixed(4),
-        predictedIoWallMs: +risk.predictedIoWallMs.toFixed(4),
-        predictedTotalWallMs: +risk.predictedTotalWallMs.toFixed(4),
-        wallAlpha: Number(result.projection?.wallAlpha ?? result.ioBreakdown?.wallAlpha ?? 0),
-        calN: result.calibration?.calN ?? smallNs[smallNs.length - 1],
-        largeN: result.projection?.largeN ?? largeN,
-        topHotspot: hotspots[0] ?? null,
-        hotspots,
-        pathsExplored: result.concolic?.pathsExplored ?? 0,
-        slowPathGain: result.concolic?.slowPathGain ?? 0,
-        durationMs: +(performance.now() - t0).toFixed(1),
-      });
-    } catch (err) {
-      failures.push({
-        file: target.file,
-        relPath: target.relPath,
-        exportName: target.exportName,
-        line: target.line,
-        timedOut: err?.code === "ETIMEDOUT",
-        error: String(err?.message ?? err),
-        durationMs: +(performance.now() - t0).toFixed(1),
-      });
+  try {
+    for (const target of targetsToRun) {
+      const t0 = performance.now();
+      const targetPlatform = /\.(?:tsx|jsx)$/i.test(target.file) ? "browser" : "node";
+      try {
+        const result = await runWithTimeout(
+          () =>
+            profileFn({
+              file: target.file,
+              exportName: target.exportName,
+              repoRoot: resolvedRepoRoot,
+              platform: targetPlatform,
+              bundle,
+              external,
+              smallNs,
+              largeN,
+              maxSteps,
+              calibrationDurationMs,
+            }),
+          perTargetTimeoutMs,
+        );
+
+        const risk = computeBottleneckRiskScore(result);
+        const hotspots = (result.projection?.hotspots ?? []).slice(0, 5);
+        ranked.push({
+          rank: 0,
+          file: target.file,
+          relPath: target.relPath,
+          exportName: target.exportName,
+          line: target.line,
+          isAsync: target.isAsync,
+          riskScore: risk.riskScore,
+          riskTier: risk.riskTier,
+          isSuperlinear: risk.isSuperlinear,
+          isSerialWaterfall: risk.isSerialWaterfall,
+          reasons: risk.reasons,
+          globalAlpha: Number(result.scaling?.globalAlpha ?? 0),
+          globalR2: Number(result.scaling?.globalR2 ?? 0),
+          ioPattern: result.ioBreakdown?.ioPattern ?? "none",
+          ioAlpha: Number(result.ioBreakdown?.ioAlpha ?? 0),
+          serialAwaitDepth: Number(result.ioBreakdown?.serialAwaitDepth ?? 0),
+          totalIoOps: Number(result.ioBreakdown?.totalIoOps ?? 0),
+          predictedCpuMs: +risk.predictedCpuMs.toFixed(4),
+          predictedIoWallMs: +risk.predictedIoWallMs.toFixed(4),
+          predictedTotalWallMs: +risk.predictedTotalWallMs.toFixed(4),
+          wallAlpha: Number(result.projection?.wallAlpha ?? result.ioBreakdown?.wallAlpha ?? 0),
+          calN: result.calibration?.calN ?? smallNs[smallNs.length - 1],
+          largeN: result.projection?.largeN ?? largeN,
+          topHotspot: hotspots[0] ?? null,
+          hotspots,
+          pathsExplored: result.concolic?.pathsExplored ?? 0,
+          slowPathGain: result.concolic?.slowPathGain ?? 0,
+          durationMs: +(performance.now() - t0).toFixed(1),
+        });
+      } catch (err) {
+        failures.push({
+          file: target.file,
+          relPath: target.relPath,
+          exportName: target.exportName,
+          line: target.line,
+          timedOut: err?.code === "ETIMEDOUT",
+          error: String(err?.message ?? err),
+          durationMs: +(performance.now() - t0).toFixed(1),
+        });
+      }
     }
+  } finally {
+    process.off("unhandledRejection", swallowSweepAsyncError);
+    process.off("uncaughtException", swallowSweepAsyncError);
   }
 
   ranked.sort((a, b) => {
