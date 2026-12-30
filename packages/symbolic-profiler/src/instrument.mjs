@@ -528,10 +528,113 @@ const PROMISE_COMBINATOR_PATCH_CODE = `
 })();
 `;
 
+const PROMISE_COMBINATOR_PATCH_SCRIPT = new vm.Script(PROMISE_COMBINATOR_PATCH_CODE, {
+  filename: "sym-promise-patch.js",
+});
+
+const MAX_VM_SCRIPT_CACHE = 128;
+const vmScriptCache = new Map();
+
+function getCachedVmScript(code, filename) {
+  const key = `${filename}\0${code}`;
+  let script = vmScriptCache.get(key);
+  if (script) return script;
+  script = new vm.Script(code, { filename });
+  if (vmScriptCache.size >= MAX_VM_SCRIPT_CACHE) {
+    const oldest = vmScriptCache.keys().next().value;
+    if (oldest !== undefined) vmScriptCache.delete(oldest);
+  }
+  vmScriptCache.set(key, script);
+  return script;
+}
+
+export function clearVmScriptCache() {
+  vmScriptCache.clear();
+}
+
+const MAX_REQUIRE_CACHE = 256;
+const targetRequireCache = new Map();
+
+function getCachedTargetRequire(resolveFrom) {
+  const abs = path.resolve(resolveFrom);
+  const dir = path.dirname(abs);
+  if (targetRequireCache.has(dir)) {
+    return targetRequireCache.get(dir);
+  }
+  let req = null;
+  try {
+    req = createRequire(abs);
+  } catch {
+    req = null;
+  }
+  if (targetRequireCache.size >= MAX_REQUIRE_CACHE) {
+    const oldest = targetRequireCache.keys().next().value;
+    if (oldest !== undefined) targetRequireCache.delete(oldest);
+  }
+  targetRequireCache.set(dir, req);
+  return req;
+}
+
+const SILENT_STREAM = {
+  isTTY: false,
+  write: () => true,
+  end: () => {},
+  on() {
+    return SILENT_STREAM;
+  },
+  once() {
+    return SILENT_STREAM;
+  },
+  off() {
+    return SILENT_STREAM;
+  },
+};
+
+const SILENT_CONSOLE = {
+  log: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  debug: () => {},
+  trace: () => {},
+  dir: () => {},
+  table: () => {},
+  time: () => {},
+  timeEnd: () => {},
+  timeLog: () => {},
+  group: () => {},
+  groupCollapsed: () => {},
+  groupEnd: () => {},
+  assert: () => {},
+  count: () => {},
+  countReset: () => {},
+};
+
+const DEFAULT_IMPORT_META_ENV = Object.freeze({
+  MODE: "production",
+  PROD: true,
+  DEV: false,
+  SSR: false,
+  BASE_URL: "/",
+});
+
+export function createSandboxContext(
+  mocks = {},
+  extraGlobals = {},
+  { isolatePromise = false, filename = "target.ts", resolveFrom = null, customRequire = null } = {},
+) {
+  return makeSandboxGlobals(mocks, extraGlobals, {
+    isolatePromise,
+    filename,
+    resolveFrom,
+    customRequire,
+  });
+}
+
 function makeSandboxGlobals(
   mocks = {},
   extraGlobals = {},
-  { isolatePromise = false, filename = "target.ts", resolveFrom = null } = {},
+  { isolatePromise = false, filename = "target.ts", resolveFrom = null, customRequire = null } = {},
 ) {
   const exportsObj = {};
   const moduleObj = { exports: exportsObj };
@@ -541,14 +644,7 @@ function makeSandboxGlobals(
       ? path.resolve(filename)
       : path.resolve(process.cwd(), String(filename || "target.ts").replace(/[^a-zA-Z0-9._/-]/g, "_"));
   const resolvedDirname = path.dirname(resolvedFilename);
-  let targetRequire = null;
-  if (resolveFrom) {
-    try {
-      targetRequire = createRequire(path.resolve(resolveFrom));
-    } catch {
-      targetRequire = null;
-    }
-  }
+  const targetRequire = resolveFrom ? getCachedTargetRequire(resolveFrom) : null;
   const wrapSafeCallback = (fn, args) => {
     if (typeof fn !== "function") return () => {};
     return () => {
@@ -582,33 +678,6 @@ function makeSandboxGlobals(
     if (typeof fn !== "function") return;
     queueMicrotask(wrapSafeCallback(fn, []));
   };
-  const silentStream = {
-    isTTY: false,
-    write: () => true,
-    end: () => {},
-    on: () => silentStream,
-    once: () => silentStream,
-    off: () => silentStream,
-  };
-  const silentConsole = {
-    log: () => {},
-    info: () => {},
-    warn: () => {},
-    error: () => {},
-    debug: () => {},
-    trace: () => {},
-    dir: () => {},
-    table: () => {},
-    time: () => {},
-    timeEnd: () => {},
-    timeLog: () => {},
-    group: () => {},
-    groupCollapsed: () => {},
-    groupEnd: () => {},
-    assert: () => {},
-    count: () => {},
-    countReset: () => {},
-  };
   const safeProcess = {
     env: { ...process.env },
     cwd: () => process.cwd(),
@@ -620,8 +689,8 @@ function makeSandboxGlobals(
     argv: [],
     nextTick: (fn, ...args) => process.nextTick(wrapSafeCallback(fn, args)),
     hrtime: process.hrtime,
-    stdout: silentStream,
-    stderr: silentStream,
+    stdout: SILENT_STREAM,
+    stderr: SILENT_STREAM,
     emitWarning: () => {},
     on() {
       return safeProcess;
@@ -650,20 +719,24 @@ function makeSandboxGlobals(
     __filename: resolvedFilename,
     __dirname: resolvedDirname,
     __SYM_IMPORT_META_URL__: pathToFileURL(resolvedFilename).href,
+    __SYM_IMPORT_META_ENV__: DEFAULT_IMPORT_META_ENV,
     ...(typeof globalThis.Event === "function" ? { Event: globalThis.Event } : {}),
     ...(typeof globalThis.CustomEvent === "function" ? { CustomEvent: globalThis.CustomEvent } : {}),
     ...(typeof globalThis.EventTarget === "function" ? { EventTarget: globalThis.EventTarget } : {}),
-    require: (spec) => {
-      if (resolvedMocks && resolvedMocks[spec]) return resolvedMocks[spec];
-      if (targetRequire) {
-        try {
-          return targetRequire(spec);
-        } catch {
-          // fall back to profiler's own require
-        }
-      }
-      return defaultRequire(spec);
-    },
+    require:
+      typeof customRequire === "function"
+        ? customRequire
+        : (spec) => {
+            if (resolvedMocks && resolvedMocks[spec]) return resolvedMocks[spec];
+            if (targetRequire) {
+              try {
+                return targetRequire(spec);
+              } catch {
+                // fall back to profiler's own require
+              }
+            }
+            return defaultRequire(spec);
+          },
     process: safeProcess,
     URL,
     URLSearchParams,
@@ -712,7 +785,7 @@ function makeSandboxGlobals(
     TextEncoder,
     TextDecoder,
     performance,
-    console: silentConsole,
+    console: SILENT_CONSOLE,
     setTimeout: safeSetTimeout,
     clearTimeout,
     queueMicrotask: safeQueueMicrotask,
@@ -730,27 +803,10 @@ function makeSandboxGlobals(
 }
 
 /**
- * Compile an instrumented CommonJS bundle into a sandboxed module with a live `__SYM__` tracer
- * supporting synchronous AND async/await + Promise.all critical-path attribution.
+ * Create a live `__SYM__` tracer runtime (trace object, resetTrace, clockBridge, and __SYM__ API)
+ * shared by both `loadInstrumentedModule` and the zero-bundler VM workspace loader.
  */
-export function loadInstrumentedModule(sourceText, filename = "target.ts", options = {}) {
-  const {
-    mocks = {},
-    extraGlobals = {},
-    maxLoops = 200_000,
-    ioBoundary = null,
-    preInstrumented = null,
-  } = options;
-  const { code, branchMeta, awaitMeta, fnMeta, bodyRegexes } = preInstrumented
-    ? {
-        code: sourceText,
-        branchMeta: preInstrumented.branchMeta ?? new Map(),
-        awaitMeta: preInstrumented.awaitMeta ?? new Map(),
-        fnMeta: preInstrumented.fnMeta ?? new Map(),
-        bodyRegexes: preInstrumented.bodyRegexes ?? [],
-      }
-    : instrumentSource(sourceText, filename);
-
+export function createSymTracer({ maxLoops = 200_000, ioBoundary = null } = {}) {
   const promiseClockMap = new WeakMap();
 
   const trace = {
@@ -1028,6 +1084,37 @@ export function loadInstrumentedModule(sourceText, filename = "target.ts", optio
     },
   };
 
+  return { __SYM__, trace, resetTrace, clockBridge };
+}
+
+export function runPromiseCombinatorPatch(ctx) {
+  PROMISE_COMBINATOR_PATCH_SCRIPT.runInContext(ctx);
+}
+
+/**
+ * Compile an instrumented CommonJS bundle into a sandboxed module with a live `__SYM__` tracer
+ * supporting synchronous AND async/await + Promise.all critical-path attribution.
+ */
+export function loadInstrumentedModule(sourceText, filename = "target.ts", options = {}) {
+  const {
+    mocks = {},
+    extraGlobals = {},
+    maxLoops = 200_000,
+    ioBoundary = null,
+    preInstrumented = null,
+  } = options;
+  const { code, branchMeta, awaitMeta, fnMeta, bodyRegexes } = preInstrumented
+    ? {
+        code: sourceText,
+        branchMeta: preInstrumented.branchMeta ?? new Map(),
+        awaitMeta: preInstrumented.awaitMeta ?? new Map(),
+        fnMeta: preInstrumented.fnMeta ?? new Map(),
+        bodyRegexes: preInstrumented.bodyRegexes ?? [],
+      }
+    : instrumentSource(sourceText, filename);
+
+  const { __SYM__, trace, resetTrace, clockBridge } = createSymTracer({ maxLoops, ioBoundary });
+
   const mergedMocks = ioBoundary ? { ...ioBoundary.mocks, ...mocks } : mocks;
   const mergedGlobals = ioBoundary
     ? { ...ioBoundary.globals, ...extraGlobals, __SYM__ }
@@ -1038,8 +1125,8 @@ export function loadInstrumentedModule(sourceText, filename = "target.ts", optio
     filename,
     resolveFrom: options.resolveFrom ?? null,
   });
-  new vm.Script(PROMISE_COMBINATOR_PATCH_CODE, { filename: "sym-promise-patch.js" }).runInContext(ctx);
-  new vm.Script(code, { filename }).runInContext(ctx);
+  PROMISE_COMBINATOR_PATCH_SCRIPT.runInContext(ctx);
+  getCachedVmScript(code, filename).runInContext(ctx);
 
   const exportedVal = options.globalName ? ctx[options.globalName] : moduleObj.exports;
 
@@ -1085,6 +1172,6 @@ export function loadUninstrumentedModule(sourceText, filename = "target.ts", opt
     filename,
     resolveFrom: options.resolveFrom ?? null,
   });
-  new vm.Script(code, { filename }).runInContext(ctx);
+  getCachedVmScript(code, filename).runInContext(ctx);
   return globalName ? ctx[globalName] : moduleObj.exports;
 }

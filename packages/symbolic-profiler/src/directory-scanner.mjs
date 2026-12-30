@@ -37,7 +37,7 @@ const TEST_FILE_RE =
   /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:ContractSuite|ContractTests)\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i;
 const SCRIPT_FILE_RE = /(?:^|\/)scripts\//i;
 const CLI_ENTRYPOINT_RE =
-  /^(?:main|cmd[A-Z]|run[A-Z].*(?:Command|Subcommand|Cli)|start[A-Z].*Server)$/;
+  /^(?:main|cmd[A-Z].*|runCli|run[A-Z].*(?:Command|Subcommand|Cli)|(?:try)?[Dd]ispatch[A-Z].*Command|start[A-Z].*Server)$/;
 const ALWAYS_SKIP_FILE_RE = /(?:\.d\.(?:ts|mts|cts)$|^(?:schema|types)\.ts$)/i;
 
 function normalizeMatcherList(pattern) {
@@ -299,6 +299,7 @@ export function scoreExportComplexity(node, exportName) {
  */
 export function discoverExportedFunctions(file, sourceText) {
   const code = sourceText !== undefined ? sourceText : fs.readFileSync(file, "utf8");
+  if (!/\bexport\b/.test(code)) return [];
   const scriptKind = file.endsWith(".tsx")
     ? ts.ScriptKind.TSX
     : file.endsWith(".ts")
@@ -306,7 +307,7 @@ export function discoverExportedFunctions(file, sourceText) {
       : file.endsWith(".jsx")
         ? ts.ScriptKind.JSX
         : ts.ScriptKind.JS;
-  const sf = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, scriptKind);
+  const sf = ts.createSourceFile(file, code, ts.ScriptTarget.Latest, false, scriptKind);
 
   const exportsFound = [];
   const seenNames = new Set();
@@ -618,7 +619,13 @@ async function runTargetsInWorkerPool({
   failures,
 }) {
   const fileGroups = groupTargetsByFile(targetsToRun);
+  // Sort by relative path when sweeping many files so each worker gets contiguous
+  // slices of the same package, maximizing sharedRawModules + type-cache locality.
+  if (fileGroups.length > concurrency * 4) {
+    fileGroups.sort((a, b) => a[0].relPath.localeCompare(b[0].relPath));
+  }
   const poolSize = Math.max(1, Math.min(concurrency, fileGroups.length));
+  const chunkFiles = fileGroups.length >= poolSize * 8 ? 6 : 1;
   let nextGroupIdx = 0;
   let completed = 0;
   let aborted = false;
@@ -715,9 +722,7 @@ async function runTargetsInWorkerPool({
       worker.on("error", onError);
       worker.on("exit", onExit);
 
-      // Use Node platform in directory sweeps even for .tsx/.jsx (Node mode still transforms JSX
-      // and stubs CSS/assets, while avoiding 2,000+ module node_modules browser bundles).
-      const targetPlatform = "node";
+      const targetPlatform = /\.[jt]sx$/i.test(target.file) ? "browser" : "node";
       worker.send({
         type: "profile",
         id: reqId,
@@ -740,65 +745,71 @@ async function runTargetsInWorkerPool({
     let worker = spawnWorker();
     try {
       while (!aborted && !signal?.aborted) {
-        const gIdx = nextGroupIdx++;
-        if (gIdx >= fileGroups.length) break;
-        const group = fileGroups[gIdx];
-        for (let tIdx = 0; tIdx < group.length; tIdx++) {
+        const startIdx = nextGroupIdx;
+        if (startIdx >= fileGroups.length) break;
+        const endIdx = Math.min(fileGroups.length, startIdx + chunkFiles);
+        nextGroupIdx = endIdx;
+        for (let gIdx = startIdx; gIdx < endIdx; gIdx++) {
           if (aborted || signal?.aborted) break;
-          const target = group[tIdx];
-          onProgress?.({
-            phase: "target:start",
-            index: completed + 1,
-            total: targetsToRun.length,
-            relPath: target.relPath,
-            exportName: target.exportName,
-            elapsedMs: +(performance.now() - startAll).toFixed(1),
-          });
-
-          const res = await runOneOnWorker(worker, target, `${slotId}:${gIdx}:${tIdx}`);
-          if (res.abortedBySignal || aborted) break;
-
-          completed++;
-          if (res.ok) {
-            ranked.push(res.entry);
+          const group = fileGroups[gIdx];
+          for (let tIdx = 0; tIdx < group.length; tIdx++) {
+            if (aborted || signal?.aborted) break;
+            const target = group[tIdx];
             onProgress?.({
-              phase: "target:done",
-              index: completed,
+              phase: "target:start",
+              index: completed + 1,
               total: targetsToRun.length,
               relPath: target.relPath,
               exportName: target.exportName,
-              entry: res.entry,
-              durationMs: res.entry.durationMs,
               elapsedMs: +(performance.now() - startAll).toFixed(1),
             });
-          } else {
-            const failure = {
-              file: target.file,
-              relPath: target.relPath,
-              exportName: target.exportName,
-              line: target.line,
-              timedOut: Boolean(res.timedOut),
-              error: res.error,
-              durationMs: res.durationMs,
-            };
-            failures.push(failure);
-            onProgress?.({
-              phase: "target:error",
-              index: completed,
-              total: targetsToRun.length,
-              relPath: target.relPath,
-              exportName: target.exportName,
-              timedOut: failure.timedOut,
-              error: failure.error,
-              durationMs: failure.durationMs,
-              elapsedMs: +(performance.now() - startAll).toFixed(1),
-            });
-          }
 
-          const hasMore = tIdx + 1 < group.length || nextGroupIdx < fileGroups.length;
-          if (res.needsRespawn && !aborted && hasMore) {
-            activeWorkers.delete(worker);
-            worker = spawnWorker();
+            const res = await runOneOnWorker(worker, target, `${slotId}:${gIdx}:${tIdx}`);
+            if (res.abortedBySignal || aborted) break;
+
+            completed++;
+            if (res.ok) {
+              ranked.push(res.entry);
+              onProgress?.({
+                phase: "target:done",
+                index: completed,
+                total: targetsToRun.length,
+                relPath: target.relPath,
+                exportName: target.exportName,
+                entry: res.entry,
+                durationMs: res.entry.durationMs,
+                elapsedMs: +(performance.now() - startAll).toFixed(1),
+              });
+            } else {
+              const failure = {
+                file: target.file,
+                relPath: target.relPath,
+                exportName: target.exportName,
+                line: target.line,
+                timedOut: Boolean(res.timedOut),
+                error: res.error,
+                durationMs: res.durationMs,
+              };
+              failures.push(failure);
+              onProgress?.({
+                phase: "target:error",
+                index: completed,
+                total: targetsToRun.length,
+                relPath: target.relPath,
+                exportName: target.exportName,
+                timedOut: failure.timedOut,
+                error: failure.error,
+                durationMs: failure.durationMs,
+                elapsedMs: +(performance.now() - startAll).toFixed(1),
+              });
+            }
+
+            const hasMore =
+              tIdx + 1 < group.length || gIdx + 1 < endIdx || nextGroupIdx < fileGroups.length;
+            if (res.needsRespawn && !aborted && hasMore) {
+              activeWorkers.delete(worker);
+              worker = spawnWorker();
+            }
           }
         }
       }
@@ -850,13 +861,14 @@ export async function scanDirectory({
   priorityFiles = [],
   onProgress = null,
   signal = null,
-  smallNs = [8, 16, 32],
+  smallNs,
   maxSteps = 20,
   calibrationDurationMs = 40,
   bundle = "auto",
   external = [],
   profileFn = profileTarget,
 }) {
+  const effectiveSmallNs = smallNs ?? (fastSweep ? [6, 12, 24] : [8, 16, 32]);
   const startAll = performance.now();
   const absDir = path.resolve(dir);
   const resolvedRepoRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absDir);
@@ -926,7 +938,7 @@ export async function scanDirectory({
       bundle,
       fastSweep,
       external,
-      smallNs,
+      smallNs: effectiveSmallNs,
       largeN,
       maxSteps,
       calibrationDurationMs,
@@ -958,9 +970,7 @@ export async function scanDirectory({
         }
         const target = groupedSeqTargets[i];
         const t0 = performance.now();
-        // Use Node platform in directory sweeps even for .tsx/.jsx (Node mode still transforms JSX
-      // and stubs CSS/assets, while avoiding 2,000+ module node_modules browser bundles).
-      const targetPlatform = "node";
+        const targetPlatform = /\.[jt]sx$/i.test(target.file) ? "browser" : "node";
         onProgress?.({
           phase: "target:start",
           index: i + 1,
@@ -981,7 +991,7 @@ export async function scanDirectory({
                 reuseFileBundle: true,
                 fastSweep,
                 external,
-                smallNs,
+                smallNs: effectiveSmallNs,
                 largeN,
                 maxSteps,
                 calibrationDurationMs,
@@ -1014,7 +1024,7 @@ export async function scanDirectory({
             predictedIoWallMs: +risk.predictedIoWallMs.toFixed(4),
             predictedTotalWallMs: +risk.predictedTotalWallMs.toFixed(4),
             wallAlpha: Number(result.projection?.wallAlpha ?? result.ioBreakdown?.wallAlpha ?? 0),
-            calN: result.calibration?.calN ?? smallNs[smallNs.length - 1],
+            calN: result.calibration?.calN ?? effectiveSmallNs[effectiveSmallNs.length - 1],
             largeN: result.projection?.largeN ?? largeN,
             topHotspot: hotspots[0] ?? null,
             hotspots,

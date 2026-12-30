@@ -1,11 +1,20 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { builtinModules } from "node:module";
+import { builtinModules, createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import vm from "node:vm";
 import esbuild from "esbuild";
 import ts from "typescript";
-import { instrumentSource } from "./instrument.mjs";
+import {
+  createSandboxContext,
+  createSymTracer,
+  instrumentSource,
+  runPromiseCombinatorPatch,
+} from "./instrument.mjs";
+
+const hostRequire = createRequire(import.meta.url);
 
 const DISK_AST_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-ast-cache-v2");
 let diskAstCacheReady = false;
@@ -941,6 +950,49 @@ const INLINE_SOURCEMAP_RE = /\n\/\/# sourceMappingURL=data:application\/json;bas
 const STYLE_EXT_RE = /\.(?:css|scss|sass|less)$/i;
 const ASSET_EXT_RE = /\.(?:md|mdx|svg|png|jpe?g|webp|gif|ico|avif|woff2?|ttf|eot|otf)$/i;
 const VITE_ASSET_QUERY_RE = /(?:^|&)(?:raw|url|inline)(?:=|&|$)/i;
+const BUILD_MACRO_MODULE_RE = /^(?:fumadocs-mdx(?:\/.*)?|virtual:.*)$/;
+
+const MACRO_STUB_CODE = `
+function __makeMacroStub() {
+  const fn = function() { return __makeMacroStub(); };
+  return new Proxy(fn, {
+    get(target, prop) {
+      if (prop === "__esModule") return true;
+      if (prop === "default") return stub;
+      if (prop === "then") return undefined;
+      if (prop === Symbol.toPrimitive) return () => "";
+      if (prop === Symbol.iterator) return function*() {};
+      if (prop === "files" || prop === "docs" || prop === "meta" || prop === "toc") return [];
+      if (prop === "toFumadocsSource") return () => ({ files: [] });
+      if (prop === "client") {
+        return () => ({
+          getPage: () => null,
+          useLoader: (data) => data,
+          preload: async () => {},
+        });
+      }
+      if (prop in target) return target[prop];
+      return __makeMacroStub();
+    },
+    apply() {
+      return __makeMacroStub();
+    },
+  });
+}
+const stub = __makeMacroStub();
+module.exports = stub;
+module.exports.default = stub;
+module.exports.defineDocs = stub;
+module.exports.defineCollections = stub;
+module.exports.defineConfig = stub;
+module.exports.fumadocsMdx = stub;
+`;
+
+const STYLE_STUB_CODE =
+  'export default new Proxy({}, { get: (_, k) => (typeof k === "symbol" ? undefined : String(k)) });';
+const ASSET_STUB_CODE = 'export default "asset-stub";';
+const MDX_STUB_CODE =
+  'export default "asset-stub"; export const frontmatter = {}; export const toc = []; export const metadata = {};';
 
 function loaderForExt(filePath) {
   const ext = path.extname(filePath).toLowerCase();
@@ -952,6 +1004,26 @@ function loaderForExt(filePath) {
 
 function isNodeModulesPath(filePath) {
   return /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(filePath);
+}
+
+const REL_IMPORT_RE = /(?:import|export)\s+[^'"]*?\s+from\s+['"](\.[^'"]+)['"]/g;
+
+function collectDirectRelativeHelpers(absEntry, sourceText, { repoRoot, workspacePackages, platform = "node", maxHelpers = 6 }) {
+  const helpers = [];
+  const resolveDir = path.dirname(absEntry);
+  REL_IMPORT_RE.lastIndex = 0;
+  let m;
+  while ((m = REL_IMPORT_RE.exec(sourceText)) !== null && helpers.length < maxHelpers) {
+    const dep = resolveWorkspaceSpecifier(m[1], resolveDir, {
+      repoRoot,
+      workspacePackages,
+      platform,
+    });
+    if (dep && !isNodeModulesPath(dep) && dep !== absEntry) {
+      helpers.push(dep);
+    }
+  }
+  return helpers;
 }
 
 /**
@@ -1032,18 +1104,13 @@ export async function bundleSlice({
     instrumentedFiles.push(relFile);
   }
 
+  const hasStubs = Object.keys(stubs).length > 0;
+  const resolveCache = new Map();
+
   const resolverPlugin = {
     name: "symbolic-profiler-workspace-resolver",
     setup(build) {
-      // Stubbed modules (optional native/platform bindings)
-      const stubKeys = Object.keys(stubs);
-      if (stubKeys.length > 0) {
-        build.onResolve({ filter: /.*/ }, (args) => {
-          if (Object.prototype.hasOwnProperty.call(stubs, args.path)) {
-            return { path: args.path, namespace: "sym-stub" };
-          }
-          return null;
-        });
+      if (hasStubs) {
         build.onLoad({ filter: /.*/, namespace: "sym-stub" }, (args) => {
           const val = stubs[args.path];
           const contents =
@@ -1052,11 +1119,38 @@ export async function bundleSlice({
         });
       }
 
-      // Automatic CSS / CSS Modules, Vite ?raw/?url/?inline, & static asset stubbing
-      // (enabled for both browser and node bundles when files transitively import frontend assets)
       if (stubAssets) {
-        build.onResolve({ filter: /.*/ }, (args) => {
-          if (args.kind === "entry-point") return null;
+        build.onLoad({ filter: /.*/, namespace: "sym-macro-stub" }, () => ({
+          contents: MACRO_STUB_CODE,
+          loader: "js",
+        }));
+        build.onLoad({ filter: /.*/, namespace: "sym-style-stub" }, () => ({
+          contents: STYLE_STUB_CODE,
+          loader: "js",
+        }));
+        build.onLoad({ filter: /.*/, namespace: "sym-mdx-stub" }, () => ({
+          contents: MDX_STUB_CODE,
+          loader: "js",
+        }));
+        build.onLoad({ filter: /.*/, namespace: "sym-asset-stub" }, () => ({
+          contents: ASSET_STUB_CODE,
+          loader: "js",
+        }));
+      }
+
+      // Single unified onResolve hook to minimize Go<->Node IPC round-trips
+      build.onResolve({ filter: /.*/ }, (args) => {
+        if (args.kind === "entry-point") return null;
+
+        if (hasStubs && Object.prototype.hasOwnProperty.call(stubs, args.path)) {
+          return { path: args.path, namespace: "sym-stub" };
+        }
+
+        if (stubAssets) {
+          if (BUILD_MACRO_MODULE_RE.test(args.path)) {
+            stubbedAssetsCount++;
+            return { path: args.path, namespace: "sym-macro-stub" };
+          }
           const queryIdx = args.path.indexOf("?");
           const cleanPath = queryIdx >= 0 ? args.path.slice(0, queryIdx) : args.path;
           const query = queryIdx >= 0 ? args.path.slice(queryIdx + 1) : "";
@@ -1066,26 +1160,12 @@ export async function bundleSlice({
           }
           if (VITE_ASSET_QUERY_RE.test(query) || ASSET_EXT_RE.test(cleanPath)) {
             stubbedAssetsCount++;
+            if (/\.mdx$/i.test(cleanPath) && !VITE_ASSET_QUERY_RE.test(query)) {
+              return { path: args.path, namespace: "sym-mdx-stub" };
+            }
             return { path: args.path, namespace: "sym-asset-stub" };
           }
-          return null;
-        });
-
-        build.onLoad({ filter: /.*/, namespace: "sym-style-stub" }, () => ({
-          contents:
-            'export default new Proxy({}, { get: (_, k) => (typeof k === "symbol" ? undefined : String(k)) });',
-          loader: "js",
-        }));
-
-        build.onLoad({ filter: /.*/, namespace: "sym-asset-stub" }, () => ({
-          contents: 'export default "asset-stub";',
-          loader: "js",
-        }));
-      }
-
-      // Node built-ins + explicit externals + relative .js->.ts + workspace packages
-      build.onResolve({ filter: /.*/ }, (args) => {
-        if (args.kind === "entry-point") return null;
+        }
 
         // Keep lazy dynamic import() boundaries external in Node mode so unused lazy subgraphs
         // (e.g. CLI/server bootstrap loaders) don't bloat small slices into 1,000+ module monoliths.
@@ -1101,16 +1181,21 @@ export async function bundleSlice({
         // Caller-specified externals
         if (
           externalSet.has(args.path) ||
-          external.some((ext) => args.path.startsWith(`${ext}/`))
+          (external.length > 0 && external.some((ext) => args.path.startsWith(`${ext}/`)))
         ) {
           return { path: args.path, external: true };
         }
 
-        const resolved = resolveWorkspaceSpecifier(args.path, args.resolveDir, {
-          repoRoot: resolvedRoot,
-          workspacePackages,
-          platform,
-        });
+        const cacheKey = `${args.resolveDir}\0${args.path}`;
+        let resolved = resolveCache.get(cacheKey);
+        if (resolved === undefined) {
+          resolved = resolveWorkspaceSpecifier(args.path, args.resolveDir, {
+            repoRoot: resolvedRoot,
+            workspacePackages,
+            platform,
+          });
+          resolveCache.set(cacheKey, resolved);
+        }
         if (resolved) {
           return { path: resolved };
         }
@@ -1250,6 +1335,10 @@ export async function bundleSlice({
   const inputFiles = Object.keys(result.metafile?.inputs ?? {}).map((f) =>
     f.replaceAll("\\", "/"),
   );
+  const metaNodeModulesCount = inputFiles.filter((f) => isNodeModulesPath(f)).length;
+  if (metaNodeModulesCount > skippedNodeModulesCount) {
+    skippedNodeModulesCount = metaNodeModulesCount;
+  }
   const moduleCount = inputFiles.length;
   const bundledLoc = bundledCode.split("\n").length;
   const bundledBytes = Buffer.byteLength(bundledCode, "utf8");
@@ -1296,4 +1385,648 @@ export async function bundleSlice({
         }
       : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Bundler Cached VM Workspace Module Loader (Fast Node Sweeps)
+// ---------------------------------------------------------------------------
+
+function createMacroStubObject() {
+  const makeStub = () => {
+    const fn = function () {
+      return makeStub();
+    };
+    return new Proxy(fn, {
+      get(target, prop) {
+        if (prop === "__esModule") return true;
+        if (prop === "then") return undefined;
+        if (prop === Symbol.toPrimitive) return () => "";
+        if (prop === Symbol.iterator) return function* () {};
+        if (prop === "files" || prop === "docs" || prop === "meta" || prop === "toc") return [];
+        if (prop === "toFumadocsSource") return () => ({ files: [] });
+        if (prop === "client") {
+          return () => ({
+            getPage: () => null,
+            useLoader: (data) => data,
+            preload: async () => {},
+          });
+        }
+        if (prop in target) return target[prop];
+        return makeStub();
+      },
+      apply() {
+        return makeStub();
+      },
+    });
+  };
+  const root = makeStub();
+  root.default = root;
+  root.defineDocs = root;
+  root.defineCollections = root;
+  root.defineConfig = root;
+  root.fumadocsMdx = root;
+  return root;
+}
+
+const VM_STYLE_PROXY = new Proxy(
+  {},
+  {
+    get(_t, k) {
+      if (typeof k === "symbol") return undefined;
+      return String(k);
+    },
+  },
+);
+const VM_STYLE_MODULE = Object.freeze({ __esModule: true, default: VM_STYLE_PROXY });
+const VM_ASSET_MODULE = Object.freeze({ __esModule: true, default: "asset-stub" });
+const VM_MDX_MODULE = Object.freeze({
+  __esModule: true,
+  default: "asset-stub",
+  frontmatter: Object.freeze({}),
+  toc: Object.freeze([]),
+  metadata: Object.freeze({}),
+});
+
+/**
+ * Create a zero-bundler cached VM workspace module loader for fast Node sweeps.
+ *
+ * Instead of running `esbuild.build()` per file, each workspace `.ts`/`.tsx`/`.js`/`.jsx`
+ * module is single-file transpiled ONCE via `esbuild.transformSync` (~0.3-0.8ms/file) and
+ * compiled ONCE into a reusable `vm.Script`. Transitive workspace imports, relative
+ * `.js`->`.ts` imports, and `tsconfig.json` path aliases are resolved via a memoized
+ * custom `require` inside the VM sandbox, while `node_modules` and `node:*` built-ins
+ * load natively via Node's `createRequire(absFile)` at 100% native V8 speed.
+ *
+ * Only the entry file (and optionally direct local helpers) is AST-instrumented using
+ * monotonically allocated disjoint IDs so cached instrumented `vm.Script`s never collide
+ * and never require rebasing or recompilation.
+ */
+export function createWorkspaceModuleLoader({
+  repoRoot,
+  platform = "node",
+  stubs = {},
+  stubAssets = true,
+  useAstCache = true,
+  includeDirectHelpers = true,
+  maxDirectHelpers = 6,
+} = {}) {
+  const resolvedRoot = repoRoot ? path.resolve(repoRoot) : null;
+  let cachedRoot = resolvedRoot;
+  let workspacePackages = resolvedRoot ? discoverWorkspacePackages(resolvedRoot) : null;
+
+  function ensureRoot(absFile) {
+    if (!cachedRoot) {
+      cachedRoot = detectRepoRoot(absFile);
+      workspacePackages = discoverWorkspacePackages(cachedRoot);
+    }
+    return cachedRoot;
+  }
+
+  // Persistent per-loader caches (survive across all targets in a worker!)
+  const rawScriptCache = new Map(); // absFile -> { script, relFile, usesIoBuiltins, usesReact }
+  const instScriptCache = new Map(); // absFile -> { script, relFile, branchMeta, awaitMeta, fnMeta, bodyRegexes }
+  const sourceTextCache = new Map(); // absFile -> string
+  const jsonCache = new Map(); // absFile -> parsed JSON
+  const resolveCache = new Map(); // `${dir}\0${spec}` -> absPath | null
+  const dirRequireCache = new Map(); // dir -> createRequire(absFile)
+  const directHelpersCache = new Map(); // absFile -> string[]
+
+  // Shared uninstrumented VM context + evaluated module cache so pure workspace
+  // dependencies (types, schemas, utils, barrels) are evaluated ONCE per worker
+  // instead of re-evaluated 10,000+ times across 1,500 targets.
+  let sharedRawCtx = null;
+  const sharedRawModules = new Map(); // absFile -> { exports }
+
+  // Monotonic ID allocator so every instrumented file in this loader has disjoint IDs
+  const loaderIdState = { nextBranchId: 1, nextLoopId: 1, nextAwaitId: 1 };
+
+  const stats = {
+    transpileMs: 0,
+    instrumentMs: 0,
+    rawScriptHits: 0,
+    rawScriptMisses: 0,
+    instScriptHits: 0,
+    instScriptMisses: 0,
+    sharedModuleHits: 0,
+    sharedModuleEvals: 0,
+    resolveHits: 0,
+    resolveMisses: 0,
+  };
+
+  function getSharedRawCtx(root) {
+    if (!sharedRawCtx) {
+      sharedRawCtx = createSandboxContext({}, {}, {
+        isolatePromise: false,
+        filename: path.join(root, "__sym_shared_raw__.js"),
+        resolveFrom: path.join(root, "package.json"),
+      }).ctx;
+    }
+    return sharedRawCtx;
+  }
+
+  function readSourceCached(absFile) {
+    let text = sourceTextCache.get(absFile);
+    if (text === undefined) {
+      text = fs.readFileSync(absFile, "utf8");
+      sourceTextCache.set(absFile, text);
+    }
+    return text;
+  }
+
+  function getDirRequire(absFile) {
+    const dir = path.dirname(absFile);
+    let req = dirRequireCache.get(dir);
+    if (req === undefined) {
+      try {
+        req = createRequire(absFile);
+      } catch {
+        req = null;
+      }
+      dirRequireCache.set(dir, req);
+    }
+    return req;
+  }
+
+  function resolveCached(spec, resolveDir, root) {
+    const key = `${resolveDir}\0${spec}`;
+    let resolved = resolveCache.get(key);
+    if (resolved !== undefined) {
+      stats.resolveHits++;
+      return resolved;
+    }
+    stats.resolveMisses++;
+    resolved = resolveWorkspaceSpecifier(spec, resolveDir, {
+      repoRoot: root,
+      workspacePackages,
+      platform,
+    });
+    resolveCache.set(key, resolved);
+    return resolved;
+  }
+
+  function getDirectHelpers(absEntry, root) {
+    let helpers = directHelpersCache.get(absEntry);
+    if (helpers !== undefined) return helpers;
+    const src = readSourceCached(absEntry);
+    helpers = collectDirectRelativeHelpers(absEntry, src, {
+      repoRoot: root,
+      workspacePackages,
+      platform,
+      maxHelpers: maxDirectHelpers,
+    });
+    directHelpersCache.set(absEntry, helpers);
+    return helpers;
+  }
+
+  function transpileToCjsScript(code, absFile) {
+    const t0 = performance.now();
+    const loader = loaderForExt(absFile);
+    const out = esbuild.transformSync(code, {
+      loader,
+      format: "cjs",
+      jsx: "automatic",
+      target: "es2022",
+      sourcefile: absFile,
+      define: {
+        "import.meta.url": JSON.stringify(pathToFileURL(absFile).href),
+        "import.meta.dirname": JSON.stringify(path.dirname(absFile)),
+        "import.meta.filename": JSON.stringify(absFile),
+        "import.meta.env": "__SYM_IMPORT_META_ENV__",
+      },
+      logLevel: "silent",
+    });
+    stats.transpileMs += performance.now() - t0;
+    const wrapped = `(function(exports, require, module, __filename, __dirname) {\n${out.code}\n})`;
+    return new vm.Script(wrapped, { filename: absFile });
+  }
+
+  const IO_BUILTIN_SOURCE_RE = /\b(?:node:)?(?:fs|fs\/promises|http|https|net|dns|child_process)\b|\bfetch\b/;
+  const REACT_IMPORT_SOURCE_RE = /['"]react(?:\/jsx-runtime)?['"]/;
+
+  function getRawScriptEntry(absFile, root) {
+    let entry = rawScriptCache.get(absFile);
+    if (entry) {
+      stats.rawScriptHits++;
+      return entry;
+    }
+    stats.rawScriptMisses++;
+    const raw = readSourceCached(absFile);
+    const relFile = path.relative(root, absFile).replaceAll("\\", "/");
+    const script = transpileToCjsScript(raw, absFile);
+    entry = {
+      script,
+      relFile,
+      usesIoBuiltins: IO_BUILTIN_SOURCE_RE.test(raw),
+      usesReact: REACT_IMPORT_SOURCE_RE.test(raw),
+    };
+    rawScriptCache.set(absFile, entry);
+    return entry;
+  }
+
+  function getInstScriptEntry(absFile, root) {
+    let entry = instScriptCache.get(absFile);
+    if (entry) {
+      stats.instScriptHits++;
+      return entry;
+    }
+    stats.instScriptMisses++;
+    const raw = readSourceCached(absFile);
+    const relFile = path.relative(root, absFile).replaceAll("\\", "/");
+    const t0 = performance.now();
+    const { instRes } = instrumentWithCache(raw, relFile, loaderIdState, useAstCache);
+    stats.instrumentMs += performance.now() - t0;
+    const script = transpileToCjsScript(instRes.code, absFile);
+    entry = {
+      script,
+      relFile,
+      branchMeta: instRes.branchMeta,
+      awaitMeta: instRes.awaitMeta,
+      fnMeta: instRes.fnMeta,
+      bodyRegexes: instRes.bodyRegexes,
+    };
+    instScriptCache.set(absFile, entry);
+    return entry;
+  }
+
+  function resolveStubOrAsset(spec, activeStubs) {
+    if (activeStubs && Object.prototype.hasOwnProperty.call(activeStubs, spec)) {
+      const val = activeStubs[spec];
+      if (typeof val === "string") {
+        // Evaluate string stub lazily? For plain objects/functions return directly.
+        return { hit: true, value: val };
+      }
+      return { hit: true, value: val };
+    }
+    if (!stubAssets) return { hit: false, value: undefined };
+
+    if (BUILD_MACRO_MODULE_RE.test(spec)) {
+      return { hit: true, value: createMacroStubObject() };
+    }
+    const queryIdx = spec.indexOf("?");
+    const cleanPath = queryIdx >= 0 ? spec.slice(0, queryIdx) : spec;
+    const query = queryIdx >= 0 ? spec.slice(queryIdx + 1) : "";
+    if (STYLE_EXT_RE.test(cleanPath)) {
+      return { hit: true, value: VM_STYLE_MODULE };
+    }
+    if (VITE_ASSET_QUERY_RE.test(query) || ASSET_EXT_RE.test(cleanPath)) {
+      if (/\.mdx$/i.test(cleanPath) && !VITE_ASSET_QUERY_RE.test(query)) {
+        return { hit: true, value: VM_MDX_MODULE };
+      }
+      return { hit: true, value: VM_ASSET_MODULE };
+    }
+    return { hit: false, value: undefined };
+  }
+
+  function loadSharedRawModule(absFile, root, activeStubs) {
+    const cached = sharedRawModules.get(absFile);
+    if (cached) {
+      stats.sharedModuleHits++;
+      return cached.exports;
+    }
+
+    if (absFile.endsWith(".json")) {
+      let parsed = jsonCache.get(absFile);
+      if (parsed === undefined) {
+        parsed = JSON.parse(readSourceCached(absFile));
+        jsonCache.set(absFile, parsed);
+      }
+      sharedRawModules.set(absFile, { exports: parsed });
+      return parsed;
+    }
+
+    stats.sharedModuleEvals++;
+    const mod = { exports: {} };
+    sharedRawModules.set(absFile, mod);
+
+    const entry = getRawScriptEntry(absFile, root);
+    const dir = path.dirname(absFile);
+    const sharedRequire = (spec) => {
+      const stubRes = resolveStubOrAsset(spec, activeStubs);
+      if (stubRes.hit) return stubRes.value;
+
+      if (spec.startsWith("node:") || NODE_BUILTINS.has(spec)) {
+        return hostRequire(spec);
+      }
+
+      const resolved = resolveCached(spec, dir, root);
+      if (resolved) {
+        return loadSharedRawModule(resolved, root, activeStubs);
+      }
+
+      const targetReq = getDirRequire(absFile);
+      if (targetReq) {
+        try {
+          return targetReq(spec);
+        } catch (err) {
+          try {
+            return hostRequire(spec);
+          } catch {
+            throw err;
+          }
+        }
+      }
+      return hostRequire(spec);
+    };
+
+    try {
+      const ctx = getSharedRawCtx(root);
+      const fn = entry.script.runInContext(ctx);
+      fn.call(mod.exports, mod.exports, sharedRequire, mod, absFile, dir);
+      return mod.exports;
+    } catch (err) {
+      sharedRawModules.delete(absFile);
+      throw err;
+    }
+  }
+
+  function executeInSandbox(
+    absEntryFile,
+    {
+      instrumented = false,
+      mocks = {},
+      extraGlobals = {},
+      maxLoops = 200_000,
+      ioBoundary = null,
+      includeDirectHelpers: optIncludeHelpers = includeDirectHelpers,
+      stubs: optStubs = null,
+    } = {},
+  ) {
+    const absEntry = path.resolve(absEntryFile);
+    const root = ensureRoot(absEntry);
+    const activeStubs = optStubs ? { ...stubs, ...optStubs } : stubs;
+    const hasCustomMocks = mocks && Object.keys(mocks).length > 0;
+    const hasCustomExtraGlobals = extraGlobals && Object.keys(extraGlobals).length > 0;
+    const hasCustomStubs = Boolean(optStubs && Object.keys(optStubs).length > 0);
+    const canSharePureDeps = !hasCustomMocks && !hasCustomExtraGlobals && !hasCustomStubs;
+
+    // Ultra-fast path: uninstrumented pure load with no custom mocks/globals/ioBoundary
+    // can run directly out of the persistent sharedRawModules cache (~0.01ms on cache hit!).
+    if (!instrumented && canSharePureDeps && !ioBoundary) {
+      const exportsVal = loadSharedRawModule(absEntry, root, activeStubs);
+      const relEntry = path.relative(root, absEntry).replaceAll("\\", "/");
+      return {
+        exports: exportsVal,
+        loadedFiles: [relEntry],
+        repoRoot: root,
+      };
+    }
+
+    const mergedMocks = ioBoundary ? { ...ioBoundary.mocks, ...mocks } : mocks;
+
+    const instrumentSet = new Set();
+    if (instrumented) {
+      instrumentSet.add(absEntry);
+      if (optIncludeHelpers) {
+        for (const h of getDirectHelpers(absEntry, root)) {
+          instrumentSet.add(h);
+        }
+      }
+    }
+
+    let tracer = null;
+    if (instrumented) {
+      tracer = createSymTracer({ maxLoops, ioBoundary });
+    }
+
+    const mergedGlobals = ioBoundary
+      ? { ...ioBoundary.globals, ...extraGlobals, ...(tracer ? { __SYM__: tracer.__SYM__ } : {}) }
+      : { ...extraGlobals, ...(tracer ? { __SYM__: tracer.__SYM__ } : {}) };
+
+    const { ctx } = createSandboxContext(mergedMocks, mergedGlobals, {
+      isolatePromise: instrumented,
+      filename: absEntry,
+      resolveFrom: absEntry,
+    });
+
+    if (instrumented) {
+      runPromiseCombinatorPatch(ctx);
+    }
+
+    // Per-sandbox module cache (handles circular deps & single-eval per sandbox)
+    const sandboxModules = new Map();
+    const loadedFiles = [];
+    const instrumentedFiles = [];
+    const mergedBranchMeta = new Map();
+    const mergedAwaitMeta = new Map();
+    const mergedFnMeta = new Map();
+    const mergedBodyRegexes = [];
+    const seenBodyRegex = new Set();
+
+    function loadFileInSandbox(absFile) {
+      const existing = sandboxModules.get(absFile);
+      if (existing) return existing.exports;
+
+      if (absFile.endsWith(".json")) {
+        let parsed = jsonCache.get(absFile);
+        if (parsed === undefined) {
+          parsed = JSON.parse(readSourceCached(absFile));
+          jsonCache.set(absFile, parsed);
+        }
+        sandboxModules.set(absFile, { exports: parsed });
+        loadedFiles.push(path.relative(root, absFile).replaceAll("\\", "/"));
+        return parsed;
+      }
+
+      const useInst = instrumentSet.has(absFile);
+
+      // Reuse already-evaluated shared raw workspace modules for uninstrumented pure deps!
+      // This avoids re-running 50+ transitive barrel/schema modules on every target load.
+      if (!useInst && canSharePureDeps) {
+        const rawEntry = getRawScriptEntry(absFile, root);
+        if (!ioBoundary || !rawEntry.usesIoBuiltins) {
+          const sharedExports = loadSharedRawModule(absFile, root, activeStubs);
+          sandboxModules.set(absFile, { exports: sharedExports });
+          loadedFiles.push(rawEntry.relFile);
+          return sharedExports;
+        }
+      }
+
+      const mod = { exports: {} };
+      sandboxModules.set(absFile, mod);
+
+      const entry = useInst ? getInstScriptEntry(absFile, root) : getRawScriptEntry(absFile, root);
+      loadedFiles.push(entry.relFile);
+
+      if (useInst) {
+        instrumentedFiles.push(entry.relFile);
+        for (const [k, v] of entry.branchMeta.entries()) mergedBranchMeta.set(k, v);
+        for (const [k, v] of entry.awaitMeta.entries()) mergedAwaitMeta.set(k, v);
+        for (const [k, v] of entry.fnMeta.entries()) {
+          if (!mergedFnMeta.has(k)) mergedFnMeta.set(k, v);
+        }
+        for (const r of entry.bodyRegexes) {
+          const key = `${r.fnName ?? ""}::${r.regex}`;
+          if (!seenBodyRegex.has(key)) {
+            seenBodyRegex.add(key);
+            mergedBodyRegexes.push(r);
+          }
+        }
+      }
+
+      const dir = path.dirname(absFile);
+      const childRequire = (spec) => {
+        if (mergedMocks && Object.prototype.hasOwnProperty.call(mergedMocks, spec)) {
+          return mergedMocks[spec];
+        }
+        const stubRes = resolveStubOrAsset(spec, activeStubs);
+        if (stubRes.hit) return stubRes.value;
+
+        if (spec.startsWith("node:") || NODE_BUILTINS.has(spec)) {
+          return hostRequire(spec);
+        }
+
+        const resolved = resolveCached(spec, dir, root);
+        if (resolved) {
+          return loadFileInSandbox(resolved);
+        }
+
+        const targetReq = getDirRequire(absFile);
+        if (targetReq) {
+          try {
+            return targetReq(spec);
+          } catch (err) {
+            // Fall through to hostRequire for built-ins / profiler-installed deps
+            try {
+              return hostRequire(spec);
+            } catch {
+              throw err;
+            }
+          }
+        }
+        return hostRequire(spec);
+      };
+
+      const fn = entry.script.runInContext(ctx);
+      fn.call(mod.exports, mod.exports, childRequire, mod, absFile, dir);
+      return mod.exports;
+    }
+
+    const exportsVal = loadFileInSandbox(absEntry);
+
+    if (instrumented) {
+      return {
+        exports: exportsVal,
+        trace: tracer.trace,
+        resetTrace: tracer.resetTrace,
+        branchMeta: mergedBranchMeta,
+        awaitMeta: mergedAwaitMeta,
+        fnMeta: mergedFnMeta,
+        bodyRegexes: mergedBodyRegexes,
+        clockBridge: tracer.clockBridge,
+        ioBoundary,
+        loadedFiles,
+        instrumentedFiles,
+        repoRoot: root,
+      };
+    }
+
+    return {
+      exports: exportsVal,
+      loadedFiles,
+      repoRoot: root,
+    };
+  }
+
+  return {
+    get repoRoot() {
+      return cachedRoot;
+    },
+    loadInstrumented(absEntryFile, options = {}) {
+      return executeInSandbox(absEntryFile, { ...options, instrumented: true });
+    },
+    loadUninstrumented(absEntryFile, options = {}) {
+      return executeInSandbox(absEntryFile, { ...options, instrumented: false }).exports;
+    },
+    loadBoth(
+      absEntryFile,
+      {
+        instMocks = {},
+        rawMocks = {},
+        extraGlobals = {},
+        maxLoops = 200_000,
+        instIoBoundary = null,
+        rawIoBoundary = null,
+        includeDirectHelpers: optIncludeHelpers = includeDirectHelpers,
+        stubs: optStubs = null,
+      } = {},
+    ) {
+      const inst = executeInSandbox(absEntryFile, {
+        instrumented: true,
+        mocks: instMocks,
+        extraGlobals,
+        maxLoops,
+        ioBoundary: instIoBoundary,
+        includeDirectHelpers: optIncludeHelpers,
+        stubs: optStubs,
+      });
+      const rawRes = executeInSandbox(absEntryFile, {
+        instrumented: false,
+        mocks: rawMocks,
+        extraGlobals,
+        ioBoundary: rawIoBoundary,
+        stubs: optStubs,
+      });
+      return {
+        inst,
+        raw: rawRes.exports,
+        loadedFiles: rawRes.loadedFiles,
+        instrumentedFiles: inst.instrumentedFiles,
+        repoRoot: inst.repoRoot,
+      };
+    },
+    getStats() {
+      return {
+        ...stats,
+        transpileMs: +stats.transpileMs.toFixed(2),
+        instrumentMs: +stats.instrumentMs.toFixed(2),
+        rawScriptCacheSize: rawScriptCache.size,
+        instScriptCacheSize: instScriptCache.size,
+        resolveCacheSize: resolveCache.size,
+      };
+    },
+    clear() {
+      rawScriptCache.clear();
+      instScriptCache.clear();
+      sourceTextCache.clear();
+      jsonCache.clear();
+      resolveCache.clear();
+      dirRequireCache.clear();
+      directHelpersCache.clear();
+      stats.transpileMs = 0;
+      stats.instrumentMs = 0;
+      stats.rawScriptHits = 0;
+      stats.rawScriptMisses = 0;
+      stats.instScriptHits = 0;
+      stats.instScriptMisses = 0;
+      stats.sharedModuleHits = 0;
+      stats.sharedModuleEvals = 0;
+      stats.resolveHits = 0;
+      stats.resolveMisses = 0;
+      sharedRawModules.clear();
+      sharedRawCtx = null;
+    },
+  };
+}
+
+const sharedWorkspaceLoaders = new Map();
+
+/**
+ * Get (or lazily create) a process-wide cached `WorkspaceModuleLoader` for `repoRoot`.
+ */
+export function getSharedWorkspaceLoader(repoRoot, options = {}) {
+  const absRoot = path.resolve(repoRoot);
+  const key = `${absRoot}\0${options.platform ?? "node"}\0${options.stubAssets !== false}`;
+  let loader = sharedWorkspaceLoaders.get(key);
+  if (!loader) {
+    loader = createWorkspaceModuleLoader({ ...options, repoRoot: absRoot });
+    sharedWorkspaceLoaders.set(key, loader);
+  }
+  return loader;
+}
+
+export function clearWorkspaceModuleLoaders() {
+  for (const loader of sharedWorkspaceLoaders.values()) {
+    loader.clear();
+  }
+  sharedWorkspaceLoaders.clear();
 }

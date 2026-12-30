@@ -715,7 +715,7 @@ export async function runFullPerfLabScan(options) {
       : undefined;
   const priorityFiles = report.hotspots.map((h) => h.file);
 
-  const defaultConcurrency = Math.max(1, Math.min(4, (os.cpus()?.length || 2) - 1));
+  const defaultConcurrency = Math.max(1, Math.min(4, os.cpus()?.length || 2));
   const t0 = performance.now();
   const symResult = await scanDirectory({
     dir: rootDir,
@@ -726,7 +726,7 @@ export async function runFullPerfLabScan(options) {
     skipTrivial: options.skipTrivial !== false,
     skipScripts: options.skipScripts !== false,
     concurrency: options.symbolicConcurrency ?? defaultConcurrency,
-    maxTargets: options.symbolicMaxTargets ?? 40,
+    maxTargets: options.symbolicMaxTargets ?? 0,
     perTargetTimeoutMs: options.symbolicTimeoutMs ?? 5000,
     largeN: options.symbolicLargeN ?? 200,
     priorityFiles,

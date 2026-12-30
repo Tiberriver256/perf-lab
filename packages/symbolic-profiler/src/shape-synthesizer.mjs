@@ -59,6 +59,8 @@ function collectTypeDeclarations(sf) {
   const interfaces = new Map();
   const typeAliases = new Map();
   const enums = new Map();
+  const zodSchemas = new Map();
+  const constStringArrays = new Map();
 
   for (const stmt of sf.statements) {
     if (ts.isInterfaceDeclaration(stmt)) {
@@ -85,10 +87,323 @@ function collectTypeDeclarations(sf) {
         }
       }
       enums.set(stmt.name.text, vals);
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          const varName = decl.name.text;
+          let init = decl.initializer;
+          while (ts.isAsExpression(init) || ts.isSatisfiesExpression(init) || ts.isParenthesizedExpression(init)) {
+            init = init.expression;
+          }
+          if (ts.isArrayLiteralExpression(init)) {
+            const strVals = [];
+            let allStr = init.elements.length > 0;
+            for (const el of init.elements) {
+              if (ts.isStringLiteral(el) || ts.isNoSubstitutionTemplateLiteral(el)) {
+                strVals.push(el.text);
+              } else {
+                allStr = false;
+                break;
+              }
+            }
+            if (allStr) constStringArrays.set(varName, strVals);
+          }
+          zodSchemas.set(varName, { init: decl.initializer, sf });
+        }
+      }
     }
   }
 
-  return { interfaces, typeAliases, enums };
+  return { interfaces, typeAliases, enums, zodSchemas, constStringArrays };
+}
+
+function unwrapExpr(expr) {
+  let cur = expr;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function extractStringArrayFromExpr(expr, decls) {
+  const e = unwrapExpr(expr);
+  if (!e) return null;
+  if (ts.isArrayLiteralExpression(e)) {
+    const vals = [];
+    for (const el of e.elements) {
+      const u = unwrapExpr(el);
+      if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) {
+        vals.push(u.text);
+      }
+    }
+    return vals.length > 0 ? vals : null;
+  }
+  if (ts.isIdentifier(e) && decls.constStringArrays?.has(e.text)) {
+    return decls.constStringArrays.get(e.text);
+  }
+  return null;
+}
+
+function zodExprToSchema(expr, decls, sf, seen = new Set()) {
+  const e = unwrapExpr(expr);
+  if (!e) return { kind: "unknown" };
+
+  if (ts.isIdentifier(e)) {
+    const name = e.text;
+    if (seen.has(`zod:${name}`)) return { kind: "recursive-ref", name };
+    const entry = decls.zodSchemas?.get(name);
+    if (entry) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(`zod:${name}`);
+      return zodExprToSchema(entry.init, decls, entry.sf, nextSeen);
+    }
+    return { kind: "unknown" };
+  }
+
+  if (!ts.isCallExpression(e)) return { kind: "unknown" };
+
+  const callee = e.expression;
+  if (!ts.isPropertyAccessExpression(callee)) return { kind: "unknown" };
+  const method = callee.name.text;
+  const receiver = unwrapExpr(callee.expression);
+  const args = e.arguments ?? [];
+
+  // Direct `z.<method>(...)` call
+  if (ts.isIdentifier(receiver) && (receiver.text === "z" || receiver.text === "zod")) {
+    switch (method) {
+      case "string":
+        return { kind: "string" };
+      case "number":
+        return { kind: "number" };
+      case "boolean":
+        return { kind: "boolean" };
+      case "bigint":
+        return { kind: "bigint" };
+      case "date":
+        return { kind: "date" };
+      case "null":
+        return { kind: "null" };
+      case "undefined":
+      case "void":
+        return { kind: "undefined" };
+      case "any":
+      case "unknown":
+        return { kind: "unknown" };
+      case "literal": {
+        const a0 = unwrapExpr(args[0]);
+        if (a0 && (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0))) {
+          return { kind: "literal", value: a0.text, valueType: "string" };
+        }
+        if (a0 && ts.isNumericLiteral(a0)) {
+          return { kind: "literal", value: Number(a0.text), valueType: "number" };
+        }
+        if (a0 && a0.kind === ts.SyntaxKind.TrueKeyword) {
+          return { kind: "literal", value: true, valueType: "boolean" };
+        }
+        if (a0 && a0.kind === ts.SyntaxKind.FalseKeyword) {
+          return { kind: "literal", value: false, valueType: "boolean" };
+        }
+        return { kind: "unknown" };
+      }
+      case "enum": {
+        const vals = extractStringArrayFromExpr(args[0], decls);
+        if (vals && vals.length > 0) {
+          return {
+            kind: "union",
+            literals: vals,
+            members: vals.map((v) => ({ kind: "literal", value: v, valueType: "string" })),
+            optional: false,
+            nullable: false,
+          };
+        }
+        return { kind: "string" };
+      }
+      case "nativeEnum": {
+        const a0 = unwrapExpr(args[0]);
+        if (a0 && ts.isIdentifier(a0) && decls.enums?.has(a0.text)) {
+          const vals = decls.enums.get(a0.text);
+          return {
+            kind: "union",
+            literals: vals,
+            members: vals.map((v) => ({ kind: "literal", value: v, valueType: typeof v })),
+            optional: false,
+            nullable: false,
+          };
+        }
+        return { kind: "string" };
+      }
+      case "array":
+        return {
+          kind: "array",
+          element: zodExprToSchema(args[0], decls, sf, seen),
+        };
+      case "tuple": {
+        const a0 = unwrapExpr(args[0]);
+        if (a0 && ts.isArrayLiteralExpression(a0)) {
+          return {
+            kind: "tuple",
+            elements: a0.elements.map((el) => zodExprToSchema(el, decls, sf, seen)),
+          };
+        }
+        return { kind: "array", element: { kind: "unknown" } };
+      }
+      case "record":
+        if (args.length >= 2) {
+          return {
+            kind: "record",
+            key: zodExprToSchema(args[0], decls, sf, seen),
+            value: zodExprToSchema(args[1], decls, sf, seen),
+          };
+        }
+        return {
+          kind: "record",
+          key: { kind: "string" },
+          value: zodExprToSchema(args[0], decls, sf, seen),
+        };
+      case "map":
+        return {
+          kind: "map",
+          key: zodExprToSchema(args[0], decls, sf, seen),
+          value: zodExprToSchema(args[1], decls, sf, seen),
+        };
+      case "set":
+        return {
+          kind: "set",
+          element: zodExprToSchema(args[0], decls, sf, seen),
+        };
+      case "object":
+      case "strictObject":
+      case "looseObject": {
+        const a0 = unwrapExpr(args[0]);
+        const props = {};
+        if (a0 && ts.isObjectLiteralExpression(a0)) {
+          for (const prop of a0.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              const propName = getPropertyNameText(prop.name);
+              if (!propName) continue;
+              const sub = zodExprToSchema(prop.initializer, decls, sf, seen);
+              props[propName] = { schema: sub, optional: Boolean(sub.optional) };
+            }
+          }
+        }
+        return { kind: "object", props };
+      }
+      case "union": {
+        const a0 = unwrapExpr(args[0]);
+        if (a0 && ts.isArrayLiteralExpression(a0)) {
+          const members = a0.elements.map((el) => zodExprToSchema(el, decls, sf, seen));
+          const literals = members.filter((m) => m.kind === "literal").map((m) => m.value);
+          return { kind: "union", members, literals, optional: false, nullable: false };
+        }
+        return { kind: "unknown" };
+      }
+      case "discriminatedUnion": {
+        const a1 = unwrapExpr(args[1]);
+        if (a1 && ts.isArrayLiteralExpression(a1)) {
+          const members = a1.elements.map((el) => zodExprToSchema(el, decls, sf, seen));
+          return { kind: "union", members, literals: [], optional: false, nullable: false };
+        }
+        return { kind: "unknown" };
+      }
+      case "intersection": {
+        const left = zodExprToSchema(args[0], decls, sf, seen);
+        const right = zodExprToSchema(args[1], decls, sf, seen);
+        if (left.kind === "object" && right.kind === "object") {
+          return { kind: "object", props: { ...left.props, ...right.props } };
+        }
+        return left.kind !== "unknown" ? left : right;
+      }
+      case "lazy":
+        return { kind: "recursive-ref" };
+      case "custom":
+      case "instanceof":
+        return { kind: "unknown" };
+      default:
+        return { kind: "unknown" };
+    }
+  }
+
+  // Chained method call on another Zod expression (e.g. `z.string().min(1).optional()`, `BaseSchema.extend({...})`)
+  const base = zodExprToSchema(receiver, decls, sf, seen);
+  switch (method) {
+    case "optional":
+    case "default":
+    case "catch":
+      return { ...base, optional: true };
+    case "nullable":
+      return { ...base, nullable: true };
+    case "nullish":
+      return { ...base, optional: true, nullable: true };
+    case "partial":
+      if (base.kind === "object") {
+        const props = {};
+        for (const [k, v] of Object.entries(base.props ?? {})) {
+          props[k] = { ...v, optional: true };
+        }
+        return { ...base, props };
+      }
+      return base;
+    case "required":
+      if (base.kind === "object") {
+        const props = {};
+        for (const [k, v] of Object.entries(base.props ?? {})) {
+          props[k] = { ...v, optional: false };
+        }
+        return { ...base, props };
+      }
+      return base;
+    case "extend": {
+      const a0 = unwrapExpr(args[0]);
+      if (base.kind === "object" && a0 && ts.isObjectLiteralExpression(a0)) {
+        const props = { ...(base.props ?? {}) };
+        for (const prop of a0.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            const propName = getPropertyNameText(prop.name);
+            if (!propName) continue;
+            const sub = zodExprToSchema(prop.initializer, decls, sf, seen);
+            props[propName] = { schema: sub, optional: Boolean(sub.optional) };
+          }
+        }
+        return { ...base, props };
+      }
+      return base;
+    }
+    case "merge": {
+      const other = zodExprToSchema(args[0], decls, sf, seen);
+      if (base.kind === "object" && other.kind === "object") {
+        return { ...base, props: { ...(base.props ?? {}), ...(other.props ?? {}) } };
+      }
+      return base;
+    }
+    case "pick":
+    case "omit": {
+      const a0 = unwrapExpr(args[0]);
+      if (base.kind === "object" && a0 && ts.isObjectLiteralExpression(a0)) {
+        const keys = new Set();
+        for (const prop of a0.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            const k = getPropertyNameText(prop.name);
+            if (k && prop.initializer.kind === ts.SyntaxKind.TrueKeyword) keys.add(k);
+          }
+        }
+        const props = {};
+        for (const [k, v] of Object.entries(base.props ?? {})) {
+          if (method === "pick" ? keys.has(k) : !keys.has(k)) props[k] = v;
+        }
+        return { ...base, props };
+      }
+      return base;
+    }
+    default:
+      // Validation/refinement/transform/metadata chains (.min, .max, .int, .refine, .readonly, .describe, etc.)
+      return base;
+  }
 }
 
 function extractReactFcPropsType(typeNode, sf) {
@@ -379,8 +694,16 @@ function collectMembersIntoSchema(members, decls, sf, seen, { name = null, props
   return name ? { kind: "object", name, props } : { kind: "object", props };
 }
 
+function safeGetText(node, fallbackSf) {
+  if (!node) return "";
+  if (ts.isIdentifier(node)) return node.text;
+  const nodeSf = typeof node.getSourceFile === "function" ? node.getSourceFile() : null;
+  return node.getText(nodeSf ?? fallbackSf);
+}
+
 function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
   if (!typeNode) return { kind: "unknown" };
+  const activeSf = (typeof typeNode.getSourceFile === "function" ? typeNode.getSourceFile() : null) ?? sf;
 
   switch (typeNode.kind) {
     case ts.SyntaxKind.StringKeyword:
@@ -418,6 +741,15 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
   if (ts.isTypeOperatorNode(typeNode)) {
     // e.g. readonly T[]
     return typeNodeToSchema(typeNode.type, decls, sf, seen);
+  }
+
+  if (ts.isTypeQueryNode(typeNode)) {
+    const exprName = safeGetText(typeNode.exprName, activeSf);
+    const shortName = exprName.includes(".") ? exprName.split(".").pop() : exprName;
+    if (shortName === "fetch") {
+      return { kind: "function", isFetch: true };
+    }
+    return { kind: "unknown" };
   }
 
   if (ts.isLiteralTypeNode(typeNode)) {
@@ -513,7 +845,7 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
   }
 
   if (ts.isIndexedAccessTypeNode(typeNode)) {
-    const objSchema = typeNodeToSchema(typeNode.objectType, decls, sf, seen);
+    const objSchema = typeNodeToSchema(typeNode.objectType, decls, activeSf, seen);
     if (
       objSchema.kind === "object" &&
       ts.isLiteralTypeNode(typeNode.indexType) &&
@@ -522,14 +854,30 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
       const key = typeNode.indexType.literal.text;
       if (objSchema.props[key]) return objSchema.props[key].schema;
     }
-    return { kind: "external", name: typeNode.getText(sf) };
+    return { kind: "external", name: safeGetText(typeNode, activeSf) };
   }
 
   if (ts.isTypeReferenceNode(typeNode)) {
-    const typeName = ts.isIdentifier(typeNode.typeName)
-      ? typeNode.typeName.text
-      : typeNode.typeName.getText(sf);
+    const typeName = safeGetText(typeNode.typeName, activeSf);
     const typeArgs = typeNode.typeArguments ?? [];
+
+    if (
+      (typeName === "z.infer" || typeName === "z.output" || typeName === "z.input") &&
+      typeArgs[0] &&
+      ts.isTypeQueryNode(typeArgs[0])
+    ) {
+      const varName = safeGetText(typeArgs[0].exprName, activeSf);
+      const shortVar = varName.includes(".") ? varName.split(".").pop() : varName;
+      if (seen.has(`zod:${shortVar}`)) {
+        return { kind: "recursive-ref", name: shortVar };
+      }
+      const entry = decls.zodSchemas?.get(shortVar);
+      if (entry) {
+        const nextSeen = new Set(seen);
+        nextSeen.add(`zod:${shortVar}`);
+        return zodExprToSchema(entry.init, decls, entry.sf, nextSeen);
+      }
+    }
 
     if (typeName === "Array" || typeName === "ReadonlyArray") {
       return {
@@ -650,7 +998,7 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
         if (iface.heritageClauses) {
           for (const clause of iface.heritageClauses) {
             for (const expr of clause.types) {
-              const parentName = expr.expression.getText(sf);
+              const parentName = safeGetText(expr.expression, activeSf);
               if (decls.interfaces.has(parentName) && !nextSeen.has(parentName)) {
                 const parentRef = ts.factory.createTypeReferenceNode(parentName);
                 const parentSchema = typeNodeToSchema(parentRef, decls, sf, nextSeen);
@@ -742,7 +1090,9 @@ const NON_CLIENT_EXTERNAL_TYPES = new Set([
 ]);
 
 const EXTERNAL_SDK_CLIENT_RE =
-  /(?:Api|API|Client|Connection|Conn|Pool|Db|DB|Database|Store|Repo|Repository|Service|Sdk|SDK|Session|Driver|Adapter|Octokit|Prisma|Redis|Knex|Mongo|Dynamo|Bucket|Queue|Transport|Channel|Provider|Manager)$/;
+  /(?:Api|API|Client|Connection|Conn|Pool|Db|DB|Database|Store|Repo|Repository|Service|Sdk|SDK|Session|Driver|Adapter|Octokit|Prisma|Redis|Knex|Mongo|Dynamo|Bucket|Queue|Transport|Channel|Provider|Manager|Namespace|Fetcher|Stub|Binding)$/;
+const CLOUD_BINDING_TYPE_RE =
+  /^(?:R2Bucket|KVNamespace|D1Database|DurableObjectNamespace|DurableObjectStub|Fetcher|AssetHandler|AnalyticsEngineDataset|Hyperdrive|VectorizeIndex|SendEmail)$/;
 const SYNC_DB_TYPE_RE =
   /^(?:DbConnection|DbQueryConnection|Drizzle.*|BetterSQLite.*|SqliteDatabase|Database|Transaction)$/i;
 const LOGGER_TYPE_RE = /^(?:Logger|Log|PinoLogger|ConsolaInstance|.*Logger)$/;
@@ -857,6 +1207,12 @@ export function inferParameterSchemas(
     for (const [k, v] of extraDecls.enums.entries()) {
       if (!decls.enums.has(k)) decls.enums.set(k, v);
     }
+    for (const [k, v] of extraDecls.zodSchemas.entries()) {
+      if (!decls.zodSchemas.has(k)) decls.zodSchemas.set(k, v);
+    }
+    for (const [k, v] of extraDecls.constStringArrays.entries()) {
+      if (!decls.constStringArrays.has(k)) decls.constStringArrays.set(k, v);
+    }
   }
   const { fnNode, propsTypeNode } = findTargetFunctionInfo(sf, exportName);
   if (!fnNode) {
@@ -961,7 +1317,12 @@ export function inferParameterSchemas(
       if (schema.kind === "external" && /^[A-Z][A-Za-z0-9_$]*$/.test(shortName)) {
         const hasMethodCalls = (hint?.methods?.size ?? 0) > 0;
         const looksLikeClient = EXTERNAL_SDK_CLIENT_RE.test(shortName);
-        if ((isAsyncFn && (looksLikeClient || hasMethodCalls)) || (hasMethodCalls && looksLikeClient)) {
+        const isCloudBinding = CLOUD_BINDING_TYPE_RE.test(shortName);
+        if (
+          isCloudBinding ||
+          (isAsyncFn && (looksLikeClient || hasMethodCalls)) ||
+          (hasMethodCalls && looksLikeClient)
+        ) {
           return {
             kind: "async-client",
             name: shortName,
@@ -974,6 +1335,16 @@ export function inferParameterSchemas(
         }
       }
       return schema;
+    }
+    if (schema.kind === "async-client" && schema.props) {
+      const nextProps = {};
+      for (const [k, entry] of Object.entries(schema.props)) {
+        nextProps[k] = {
+          ...entry,
+          schema: promoteExternalSdkClients(entry.schema, null, depth + 1, k),
+        };
+      }
+      return { ...schema, props: nextProps };
     }
     if (schema.kind === "union" && Array.isArray(schema.members)) {
       const promotedMembers = schema.members.map((m) =>
@@ -992,6 +1363,24 @@ export function inferParameterSchemas(
       return { ...schema, members: promotedMembers };
     }
     if (schema.kind === "object" && schema.props) {
+      if (schema.name && CLOUD_BINDING_TYPE_RE.test(schema.name)) {
+        const nextProps = {};
+        for (const [k, entry] of Object.entries(schema.props)) {
+          nextProps[k] = {
+            ...entry,
+            schema: promoteExternalSdkClients(entry.schema, null, depth + 1, k),
+          };
+        }
+        return {
+          kind: "async-client",
+          name: schema.name,
+          recursive: true,
+          asyncMethods: [],
+          syncMethods: [],
+          props: nextProps,
+          ...(schema.optional ? { optional: true } : {}),
+        };
+      }
       if (
         Object.keys(schema.props).length === 0 &&
         ((schema.name && LOGGER_TYPE_RE.test(schema.name)) ||
@@ -1384,6 +1773,96 @@ function recordToSchema(record, propName = null) {
   return { kind: guessed };
 }
 
+function makeBuiltinExternalValue(typeName, index = 0) {
+  if (!typeName) return undefined;
+  const short = typeName.includes(".") ? typeName.split(".").pop() : typeName;
+  switch (short) {
+    case "ReadableStream": {
+      const chunk = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      if (typeof ReadableStream === "function") {
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(chunk);
+            controller.close();
+          },
+        });
+      }
+      return {
+        locked: false,
+        async cancel() {},
+        getReader() {
+          let done = false;
+          return {
+            async read() {
+              if (done) return { done: true, value: undefined };
+              done = true;
+              return { done: false, value: chunk };
+            },
+            async cancel() {
+              done = true;
+            },
+            releaseLock() {},
+          };
+        },
+      };
+    }
+    case "WritableStream":
+      if (typeof WritableStream === "function") {
+        return new WritableStream({ write() {}, close() {} });
+      }
+      return { locked: false, async close() {}, async abort() {}, getWriter: () => ({ write: async () => {}, close: async () => {}, releaseLock() {} }) };
+    case "Uint8Array":
+      return new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case "Int8Array":
+      return new Int8Array(4);
+    case "Uint16Array":
+      return new Uint16Array(4);
+    case "Int16Array":
+      return new Int16Array(4);
+    case "Uint32Array":
+      return new Uint32Array(4);
+    case "Int32Array":
+      return new Int32Array(4);
+    case "Float32Array":
+      return new Float32Array(4);
+    case "Float64Array":
+      return new Float64Array(4);
+    case "Buffer":
+      return typeof Buffer !== "undefined" ? Buffer.alloc(8) : new Uint8Array(8);
+    case "ArrayBuffer":
+      return new ArrayBuffer(8);
+    case "DataView":
+      return new DataView(new ArrayBuffer(8));
+    case "Date":
+      return new Date(1700000000000 + index * 1000);
+    case "RegExp":
+      return /sample/;
+    case "URL":
+      return new URL(`https://example.com/item/${index}`);
+    case "URLSearchParams":
+      return new URLSearchParams();
+    case "Headers":
+      return new Headers({ "content-type": "application/json" });
+    case "Response":
+      return new Response('{"ok":true,"data":{}}', {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    case "Request":
+      return new Request(`https://example.com/item/${index}`);
+    case "Blob":
+      return new Blob(["sample"], { type: "application/octet-stream" });
+    case "AbortController":
+      return new AbortController();
+    case "Error":
+    case "TypeError":
+    case "RangeError":
+      return new Error("sample");
+    default:
+      return undefined;
+  }
+}
+
 function schemaNeedsDiscovery(schema) {
   if (!schema) return true;
   if (
@@ -1396,7 +1875,12 @@ function schemaNeedsDiscovery(schema) {
   ) {
     return false;
   }
-  if (schema.kind === "external" || schema.kind === "unknown") return true;
+  if (schema.kind === "external") {
+    const shortName = schema.name?.includes(".") ? schema.name.split(".").pop() : schema.name;
+    if (shortName && NON_CLIENT_EXTERNAL_TYPES.has(shortName)) return false;
+    return true;
+  }
+  if (schema.kind === "unknown") return true;
   if (schema.kind === "array" || schema.kind === "set") return schemaNeedsDiscovery(schema.element);
   if (schema.kind === "map" || schema.kind === "record") {
     return schemaNeedsDiscovery(schema.key) || schemaNeedsDiscovery(schema.value);
@@ -1471,6 +1955,10 @@ function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null) {
   if (schema?.kind === "logger") {
     return createLoggerProxy();
   }
+  if (schema?.kind === "external") {
+    const builtin = makeBuiltinExternalValue(schema.name, 0);
+    if (builtin !== undefined) return builtin;
+  }
   if (!schema || schema.kind === "unknown" || schema.kind === "external") {
     const tag = schema?.name ? `ext:${schema.name}` : tagPrefix;
     if (!recordsByTag.has(tag)) recordsByTag.set(tag, createShapeRecord(schema?.name ?? tagPrefix));
@@ -1483,7 +1971,12 @@ function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null) {
   if (schema.kind === "literal") return schema.value;
   if (schema.kind === "null") return null;
   if (schema.kind === "undefined") return undefined;
-  if (schema.kind === "function") return () => {};
+  if (schema.kind === "function") {
+    if (schema.isFetch) {
+      return generateValueFromSchema(schema, { mode: "active", propName: tagPrefix, ioBoundary });
+    }
+    return () => {};
+  }
   if (schema.kind === "react-node") return "sym_node";
   if (schema.kind === "array") {
     return [buildProbeValue(schema.element, recordsByTag, `${tagPrefix}[]`)];
@@ -1580,7 +2073,7 @@ function makeSampleString(propName, index = 0) {
     return `/item/${index}`;
   }
   if (propName && /href|url/i.test(propName)) {
-    return `http://127.0.0.1:3000/item/${index}`;
+    return `https://example.com/item/${index}`;
   }
   if (propName && /host/i.test(propName)) {
     return "remote.example.com";
@@ -1646,6 +2139,8 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
     case "function": {
       if (schema.isFetch || (propName && /fetch/i.test(propName))) {
         if (ioBoundary?.globals?.fetch) return ioBoundary.globals.fetch;
+        const jsonText = '{"ok":true,"data":{}}';
+        const rawBytes = new TextEncoder().encode(jsonText);
         return async () => ({
           ok: true,
           status: 200,
@@ -1655,10 +2150,13 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
             return { ok: true, data: {} };
           },
           async text() {
-            return '{"ok":true,"data":{}}';
+            return jsonText;
           },
           async arrayBuffer() {
-            return new ArrayBuffer(0);
+            return rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength);
+          },
+          async bytes() {
+            return new Uint8Array(rawBytes);
           },
           body: { async cancel() {} },
         });
@@ -1675,7 +2173,7 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
       return schema.value;
     case "union": {
       if (schema.members?.length > 0) {
-        return generateValueFromSchema(schema.members[0], { mode, propName, index, hint });
+        return generateValueFromSchema(schema.members[0], { mode, propName, index, hint, ioBoundary });
       }
       return mode === "minimal" ? "" : "sample";
     }
@@ -1684,29 +2182,29 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
     case "array": {
       if (mode === "minimal") return [];
       if (schema.element?.kind === "recursive-ref") return [];
-      const el0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0 });
-      const el1 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 1 });
+      const el0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary });
+      const el1 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 1, ioBoundary });
       return [el0, el1];
     }
     case "map": {
       if (mode === "minimal") return new Map();
       const k0 = schema.key?.kind === "number" ? 0 : makeSampleString("id", 0);
-      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0 });
+      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0, ioBoundary });
       return new Map([[k0, v0]]);
     }
     case "set": {
       if (mode === "minimal") return new Set();
-      const e0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0 });
+      const e0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary });
       return new Set([e0]);
     }
     case "record": {
       if (mode === "minimal") return {};
-      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0 });
+      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0, ioBoundary });
       return { k0: v0 };
     }
     case "tuple": {
       return (schema.elements ?? []).map((el, i) =>
-        generateValueFromSchema(el, { mode, propName, index: i }),
+        generateValueFromSchema(el, { mode, propName, index: i, ioBoundary }),
       );
     }
     case "object": {
@@ -1715,9 +2213,20 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
         const subSchema = propInfo.optional ? { ...propInfo.schema, optional: true } : propInfo.schema;
         obj[k] = generateValueFromSchema(subSchema, { mode, propName: k, index, ioBoundary });
       }
+      if (mode === "active") {
+        correlateObjectGraph(obj, schema, ioBoundary);
+      }
       return obj;
     }
-    case "external":
+    case "external": {
+      const builtin = makeBuiltinExternalValue(schema.name, index);
+      if (builtin !== undefined) return builtin;
+      if (hint?.literals?.size > 0) {
+        const first = [...hint.literals][0];
+        return mode === "minimal" ? first : `${first}_alt`;
+      }
+      return mode === "minimal" ? "" : makeSampleString(propName, index);
+    }
     case "unknown":
     default: {
       if (hint?.literals?.size > 0) {
@@ -1727,6 +2236,326 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
       return mode === "minimal" ? "" : makeSampleString(propName, index);
     }
   }
+}
+
+function objectKeyJaccard(a, b) {
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return 0;
+  if (Array.isArray(a) || Array.isArray(b)) return 0;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length === 0 || keysB.length === 0) return 0;
+  const setB = new Set(keysB);
+  let overlap = 0;
+  for (const k of keysA) {
+    if (setB.has(k)) overlap++;
+  }
+  const union = keysA.length + keysB.length - overlap;
+  return union > 0 ? overlap / union : 0;
+}
+
+function normalizePoolStem(name) {
+  let s = name.toLowerCase();
+  s = s.replace(/(?:byid|bykey|byslug|map|index|lookup|list|items|array)$/, "");
+  if (s.endsWith("ies") && s.length > 4) s = s.slice(0, -3) + "y";
+  else if (s.endsWith("ches") || s.endsWith("shes") || s.endsWith("xes") || s.endsWith("zes")) s = s.slice(0, -2);
+  else if (s.endsWith("s") && s.length > 2) s = s.slice(0, -1);
+  return s;
+}
+
+function correlateObjectGraph(obj, objSchema = null, ioBoundary = null) {
+  if (!isPlainScalableObject(obj)) return;
+
+  const schemaProps = objSchema?.kind === "object" ? (objSchema.props ?? {}) : null;
+
+  // 1. Collect entity pools from arrays of objects with string `id`/`key` fields
+  const pools = [];
+  for (const [propName, val] of Object.entries(obj)) {
+    if (Array.isArray(val) && val.length > 0 && isPlainScalableObject(val[0])) {
+      const keyField =
+        typeof val[0].id === "string"
+          ? "id"
+          : typeof val[0].key === "string"
+            ? "key"
+            : typeof val[0].slug === "string"
+              ? "slug"
+              : null;
+      if (!keyField) continue;
+      const ids = [];
+      for (let i = 0; i < val.length; i++) {
+        if (!val[i] || typeof val[i] !== "object") continue;
+        if (typeof val[i][keyField] !== "string" || val[i][keyField].length === 0) {
+          val[i][keyField] = `r_${i}`;
+        }
+        ids.push(val[i][keyField]);
+      }
+      if (ids.length > 0) {
+        pools.push({
+          propName,
+          stem: normalizePoolStem(propName),
+          keyField,
+          items: val,
+          ids,
+          sample: val[0],
+          fromArray: true,
+        });
+      }
+    }
+  }
+
+  // Also collect pools from Maps of objects (when no array pool with the same stem exists)
+  for (const [propName, val] of Object.entries(obj)) {
+    if (val instanceof Map && val.size > 0) {
+      const firstEntry = [...val.entries()][0];
+      if (!firstEntry || typeof firstEntry[0] !== "string") continue;
+      const stem = normalizePoolStem(propName);
+      if (pools.some((p) => p.stem === stem)) continue;
+      const ids = [...val.keys()].filter((k) => typeof k === "string");
+      const items = [...val.values()];
+      if (ids.length > 0) {
+        pools.push({
+          propName,
+          stem,
+          keyField: isPlainScalableObject(items[0]) && typeof items[0].id === "string" ? "id" : "key",
+          items,
+          ids,
+          sample: isPlainScalableObject(items[0]) ? items[0] : null,
+          fromArray: false,
+        });
+      }
+    }
+  }
+
+  if (pools.length === 0) return;
+
+  const primaryPool =
+    pools.find((p) =>
+      /^(?:people|persons|nodes|items|entities|records|rows|users|vertices)$/.test(
+        p.propName.toLowerCase(),
+      ),
+    ) ??
+    pools.find((p) => p.fromArray && p.keyField === "id") ??
+    pools.find((p) => p.fromArray) ??
+    pools[0];
+
+  // 2. Synchronize sibling Map<string, V> properties with entity pools
+  for (const [mapKey, mapVal] of Object.entries(obj)) {
+    if (!(mapVal instanceof Map)) continue;
+    const mapPropSchema = schemaProps?.[mapKey]?.schema;
+    const mapValSchema = mapPropSchema?.kind === "map" ? mapPropSchema.value : null;
+    const sampleVal = [...mapVal.values()][0];
+    const mapStem = normalizePoolStem(mapKey);
+
+    // 2a. Direct entity map (e.g. `byId` -> `people`, `branchByKey` -> `branches`)
+    let directPool = null;
+    let bestScore = 0;
+    for (const pool of pools) {
+      if (!pool.fromArray || !pool.sample) continue;
+      const score = isPlainScalableObject(sampleVal) ? objectKeyJaccard(sampleVal, pool.sample) : 0;
+      const nameMatch =
+        (mapKey.toLowerCase() === "byid" && pool === primaryPool) ||
+        (mapStem.length >= 3 && (pool.stem === mapStem || pool.propName.toLowerCase().includes(mapStem)));
+      const combined = score + (nameMatch ? 0.35 : 0);
+      if ((score >= 0.5 || nameMatch) && combined > bestScore) {
+        bestScore = combined;
+        directPool = pool;
+      }
+    }
+    if (directPool && (!isPlainScalableObject(sampleVal) || objectKeyJaccard(sampleVal, directPool.sample) >= 0.5)) {
+      const synced = new Map();
+      for (const item of directPool.items) {
+        const id = item[directPool.keyField];
+        if (mapVal.has(id)) {
+          synced.set(id, mapVal.get(id));
+        } else {
+          synced.set(id, item);
+        }
+      }
+      obj[mapKey] = synced;
+      continue;
+    }
+
+    // 2b. Derived per-entity map whose value wraps a pool entity (e.g. `trajectories: Map<string, { person: PrintPerson, ... }>`)
+    if (isPlainScalableObject(sampleVal) && primaryPool?.fromArray) {
+      let wrappedProp = null;
+      let wrappedPool = null;
+      for (const [vk, vv] of Object.entries(sampleVal)) {
+        if (!isPlainScalableObject(vv)) continue;
+        for (const pool of pools) {
+          if (!pool.fromArray || !pool.sample) continue;
+          if (objectKeyJaccard(vv, pool.sample) >= 0.6) {
+            wrappedProp = vk;
+            wrappedPool = pool;
+            break;
+          }
+        }
+        if (wrappedPool) break;
+      }
+      if (wrappedPool) {
+        const synced = new Map();
+        for (let i = 0; i < wrappedPool.items.length; i++) {
+          const entity = wrappedPool.items[i];
+          const entityId = entity[wrappedPool.keyField];
+          let valCopy;
+          if (mapVal.has(entityId) && isPlainScalableObject(mapVal.get(entityId))) {
+            valCopy = { ...mapVal.get(entityId), [wrappedProp]: entity };
+          } else if (mapValSchema) {
+            valCopy = generateValueFromSchema(mapValSchema, { mode: "active", propName: mapKey, index: i, ioBoundary });
+            if (isPlainScalableObject(valCopy)) valCopy[wrappedProp] = entity;
+          } else {
+            valCopy = cloneElementWithIndex(sampleVal, i, null);
+            if (isPlainScalableObject(valCopy)) valCopy[wrappedProp] = entity;
+          }
+          synced.set(entityId, valCopy);
+        }
+        obj[mapKey] = synced;
+      }
+    }
+  }
+
+  // 3. Bind entity-shaped singleton fields (e.g. `focalPerson`, `focalSpouse`, `root`) to real pool items
+  let singletonMatchCount = 0;
+  for (const [k, v] of Object.entries(obj)) {
+    if (!primaryPool?.fromArray || !primaryPool.sample) continue;
+    if (isPlainScalableObject(v) && objectKeyJaccard(v, primaryPool.sample) >= 0.7) {
+      obj[k] = primaryPool.items[singletonMatchCount % primaryPool.items.length];
+      singletonMatchCount++;
+      continue;
+    }
+    if (v === null && schemaProps?.[k]?.schema?.kind === "object") {
+      const propKeys = Object.keys(schemaProps[k].schema.props ?? {});
+      const sampleKeys = new Set(Object.keys(primaryPool.sample));
+      let overlap = 0;
+      for (const pk of propKeys) if (sampleKeys.has(pk)) overlap++;
+      const union = propKeys.length + sampleKeys.size - overlap;
+      if (union > 0 && overlap / union >= 0.7) {
+        obj[k] = primaryPool.items[singletonMatchCount % primaryPool.items.length];
+        singletonMatchCount++;
+      }
+    }
+  }
+
+  // 4. Resolve foreign-key fields & edge tuples recursively
+  function resolvePoolForField(fieldName) {
+    const lower = fieldName.toLowerCase();
+    // Self-referential graph relation arrays
+    if (/^(?:parents|children|spouses|siblings|neighbors|members|participants)$/.test(lower)) {
+      return { pool: primaryPool, avoidSelf: true };
+    }
+    const fkMatch = fieldName.match(/^(.+?)(?:_?Ids?|_?Keys?|_?Slugs?)$/);
+    if (!fkMatch) return null;
+    const rawStem = fkMatch[1].toLowerCase().replace(/_$/, "");
+    if (!rawStem) return null;
+    const normStem = normalizePoolStem(rawStem);
+
+    // Direct or suffix match against discovered pools (e.g. `band` -> `placeBands`, `branch` -> `branches`)
+    for (const pool of pools) {
+      if (
+        pool.stem === normStem ||
+        pool.stem === rawStem ||
+        pool.propName.toLowerCase() === rawStem ||
+        pool.propName.toLowerCase().endsWith(rawStem + "s") ||
+        pool.stem.endsWith(normStem)
+      ) {
+        return { pool, avoidSelf: false };
+      }
+    }
+    if (/^(?:person|parent|child|spouse|focalperson|from|to|node|entity|item|author|owner|user)$/.test(rawStem)) {
+      return { pool: primaryPool, avoidSelf: /^(?:parent|child|spouse)$/.test(rawStem) };
+    }
+    return null;
+  }
+
+  const visited = new WeakSet();
+
+  function correlateNode(node, idx = 0, selfId = null, depth = 0) {
+    if (!node || typeof node !== "object" || depth > 5) return;
+    if (visited.has(node)) return;
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      // Array of 2-element string tuples: `[string, string][]` (e.g. `parentChildEdges`, `spousePairs`)
+      if (
+        primaryPool &&
+        node.length > 0 &&
+        Array.isArray(node[0]) &&
+        node[0].length === 2 &&
+        typeof node[0][0] === "string" &&
+        typeof node[0][1] === "string"
+      ) {
+        const ids = primaryPool.ids;
+        for (let i = 0; i < node.length; i++) {
+          if (Array.isArray(node[i]) && node[i].length === 2) {
+            node[i] = [ids[i % ids.length], ids[(i + 1) % ids.length]];
+          }
+        }
+        return;
+      }
+      for (let i = 0; i < node.length; i++) {
+        const el = node[i];
+        const elId = isPlainScalableObject(el) && typeof el.id === "string" ? el.id : null;
+        correlateNode(el, depth === 0 ? i : idx + i, elId ?? selfId, depth + 1);
+      }
+      return;
+    }
+
+    if (node instanceof Map) {
+      let i = 0;
+      for (const [mk, mv] of node.entries()) {
+        correlateNode(mv, i++, typeof mk === "string" ? mk : null, depth + 1);
+      }
+      return;
+    }
+
+    if (!isPlainScalableObject(node)) return;
+
+    for (const [k, v] of Object.entries(node)) {
+      // 2-element string tuple property (e.g. `pair: [string, string]`)
+      if (
+        primaryPool &&
+        Array.isArray(v) &&
+        v.length === 2 &&
+        typeof v[0] === "string" &&
+        typeof v[1] === "string" &&
+        /(?:pair|edge|link|tuple)/i.test(k)
+      ) {
+        const ids = primaryPool.ids;
+        node[k] = [ids[idx % ids.length], ids[(idx + 1) % ids.length]];
+        continue;
+      }
+
+      const fk = resolvePoolForField(k);
+      if (fk && fk.pool && fk.pool.ids.length > 0) {
+        const ids = fk.pool.ids;
+        if (typeof v === "string") {
+          let targetIdx = idx % ids.length;
+          if (fk.avoidSelf && selfId && ids.length >= 2 && ids[targetIdx] === selfId) {
+            targetIdx = (targetIdx + 1) % ids.length;
+          }
+          node[k] = ids[targetIdx];
+          continue;
+        }
+        if (Array.isArray(v) && (v.length === 0 || typeof v[0] === "string")) {
+          if (fk.avoidSelf && selfId && ids.length >= 2) {
+            const other = ids.find((id) => id !== selfId) ?? ids[0];
+            node[k] = [other];
+          } else {
+            node[k] = [ids[idx % ids.length]];
+          }
+          continue;
+        }
+        if (v instanceof Set) {
+          node[k] = new Set(ids);
+          continue;
+        }
+      }
+
+      if (v && typeof v === "object") {
+        correlateNode(v, idx, selfId, depth + 1);
+      }
+    }
+  }
+
+  correlateNode(obj, 0, null, 0);
 }
 
 function findObjectKeyField(objSchema) {
@@ -1791,6 +2620,21 @@ function generateObjectCorrelatedVariants(objSchema) {
       const keyField = findObjectKeyField(arrSchema.element);
       if (!keyField) continue;
 
+      const arrElemKeys = new Set(Object.keys(arrSchema.element.props ?? {}));
+      const matchingMaps = mapProps.filter(([, mapSchema]) => {
+        if (!mapSchema.value || mapSchema.value.kind === "unknown" || mapSchema.value.kind === "external") {
+          return true;
+        }
+        if (mapSchema.value.kind !== "object") return false;
+        const valKeys = Object.keys(mapSchema.value.props ?? {});
+        if (valKeys.length === 0 || arrElemKeys.size === 0) return false;
+        let overlap = 0;
+        for (const k of valKeys) if (arrElemKeys.has(k)) overlap++;
+        const union = valKeys.length + arrElemKeys.size - overlap;
+        return union > 0 && overlap / union >= 0.5;
+      });
+      if (matchingMaps.length === 0) continue;
+
       const base = generateValueFromSchema(objSchema, { mode: "active", index: 0 });
       const item0 = generateValueFromSchema(arrSchema.element, { mode: "active", index: 0 });
       const id0 = item0[keyField] ?? "r0";
@@ -1798,23 +2642,26 @@ function generateObjectCorrelatedVariants(objSchema) {
 
       // Variant 1: Correlated identical copy (same key, equal fields)
       const equalVariant = { ...base, [arrKey]: [item0] };
-      for (const [mapKey] of mapProps) {
+      for (const [mapKey] of matchingMaps) {
         equalVariant[mapKey] = new Map([[id0, { ...item0 }]]);
       }
+      correlateObjectGraph(equalVariant, objSchema);
       variants.push(equalVariant);
 
       // Variant 2: Correlated modified non-key field (triggers diff / cache-miss branch)
       const diffFieldVariant = { ...base, [arrKey]: [{ ...item0 }] };
-      for (const [mapKey] of mapProps) {
+      for (const [mapKey] of matchingMaps) {
         diffFieldVariant[mapKey] = new Map([[id0, mutateNonKeyField(item0, keyField)]]);
       }
+      correlateObjectGraph(diffFieldVariant, objSchema);
       variants.push(diffFieldVariant);
 
       // Variant 3: Correlated same-signature + different extra payload (triggers deep-diff / JSON.stringify)
       const deepDiffVariant = { ...base, [arrKey]: [{ ...item0, payload: "a" }] };
-      for (const [mapKey] of mapProps) {
+      for (const [mapKey] of matchingMaps) {
         deepDiffVariant[mapKey] = new Map([[id0, { ...item0, payload: "b" }]]);
       }
+      correlateObjectGraph(deepDiffVariant, objSchema);
       variants.push(deepDiffVariant);
     }
   }
@@ -1897,6 +2744,10 @@ function detectVaryingKeyField(arr, parentObj = null) {
   if (!Array.isArray(arr) || arr.length === 0) return null;
   const first = arr[0];
   if (!first || typeof first !== "object") return null;
+
+  // Prefer explicit primary key fields (`id`, `key`) before falling back to parent-shared fields like `title`.
+  if (typeof first.id === "string" || typeof first.id === "number") return "id";
+  if (typeof first.key === "string" || typeof first.key === "number") return "key";
 
   // If a parent object has a scalar field matching a field on the element, that's the key!
   if (parentObj && typeof parentObj === "object") {
@@ -2197,7 +3048,13 @@ function scaleObjectWithCollections(
       result[mapKey] = new Map();
       continue;
     }
-    const fallbackSample = sampleVal ?? { id: "r_0" };
+    const mapPropSchema = schemaProps?.[mapKey]?.schema;
+    const mapValSchema = mapPropSchema?.kind === "map" ? mapPropSchema.value : null;
+    const fallbackSample =
+      sampleVal ??
+      (mapValSchema
+        ? generateValueFromSchema(mapValSchema, { mode: "active", propName: mapKey, index: 0 })
+        : { id: "r_0" });
     const mapKeys = matchedArr ? matchedArr.keys : effectiveKeys;
     const mapKeyField = matchedArr?.keyField ?? effectiveKeyField;
     const scaledMap = new Map();
@@ -2205,7 +3062,7 @@ function scaleObjectWithCollections(
       const key = mapKeys ? mapKeys[i] : `r_${i}`;
       const val =
         fallbackSample && typeof fallbackSample === "object"
-          ? cloneElementWithIndex(fallbackSample, i, mapKeyField, i === 0 ? key : null)
+          ? cloneElementWithIndex(fallbackSample, i, mapKeyField, i === 0 ? key : null, mapValSchema)
           : fallbackSample;
       if (val && typeof val === "object" && !Array.isArray(val) && mapKeyField in val) {
         val[mapKeyField] = key;
@@ -2221,6 +3078,10 @@ function scaleObjectWithCollections(
       scaledSet.add(effectiveKeys ? effectiveKeys[i] : `r_${i}`);
     }
     result[setKey] = scaledSet;
+  }
+
+  if (depth === 0) {
+    correlateObjectGraph(result, objSchema);
   }
 
   return result;

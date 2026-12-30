@@ -169,9 +169,12 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
             ? `α=${entry.globalAlpha.toFixed(2)} (${entry.predictedTotalWallMs.toFixed(1)}ms @ N=${entry.largeN})`
             : `${entry.ioPattern} depth=${entry.serialAwaitDepth} (${entry.predictedTotalWallMs.toFixed(1)}ms @ N=${entry.largeN})`;
           writeLine(`  ${badge} ${entry.relPath}:${entry.line} (${entry.exportName}) · ${detail}`);
-        } else if (!isTTY && (ev.index % 10 === 0 || ev.index === ev.total)) {
-          const elapsed = formatDuration(performance.now() - symbolicStartMs);
-          writeLine(`  [${ev.index}/${ev.total}] symbolic profiling… (${elapsed})`);
+        } else if (!isTTY) {
+          const milestone = ev.total >= 500 ? 100 : ev.total >= 100 ? 25 : 10;
+          if (ev.index % milestone === 0 || ev.index === ev.total) {
+            const elapsed = formatDuration(performance.now() - symbolicStartMs);
+            writeLine(`  [${ev.index}/${ev.total}] symbolic profiling… (${elapsed})`);
+          }
         }
         return;
       }

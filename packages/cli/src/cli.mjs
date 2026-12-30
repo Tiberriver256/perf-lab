@@ -32,7 +32,7 @@ const opts = {
   testsOnly: false,
   symbolic: true,
   symbolicOnly: false,
-  symbolicMaxTargets: 40,
+  symbolicMaxTargets: 0,
   symbolicTimeoutMs: 5000,
   symbolicLargeN: 200,
   symbolicConcurrency: undefined,
@@ -96,11 +96,11 @@ Options:
   --context-only            Run only context-switch / backend analyzers
   --no-symbolic, --fast     Skip symbolic profiling (static + V8 bytecode only)
   --symbolic-only           Run only symbolic profiling (skip static analyzers)
-  --symbolic-max <n>        Max candidate exports to symbolically profile (default: 40; 0 = all)
-  --symbolic-all            Profile all non-trivial candidate exports (same as --symbolic-max 0)
+  --symbolic-max <n>        Max candidate exports to symbolically profile (default: 0 = all)
+  --symbolic-all            Profile all non-trivial candidate exports (default; same as --symbolic-max 0)
   --include-trivial         Include trivial exports (no loops/HOFs/recursion/awaits) in symbolic pass
   --include-scripts         Include scripts/ and CLI command entrypoints in symbolic pass
-  --concurrency <n>         Worker processes for symbolic profiling (default: min(4, cpus - 1))
+  --concurrency <n>         Worker processes for symbolic profiling (default: min(4, cpus))
   --symbolic-timeout <ms>   Per-target symbolic timeout in ms (default: 5000)
   --symbolic-large-n <n>    Target N for symbolic latency projection (default: 200)
   --include-tests           Include test/spec files in results (excluded by default)

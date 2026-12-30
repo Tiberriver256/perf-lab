@@ -48,11 +48,14 @@ import {
 import {
   bundleSlice,
   clearAstCache,
+  clearWorkspaceModuleLoaders,
   collectImportedTypeSources,
   createSourceMapMapper,
+  createWorkspaceModuleLoader,
   detectRepoRoot,
   discoverWorkspacePackages,
   getAstCacheStats,
+  getSharedWorkspaceLoader,
   hasLocalOrWorkspaceImports,
   resolveWorkspaceSpecifier,
 } from "./slice-bundler.mjs";
@@ -209,11 +212,14 @@ export {
   synthesizeNonMatchingFromRegex,
   bundleSlice,
   clearAstCache,
+  clearWorkspaceModuleLoaders,
   collectImportedTypeSources,
   createSourceMapMapper,
+  createWorkspaceModuleLoader,
   detectRepoRoot,
   discoverWorkspacePackages,
   getAstCacheStats,
+  getSharedWorkspaceLoader,
   hasLocalOrWorkspaceImports,
   resolveWorkspaceSpecifier,
   IO_PROMISE_META,
@@ -321,6 +327,297 @@ function isIoBoundaryInstance(val) {
 const FILE_BUNDLE_CACHE = new Map();
 const MAX_FILE_BUNDLE_CACHE = 24;
 
+const BUILTIN_TYPE_NAMES = new Set([
+  "Array",
+  "ReadonlyArray",
+  "Record",
+  "Readonly",
+  "Partial",
+  "Required",
+  "Pick",
+  "Omit",
+  "Exclude",
+  "Extract",
+  "NonNullable",
+  "ReturnType",
+  "Parameters",
+  "ConstructorParameters",
+  "InstanceType",
+  "Awaited",
+  "ThisType",
+  "Map",
+  "ReadonlyMap",
+  "WeakMap",
+  "Set",
+  "ReadonlySet",
+  "WeakSet",
+  "Promise",
+  "PromiseLike",
+  "Date",
+  "RegExp",
+  "Error",
+  "TypeError",
+  "RangeError",
+  "URL",
+  "URLSearchParams",
+  "Uint8Array",
+  "Int8Array",
+  "Uint16Array",
+  "Int16Array",
+  "Uint32Array",
+  "Int32Array",
+  "Float32Array",
+  "Float64Array",
+  "ArrayBuffer",
+  "SharedArrayBuffer",
+  "DataView",
+  "Buffer",
+  "Blob",
+  "File",
+  "FormData",
+  "Headers",
+  "Request",
+  "Response",
+  "ReadableStream",
+  "WritableStream",
+  "TransformStream",
+  "AbortSignal",
+  "AbortController",
+  "Event",
+  "EventTarget",
+  "Function",
+  "Object",
+  "String",
+  "Number",
+  "Boolean",
+  "Symbol",
+  "BigInt",
+  "Iterable",
+  "AsyncIterable",
+  "Iterator",
+  "AsyncIterator",
+  "Generator",
+  "AsyncGenerator",
+  "PropertyKey",
+  "Math",
+  "JSON",
+  "Intl",
+  "Proxy",
+  "Reflect",
+  "JSX",
+  "React",
+  "ReactNode",
+  "ReactElement",
+  "FC",
+  "CSSProperties",
+  "HTMLElement",
+  "SVGElement",
+  "Element",
+  "Node",
+  "Document",
+  "Window",
+  "NodeJS",
+  "Timeout",
+]);
+
+const TYPE_FILE_INDEX_CACHE = new Map();
+const MAX_TYPE_FILE_INDEX_CACHE = 1024;
+const DECL_NAME_RE =
+  /\b(?:interface|type|enum|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)|\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*Schema)\b/g;
+const REF_NAME_RE = /\b([A-Z][A-Za-z0-9_$]*|[a-z_$][A-Za-z0-9_$]*Schema)\b/g;
+
+function indexTypeSource(filename, sourceText) {
+  const key = `${filename}\0${sourceText.length}`;
+  const cached = TYPE_FILE_INDEX_CACHE.get(key);
+  if (cached) return cached;
+
+  const declared = new Set();
+  const referenced = new Set();
+  DECL_NAME_RE.lastIndex = 0;
+  let m;
+  while ((m = DECL_NAME_RE.exec(sourceText)) !== null) {
+    const name = m[1] || m[2];
+    if (name) declared.add(name);
+  }
+  REF_NAME_RE.lastIndex = 0;
+  while ((m = REF_NAME_RE.exec(sourceText)) !== null) {
+    const name = m[1];
+    if (name && !BUILTIN_TYPE_NAMES.has(name)) referenced.add(name);
+  }
+
+  const entry = { declared, referenced };
+  if (TYPE_FILE_INDEX_CACHE.size >= MAX_TYPE_FILE_INDEX_CACHE) {
+    const oldest = TYPE_FILE_INDEX_CACHE.keys().next().value;
+    if (oldest !== undefined) TYPE_FILE_INDEX_CACHE.delete(oldest);
+  }
+  TYPE_FILE_INDEX_CACHE.set(key, entry);
+  return entry;
+}
+
+function extractBalancedParenSlice(text, openParenIdx) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openParenIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) return text.slice(openParenIdx, i + 1);
+    }
+  }
+  return null;
+}
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractExportParamSignature(sourceText, exportName) {
+  if (!sourceText || !exportName) return null;
+  const parts = [];
+  if (exportName.includes(".")) {
+    const [className, methodName] = exportName.split(".");
+    const clsRe = new RegExp(`\\bclass\\s+${escapeRe(className)}\\b`);
+    const clsMatch = clsRe.exec(sourceText);
+    if (!clsMatch) return null;
+    const sub = sourceText.slice(clsMatch.index);
+    for (const target of ["constructor", methodName]) {
+      const mRe = new RegExp(`\\b${escapeRe(target)}\\s*(?:<[^>]*>\\s*)?\\(`);
+      const mMatch = mRe.exec(sub);
+      if (mMatch) {
+        const parenIdx = mMatch.index + mMatch[0].length - 1;
+        const slice = extractBalancedParenSlice(sub, parenIdx);
+        if (slice) parts.push(slice);
+      }
+    }
+    return parts.length > 0 ? parts.join(" ") : null;
+  }
+
+  const esc = escapeRe(exportName);
+  const patterns = [
+    new RegExp(`\\bfunction\\s+${esc}\\s*(?:<[^>]*>\\s*)?\\(`),
+    new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(?:async\\s+)?(?:function\\s*)?(?:<[^>]*>\\s*)?\\(`),
+  ];
+  for (const re of patterns) {
+    const m = re.exec(sourceText);
+    if (m) {
+      const parenIdx = m.index + m[0].length - 1;
+      const slice = extractBalancedParenSlice(sourceText, parenIdx);
+      if (slice) return slice;
+    }
+  }
+  return null;
+}
+
+function collectRelevantTypeSourcesFast(file, resolvedSource, exportName, repoRoot) {
+  const sig = extractExportParamSignature(resolvedSource, exportName);
+  if (sig !== null) {
+    const wanted = new Set();
+    REF_NAME_RE.lastIndex = 0;
+    let m;
+    while ((m = REF_NAME_RE.exec(sig)) !== null) {
+      const name = m[1];
+      if (name && !BUILTIN_TYPE_NAMES.has(name)) wanted.add(name);
+    }
+    if (wanted.size === 0) {
+      return [];
+    }
+    // Check if any wanted names are declared locally in resolvedSource; if so, also pull
+    // any referenced custom names from resolvedSource so transitive imported types are found.
+    const localIdx = indexTypeSource(file, resolvedSource);
+    let needsExternal = false;
+    for (const name of wanted) {
+      if (!localIdx.declared.has(name)) {
+        needsExternal = true;
+        break;
+      }
+    }
+    if (!needsExternal) {
+      // Local declarations might reference imported types; include localIdx.referenced
+      // only if resolvedSource actually has import statements.
+      if (!/\bimport\b/.test(resolvedSource)) return [];
+      for (const r of localIdx.referenced) {
+        if (!localIdx.declared.has(r)) {
+          wanted.add(r);
+          needsExternal = true;
+        }
+      }
+      if (!needsExternal) return [];
+    } else {
+      for (const r of localIdx.referenced) {
+        if (localIdx.declared.has(r)) continue;
+        // Include locally referenced external names only if local decls exist
+      }
+    }
+
+    const allTypes = collectImportedTypeSources(file, {
+      repoRoot,
+      maxDepth: 3,
+      maxFiles: 64,
+    });
+    if (allTypes.length <= 4) return allTypes;
+
+    // Expand wanted with any external type names referenced in local declarations
+    for (const name of [...wanted]) {
+      if (localIdx.declared.has(name)) {
+        for (const r of localIdx.referenced) wanted.add(r);
+        break;
+      }
+    }
+
+    const selected = [];
+    const selectedSet = new Set();
+    const frontier = new Set(wanted);
+    for (let hop = 0; hop < 3 && selected.length < 10; hop++) {
+      const nextFrontier = new Set();
+      for (const tsFile of allTypes) {
+        if (selectedSet.has(tsFile.filename)) continue;
+        const idx = indexTypeSource(tsFile.filename, tsFile.sourceText);
+        let matches = false;
+        for (const w of frontier) {
+          if (idx.declared.has(w)) {
+            matches = true;
+            break;
+          }
+        }
+        if (matches) {
+          selectedSet.add(tsFile.filename);
+          selected.push(tsFile);
+          for (const r of idx.referenced) {
+            if (!wanted.has(r)) {
+              wanted.add(r);
+              nextFrontier.add(r);
+            }
+          }
+          if (selected.length >= 10) break;
+        }
+      }
+      if (nextFrontier.size === 0) break;
+      frontier.clear();
+      for (const n of nextFrontier) frontier.add(n);
+    }
+    return selected;
+  }
+
+  return collectImportedTypeSources(file, {
+    repoRoot,
+    maxDepth: 3,
+    maxFiles: 16,
+  });
+}
+
 async function prepareAndSearchTarget({
   file,
   sourceText,
@@ -357,148 +654,31 @@ async function prepareAndSearchTarget({
   const effectiveExternal = isHookTarget
     ? [...new Set([...external, "react"])]
     : external;
+  const useWorkspaceVmLoader =
+    fastSweep &&
+    (platform === "node" || platform === "browser") &&
+    Boolean(file) &&
+    sourceText === undefined &&
+    bundle !== false &&
+    external.length === 0;
+
   const shouldBundle =
-    bundle === true ||
-    (bundle === "auto" &&
-      Boolean(file) &&
-      !hasMocks &&
-      hasLocalOrWorkspaceImports(resolvedSource, resolvedFilename));
+    !useWorkspaceVmLoader &&
+    (bundle === true ||
+      (bundle === "auto" &&
+        Boolean(file) &&
+        !hasMocks &&
+        hasLocalOrWorkspaceImports(resolvedSource, resolvedFilename)));
 
   let bundleInfo = null;
   let instBundleInfo = null;
+  let vmLoadInfo = null;
   let execSource = resolvedSource;
   let instSource = resolvedSource;
   let execFilename = resolvedFilename;
   let precompiled = false;
   let preInstrumented = null;
   let extraTypeSources = [];
-
-  if (shouldBundle) {
-    if (!file) {
-      throw new Error("profileTarget with `bundle: true` requires `file`");
-    }
-    const canReuseBundle =
-      reuseFileBundle &&
-      sourceText === undefined &&
-      !hasMocks &&
-      external.length === 0 &&
-      Object.keys(stubs ?? {}).length === 0;
-    const bundleCacheKey = canReuseBundle
-      ? `${path.resolve(file)}\0${platform}\0${instrumentWorkspace ? 1 : 0}\0${fastSweep ? 1 : 0}\0${repoRoot ?? ""}`
-      : null;
-    const cachedBundle = bundleCacheKey ? FILE_BUNDLE_CACHE.get(bundleCacheKey) : null;
-
-    if (cachedBundle) {
-      bundleInfo = cachedBundle.bundleInfo;
-      instBundleInfo = cachedBundle.instBundleInfo;
-      instSource = cachedBundle.instSource;
-      preInstrumented = cachedBundle.preInstrumented;
-      execSource = cachedBundle.execSource;
-      execFilename = cachedBundle.execFilename;
-      precompiled = true;
-      extraTypeSources = cachedBundle.extraTypeSources;
-    } else {
-      const commonBundleOpts = {
-        entryFile: file,
-        // Preserve all exports when caching the bundle across multiple exports in the same file.
-        exportName: canReuseBundle ? undefined : exportName,
-        sourceText,
-        repoRoot,
-        platform,
-        external: effectiveExternal,
-        stubs,
-        externalizeNodeModules: fastSweep && platform === "node",
-      };
-      if (instrumentWorkspace) {
-        if (fastSweep) {
-          // Fast sweep mode: instrument the entry file + its direct relative local helpers
-          // (depth 1, max 6 files) so Go<->Node IPC stays tiny while still catching superlinear
-          // loops inside sibling helpers.
-          const resolvedRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(file);
-          const absEntry = path.resolve(file);
-          const relEntry = path.relative(resolvedRoot, absEntry).replaceAll("\\", "/");
-          const entryAllowlist = new Set([relEntry]);
-          const resolveDir = path.dirname(absEntry);
-          const wsPkgs = discoverWorkspacePackages(resolvedRoot);
-          const relImportRe = /(?:import|export)\s+[^'"]*?\s+from\s+['"](\.[^'"]+)['"]/g;
-          let m;
-          while ((m = relImportRe.exec(resolvedSource)) !== null && entryAllowlist.size < 7) {
-            const dep = resolveWorkspaceSpecifier(m[1], resolveDir, {
-              repoRoot: resolvedRoot,
-              workspacePackages: wsPkgs,
-              platform,
-            });
-            if (dep && !/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(dep)) {
-              entryAllowlist.add(path.relative(resolvedRoot, dep).replaceAll("\\", "/"));
-            }
-          }
-          [bundleInfo, instBundleInfo] = await Promise.all([
-            bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false }),
-            bundleSlice({
-              ...commonBundleOpts,
-              instrumentWorkspace: true,
-              instrumentAllowlist: entryAllowlist,
-            }),
-          ]);
-          instSource = instBundleInfo.bundledCode;
-          preInstrumented = instBundleInfo.instrumented;
-        } else {
-          bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
-          // Extract only the workspace files that actually survived tree-shaking so dead barrel
-          // re-exports are never AST-instrumented.
-          let allowlist = null;
-          const outKeys = Object.keys(bundleInfo.metafile?.outputs ?? {});
-          if (outKeys.length > 0) {
-            const outInputs = bundleInfo.metafile.outputs[outKeys[0]]?.inputs ?? {};
-            const usedWs = new Set();
-            for (const [relPath, info] of Object.entries(outInputs)) {
-              const norm = relPath.replaceAll("\\", "/");
-              if (info?.bytesInOutput > 0 && !/(?:^|\/)node_modules(?:\/|$)/.test(norm)) {
-                usedWs.add(norm);
-              }
-            }
-            // Always include the entry file itself
-            const relEntry = path.relative(bundleInfo.repoRoot, path.resolve(file)).replaceAll("\\", "/");
-            usedWs.add(relEntry);
-            if (usedWs.size > 0) allowlist = usedWs;
-          }
-          instBundleInfo = await bundleSlice({
-            ...commonBundleOpts,
-            instrumentWorkspace: true,
-            instrumentAllowlist: allowlist,
-          });
-          instSource = instBundleInfo.bundledCode;
-          preInstrumented = instBundleInfo.instrumented;
-        }
-      } else {
-        bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
-        instSource = bundleInfo.bundledCode;
-      }
-      execSource = bundleInfo.bundledCode;
-      execFilename = `bundle:${path.basename(file)}.cjs`;
-      precompiled = true;
-      extraTypeSources = collectImportedTypeSources(file, {
-        repoRoot: bundleInfo.repoRoot,
-        ...(fastSweep ? { maxDepth: 3, maxFiles: 64 } : {}),
-      });
-
-      if (bundleCacheKey) {
-        if (FILE_BUNDLE_CACHE.size >= MAX_FILE_BUNDLE_CACHE) {
-          const oldest = FILE_BUNDLE_CACHE.keys().next().value;
-          if (oldest !== undefined) FILE_BUNDLE_CACHE.delete(oldest);
-        }
-        FILE_BUNDLE_CACHE.set(bundleCacheKey, {
-          bundleInfo,
-          instBundleInfo,
-          instSource,
-          preInstrumented,
-          execSource,
-          execFilename,
-          extraTypeSources,
-        });
-      }
-    }
-  }
 
   // Set up deterministic symbolic I/O boundary when requested or auto-detected
   let instIoBoundary = null;
@@ -523,20 +703,181 @@ async function prepareAndSearchTarget({
     ? { ...mocks, react: createReactHookMock(rawHookDispatcher, file) }
     : mocks;
 
-  const inst = loadInstrumentedModule(instSource, execFilename, {
-    mocks: instMocks,
-    extraGlobals,
-    ioBoundary: instIoBoundary,
-    preInstrumented,
-    resolveFrom: file ?? null,
-  });
-  const raw = loadUninstrumentedModule(execSource, execFilename, {
-    mocks: rawMocks,
-    extraGlobals,
-    precompiled,
-    ioBoundary: rawIoBoundary,
-    resolveFrom: file ?? null,
-  });
+  let inst;
+  let raw;
+
+  if (useWorkspaceVmLoader) {
+    const resolvedRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(file);
+    // Use "node" loader platform even for .tsx/.jsx in fastSweep so JSX transforms + asset/MDX
+    // stubs work while sharing one warm workspace module cache across all files.
+    const loader = getSharedWorkspaceLoader(resolvedRoot, {
+      platform: "node",
+      stubAssets: true,
+      includeDirectHelpers: instrumentWorkspace,
+    });
+    const loaded = loader.loadBoth(file, {
+      instMocks,
+      rawMocks,
+      extraGlobals,
+      maxLoops: 15_000,
+      instIoBoundary,
+      rawIoBoundary,
+      includeDirectHelpers: instrumentWorkspace,
+      stubs,
+    });
+    inst = loaded.inst;
+    raw = loaded.raw;
+    vmLoadInfo = loaded;
+    execFilename = path.resolve(file);
+    extraTypeSources = collectRelevantTypeSourcesFast(
+      file,
+      resolvedSource,
+      exportName,
+      loaded.repoRoot,
+    );
+  } else {
+    if (shouldBundle) {
+      if (!file) {
+        throw new Error("profileTarget with `bundle: true` requires `file`");
+      }
+      const canReuseBundle =
+        reuseFileBundle &&
+        sourceText === undefined &&
+        !hasMocks &&
+        external.length === 0 &&
+        Object.keys(stubs ?? {}).length === 0;
+      const bundleCacheKey = canReuseBundle
+        ? `${path.resolve(file)}\0${platform}\0${instrumentWorkspace ? 1 : 0}\0${fastSweep ? 1 : 0}\0${repoRoot ?? ""}`
+        : null;
+      const cachedBundle = bundleCacheKey ? FILE_BUNDLE_CACHE.get(bundleCacheKey) : null;
+
+      if (cachedBundle) {
+        bundleInfo = cachedBundle.bundleInfo;
+        instBundleInfo = cachedBundle.instBundleInfo;
+        instSource = cachedBundle.instSource;
+        preInstrumented = cachedBundle.preInstrumented;
+        execSource = cachedBundle.execSource;
+        execFilename = cachedBundle.execFilename;
+        precompiled = true;
+        extraTypeSources = cachedBundle.extraTypeSources;
+      } else {
+        const commonBundleOpts = {
+          entryFile: file,
+          // Preserve all exports when caching the bundle across multiple exports in the same file.
+          exportName: canReuseBundle ? undefined : exportName,
+          sourceText,
+          repoRoot,
+          platform,
+          external: effectiveExternal,
+          stubs,
+          externalizeNodeModules: fastSweep && platform === "node",
+        };
+        if (instrumentWorkspace) {
+          if (fastSweep) {
+            // Fast sweep mode: instrument the entry file + its direct relative local helpers
+            // (depth 1, max 6 files) so Go<->Node IPC stays tiny while still catching superlinear
+            // loops inside sibling helpers.
+            const resolvedRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(file);
+            const absEntry = path.resolve(file);
+            const relEntry = path.relative(resolvedRoot, absEntry).replaceAll("\\", "/");
+            const entryAllowlist = new Set([relEntry]);
+            const resolveDir = path.dirname(absEntry);
+            const wsPkgs = discoverWorkspacePackages(resolvedRoot);
+            const relImportRe = /(?:import|export)\s+[^'"]*?\s+from\s+['"](\.[^'"]+)['"]/g;
+            let m;
+            while ((m = relImportRe.exec(resolvedSource)) !== null && entryAllowlist.size < 7) {
+              const dep = resolveWorkspaceSpecifier(m[1], resolveDir, {
+                repoRoot: resolvedRoot,
+                workspacePackages: wsPkgs,
+                platform,
+              });
+              if (dep && !/(?:^|[\\/])node_modules(?:[\\/]|$)/.test(dep)) {
+                entryAllowlist.add(path.relative(resolvedRoot, dep).replaceAll("\\", "/"));
+              }
+            }
+            [bundleInfo, instBundleInfo] = await Promise.all([
+              bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false }),
+              bundleSlice({
+                ...commonBundleOpts,
+                instrumentWorkspace: true,
+                instrumentAllowlist: entryAllowlist,
+              }),
+            ]);
+            instSource = instBundleInfo.bundledCode;
+            preInstrumented = instBundleInfo.instrumented;
+          } else {
+            bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
+            // Extract only the workspace files that actually survived tree-shaking so dead barrel
+            // re-exports are never AST-instrumented.
+            let allowlist = null;
+            const outKeys = Object.keys(bundleInfo.metafile?.outputs ?? {});
+            if (outKeys.length > 0) {
+              const outInputs = bundleInfo.metafile.outputs[outKeys[0]]?.inputs ?? {};
+              const usedWs = new Set();
+              for (const [relPath, info] of Object.entries(outInputs)) {
+                const norm = relPath.replaceAll("\\", "/");
+                if (info?.bytesInOutput > 0 && !/(?:^|\/)node_modules(?:\/|$)/.test(norm)) {
+                  usedWs.add(norm);
+                }
+              }
+              // Always include the entry file itself
+              const relEntry = path.relative(bundleInfo.repoRoot, path.resolve(file)).replaceAll("\\", "/");
+              usedWs.add(relEntry);
+              if (usedWs.size > 0) allowlist = usedWs;
+            }
+            instBundleInfo = await bundleSlice({
+              ...commonBundleOpts,
+              instrumentWorkspace: true,
+              instrumentAllowlist: allowlist,
+            });
+            instSource = instBundleInfo.bundledCode;
+            preInstrumented = instBundleInfo.instrumented;
+          }
+        } else {
+          bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
+          instSource = bundleInfo.bundledCode;
+        }
+        execSource = bundleInfo.bundledCode;
+        execFilename = `bundle:${path.basename(file)}.cjs`;
+        precompiled = true;
+        extraTypeSources = collectImportedTypeSources(file, {
+          repoRoot: bundleInfo.repoRoot,
+          ...(fastSweep ? { maxDepth: 3, maxFiles: 64 } : {}),
+        });
+
+        if (bundleCacheKey) {
+          if (FILE_BUNDLE_CACHE.size >= MAX_FILE_BUNDLE_CACHE) {
+            const oldest = FILE_BUNDLE_CACHE.keys().next().value;
+            if (oldest !== undefined) FILE_BUNDLE_CACHE.delete(oldest);
+          }
+          FILE_BUNDLE_CACHE.set(bundleCacheKey, {
+            bundleInfo,
+            instBundleInfo,
+            instSource,
+            preInstrumented,
+            execSource,
+            execFilename,
+            extraTypeSources,
+          });
+        }
+      }
+    }
+
+    inst = loadInstrumentedModule(instSource, execFilename, {
+      mocks: instMocks,
+      extraGlobals,
+      ioBoundary: instIoBoundary,
+      preInstrumented,
+      resolveFrom: file ?? null,
+    });
+    raw = loadUninstrumentedModule(execSource, execFilename, {
+      mocks: rawMocks,
+      extraGlobals,
+      precompiled,
+      ioBoundary: rawIoBoundary,
+      resolveFrom: file ?? null,
+    });
+  }
 
   let instFn;
   let rawFn;
@@ -640,8 +981,42 @@ async function prepareAndSearchTarget({
   );
 
   // 1. Concolic search (async-aware) from trivial seed (plus any synthesized or explicit variants)
+  // In fastSweep mode, keep maxSteps (e.g. 20) intact for targets that keep discovering new
+  // branches or higher cost, but early-stop after 4 consecutive candidate evaluations with
+  // zero new branch outcomes and zero cost gain.
+  const EMPTY_STALL_TRACE = {
+    branches: [],
+    totalLoops: 0,
+    totalCalls: 0,
+    totalAwaits: 0,
+    totalIoOps: 0,
+    maxClockMs: 0,
+    maxSerialDepth: 0,
+    parallelBatches: 0,
+    fnSelfUnits: new Map(),
+    fnCalls: new Map(),
+  };
+  const baseMutator = makeGenericMutator(inst.branchMeta, resolvedSchemaHint);
+  let earlyStopped = false;
+  let stallEvalCalls = 0;
+  let stallPairHadProgress = false;
+  let consecutiveNoGainEvals = 0;
+  let maxSeenTraceCost = -1;
+  let hasSeenOkEval = false;
+  const seenBranchOutcomes = new Set();
+  const concolicStartMs = performance.now();
+  const FAST_SWEEP_CONCOLIC_BUDGET_MS = 200;
+
+  const guardedMutator = fastSweep
+    ? (input, branchId, wantTaken) =>
+        earlyStopped ? [] : baseMutator(input, branchId, wantTaken)
+    : baseMutator;
+
   const search = await concolicSearchAsync(
     async (inp) => {
+      if (fastSweep && earlyStopped) {
+        return { trace: EMPTY_STALL_TRACE, ok: false, error: null, durationMs: 0 };
+      }
       inst.resetTrace();
       const t0 = performance.now();
       let ok = true;
@@ -655,12 +1030,57 @@ async function prepareAndSearchTarget({
         ok = false;
         error = String(e?.message ?? e);
       }
+      if (fastSweep) {
+        if (ok) hasSeenOkEval = true;
+        if (error && error.includes("SYM_LOOP_LIMIT")) {
+          earlyStopped = true;
+        }
+        const tr = inst.trace;
+        const cost =
+          tr.totalLoops * 10 +
+          tr.totalCalls * 2 +
+          tr.branches.length +
+          (tr.totalIoOps ?? 0) * 20 +
+          Math.round(tr.maxClockMs ?? 0);
+        if (cost > maxSeenTraceCost) {
+          maxSeenTraceCost = cost;
+          stallPairHadProgress = true;
+        }
+        for (let i = 0; i < tr.branches.length; i++) {
+          const b = tr.branches[i];
+          const key = `${b.id}:${b.taken ? 1 : 0}`;
+          if (!seenBranchOutcomes.has(key)) {
+            seenBranchOutcomes.add(key);
+            stallPairHadProgress = true;
+          }
+        }
+        stallEvalCalls++;
+        // concolicSearchAsync evaluates each candidate twice (1st call + steady-state 2nd call).
+        if (stallEvalCalls % 2 === 0) {
+          if (stallPairHadProgress) {
+            consecutiveNoGainEvals = 0;
+          } else {
+            consecutiveNoGainEvals++;
+            if (consecutiveNoGainEvals >= 4) {
+              earlyStopped = true;
+            }
+          }
+          if (
+            !earlyStopped &&
+            hasSeenOkEval &&
+            performance.now() - concolicStartMs >= FAST_SWEEP_CONCOLIC_BUDGET_MS
+          ) {
+            earlyStopped = true;
+          }
+          stallPairHadProgress = false;
+        }
+      }
       return { trace: inst.trace, ok, error, durationMs: performance.now() - t0 };
     },
     {
       initialInput: resolvedInitialInput,
       seedVariants: resolvedVariants,
-      mutateFromBranch: makeGenericMutator(inst.branchMeta, resolvedSchemaHint),
+      mutateFromBranch: guardedMutator,
       branchMeta: inst.branchMeta,
       bodyRegexes: relevantBodyRegexes,
       schemaHint: resolvedSchemaHint,
@@ -668,26 +1088,35 @@ async function prepareAndSearchTarget({
     },
   );
 
-  const bundleSummary = bundleInfo
+  const bundleSummary = vmLoadInfo
     ? {
-        bundled: true,
-        moduleCount: bundleInfo.moduleCount,
-        bundledLoc: bundleInfo.bundledLoc,
-        inputFiles: bundleInfo.inputFiles,
-        repoRoot: bundleInfo.repoRoot,
-        selectiveInstrumentation: Boolean(instBundleInfo?.instrumented),
-        ...(instBundleInfo?.instrumented
-          ? {
-              instrumentedFileCount: instBundleInfo.instrumented.instrumentedFileCount,
-              skippedNodeModulesCount: instBundleInfo.instrumented.skippedNodeModulesCount,
-              instrumentationMs: instBundleInfo.instrumented.instrumentationMs,
-            }
-          : {}),
-      }
-    : {
         bundled: false,
-        moduleCount: 1,
-      };
+        vmLoader: true,
+        moduleCount: vmLoadInfo.loadedFiles?.length ?? 1,
+        repoRoot: vmLoadInfo.repoRoot,
+        selectiveInstrumentation: true,
+        instrumentedFileCount: vmLoadInfo.instrumentedFiles?.length ?? 1,
+      }
+    : bundleInfo
+      ? {
+          bundled: true,
+          moduleCount: bundleInfo.moduleCount,
+          bundledLoc: bundleInfo.bundledLoc,
+          inputFiles: bundleInfo.inputFiles,
+          repoRoot: bundleInfo.repoRoot,
+          selectiveInstrumentation: Boolean(instBundleInfo?.instrumented),
+          ...(instBundleInfo?.instrumented
+            ? {
+                instrumentedFileCount: instBundleInfo.instrumented.instrumentedFileCount,
+                skippedNodeModulesCount: instBundleInfo.instrumented.skippedNodeModulesCount,
+                instrumentationMs: instBundleInfo.instrumented.instrumentationMs,
+              }
+            : {}),
+        }
+      : {
+          bundled: false,
+          moduleCount: 1,
+        };
 
   const synthesisSummary = synthesis
     ? {
@@ -774,9 +1203,9 @@ async function projectSinglePath({
   const calInput = resolvedScale(templateInput, calN);
 
   if (fastSweep) {
-    // Stage 1: cheap ~5ms wall-clock probe without node:inspector overhead.
+    // Stage 1: cheap ~3ms wall-clock probe without node:inspector overhead.
     // Only escalate to full V8 CPU profiling if the target is superlinear, a serial waterfall, or slow.
-    const quick = await quickMeasurePerCallMs(() => resolvedInvoke(rawFn, calInput), 5);
+    const quick = await quickMeasurePerCallMs(() => resolvedInvoke(rawFn, calInput), 3);
     const defaultLargeN = typeof largeN === "number" ? largeN : 500;
     const scaleFactor =
       calN > 0 ? Math.pow(defaultLargeN / calN, Math.max(0, scaling.globalAlpha)) : 1;
@@ -788,11 +1217,14 @@ async function projectSinglePath({
       calCpuMs: quick.perCallMs,
       predictedCpuMs: estCpuMs,
     });
+    const isRealWaterfall =
+      quickIo.ioPattern === "serial-waterfall" &&
+      Number(quickIo.ioAlpha ?? 0) >= 0.8 &&
+      Number(quickIo.serialAwaitDepth ?? 0) >= 4;
     const needsFullV8 =
-      scaling.globalAlpha >= 1.25 ||
-      quickIo.ioPattern === "serial-waterfall" ||
-      estCpuMs >= 10 ||
-      quickIo.predictedTotalWallMs >= 10;
+      scaling.globalAlpha >= 1.3 ||
+      isRealWaterfall ||
+      estCpuMs >= 35;
 
     if (!needsFullV8) {
       if (instIoBoundary) {
@@ -823,7 +1255,7 @@ async function projectSinglePath({
   }
 
   const calProfile = await captureRealV8Profile(() => resolvedInvoke(rawFn, calInput), {
-    minDurationMs: calibrationDurationMs,
+    minDurationMs: fastSweep ? Math.min(calibrationDurationMs, 25) : calibrationDurationMs,
     samplingIntervalUs,
   });
   if (instIoBoundary) {
