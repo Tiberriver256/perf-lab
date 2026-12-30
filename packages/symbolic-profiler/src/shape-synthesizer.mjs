@@ -1047,6 +1047,7 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
   if (ts.isIntersectionTypeNode(typeNode)) {
     const mergedProps = {};
     let hasObject = false;
+    let incomplete = false;
     let asyncClientMember = null;
     for (const t of typeNode.types) {
       const sub = typeNodeToSchema(t, decls, sf, seen);
@@ -1067,14 +1068,19 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
         }
       } else if (sub.kind === "object") {
         hasObject = true;
+        if (sub.incomplete) incomplete = true;
         Object.assign(mergedProps, sub.props);
+      } else if (sub.kind === "external" || sub.kind === "unknown") {
+        incomplete = true;
       }
     }
     if (asyncClientMember) {
       if (hasObject) Object.assign(asyncClientMember.props, mergedProps);
       return asyncClientMember;
     }
-    return hasObject ? { kind: "object", props: mergedProps } : { kind: "unknown" };
+    return hasObject
+      ? { kind: "object", props: mergedProps, ...(incomplete ? { incomplete: true } : {}) }
+      : { kind: "unknown" };
   }
 
   if (ts.isIndexedAccessTypeNode(typeNode)) {
@@ -1272,15 +1278,20 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
       const asyncMethods = [];
       const syncMethods = [];
       let callSignatureSchema = null;
+      let incomplete = false;
       for (const iface of decls.interfaces.get(typeName)) {
         if (iface.heritageClauses) {
           for (const clause of iface.heritageClauses) {
             for (const expr of clause.types) {
               const parentName = safeGetText(expr.expression, activeSf);
               if (decls.interfaces.has(parentName) && !nextSeen.has(parentName)) {
-                const parentRef = ts.factory.createTypeReferenceNode(parentName);
+                const parentRef = ts.factory.createTypeReferenceNode(
+                  parentName,
+                  expr.typeArguments,
+                );
                 const parentSchema = typeNodeToSchema(parentRef, decls, sf, nextSeen);
                 if (parentSchema.kind === "object") {
+                  if (parentSchema.incomplete) incomplete = true;
                   Object.assign(props, parentSchema.props);
                 } else if (parentSchema.kind === "async-client") {
                   Object.assign(props, parentSchema.props ?? {});
@@ -1289,6 +1300,24 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
                 } else if (parentSchema.kind === "function" && !callSignatureSchema) {
                   callSignatureSchema = parentSchema;
                 }
+              } else if (
+                (parentName === "Omit" ||
+                  parentName === "Pick" ||
+                  parentName === "Partial" ||
+                  parentName === "Required" ||
+                  parentName === "Readonly") &&
+                expr.typeArguments?.length
+              ) {
+                const utilRef = ts.factory.createTypeReferenceNode(parentName, expr.typeArguments);
+                const parentSchema = typeNodeToSchema(utilRef, decls, sf, nextSeen);
+                if (parentSchema.kind === "object") {
+                  if (parentSchema.incomplete) incomplete = true;
+                  Object.assign(props, parentSchema.props);
+                } else {
+                  incomplete = true;
+                }
+              } else if (!nextSeen.has(parentName)) {
+                incomplete = true;
               }
             }
           }
@@ -1309,7 +1338,7 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
       if (callSignatureSchema && Object.keys(props).length === 0) {
         return callSignatureSchema;
       }
-      return { kind: "object", name: typeName, props };
+      return { kind: "object", name: typeName, props, ...(incomplete ? { incomplete: true } : {}) };
     }
 
     if (decls.classes?.has(typeName)) {
@@ -1724,7 +1753,7 @@ export function inferParameterSchemas(
         const hasMethodCalls = (hint?.methods?.size ?? 0) > 0;
         const looksLikeClient = EXTERNAL_SDK_CLIENT_RE.test(shortName);
         const isCloudBinding = CLOUD_BINDING_TYPE_RE.test(shortName);
-        if (isCloudBinding || looksLikeClient || hasMethodCalls) {
+        if (isCloudBinding || looksLikeClient || (hasMethodCalls && isAsyncFn)) {
           return {
             kind: "async-client",
             name: shortName,
@@ -1889,6 +1918,8 @@ function createShapeRecord(name = null) {
     isString: false,
     isNumber: false,
     isDate: false,
+    isCallable: false,
+    returnRecord: null,
     arrayElemRecord: null,
     mapValueRecord: null,
     recordValueRecord: null,
@@ -1937,8 +1968,17 @@ function buildSnapshotFromRecord(record, depth = 0) {
 function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {}) {
   if (depth > 5) return fixedKeyValue;
 
-  const target = {};
+  const target = depth > 0 ? () => {} : {};
+  if (depth > 0) {
+    delete target.length;
+    delete target.name;
+  }
   const proxy = new Proxy(target, {
+    apply(_t, _thisArg, _args) {
+      record.isCallable = true;
+      if (!record.returnRecord) record.returnRecord = createShapeRecord(`${record.name ?? "fn"}()`);
+      return createRecordingProxy(record.returnRecord, { depth: depth + 1, fixedKeyValue });
+    },
     get(_t, prop) {
       if (prop === Symbol.toPrimitive) {
         return (hint) => {
@@ -2163,6 +2203,14 @@ function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {
 }
 
 function recordToSchema(record, propName = null) {
+  if (record.isCallable) {
+    return {
+      kind: "function",
+      returnSchema: record.returnRecord
+        ? recordToSchema(record.returnRecord, propName)
+        : { kind: "unknown" },
+    };
+  }
   if (record.isArray) {
     return {
       kind: "array",
@@ -2321,6 +2369,7 @@ function schemaNeedsDiscovery(schema) {
     return schemaNeedsDiscovery(schema.key) || schemaNeedsDiscovery(schema.value);
   }
   if (schema.kind === "object") {
+    if (schema.incomplete) return true;
     return Object.values(schema.props ?? {}).some((p) => schemaNeedsDiscovery(p.schema));
   }
   if (schema.kind === "union") {
@@ -2478,6 +2527,18 @@ function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null) {
     for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
       obj[k] = buildProbeValue(propInfo.schema, recordsByTag, `${tagPrefix}.${k}`);
     }
+    if (schema.incomplete) {
+      const tag = schema.name ? `inc:${schema.name}` : `inc:${tagPrefix}`;
+      if (!recordsByTag.has(tag))
+        recordsByTag.set(tag, createShapeRecord(schema.name ?? tagPrefix));
+      const fallbackProxy = createRecordingProxy(recordsByTag.get(tag), { fixedKeyValue: "sym_0" });
+      return new Proxy(obj, {
+        get(target, prop, receiver) {
+          if (prop in target) return Reflect.get(target, prop, receiver);
+          return fallbackProxy[prop];
+        },
+      });
+    }
     return obj;
   }
   if (schema.kind === "union" && schema.members?.length > 0) {
@@ -2493,6 +2554,7 @@ function mergeDiscoveredIntoSchema(schema, recordsByTag, tagPrefix) {
     if (
       rec &&
       (rec.props.size > 0 ||
+        rec.isCallable ||
         rec.isArray ||
         rec.isMap ||
         rec.isSet ||
@@ -2531,6 +2593,17 @@ function mergeDiscoveredIntoSchema(schema, recordsByTag, tagPrefix) {
         ...propInfo,
         schema: mergeDiscoveredIntoSchema(propInfo.schema, recordsByTag, `${tagPrefix}.${k}`),
       };
+    }
+    if (schema.incomplete) {
+      const tag = schema.name ? `inc:${schema.name}` : `inc:${tagPrefix}`;
+      const rec = recordsByTag.get(tag);
+      if (rec && rec.props.size > 0) {
+        for (const [k, child] of rec.props.entries()) {
+          if (!(k in props)) {
+            props[k] = { schema: recordToSchema(child, k), optional: false };
+          }
+        }
+      }
     }
     return { ...schema, props };
   }

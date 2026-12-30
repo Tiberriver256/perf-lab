@@ -865,6 +865,18 @@ function makeSandboxGlobals(
   if (!("global" in sandbox)) {
     sandbox.global = sandbox;
   }
+  if (!("self" in sandbox)) {
+    sandbox.self = {
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {
+        return true;
+      },
+      postMessage() {},
+      close() {},
+      location: { href: "http://localhost/", origin: "http://localhost", pathname: "/" },
+    };
+  }
   if (!isolatePromise && !("Promise" in extraGlobals)) {
     sandbox.Promise = Promise;
   }

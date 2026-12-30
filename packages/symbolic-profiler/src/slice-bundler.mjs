@@ -1559,6 +1559,34 @@ export function createWorkspaceModuleLoader({
   const directHelpersCache = new Map(); // absFile -> string[]
   let fallbackReactMock = null;
   let fallbackJsxRuntimeMock = null;
+  const fallbackUninstalledCache = new Map();
+  let repoHasNodeModules = null;
+
+  function hasRepoNodeModules(root) {
+    if (repoHasNodeModules === null) {
+      repoHasNodeModules = Boolean(root && fs.existsSync(path.join(root, "node_modules")));
+    }
+    return repoHasNodeModules;
+  }
+
+  function getFallbackUninstalledModule(spec, err, root) {
+    if (
+      err?.code !== "MODULE_NOT_FOUND" ||
+      !spec ||
+      spec.startsWith(".") ||
+      spec.startsWith("/") ||
+      spec.startsWith("node:") ||
+      hasRepoNodeModules(root)
+    ) {
+      return null;
+    }
+    let stub = fallbackUninstalledCache.get(spec);
+    if (!stub) {
+      stub = createMacroStubObject();
+      fallbackUninstalledCache.set(spec, stub);
+    }
+    return stub;
+  }
 
   function getFallbackReactModule(spec) {
     if (spec === "react") {
@@ -2060,6 +2088,8 @@ export function createWorkspaceModuleLoader({
           } catch {
             const reactFallback = getFallbackReactModule(spec);
             if (reactFallback) return reactFallback;
+            const uninstalledFallback = getFallbackUninstalledModule(spec, err, root);
+            if (uninstalledFallback) return uninstalledFallback;
             throw err;
           }
         }
@@ -2069,11 +2099,29 @@ export function createWorkspaceModuleLoader({
       } catch (err) {
         const reactFallback = getFallbackReactModule(spec);
         if (reactFallback) return reactFallback;
+        const uninstalledFallback = getFallbackUninstalledModule(spec, err, root);
+        if (uninstalledFallback) return uninstalledFallback;
         throw err;
       }
     };
 
     try {
+      // Ensure lightweight Web Worker `self` global exists for host-realm worker modules.
+      if (
+        typeof globalThis.self === "undefined" &&
+        /[/\\]worker[/\\]|worker\.[cm]?[jt]sx?$/i.test(absFile)
+      ) {
+        globalThis.self = {
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent() {
+            return true;
+          },
+          postMessage() {},
+          close() {},
+          location: { href: "http://localhost/", origin: "http://localhost", pathname: "/" },
+        };
+      }
       // Ensure lightweight browser `window` global exists for host-realm TSX/web modules.
       if (
         typeof globalThis.window === "undefined" &&
@@ -2307,6 +2355,8 @@ export function createWorkspaceModuleLoader({
             } catch {
               const reactFallback = getFallbackReactModule(spec);
               if (reactFallback) return reactFallback;
+              const uninstalledFallback = getFallbackUninstalledModule(spec, err, root);
+              if (uninstalledFallback) return uninstalledFallback;
               throw err;
             }
           }
@@ -2316,6 +2366,8 @@ export function createWorkspaceModuleLoader({
         } catch (err) {
           const reactFallback = getFallbackReactModule(spec);
           if (reactFallback) return reactFallback;
+          const uninstalledFallback = getFallbackUninstalledModule(spec, err, root);
+          if (uninstalledFallback) return uninstalledFallback;
           throw err;
         }
       };
