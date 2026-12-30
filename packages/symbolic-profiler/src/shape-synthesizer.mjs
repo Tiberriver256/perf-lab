@@ -59,6 +59,7 @@ export function invokeSynthesized(fn, inp) {
 function collectTypeDeclarations(sf) {
   const interfaces = new Map();
   const typeAliases = new Map();
+  const classes = new Map();
   const enums = new Map();
   const zodSchemas = new Map();
   const constStringArrays = new Map();
@@ -68,6 +69,9 @@ function collectTypeDeclarations(sf) {
       const name = stmt.name.text;
       if (!interfaces.has(name)) interfaces.set(name, []);
       interfaces.get(name).push(stmt);
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      const name = stmt.name.text;
+      if (!classes.has(name)) classes.set(name, stmt);
     } else if (ts.isTypeAliasDeclaration(stmt)) {
       typeAliases.set(stmt.name.text, stmt.type);
     } else if (ts.isEnumDeclaration(stmt)) {
@@ -115,7 +119,7 @@ function collectTypeDeclarations(sf) {
     }
   }
 
-  return { interfaces, typeAliases, enums, zodSchemas, constStringArrays };
+  return { interfaces, typeAliases, classes, enums, zodSchemas, constStringArrays };
 }
 
 function unwrapExpr(expr) {
@@ -151,6 +155,35 @@ function extractStringArrayFromExpr(expr, decls) {
   return null;
 }
 
+function extractZodObjectLiteralProps(expr, decls, sf, seen, targetProps) {
+  const e = unwrapExpr(expr);
+  if (!e) return;
+  if (ts.isIdentifier(e)) {
+    const entry = decls.zodSchemas?.get(e.text);
+    if (entry && !seen.has(`zodobj:${e.text}`)) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(`zodobj:${e.text}`);
+      extractZodObjectLiteralProps(entry.init, decls, entry.sf, nextSeen, targetProps);
+    }
+    return;
+  }
+  if (!ts.isObjectLiteralExpression(e)) return;
+  for (const prop of e.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      extractZodObjectLiteralProps(prop.expression, decls, sf, seen, targetProps);
+    } else if (ts.isPropertyAssignment(prop)) {
+      const propName = getPropertyNameText(prop.name);
+      if (!propName) continue;
+      const sub = zodExprToSchema(prop.initializer, decls, sf, seen);
+      targetProps[propName] = { schema: sub, optional: Boolean(sub.optional) };
+    } else if (ts.isShorthandPropertyAssignment(prop)) {
+      const propName = prop.name.text;
+      const sub = zodExprToSchema(prop.name, decls, sf, seen);
+      targetProps[propName] = { schema: sub, optional: Boolean(sub.optional) };
+    }
+  }
+}
+
 function zodExprToSchema(expr, decls, sf, seen = new Set()) {
   const e = unwrapExpr(expr);
   if (!e) return { kind: "unknown" };
@@ -167,17 +200,132 @@ function zodExprToSchema(expr, decls, sf, seen = new Set()) {
     return { kind: "unknown" };
   }
 
+  if (ts.isObjectLiteralExpression(e)) {
+    const props = {};
+    extractZodObjectLiteralProps(e, decls, sf, seen, props);
+    return { kind: "object", props };
+  }
+
   if (!ts.isCallExpression(e)) return { kind: "unknown" };
 
   const callee = e.expression;
+  const args = e.arguments ?? [];
+
+  // Direct functional schema combinators (Valibot / TypeBox-like / Chord: obj(), arr(), str(), int(), opt(), lit(), tuple(), union(), oneOf(), ...)
+  if (ts.isIdentifier(callee)) {
+    const fn = callee.text;
+    switch (fn) {
+      case "str":
+      case "string":
+        return { kind: "string" };
+      case "int":
+      case "num":
+      case "number":
+      case "integer":
+        return { kind: "number" };
+      case "bool":
+      case "boolean":
+        return { kind: "boolean" };
+      case "date":
+        return { kind: "date" };
+      case "nullish":
+        return { ...zodExprToSchema(args[0], decls, sf, seen), optional: true, nullable: true };
+      case "opt":
+      case "optional":
+        return { ...zodExprToSchema(args[0], decls, sf, seen), optional: true };
+      case "nullable":
+        return { ...zodExprToSchema(args[0], decls, sf, seen), nullable: true };
+      case "lit":
+      case "literal": {
+        const a0 = unwrapExpr(args[0]);
+        if (a0 && (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0))) {
+          return { kind: "literal", value: a0.text, valueType: "string" };
+        }
+        if (a0 && ts.isNumericLiteral(a0)) {
+          return { kind: "literal", value: Number(a0.text), valueType: "number" };
+        }
+        if (a0 && a0.kind === ts.SyntaxKind.TrueKeyword) {
+          return { kind: "literal", value: true, valueType: "boolean" };
+        }
+        if (a0 && a0.kind === ts.SyntaxKind.FalseKeyword) {
+          return { kind: "literal", value: false, valueType: "boolean" };
+        }
+        return { kind: "unknown" };
+      }
+      case "oneOf":
+      case "picklist": {
+        const vals = extractStringArrayFromExpr(args[0], decls);
+        if (vals && vals.length > 0) {
+          return {
+            kind: "union",
+            literals: vals,
+            members: vals.map((v) => ({ kind: "literal", value: v, valueType: "string" })),
+            optional: false,
+            nullable: false,
+          };
+        }
+        return { kind: "string" };
+      }
+      case "arr":
+      case "array":
+        return { kind: "array", element: zodExprToSchema(args[0], decls, sf, seen) };
+      case "tuple": {
+        const a0 = unwrapExpr(args[0]);
+        if (a0 && ts.isArrayLiteralExpression(a0)) {
+          return {
+            kind: "tuple",
+            elements: a0.elements.map((el) => zodExprToSchema(el, decls, sf, seen)),
+          };
+        }
+        return { kind: "array", element: { kind: "unknown" } };
+      }
+      case "obj":
+      case "object":
+      case "strictObject":
+      case "looseObject": {
+        const props = {};
+        extractZodObjectLiteralProps(args[0], decls, sf, seen, props);
+        return { kind: "object", props };
+      }
+      case "union": {
+        const a0 = unwrapExpr(args[0]);
+        if (a0 && ts.isArrayLiteralExpression(a0)) {
+          const members = a0.elements.map((el) => zodExprToSchema(el, decls, sf, seen));
+          const literals = members.filter((m) => m.kind === "literal").map((m) => m.value);
+          return { kind: "union", members, literals, optional: false, nullable: false };
+        }
+        return { kind: "unknown" };
+      }
+      case "rec":
+      case "record":
+        if (args.length >= 2) {
+          return {
+            kind: "record",
+            key: zodExprToSchema(args[0], decls, sf, seen),
+            value: zodExprToSchema(args[1], decls, sf, seen),
+          };
+        }
+        return { kind: "record", key: { kind: "string" }, value: zodExprToSchema(args[0], decls, sf, seen) };
+      case "json":
+      case "unknown":
+      case "any":
+        return { kind: "unknown" };
+      default:
+        return { kind: "unknown" };
+    }
+  }
+
   if (!ts.isPropertyAccessExpression(callee)) return { kind: "unknown" };
   const method = callee.name.text;
   const receiver = unwrapExpr(callee.expression);
-  const args = e.arguments ?? [];
 
-  // Direct `z.<method>(...)` call
-  if (ts.isIdentifier(receiver) && (receiver.text === "z" || receiver.text === "zod")) {
-    switch (method) {
+  // Direct `z.<method>(...)`, `v.<method>(...)`, or `Type.<Method>(...)` call
+  if (
+    ts.isIdentifier(receiver) &&
+    (receiver.text === "z" || receiver.text === "zod" || receiver.text === "v" || receiver.text === "Type")
+  ) {
+    const lowerMethod = method.charAt(0).toLowerCase() + method.slice(1);
+    switch (lowerMethod) {
       case "string":
         return { kind: "string" };
       case "number":
@@ -281,18 +429,8 @@ function zodExprToSchema(expr, decls, sf, seen = new Set()) {
       case "object":
       case "strictObject":
       case "looseObject": {
-        const a0 = unwrapExpr(args[0]);
         const props = {};
-        if (a0 && ts.isObjectLiteralExpression(a0)) {
-          for (const prop of a0.properties) {
-            if (ts.isPropertyAssignment(prop)) {
-              const propName = getPropertyNameText(prop.name);
-              if (!propName) continue;
-              const sub = zodExprToSchema(prop.initializer, decls, sf, seen);
-              props[propName] = { schema: sub, optional: Boolean(sub.optional) };
-            }
-          }
-        }
+        extractZodObjectLiteralProps(args[0], decls, sf, seen, props);
         return { kind: "object", props };
       }
       case "union": {
@@ -615,17 +753,53 @@ function unwrapPromiseTypeNode(typeNode, sf) {
   return { isPromise: false, innerType: null };
 }
 
+function isNonPublicClassMember(member) {
+  if (member.name && ts.isPrivateIdentifier(member.name)) return true;
+  const mods = member.modifiers;
+  if (!mods) return false;
+  return mods.some(
+    (m) =>
+      m.kind === ts.SyntaxKind.PrivateKeyword ||
+      m.kind === ts.SyntaxKind.ProtectedKeyword ||
+      m.kind === ts.SyntaxKind.StaticKeyword,
+  );
+}
+
 function collectMembersIntoSchema(members, decls, sf, seen, { name = null, props = {}, asyncMethods = [], syncMethods = [] } = {}) {
   for (const member of members) {
-    if (ts.isMethodSignature(member)) {
+    if (isNonPublicClassMember(member)) continue;
+    if (ts.isConstructorDeclaration(member)) {
+      for (const param of member.parameters) {
+        if (!ts.isIdentifier(param.name)) continue;
+        const mods = param.modifiers ?? [];
+        const isPublicProp = mods.some(
+          (m) => m.kind === ts.SyntaxKind.PublicKeyword || m.kind === ts.SyntaxKind.ReadonlyKeyword,
+        );
+        const isPrivateOrProtected = mods.some(
+          (m) => m.kind === ts.SyntaxKind.PrivateKeyword || m.kind === ts.SyntaxKind.ProtectedKeyword,
+        );
+        if (!isPublicProp || isPrivateOrProtected) continue;
+        props[param.name.text] = {
+          schema: param.type ? typeNodeToSchema(param.type, decls, sf, seen) : { kind: "unknown" },
+          optional: Boolean(param.questionToken),
+        };
+      }
+      continue;
+    }
+    if (ts.isMethodSignature(member) || ts.isMethodDeclaration(member)) {
       const methodName = getPropertyNameText(member.name);
       if (!methodName) continue;
+      const isAsyncMod = Boolean(member.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
       const prom = unwrapPromiseTypeNode(member.type, sf);
-      if (prom.isPromise) {
+      if (prom.isPromise || isAsyncMod) {
         asyncMethods.push({
           name: methodName,
           optional: Boolean(member.questionToken),
-          returnSchema: prom.innerType ? typeNodeToSchema(prom.innerType, decls, sf, seen) : { kind: "unknown" },
+          returnSchema: prom.innerType
+            ? typeNodeToSchema(prom.innerType, decls, sf, seen)
+            : member.type && !prom.isPromise
+              ? typeNodeToSchema(member.type, decls, sf, seen)
+              : { kind: "unknown" },
         });
       } else {
         const retSchema = member.type ? typeNodeToSchema(member.type, decls, sf, seen) : { kind: "undefined" };
@@ -641,7 +815,16 @@ function collectMembersIntoSchema(members, decls, sf, seen, { name = null, props
       }
       continue;
     }
-    if (ts.isPropertySignature(member)) {
+    if (ts.isGetAccessorDeclaration(member)) {
+      const propName = getPropertyNameText(member.name);
+      if (!propName) continue;
+      props[propName] = {
+        schema: member.type ? typeNodeToSchema(member.type, decls, sf, seen) : { kind: "unknown" },
+        optional: false,
+      };
+      continue;
+    }
+    if (ts.isPropertySignature(member) || ts.isPropertyDeclaration(member)) {
       const propName = getPropertyNameText(member.name);
       if (!propName) continue;
       let propType = member.type;
@@ -863,7 +1046,15 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
     const typeArgs = typeNode.typeArguments ?? [];
 
     if (
-      (typeName === "z.infer" || typeName === "z.output" || typeName === "z.input") &&
+      (typeName === "z.infer" ||
+        typeName === "z.output" ||
+        typeName === "z.input" ||
+        typeName === "Static" ||
+        typeName === "Infer" ||
+        typeName === "InferOutput" ||
+        typeName === "InferInput" ||
+        typeName === "v.InferOutput" ||
+        typeName === "v.InferInput") &&
       typeArgs[0] &&
       ts.isTypeQueryNode(typeArgs[0])
     ) {
@@ -880,9 +1071,33 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
       }
     }
 
-    if (typeName === "Array" || typeName === "ReadonlyArray") {
+    if (typeName === "ReturnType" && typeArgs[0] && ts.isTypeQueryNode(typeArgs[0])) {
+      const fnName = safeGetText(typeArgs[0].exprName, activeSf);
+      const shortFn = fnName.includes(".") ? fnName.split(".").pop() : fnName;
+      if (shortFn) {
+        return { kind: "external", name: shortFn };
+      }
+    }
+
+    if (
+      typeName === "Array" ||
+      typeName === "ReadonlyArray" ||
+      typeName === "Iterable" ||
+      typeName === "IterableIterator" ||
+      typeName === "Generator"
+    ) {
       return {
         kind: "array",
+        element: typeNodeToSchema(typeArgs[0], decls, sf, seen),
+      };
+    }
+    if (
+      typeName === "AsyncIterable" ||
+      typeName === "AsyncIterableIterator" ||
+      typeName === "AsyncGenerator"
+    ) {
+      return {
+        kind: "async-iterable",
         element: typeNodeToSchema(typeArgs[0], decls, sf, seen),
       };
     }
@@ -905,6 +1120,18 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
         props: {
           aborted: {
             schema: { kind: "literal", value: false, valueType: "boolean" },
+            optional: false,
+          },
+          throwIfAborted: {
+            schema: { kind: "function", returnSchema: { kind: "undefined" } },
+            optional: false,
+          },
+          addEventListener: {
+            schema: { kind: "function", returnSchema: { kind: "undefined" } },
+            optional: false,
+          },
+          removeEventListener: {
+            schema: { kind: "function", returnSchema: { kind: "undefined" } },
             optional: false,
           },
         },
@@ -1027,10 +1254,51 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
       return { kind: "object", name: typeName, props };
     }
 
+    if (decls.classes?.has(typeName)) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(typeName);
+      const cls = decls.classes.get(typeName);
+      const props = {};
+      const asyncMethods = [];
+      const syncMethods = [];
+      if (cls.heritageClauses) {
+        for (const clause of cls.heritageClauses) {
+          for (const expr of clause.types) {
+            const parentName = safeGetText(expr.expression, activeSf);
+            if ((decls.classes.has(parentName) || decls.interfaces.has(parentName)) && !nextSeen.has(parentName)) {
+              const parentRef = ts.factory.createTypeReferenceNode(parentName);
+              const parentSchema = typeNodeToSchema(parentRef, decls, sf, nextSeen);
+              if (parentSchema.kind === "object") {
+                Object.assign(props, parentSchema.props);
+              } else if (parentSchema.kind === "async-client") {
+                Object.assign(props, parentSchema.props ?? {});
+                asyncMethods.push(...(parentSchema.asyncMethods ?? []));
+                syncMethods.push(...(parentSchema.syncMethods ?? []));
+              }
+            }
+          }
+        }
+      }
+      collectMembersIntoSchema(cls.members, decls, sf, nextSeen, {
+        name: typeName,
+        props,
+        asyncMethods,
+        syncMethods,
+      });
+      if (asyncMethods.length > 0) {
+        return { kind: "async-client", name: typeName, asyncMethods, syncMethods, props };
+      }
+      return { kind: "object", name: typeName, props };
+    }
+
     if (decls.typeAliases.has(typeName)) {
       const nextSeen = new Set(seen);
       nextSeen.add(typeName);
-      return typeNodeToSchema(decls.typeAliases.get(typeName), decls, sf, nextSeen);
+      const aliased = typeNodeToSchema(decls.typeAliases.get(typeName), decls, sf, nextSeen);
+      if (aliased.kind === "unknown") {
+        return { kind: "external", name: typeName };
+      }
+      return aliased;
     }
 
     if (decls.enums.has(typeName)) {
@@ -1045,6 +1313,41 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
     }
 
     return { kind: "external", name: typeName };
+  }
+
+  if (ts.isMappedTypeNode(typeNode)) {
+    const constraint = typeNode.typeParameter?.constraint;
+    const valSchema = typeNode.type ? typeNodeToSchema(typeNode.type, decls, sf, seen) : { kind: "unknown" };
+    if (constraint && ts.isTypeOperatorNode(constraint) && constraint.operator === ts.SyntaxKind.KeyOfKeyword) {
+      const target = typeNodeToSchema(constraint.type, decls, sf, seen);
+      if (target && (target.kind === "object" || target.kind === "async-client") && target.props) {
+        const props = {};
+        const valueLooksExternal =
+          valSchema.kind === "external" ||
+          valSchema.kind === "unknown" ||
+          valSchema.kind === "async-client";
+        for (const [k, entry] of Object.entries(target.props)) {
+          props[k] = {
+            schema: valueLooksExternal && entry?.schema && entry.schema.kind !== "unknown" ? entry.schema : valSchema,
+            optional: Boolean(typeNode.questionToken) || Boolean(entry?.optional),
+          };
+        }
+        return { kind: "object", props };
+      }
+    }
+    if (constraint) {
+      const cSchema = typeNodeToSchema(constraint, decls, sf, seen);
+      if (cSchema.kind === "union" && Array.isArray(cSchema.literals) && cSchema.literals.length > 0) {
+        const props = {};
+        for (const lit of cSchema.literals) {
+          if (typeof lit === "string") {
+            props[lit] = { schema: valSchema, optional: Boolean(typeNode.questionToken) };
+          }
+        }
+        return { kind: "object", props };
+      }
+    }
+    return { kind: "record", key: { kind: "string" }, value: valSchema };
   }
 
   return { kind: "unknown" };
@@ -1091,7 +1394,7 @@ const NON_CLIENT_EXTERNAL_TYPES = new Set([
 ]);
 
 const EXTERNAL_SDK_CLIENT_RE =
-  /(?:Api|API|Client|Connection|Conn|Pool|Db|DB|Database|Store|Repo|Repository|Service|Sdk|SDK|Session|Driver|Adapter|Octokit|Prisma|Redis|Knex|Mongo|Dynamo|Bucket|Queue|Transport|Channel|Provider|Manager|Namespace|Fetcher|Stub|Binding)$/;
+  /(?:Api|API|Client|Connection|Conn|Pool|Db|DB|Database|Store|Repo|Repository|Service|Sdk|SDK|Session|Driver|Adapter|Octokit|Prisma|Redis|Knex|Mongo|Dynamo|Bucket|Queue|Transport|Channel|Provider|Manager|Namespace|Fetcher|Stub|Binding|Host|Self|Tx|Transaction|Browser|Page|Rules|Context|Registry|Runner|Engine|Runtime|Handle|Control|Controller|Clock|World|Caches|Cache|CacheOf|Table|Source|Ref|Policy|Reads|ReadOf|Writes|WriteOf|StoreOf|Index|Reader|Writer|Watcher|Watchable|Observable|Subject|Subscribable|Emitter|Bus|Router|Server|Worker|Scheduler|Cursor|Stream)$|^(?:cache|create|open)[A-Z]/;
 const CLOUD_BINDING_TYPE_RE =
   /^(?:R2Bucket|KVNamespace|D1Database|DurableObjectNamespace|DurableObjectStub|Fetcher|AssetHandler|AnalyticsEngineDataset|Hyperdrive|VectorizeIndex|SendEmail)$/;
 const SYNC_DB_TYPE_RE =
@@ -1114,7 +1417,13 @@ function collectBodyHints(sf, fnNode, paramNames) {
   const hints = new Map();
   const ensure = (name) => {
     if (!hints.has(name)) {
-      hints.set(name, { literals: new Set(), methods: new Set(), props: new Set(), regexes: new Set() });
+      hints.set(name, {
+        literals: new Set(),
+        methods: new Set(),
+        props: new Set(),
+        regexes: new Set(),
+        calledAsFunction: false,
+      });
     }
     return hints.get(name);
   };
@@ -1135,6 +1444,11 @@ function collectBodyHints(sf, fnNode, paramNames) {
           if (ts.isStringLiteral(node.left)) ensure(node.right.text).literals.add(node.left.text);
           if (ts.isNumericLiteral(node.left)) ensure(node.right.text).literals.add(Number(node.left.text));
         }
+      }
+    }
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      if (paramSet.has(node.expression.text)) {
+        ensure(node.expression.text).calledAsFunction = true;
       }
     }
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -1205,6 +1519,9 @@ export function inferParameterSchemas(
     for (const [k, v] of extraDecls.typeAliases.entries()) {
       if (!decls.typeAliases.has(k)) decls.typeAliases.set(k, v);
     }
+    for (const [k, v] of extraDecls.classes.entries()) {
+      if (!decls.classes.has(k)) decls.classes.set(k, v);
+    }
     for (const [k, v] of extraDecls.enums.entries()) {
       if (!decls.enums.has(k)) decls.enums.set(k, v);
     }
@@ -1225,7 +1542,8 @@ export function inferParameterSchemas(
 
   for (let i = 0; i < fnNode.parameters.length; i++) {
     const p = fnNode.parameters[i];
-    const optional = Boolean(p.questionToken || p.initializer);
+    const hasDefault = Boolean(p.initializer);
+    const optional = Boolean(p.questionToken || hasDefault);
     const effectiveTypeNode = p.type ?? (i === 0 ? propsTypeNode : null);
     let schema = typeNodeToSchema(effectiveTypeNode, decls, sf);
     let name = `arg${i}`;
@@ -1253,7 +1571,7 @@ export function inferParameterSchemas(
     }
 
     paramNames.push(name);
-    params.push({ name, optional, destructuredProps, schema });
+    params.push({ name, optional, hasDefault, destructuredProps, schema });
   }
 
   // If the component takes 0 declared parameters but has a React.FC<Props> annotation,
@@ -1292,14 +1610,15 @@ export function inferParameterSchemas(
         };
       }
       if (
-        paramName &&
-        /(?:Impl|Fn|Func|Callback|Fetcher|Loader|Resolver|Handler|Predicate|Comparator)$|^fetch[A-Z]|^on[A-Z]/.test(
-          paramName,
-        )
+        hint?.calledAsFunction ||
+        (paramName &&
+          /(?:Impl|Fn|Func|Callback|Fetcher|Loader|Resolver|Handler|Predicate|Comparator|Report|Reporter)$|^fetch[A-Z]|^on[A-Z]/.test(
+            paramName,
+          ))
       ) {
         return {
           kind: "function",
-          isFetch: /fetch/i.test(paramName),
+          isFetch: Boolean(paramName && /fetch/i.test(paramName)),
           ...(schema.optional ? { optional: true } : {}),
         };
       }
@@ -1330,8 +1649,8 @@ export function inferParameterSchemas(
         const isCloudBinding = CLOUD_BINDING_TYPE_RE.test(shortName);
         if (
           isCloudBinding ||
-          (isAsyncFn && (looksLikeClient || hasMethodCalls)) ||
-          (hasMethodCalls && looksLikeClient)
+          looksLikeClient ||
+          hasMethodCalls
         ) {
           return {
             kind: "async-client",
@@ -2206,6 +2525,23 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
       const el0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary });
       const el1 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 1, ioBoundary });
       return [el0, el1];
+    }
+    case "async-iterable": {
+      const items =
+        mode === "minimal" || schema.element?.kind === "recursive-ref"
+          ? []
+          : [
+              generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary }),
+              generateValueFromSchema(schema.element, { mode: "active", propName, index: 1, ioBoundary }),
+            ];
+      return {
+        async *[Symbol.asyncIterator]() {
+          for (const item of items) yield item;
+        },
+        *[Symbol.iterator]() {
+          for (const item of items) yield item;
+        },
+      };
     }
     case "map": {
       if (mode === "minimal") return new Map();
@@ -3314,6 +3650,7 @@ export function synthesizeConstructorArgs({
   className,
   extraTypeSources = [],
   ioBoundary = null,
+  Ctor = null,
 }) {
   const inferred = inferParameterSchemas(sourceText, filename, `${className}.constructor`, {
     extraTypeSources,
@@ -3321,14 +3658,32 @@ export function synthesizeConstructorArgs({
   if (!inferred.found || inferred.params.length === 0) {
     return [];
   }
-  return inferred.params.map((p) =>
-    generateValueFromSchema(p.schema, {
-      mode: "active",
-      propName: p.name,
-      hint: inferred.bodyHints.get(p.name) ?? null,
-      ioBoundary,
-    }),
-  );
+  const buildArgs = (params) =>
+    params.map((p) =>
+      p.hasDefault &&
+      p.schema &&
+      p.schema.kind !== "array" &&
+      p.schema.kind !== "string" &&
+      p.schema.kind !== "number"
+        ? undefined
+        : generateValueFromSchema(p.schema, {
+            mode: "active",
+            propName: p.name,
+            hint: inferred.bodyHints.get(p.name) ?? null,
+            ioBoundary,
+          }),
+    );
+  const initialArgs = buildArgs(inferred.params);
+  if (typeof Ctor === "function") {
+    try {
+      new Ctor(...initialArgs);
+      return initialArgs;
+    } catch {
+      const refined = discoverShapeWithProxy((...args) => new Ctor(...args), inferred.params);
+      return buildArgs(refined);
+    }
+  }
+  return initialArgs;
 }
 
 /**
@@ -3356,31 +3711,47 @@ export function autoSynthesizeForFunction({
   let initialInput;
   const seedVariants = [];
 
+  const shouldUseDefault = (p) =>
+    Boolean(
+      p.hasDefault &&
+        p.schema &&
+        p.schema.kind !== "array" &&
+        p.schema.kind !== "string" &&
+        p.schema.kind !== "number" &&
+        p.schema.kind !== "boolean",
+    );
+
   if (paramCount === 0) {
     initialInput = undefined;
   } else if (paramCount === 1) {
     const p = refinedParams[0];
     const hint = inferred.bodyHints.get(p.name) ?? null;
-    initialInput = generateValueFromSchema(p.schema, { mode: "minimal", propName: p.name, hint, ioBoundary });
+    initialInput = shouldUseDefault(p)
+      ? undefined
+      : generateValueFromSchema(p.schema, { mode: "minimal", propName: p.name, hint, ioBoundary });
     seedVariants.push(...generateParamVariants(p, hint, { ioBoundary }));
   } else {
     const minArgs = refinedParams.map((p) =>
-      generateValueFromSchema(p.schema, {
-        mode: "minimal",
-        propName: p.name,
-        hint: inferred.bodyHints.get(p.name) ?? null,
-        ioBoundary,
-      }),
+      shouldUseDefault(p)
+        ? undefined
+        : generateValueFromSchema(p.schema, {
+            mode: "minimal",
+            propName: p.name,
+            hint: inferred.bodyHints.get(p.name) ?? null,
+            ioBoundary,
+          }),
     );
     initialInput = makeMultiArg(minArgs);
 
     const activeArgs = refinedParams.map((p) =>
-      generateValueFromSchema(p.schema, {
-        mode: "active",
-        propName: p.name,
-        hint: inferred.bodyHints.get(p.name) ?? null,
-        ioBoundary,
-      }),
+      shouldUseDefault(p)
+        ? undefined
+        : generateValueFromSchema(p.schema, {
+            mode: "active",
+            propName: p.name,
+            hint: inferred.bodyHints.get(p.name) ?? null,
+            ioBoundary,
+          }),
     );
     seedVariants.push(makeMultiArg(activeArgs));
 

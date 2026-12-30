@@ -654,7 +654,7 @@ async function prepareAndSearchTarget({
 
   const hasMocks = mocks && Object.keys(mocks).length > 0;
   const isHookTarget =
-    (isReactHookName(exportName) || isReactComponentExport(exportName, resolvedFilename)) &&
+    (isReactHookName(exportName) || isReactComponentExport(exportName, resolvedFilename, resolvedSource)) &&
     !(mocks && "react" in mocks);
   const instHookDispatcher = isHookTarget ? createReactHookDispatcher({ resolveFrom: file ?? null }) : null;
   const rawHookDispatcher = isHookTarget ? createReactHookDispatcher({ resolveFrom: file ?? null }) : null;
@@ -918,6 +918,7 @@ async function prepareAndSearchTarget({
         className,
         extraTypeSources,
         ioBoundary: instIoBoundary,
+        Ctor: InstClass,
       });
       const rawCtorArgs = synthesizeConstructorArgs({
         sourceText: resolvedSource,
@@ -925,6 +926,7 @@ async function prepareAndSearchTarget({
         className,
         extraTypeSources,
         ioBoundary: rawIoBoundary,
+        Ctor: RawClass,
       });
       const instInstance = new InstClass(...instCtorArgs);
       const rawInstance = new RawClass(...rawCtorArgs);

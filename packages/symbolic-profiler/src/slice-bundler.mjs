@@ -18,7 +18,7 @@ import {
 const hostRequire = createRequire(import.meta.url);
 
 const DISK_AST_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-ast-cache-v2");
-const DISK_CJS_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-cjs-swc-v2");
+const DISK_CJS_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-cjs-swc-v3");
 let diskAstCacheReady = false;
 let diskCjsCacheReady = false;
 let diskAstCacheHits = 0;
@@ -1663,10 +1663,20 @@ export function createWorkspaceModuleLoader({
         },
       });
       cjsCode = out.code;
+      // Make SWC's top-level `const _foo = require("...");` re-export bindings lazy via a Proxy
+      // so giant barrel files (e.g. `api/v1/index.ts`) don't eagerly trigger circular-dependency
+      // TDZ errors or load 150 unused submodules when only one export is accessed.
+      if (cjsCode.includes("_export(exports,")) {
+        cjsCode = cjsCode.replace(
+          /^const (_[A-Za-z0-9_$]+) = require\(("[^"]+")\);$/gm,
+          (_m, id, spec) =>
+            `let __lz_${id}; const ${id} = new Proxy({}, { get(_, k) { return (__lz_${id} ??= require(${spec}))[k]; }, has(_, k) { return k in (__lz_${id} ??= require(${spec})); }, ownKeys() { return Reflect.ownKeys(__lz_${id} ??= require(${spec})); }, getOwnPropertyDescriptor(_, k) { return Object.getOwnPropertyDescriptor(__lz_${id} ??= require(${spec}), k); } });`,
+        );
+      }
       if (cacheKey) writeDiskCjsCache(cacheKey, cjsCode);
     }
     stats.transpileMs += performance.now() - t0;
-    const wrapped = `(function(exports, require, module, __filename, __dirname) {\n${cjsCode}\n})`;
+    const wrapped = `(function(exports, require, module, __filename, __dirname, __SYM_IMPORT_META_ENV__, __SYM__, process, console, fetch, setTimeout, setInterval, setImmediate, queueMicrotask, Promise) {\n${cjsCode}\n})`;
     return new vm.Script(wrapped, { filename: absFile });
   }
 
@@ -1799,9 +1809,51 @@ export function createWorkspaceModuleLoader({
     };
 
     try {
-      const ctx = getSharedRawCtx(root);
-      const fn = entry.script.runInContext(ctx);
-      fn.call(mod.exports, mod.exports, sharedRequire, mod, absFile, dir);
+      // Ensure lightweight browser `window` global exists for host-realm TSX/web modules.
+      if (typeof globalThis.window === "undefined" && (/\.[jt]sx$/i.test(absFile) || /[/\\](?:web|browser|ui|client|in-page)[/\\]/i.test(absFile))) {
+        globalThis.window = {
+          location: { href: "http://localhost/", origin: "http://localhost", pathname: "/", search: "", hash: "" },
+          navigator: { userAgent: "symbolic-profiler", language: "en-US", languages: ["en-US"] },
+          document: undefined,
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent() { return true; },
+          matchMedia: () => ({ matches: false, media: "", addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }),
+          requestAnimationFrame: (cb) => { const h = setTimeout(() => cb(Date.now()), 0); if (h?.unref) h.unref(); return h; },
+          cancelAnimationFrame: (h) => clearTimeout(h),
+          getComputedStyle: () => ({ getPropertyValue: () => "" }),
+          innerWidth: 1280,
+          innerHeight: 800,
+          devicePixelRatio: 1,
+        };
+      }
+      // Run shared uninstrumented workspace modules in the host realm so Object.prototype,
+      // Array.prototype, Map, Set, and instanceof match node_modules 1:1 (avoiding cross-realm
+      // isPlainObject / Schema failures) while keeping require/exports/module isolated.
+      const fn = entry.script.runInThisContext();
+      fn.call(
+        mod.exports,
+        mod.exports,
+        sharedRequire,
+        mod,
+        absFile,
+        dir,
+        {
+          DEV: false,
+          PROD: true,
+          MODE: "production",
+          SSR: true,
+        },
+        undefined,
+        globalThis.process,
+        globalThis.console,
+        globalThis.fetch,
+        globalThis.setTimeout,
+        globalThis.setInterval,
+        globalThis.setImmediate,
+        globalThis.queueMicrotask,
+        globalThis.Promise,
+      );
       return mod.exports;
     } catch (err) {
       sharedRawModules.delete(absFile);
@@ -1966,8 +2018,78 @@ export function createWorkspaceModuleLoader({
         return hostRequire(spec);
       };
 
-      const fn = entry.script.runInContext(ctx);
-      fn.call(mod.exports, mod.exports, childRequire, mod, absFile, dir);
+      const useHostRealm = Object.keys(extraGlobals).length === 0;
+      if (useHostRealm) {
+        const sandboxPromise = instrumented && tracer.__SYM__
+          ? new Proxy(Promise, {
+              get(target, prop, receiver) {
+                if (prop === "all" && typeof tracer.__SYM__.pAll === "function") {
+                  return (iterable) => tracer.__SYM__.pAll(iterable, (x) => target.all(x));
+                }
+                if (prop === "allSettled" && typeof tracer.__SYM__.pAllSettled === "function") {
+                  return (iterable) => tracer.__SYM__.pAllSettled(iterable, (x) => target.allSettled(x));
+                }
+                if (prop === "race" && typeof tracer.__SYM__.pRace === "function") {
+                  return (iterable) => tracer.__SYM__.pRace(iterable, (x) => target.race(x));
+                }
+                if (prop === "any" && typeof tracer.__SYM__.pAny === "function") {
+                  return (iterable) => tracer.__SYM__.pAny(iterable, (x) => target.any(x));
+                }
+                const val = Reflect.get(target, prop, receiver);
+                return typeof val === "function" ? val.bind(target) : val;
+              },
+            })
+          : Promise;
+        const fn = entry.script.runInThisContext();
+        fn.call(
+          mod.exports,
+          mod.exports,
+          childRequire,
+          mod,
+          absFile,
+          dir,
+          {
+            DEV: false,
+            PROD: true,
+            MODE: "production",
+            SSR: true,
+          },
+          instrumented ? tracer.__SYM__ : undefined,
+          ctx.process,
+          ctx.console,
+          ctx.fetch ?? globalThis.fetch,
+          ctx.setTimeout,
+          ctx.setInterval,
+          ctx.setImmediate,
+          ctx.queueMicrotask,
+          sandboxPromise,
+        );
+      } else {
+        const fn = entry.script.runInContext(ctx);
+        fn.call(
+          mod.exports,
+          mod.exports,
+          childRequire,
+          mod,
+          absFile,
+          dir,
+          {
+            DEV: false,
+            PROD: true,
+            MODE: "production",
+            SSR: true,
+          },
+          instrumented ? tracer.__SYM__ : undefined,
+          ctx.process,
+          ctx.console,
+          ctx.fetch,
+          ctx.setTimeout,
+          ctx.setInterval,
+          ctx.setImmediate,
+          ctx.queueMicrotask,
+          ctx.Promise,
+        );
+      }
       return mod.exports;
     }
 

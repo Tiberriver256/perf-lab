@@ -1,3 +1,17 @@
+import fs from "node:fs";
+import { createRequire } from "node:module";
+
+let cachedNodeSqlite = undefined;
+function getRealNodeSqlite() {
+  if (cachedNodeSqlite !== undefined) return cachedNodeSqlite;
+  try {
+    const req = createRequire(import.meta.url);
+    cachedNodeSqlite = req("node:sqlite");
+  } catch {
+    cachedNodeSqlite = null;
+  }
+  return cachedNodeSqlite;
+}
 import { fitPowerLaw } from "./scaling.mjs";
 
 export const IO_PROMISE_META = Symbol.for("@perf-lab/symbolic-profiler/io-promise-meta");
@@ -141,6 +155,8 @@ function makeSyntheticStat(entry = {}) {
   const mtimeMs = entry.mtimeMs ?? 1700000000000;
   return {
     size,
+    uid: entry.uid ?? (typeof process.getuid === "function" ? process.getuid() : 1000),
+    gid: entry.gid ?? (typeof process.getgid === "function" ? process.getgid() : 1000),
     mtimeMs,
     atimeMs: mtimeMs,
     ctimeMs: mtimeMs,
@@ -149,7 +165,7 @@ function makeSyntheticStat(entry = {}) {
     atime: new Date(mtimeMs),
     ctime: new Date(mtimeMs),
     birthtime: new Date(mtimeMs),
-    mode: isDir ? 0o40755 : 0o100644,
+    mode: isDir ? 0o40700 : 0o100600,
     isFile: () => !isDir,
     isDirectory: () => isDir,
     isSymbolicLink: () => Boolean(entry.isSymbolicLink),
@@ -388,6 +404,32 @@ export function createIoBoundary(options = {}) {
       const entry = recordOp("fs", "fs.copyFile", src, config.defaultDiskMs);
       return makeTrackedIoPromise(entry, undefined);
     },
+    chmod(filePath) {
+      const entry = recordOp("fs", "fs.chmod", filePath, config.defaultDiskMs);
+      return makeTrackedIoPromise(entry, undefined);
+    },
+    cp(src) {
+      const entry = recordOp("fs", "fs.cp", src, config.defaultDiskMs);
+      return makeTrackedIoPromise(entry, undefined);
+    },
+    open(filePath) {
+      const entry = recordOp("fs", "fs.open", filePath, config.defaultDiskMs);
+      const handle = {
+        fd: 3,
+        read: async (buf, offset = 0, length = 0) => ({ bytesRead: Math.min(length, 64), buffer: buf }),
+        write: async (buf) => ({ bytesWritten: typeof buf === "string" ? buf.length : buf?.byteLength ?? 0, buffer: buf }),
+        readFile: async (opts) => defaultReadFileContent(filePath, typeof opts === "string" ? opts : opts?.encoding),
+        writeFile: async () => undefined,
+        stat: async () => makeSyntheticStat({}),
+        sync: async () => undefined,
+        close: async () => undefined,
+      };
+      return makeTrackedIoPromise(entry, handle);
+    },
+    symlink(target, linkPath) {
+      const entry = recordOp("fs", "fs.symlink", linkPath ?? target, config.defaultDiskMs);
+      return makeTrackedIoPromise(entry, undefined);
+    },
   };
 
   function invokeFsCallback(args, fn) {
@@ -402,6 +444,7 @@ export function createIoBoundary(options = {}) {
 
   const fsSync = {
     promises: fsPromises,
+    constants: fs.constants,
     readFileSync(filePath, opts) {
       const enc = typeof opts === "string" ? opts : opts?.encoding;
       recordOp("fs", "fs.readFileSync", filePath, config.defaultDiskMs);
@@ -519,6 +562,72 @@ export function createIoBoundary(options = {}) {
     fstatSync() {
       recordOp("fs", "fs.fstatSync", "fd", config.defaultDiskMs);
       return makeSyntheticStat({});
+    },
+    cpSync(src) {
+      recordOp("fs", "fs.cpSync", src, config.defaultDiskMs);
+    },
+    symlinkSync(target, linkPath) {
+      recordOp("fs", "fs.symlinkSync", linkPath ?? target, config.defaultDiskMs);
+    },
+    watch() {
+      return {
+        close() {},
+        ref() { return this; },
+        unref() { return this; },
+        on() { return this; },
+        once() { return this; },
+        off() { return this; },
+        async *[Symbol.asyncIterator]() {},
+      };
+    },
+    createReadStream(filePath) {
+      recordOp("fs", "fs.createReadStream", filePath, config.defaultDiskMs);
+      const content = defaultReadFileContent(filePath, "utf8");
+      return {
+        on(ev, fn) {
+          if (ev === "data") queueMicrotask(() => fn(content));
+          if (ev === "end" || ev === "close") queueMicrotask(() => fn());
+          return this;
+        },
+        once(ev, fn) { return this.on(ev, fn); },
+        off() { return this; },
+        destroy() { return this; },
+        close() {},
+        pipe(dest) { return dest; },
+        async *[Symbol.asyncIterator]() {
+          yield content;
+        },
+      };
+    },
+    createWriteStream(filePath) {
+      recordOp("fs", "fs.createWriteStream", filePath, config.defaultDiskMs);
+      const listeners = new Map();
+      return {
+        write(_chunk, _enc, cb) {
+          if (typeof _enc === "function") queueMicrotask(() => _enc(null));
+          else if (typeof cb === "function") queueMicrotask(() => cb(null));
+          return true;
+        },
+        end(cb) {
+          if (typeof cb === "function") queueMicrotask(() => cb());
+          for (const fn of listeners.get("finish") ?? []) queueMicrotask(() => fn());
+          for (const fn of listeners.get("close") ?? []) queueMicrotask(() => fn());
+          return this;
+        },
+        on(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+          return this;
+        },
+        once(ev, fn) {
+          return this.on(ev, fn);
+        },
+        off() { return this; },
+        destroy() { return this; },
+        close(cb) {
+          if (typeof cb === "function") queueMicrotask(() => cb());
+        },
+      };
     },
     writeFile(filePath, ...rest) {
       invokeFsCallback(rest, () => {
@@ -647,6 +756,18 @@ export function createIoBoundary(options = {}) {
           if (prop === Symbol.toPrimitive) {
             return (hint) => (hint === "number" ? 0 : "");
           }
+          if (prop === Symbol.iterator) {
+            return function* () {
+              yield makeSyntheticRow(0);
+              yield makeSyntheticRow(1);
+            };
+          }
+          if (prop === Symbol.asyncIterator) {
+            return async function* () {
+              yield makeSyntheticRow(0);
+              yield makeSyntheticRow(1);
+            };
+          }
           if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {
             return undefined;
           }
@@ -672,7 +793,7 @@ export function createIoBoundary(options = {}) {
   const SUB_CLIENT_METHOD_RE =
     /(?:Api|API|Client|Service|Session|Connection|Pool|Store|Repo|Repository|Bucket|Table|Collection|Channel|Manager|Namespace|Endpoint)$/;
   const COLLECTION_METHOD_RE =
-    /^(?:list|search|findMany|findAll|scan|getAll|fetchAll|queryAll)|^(?:get|fetch|query|find|load|read|select)[A-Z][A-Za-z0-9]*s$/;
+    /^(?:list|search|findMany|findAll|scan|rows|entries|values|iterate|stream|getAll|fetchAll|queryAll)|^(?:get|fetch|query|find|load|read|select)[A-Z][A-Za-z0-9]*s$/;
   const SINGLE_READ_METHOD_RE =
     /^(?:get|fetch|query|find|load|read|describe|lookup|resolve)/i;
   const EXACT_DB_METHODS = new Set([
@@ -774,6 +895,18 @@ export function createIoBoundary(options = {}) {
           if (prop === Symbol.toPrimitive) {
             return (hint) => (hint === "number" ? 0 : "");
           }
+          if (prop === Symbol.iterator) {
+            return function* () {
+              yield makeSyntheticRow(0);
+              yield makeSyntheticRow(1);
+            };
+          }
+          if (prop === Symbol.asyncIterator) {
+            return async function* () {
+              yield makeSyntheticRow(0);
+              yield makeSyntheticRow(1);
+            };
+          }
           if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {
             return undefined;
           }
@@ -801,11 +934,65 @@ export function createIoBoundary(options = {}) {
           const invokeMethod = (...args) => {
             const lat = latencyOverride ?? config.defaultDbMs;
             const entry = recordOp("db", `${clientName}.${method}`, args[0] ?? method, lat);
-            return makeTrackedIoPromise(entry, () =>
+            const promise = makeTrackedIoPromise(entry, () =>
               recursive
                 ? synthesizeRecursiveSdkResult(clientName, method, args, proxyOpts, depth)
                 : synthesizeDbResult(clientName, method, args),
             );
+            // Support `await client.rows(...)`, `for await (const row of client.rows(...))`,
+            // `for (const row of client.rows(...))`, and synchronous sub-chaining (`client.index("k").get(x).values()`).
+            promise[Symbol.asyncIterator] = async function* () {
+              const resolved = await promise;
+              if (Array.isArray(resolved)) {
+                for (const item of resolved) yield item;
+              } else if (resolved && typeof resolved[Symbol.asyncIterator] === "function") {
+                for await (const item of resolved) yield item;
+              } else if (resolved && typeof resolved[Symbol.iterator] === "function") {
+                for (const item of resolved) yield item;
+              } else if (resolved && Array.isArray(resolved.rows)) {
+                for (const item of resolved.rows) yield item;
+              } else if (resolved && Array.isArray(resolved.items)) {
+                for (const item of resolved.items) yield item;
+              }
+            };
+            promise[Symbol.iterator] = function* () {
+              if (COLLECTION_METHOD_RE.test(method) || method === "values" || method === "keys" || method === "entries") {
+                yield makeSyntheticRow(0);
+                yield makeSyntheticRow(1);
+              }
+            };
+            if (!recursive || depth >= maxDepth) {
+              return promise;
+            }
+            let chainedSubClient = null;
+            return new Proxy(promise, {
+              get(target, prop) {
+                if (prop === "then" || prop === "catch" || prop === "finally") {
+                  return target[prop].bind(target);
+                }
+                if (prop === Symbol.asyncIterator || prop === Symbol.iterator) {
+                  return target[prop];
+                }
+                if (prop === Symbol.toPrimitive) {
+                  return (hint) => (hint === "number" ? 0 : "");
+                }
+                if (prop === Symbol.toStringTag || typeof prop === "symbol") {
+                  return Reflect.get(target, prop);
+                }
+                if (prop in target) {
+                  const val = Reflect.get(target, prop);
+                  return typeof val === "function" ? val.bind(target) : val;
+                }
+                if (!chainedSubClient) {
+                  chainedSubClient = createClientProxy(`${clientName}.${method}()`, {
+                    ...proxyOpts,
+                    recursive: true,
+                    _depth: depth + 1,
+                  });
+                }
+                return chainedSubClient[prop];
+              },
+            });
           };
           if (!recursive || depth >= maxDepth) {
             return invokeMethod;
@@ -897,10 +1084,29 @@ export function createIoBoundary(options = {}) {
       {},
       {
         get(_target, prop) {
+          if (prop === Symbol.toPrimitive) {
+            return (hint) => (hint === "number" ? 0 : "row_0");
+          }
+          if (prop === Symbol.asyncIterator) {
+            return async function* () {
+              const lat = latencyOverride ?? config.defaultDbMs;
+              recordOp("db", `${clientName}.${lastOp}`, lastOp, lat);
+              yield makeSyntheticRow(0);
+              yield makeSyntheticRow(1);
+            };
+          }
+          if (prop === Symbol.iterator) {
+            return function* () {
+              yield makeSyntheticRow(0);
+              yield makeSyntheticRow(1);
+            };
+          }
           if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {
             return undefined;
           }
           const method = String(prop);
+          if (method === "toString") return () => "row_0";
+          if (method === "valueOf") return () => 0;
           if (method === "$client") {
             return fluentProxy;
           }
@@ -1093,6 +1299,51 @@ export function createIoBoundary(options = {}) {
     },
   };
 
+  const noopTestFn = Object.assign(() => Promise.resolve(), {
+    skip: () => Promise.resolve(),
+    todo: () => Promise.resolve(),
+    only: () => Promise.resolve(),
+  });
+  const nodeTestMock = {
+    default: noopTestFn,
+    test: noopTestFn,
+    it: noopTestFn,
+    describe: noopTestFn,
+    suite: noopTestFn,
+    before: () => {},
+    after: () => {},
+    beforeEach: () => {},
+    afterEach: () => {},
+    getTestContext: () => undefined,
+    mock: {
+      fn: (impl = () => undefined) => impl,
+      method: () => ({ mock: { restore() {} } }),
+      timers: { enable() {}, reset() {}, tick() {} },
+      reset() {},
+      restoreAll() {},
+    },
+  };
+
+  const realSqlite = getRealNodeSqlite();
+  const nodeSqliteMock = realSqlite
+    ? {
+        ...realSqlite,
+        DatabaseSync: class SymbolicDatabaseSync extends realSqlite.DatabaseSync {
+          constructor(location, options) {
+            try {
+              super(location, options);
+            } catch {
+              const fallbackOpts =
+                options && typeof options === "object"
+                  ? { ...options, readOnly: false }
+                  : options;
+              super(":memory:", fallbackOpts);
+            }
+          }
+        },
+      }
+    : null;
+
   const mocks = {
     "node:fs/promises": fsPromises,
     "fs/promises": fsPromises,
@@ -1100,6 +1351,8 @@ export function createIoBoundary(options = {}) {
     fs: fsSync,
     "node:child_process": childProcessMock,
     child_process: childProcessMock,
+    "node:test": nodeTestMock,
+    ...(nodeSqliteMock ? { "node:sqlite": nodeSqliteMock } : {}),
   };
 
   return {

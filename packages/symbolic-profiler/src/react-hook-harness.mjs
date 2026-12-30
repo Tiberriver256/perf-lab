@@ -10,16 +10,24 @@ export function isReactHookName(exportName) {
   return typeof exportName === "string" && /^use[A-Z]/.test(exportName);
 }
 
+const REACT_HOOK_CALL_RE =
+  /\buse(?:State|Effect|Memo|Callback|Ref|Context|Reducer|SyncExternalStore|LayoutEffect|Id|Transition|DeferredValue)\s*\(/;
+
 /**
- * Returns true if `exportName` is a PascalCase React component exported from a `.tsx`/`.jsx` file.
+ * Returns true if `exportName` is a PascalCase React component exported from a `.tsx`/`.jsx` file,
+ * or a PascalCase export in a `.ts`/`.js` file whose source invokes React hooks.
  */
-export function isReactComponentExport(exportName, filename) {
-  return (
-    typeof exportName === "string" &&
-    /^[A-Z][A-Za-z0-9_$]*$/.test(exportName) &&
-    typeof filename === "string" &&
-    /\.[jt]sx$/i.test(filename)
-  );
+export function isReactComponentExport(exportName, filename, sourceText = null) {
+  if (typeof exportName !== "string" || !/^[A-Z][A-Za-z0-9_$]*$/.test(exportName)) {
+    return false;
+  }
+  if (typeof filename === "string" && /\.[jt]sx$/i.test(filename)) {
+    return true;
+  }
+  if (typeof sourceText === "string" && REACT_HOOK_CALL_RE.test(sourceText)) {
+    return true;
+  }
+  return false;
 }
 
 /**
