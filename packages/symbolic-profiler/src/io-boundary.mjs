@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import { EventEmitter } from "node:events";
 
 let cachedNodeSqlite = undefined;
 function getRealNodeSqlite() {
@@ -324,7 +325,12 @@ export function createIoBoundary(options = {}) {
         return enc ? c : Buffer.from(c, "utf8");
       }
     }
-    const str = String(filePath).endsWith(".json") ? "{}" : `synthetic:${filePath}`;
+    const pathStr = String(filePath);
+    const str = /(?:^|[\\/])package\.json$/.test(pathStr)
+      ? '{"name":"synthetic-pkg","version":"1.0.0"}'
+      : pathStr.endsWith(".json")
+        ? "{}"
+        : `synthetic:${filePath}`;
     return enc ? str : Buffer.from(str, "utf8");
   }
 
@@ -516,6 +522,11 @@ export function createIoBoundary(options = {}) {
     },
     existsSync(filePath) {
       recordOp("fs", "fs.existsSync", filePath, config.defaultDiskMs);
+      const fixture = lookupFsFixture(filePath);
+      if (fixture !== undefined) return Boolean(fixture);
+      if (/(?:^|[\\/])[^\\/]+\.config\.[cm]?[jt]s$/.test(String(filePath))) {
+        return false;
+      }
       return true;
     },
     accessSync(filePath) {
@@ -955,12 +966,61 @@ export function createIoBoundary(options = {}) {
     let syncIterCalls = 0;
     let syncIterLastTs = 0;
 
-    return new Proxy(
+    const listeners = new Map();
+    const emit = (event, ...args) => {
+      const list = listeners.get(event);
+      if (!list) return false;
+      for (const entry of Array.from(list)) {
+        if (entry.once) list.delete(entry);
+        entry.fn(...args);
+      }
+      return true;
+    };
+
+    const proxy = new Proxy(
       {},
       {
         get(_target, prop) {
           if (prop === Symbol.toPrimitive) {
             return (hint) => (hint === "number" ? 0 : "");
+          }
+          if (prop === "on" || prop === "addListener") {
+            return (event, fn) => {
+              if (!listeners.has(event)) listeners.set(event, new Set());
+              listeners.get(event).add({ fn, once: false });
+              return proxy;
+            };
+          }
+          if (prop === "once") {
+            return (event, fn) => {
+              if (!listeners.has(event)) listeners.set(event, new Set());
+              listeners.get(event).add({ fn, once: true });
+              return proxy;
+            };
+          }
+          if (prop === "off" || prop === "removeListener") {
+            return (event, fn) => {
+              const list = listeners.get(event);
+              if (list) {
+                for (const entry of list) {
+                  if (entry.fn === fn) list.delete(entry);
+                }
+              }
+              return proxy;
+            };
+          }
+          if (prop === "emit") {
+            return emit;
+          }
+          if (prop === "listen") {
+            return (...args) => {
+              const cb = typeof args[args.length - 1] === "function" ? args[args.length - 1] : null;
+              queueMicrotask(() => {
+                emit("listening");
+                if (cb) cb();
+              });
+              return proxy;
+            };
           }
           if (prop === Symbol.iterator) {
             return function* () {
@@ -1105,6 +1165,7 @@ export function createIoBoundary(options = {}) {
         },
       },
     );
+    return proxy;
   }
 
   const FLUENT_CHAIN_METHODS = new Set([
@@ -1427,11 +1488,93 @@ export function createIoBoundary(options = {}) {
       }
     : null;
 
+  const netMock = {
+    createServer() {
+      const server = new EventEmitter();
+      let boundPort = 3000;
+      server.listening = false;
+      server.listen = (...args) => {
+        const portArg = typeof args[0] === "number" ? args[0] : args[0]?.port;
+        if (typeof portArg === "number" && portArg > 0) boundPort = portArg;
+        const cb = typeof args[args.length - 1] === "function" ? args[args.length - 1] : null;
+        server.listening = true;
+        queueMicrotask(() => {
+          server.emit("listening");
+          if (cb) cb();
+        });
+        return server;
+      };
+      server.address = () => ({ port: boundPort, address: "127.0.0.1", family: "IPv4" });
+      server.close = (cb) => {
+        server.listening = false;
+        queueMicrotask(() => {
+          server.emit("close");
+          if (typeof cb === "function") cb();
+        });
+        return server;
+      };
+      server.unref = () => server;
+      server.ref = () => server;
+      return server;
+    },
+  };
+
+  const httpMock = {
+    createServer: netMock.createServer,
+    Server: class SymbolicHttpServer {
+      constructor() {
+        return netMock.createServer();
+      }
+    },
+    request(_url, _opts, cb) {
+      const callback = typeof _opts === "function" ? _opts : cb;
+      const req = {
+        on() {
+          return req;
+        },
+        once() {
+          return req;
+        },
+        write() {},
+        end() {
+          if (typeof callback === "function") {
+            queueMicrotask(() =>
+              callback({
+                statusCode: 200,
+                headers: {},
+                on(ev, fn) {
+                  if (ev === "end") queueMicrotask(fn);
+                  return this;
+                },
+                resume() {},
+              }),
+            );
+          }
+        },
+        destroy() {},
+      };
+      return req;
+    },
+    get(url, opts, cb) {
+      const req = httpMock.request(url, opts, cb);
+      req.end();
+      return req;
+    },
+    STATUS_CODES: { 200: "OK", 404: "Not Found", 500: "Internal Server Error" },
+    METHODS: ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+  };
+
   const mocks = {
     "node:fs/promises": fsPromises,
     "fs/promises": fsPromises,
     "node:fs": fsSync,
     fs: fsSync,
+    "node:net": netMock,
+    net: netMock,
+    "node:http": httpMock,
+    http: httpMock,
+    "node:https": httpMock,
+    https: httpMock,
     "node:child_process": childProcessMock,
     child_process: childProcessMock,
     "node:test": nodeTestMock,

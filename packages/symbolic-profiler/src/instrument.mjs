@@ -810,6 +810,107 @@ function makeSandboxGlobals(
       cancelAnimationFrame: () => {},
       getComputedStyle: () => new Proxy({}, { get: () => "" }),
     },
+    ...(() => {
+      const makeMockEl = (tag = "div") => {
+        const el = {
+          tagName: String(tag).toUpperCase(),
+          children: [],
+          childNodes: [],
+          textContent: "",
+          innerHTML: "",
+          className: "",
+          style: {},
+          dataset: {},
+          classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+          setAttribute() {},
+          getAttribute: () => null,
+          removeAttribute() {},
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent: () => true,
+          appendChild(child) {
+            this.childNodes.push(child);
+            return child;
+          },
+          append(...nodes) {
+            for (const n of nodes) this.childNodes.push(n);
+          },
+          prepend(...nodes) {
+            this.childNodes.unshift(...nodes);
+          },
+          replaceChildren(...nodes) {
+            this.childNodes = [...nodes];
+          },
+          cloneNode() {
+            return makeMockEl(tag);
+          },
+          removeChild(child) {
+            return child;
+          },
+          remove() {},
+          querySelector: () => makeMockEl("div"),
+          querySelectorAll: () => [],
+          closest: () => null,
+          focus() {},
+          blur() {},
+          click() {},
+        };
+        return el;
+      };
+      class SandboxHTMLElement {
+        shadowRoot = null;
+        style = {};
+        classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+        attachShadow() {
+          const root = makeMockEl("#shadow-root");
+          this.shadowRoot = root;
+          return root;
+        }
+        addEventListener() {}
+        removeEventListener() {}
+        dispatchEvent() {
+          return true;
+        }
+        setAttribute() {}
+        getAttribute() {
+          return null;
+        }
+        remove() {}
+        querySelector() {
+          return makeMockEl("div");
+        }
+        querySelectorAll() {
+          return [];
+        }
+      }
+      const registry = new Map();
+      return {
+        HTMLElement: SandboxHTMLElement,
+        customElements: {
+          define(name, ctor) {
+            registry.set(name, ctor);
+          },
+          get(name) {
+            return registry.get(name);
+          },
+          whenDefined: async () => undefined,
+        },
+        document: {
+          createElement: (tag) => makeMockEl(tag),
+          createElementNS: (_ns, tag) => makeMockEl(tag),
+          createTextNode: (text) => ({ nodeType: 3, textContent: String(text ?? "") }),
+          createDocumentFragment: () => makeMockEl("#fragment"),
+          querySelector: () => makeMockEl("div"),
+          querySelectorAll: () => [],
+          getElementById: () => makeMockEl("div"),
+          addEventListener() {},
+          removeEventListener() {},
+          body: makeMockEl("body"),
+          head: makeMockEl("head"),
+          documentElement: makeMockEl("html"),
+        },
+      };
+    })(),
     ...(typeof AbortController !== "undefined" ? { AbortController } : {}),
     ...(typeof AbortSignal !== "undefined" ? { AbortSignal } : {}),
     ...(typeof Headers !== "undefined" ? { Headers } : {}),

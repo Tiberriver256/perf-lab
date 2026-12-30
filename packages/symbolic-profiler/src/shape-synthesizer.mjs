@@ -2301,6 +2301,16 @@ function recordToSchema(record, propName = null) {
     return { kind: "constructor" };
   }
   if (record.props.size > 0) {
+    if (
+      (record.props.has("test") || record.props.has("exec")) &&
+      [...record.props.entries()].every(
+        ([k, v]) =>
+          (k === "test" || k === "exec" || k === "source" || k === "flags") &&
+          (v.isCallable || k === "source" || k === "flags"),
+      )
+    ) {
+      return { kind: "regexp" };
+    }
     const props = {};
     for (const [k, child] of record.props.entries()) {
       props[k] = { schema: recordToSchema(child, k), optional: false };
@@ -2792,6 +2802,12 @@ export function discoverShapeWithProxy(rawFn, params) {
 // ---------------------------------------------------------------------------
 
 function makeSampleString(propName, index = 0) {
+  if (propName && /pkgPath|packagePath|jsonPath|manifestPath/i.test(propName)) {
+    return `/tmp/pkg_${index}/package.json`;
+  }
+  if (propName && /^(?:code|source|sourceCode|jsCode|tsCode|script)$/i.test(propName)) {
+    return `const x${index} = ${index};\n`;
+  }
   if (propName && /className/i.test(propName)) {
     return "sym-class";
   }
@@ -2881,7 +2897,17 @@ function generateValueFromSchema(
       return index + 1;
     }
     case "boolean":
+      if (
+        propName &&
+        /^_?(?:closing|closed|isClosed|aborted|isAborted|destroyed|isDestroyed|disposed|isDisposed|stopped|isStopped|cancell?ed|isCancell?ed|disabled|isDisabled)$/i.test(
+          propName,
+        )
+      ) {
+        return false;
+      }
       return mode === "minimal" ? false : true;
+    case "regexp":
+      return /sample/;
     case "date":
       return new Date(1700000000000 + index * 1000);
     case "promise":
@@ -3126,7 +3152,9 @@ function generateValueFromSchema(
       return new Map([[k0, v0]]);
     }
     case "set": {
-      if (mode === "minimal") return new Set();
+      if (mode === "minimal" || schemaContainsRecursiveRef(schema.element) || depth >= 4) {
+        return new Set();
+      }
       const e0 = generateValueFromSchema(schema.element, {
         mode: "active",
         propName,
@@ -3134,10 +3162,13 @@ function generateValueFromSchema(
         ioBoundary,
         depth: depth + 1,
       });
-      return e0 === undefined ? new Set() : new Set([e0]);
+      if (e0 === undefined || (e0 === null && schema.element?.kind !== "null")) {
+        return new Set();
+      }
+      return new Set([e0]);
     }
     case "record": {
-      if (mode === "minimal" || schemaContainsRecursiveRef(schema.value) || depth >= 4) {
+      if (mode === "minimal" || depth >= 5) {
         return {};
       }
       const v0 = generateValueFromSchema(schema.value, {
@@ -3147,7 +3178,25 @@ function generateValueFromSchema(
         ioBoundary,
         depth: depth + 1,
       });
-      return { k0: v0 };
+      if (v0 === undefined || (v0 === null && schema.value?.kind !== "null")) {
+        return {};
+      }
+      const base = { k0: v0, sample: v0 };
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (
+            typeof prop === "symbol" ||
+            prop in target ||
+            prop in Object.prototype ||
+            prop === "then" ||
+            prop === "toJSON" ||
+            prop === "__proto__"
+          ) {
+            return Reflect.get(target, prop, receiver);
+          }
+          return v0;
+        },
+      });
     }
     case "tuple": {
       return (schema.elements ?? []).map((el, i) =>

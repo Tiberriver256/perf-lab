@@ -984,6 +984,34 @@ async function prepareAndSearchTarget({
       const instInstance = new InstClass(...instCtorArgs);
       const rawInstance = new RawClass(...rawCtorArgs);
       if (
+        methodName !== "init" &&
+        typeof instInstance?.init === "function" &&
+        typeof rawInstance?.init === "function"
+      ) {
+        const tryAutoInit = async (obj) => {
+          let t;
+          try {
+            const r = obj.init();
+            if (r && typeof r.then === "function") {
+              r.catch(() => {});
+              await Promise.race([
+                r,
+                new Promise((resolve) => {
+                  t = setTimeout(resolve, 400);
+                  if (typeof t.unref === "function") t.unref();
+                }),
+              ]);
+            }
+          } catch {
+            // Best-effort two-phase class initialization; ignore if init requires extra args.
+          } finally {
+            if (t) clearTimeout(t);
+          }
+        };
+        await tryAutoInit(instInstance);
+        await tryAutoInit(rawInstance);
+      }
+      if (
         typeof instInstance?.[methodName] !== "function" ||
         typeof rawInstance?.[methodName] !== "function"
       ) {
@@ -1089,7 +1117,23 @@ async function prepareAndSearchTarget({
       try {
         const ret = resolvedInvoke(instFn, inp);
         if (ret && typeof ret.then === "function") {
-          await ret;
+          if (fastSweep) {
+            let evalTimer;
+            const evalCap = new Promise((_, reject) => {
+              evalTimer = setTimeout(
+                () => reject(new Error("SYM_UNSETTLED_PROMISE: target awaits external event")),
+                500,
+              );
+              if (typeof evalTimer.unref === "function") evalTimer.unref();
+            });
+            try {
+              await Promise.race([ret, evalCap]);
+            } finally {
+              clearTimeout(evalTimer);
+            }
+          } else {
+            await ret;
+          }
         }
       } catch (e) {
         ok = false;
@@ -1212,44 +1256,38 @@ async function prepareAndSearchTarget({
   };
 }
 
-async function quickMeasurePerCallMs(fn, minDurationMs = 5) {
-  // Single warmup call (with settle cap so stateful targets awaiting external events don't hang)
-  const warm = fn();
-  if (warm && typeof warm.then === "function") {
-    let warmTimer;
-    const warmCap = new Promise((_, reject) => {
-      warmTimer = setTimeout(
-        () => reject(new Error("SYM_UNSETTLED_PROMISE: warmup call awaited external event")),
-        800,
-      );
-      if (typeof warmTimer.unref === "function") warmTimer.unref();
-    });
+async function quickMeasurePerCallMs(fn, minDurationMs = 5, { allowThrow = false } = {}) {
+  const runOnce = async (capMsg) => {
+    let ret;
     try {
-      await Promise.race([warm, warmCap]);
-    } finally {
-      clearTimeout(warmTimer);
+      ret = fn();
+    } catch (err) {
+      if (allowThrow) return;
+      throw err;
     }
-  }
+    if (ret && typeof ret.then === "function") {
+      let timer;
+      const cap = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(capMsg)), 800);
+        if (typeof timer.unref === "function") timer.unref();
+      });
+      try {
+        await Promise.race([ret, cap]);
+      } catch (err) {
+        const msg = String(err?.message ?? err);
+        if (allowThrow && !msg.includes("SYM_UNSETTLED_PROMISE")) return;
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  };
+  await runOnce("SYM_UNSETTLED_PROMISE: warmup call awaited external event");
   let iters = 0;
   const start = performance.now();
   let elapsed = 0;
   while (elapsed < minDurationMs && iters < 2000) {
-    const ret = fn();
-    if (ret && typeof ret.then === "function") {
-      let stepTimer;
-      const stepCap = new Promise((_, reject) => {
-        stepTimer = setTimeout(
-          () => reject(new Error("SYM_UNSETTLED_PROMISE: calibration call awaited external event")),
-          800,
-        );
-        if (typeof stepTimer.unref === "function") stepTimer.unref();
-      });
-      try {
-        await Promise.race([ret, stepCap]);
-      } finally {
-        clearTimeout(stepTimer);
-      }
-    }
+    await runOnce("SYM_UNSETTLED_PROMISE: calibration call awaited external event");
     iters++;
     elapsed = performance.now() - start;
   }
@@ -1279,6 +1317,7 @@ async function projectSinglePath({
   } = prepared;
 
   // 2. Parametric scaling at small N -> per-function alpha_f + global alpha + I/O wall-time scaling
+  const allPathsThrew = Boolean(prepared.search?.best && prepared.search.best.ok === false);
   const scaling = await measureParametricScalingAsync({
     inst,
     instFn,
@@ -1286,6 +1325,7 @@ async function projectSinglePath({
     templateInput,
     scaleSymbolicInput: resolvedScale,
     smallNs,
+    allowThrow: allPathsThrew,
   });
 
   const hasConsumableStream = (val, depth = 0) => {
@@ -1314,15 +1354,33 @@ async function projectSinglePath({
     instIoBoundary.attachClockBridge(null);
   }
   const calN = smallNs[smallNs.length - 1];
-  const calInput = resolvedScale(templateInput, calN);
-  const invokeCal = hasConsumableStream(calInput)
-    ? () => resolvedInvoke(rawFn, resolvedScale(templateInput, calN))
+  const useTemplateForCal = Boolean(scaling.fallbackToBatch);
+  const calInput = useTemplateForCal ? templateInput : resolvedScale(templateInput, calN);
+  const rawInvokeCal = hasConsumableStream(calInput)
+    ? () =>
+        resolvedInvoke(
+          rawFn,
+          useTemplateForCal ? templateInput : resolvedScale(templateInput, calN),
+        )
     : () => resolvedInvoke(rawFn, calInput);
+  const invokeCal = allPathsThrew
+    ? () => {
+        try {
+          const r = rawInvokeCal();
+          if (r && typeof r.then === "function") {
+            return r.catch(() => undefined);
+          }
+          return r;
+        } catch {
+          return undefined;
+        }
+      }
+    : rawInvokeCal;
 
   if (fastSweep) {
     // Stage 1: cheap ~3ms wall-clock probe without node:inspector overhead.
     // Only escalate to full V8 CPU profiling if the target is superlinear, a serial waterfall, or slow.
-    const quick = await quickMeasurePerCallMs(invokeCal, 3);
+    const quick = await quickMeasurePerCallMs(invokeCal, 3, { allowThrow: allPathsThrew });
     const defaultLargeN = typeof largeN === "number" ? largeN : 500;
     const scaleFactor =
       calN > 0 ? Math.pow(defaultLargeN / calN, Math.max(0, scaling.globalAlpha)) : 1;
@@ -1338,7 +1396,8 @@ async function projectSinglePath({
       quickIo.ioPattern === "serial-waterfall" &&
       Number(quickIo.ioAlpha ?? 0) >= 0.8 &&
       Number(quickIo.serialAwaitDepth ?? 0) >= 4;
-    const needsFullV8 = scaling.globalAlpha >= 1.3 || isRealWaterfall || estCpuMs >= 35;
+    const needsFullV8 =
+      !allPathsThrew && (scaling.globalAlpha >= 1.3 || isRealWaterfall || estCpuMs >= 35);
 
     if (!needsFullV8) {
       if (instIoBoundary) {

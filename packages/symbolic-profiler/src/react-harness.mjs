@@ -229,6 +229,12 @@ export function createBrowserGlobals(overrides = {}) {
   }
 
   class MockHTMLElement extends MockElement {
+    shadowRoot = null;
+    attachShadow() {
+      const root = new MockElement("#shadow-root");
+      this.shadowRoot = root;
+      return root;
+    }
     focus() {}
     blur() {}
     click() {}

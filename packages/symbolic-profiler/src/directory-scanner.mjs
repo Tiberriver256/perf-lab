@@ -396,11 +396,13 @@ export function discoverExportedFunctions(file, sourceText) {
 
     if (
       ts.isExportDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
       !stmt.moduleSpecifier &&
       stmt.exportClause &&
       ts.isNamedExports(stmt.exportClause)
     ) {
       for (const spec of stmt.exportClause.elements) {
+        if (spec.isTypeOnly) continue;
         const localName = (spec.propertyName ?? spec.name).text;
         const exportedName = spec.name.text;
         const local = localFunctions.get(localName);

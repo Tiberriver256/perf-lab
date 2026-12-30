@@ -1470,6 +1470,15 @@ function createMacroStubObject() {
         if (prop === Symbol.toPrimitive) return () => "";
         if (prop === Symbol.iterator) return function* () {};
         if (prop === "files" || prop === "docs" || prop === "meta" || prop === "toc") return [];
+        if (prop === "flatMap" || prop === "map" || prop === "filter") return () => [];
+        if (prop === "scan") {
+          return (input = "") => ({
+            base: String(input || ""),
+            glob: String(input || ""),
+            prefix: "",
+            isGlob: false,
+          });
+        }
         if (prop === "toFumadocsSource") return () => ({ files: [] });
         if (prop === "client") {
           return () => ({
@@ -1557,6 +1566,7 @@ export function createWorkspaceModuleLoader({
   const resolveCache = new Map(); // `${dir}\0${spec}` -> absPath | null
   const dirRequireCache = new Map(); // dir -> createRequire(absFile)
   const directHelpersCache = new Map(); // absFile -> string[]
+  const transitiveIoCache = new Map(); // absFile -> boolean
   let fallbackReactMock = null;
   let fallbackJsxRuntimeMock = null;
   const fallbackUninstalledCache = new Map();
@@ -1913,6 +1923,33 @@ export function createWorkspaceModuleLoader({
   const IO_BUILTIN_SOURCE_RE =
     /\b(?:node:)?(?:fs|fs\/promises|http|https|net|dns|child_process)\b|\bfetch\b/;
   const REACT_IMPORT_SOURCE_RE = /['"]react(?:\/jsx-runtime)?['"]/;
+  const BUILD_DEFINE_SOURCE_RE = /\b__[A-Z][A-Z0-9_]{2,}__\b/;
+
+  function usesIoBuiltinsTransitive(absFile, root, visiting = new Set()) {
+    const cached = transitiveIoCache.get(absFile);
+    if (cached !== undefined) return cached;
+    if (visiting.has(absFile)) return false;
+    visiting.add(absFile);
+    const rawEntry = getRawScriptEntry(absFile, root);
+    if (rawEntry.usesIoBuiltins) {
+      transitiveIoCache.set(absFile, true);
+      return true;
+    }
+    const raw = readSourceCached(absFile);
+    const dir = path.dirname(absFile);
+    const importRe =
+      /(?:(?:import|export)\s+[^'"]*?\s+from\s+|import\s*\(|require\s*\()\s*['"](\.[^'"]+)['"]/g;
+    let m;
+    while ((m = importRe.exec(raw)) !== null) {
+      const dep = resolveCached(m[1], dir, root);
+      if (dep && !dep.endsWith(".json") && usesIoBuiltinsTransitive(dep, root, visiting)) {
+        transitiveIoCache.set(absFile, true);
+        return true;
+      }
+    }
+    transitiveIoCache.set(absFile, false);
+    return false;
+  }
 
   function getRawScriptEntry(absFile, root) {
     let entry = rawScriptCache.get(absFile);
@@ -1929,6 +1966,7 @@ export function createWorkspaceModuleLoader({
       relFile,
       usesIoBuiltins: IO_BUILTIN_SOURCE_RE.test(raw),
       usesReact: REACT_IMPORT_SOURCE_RE.test(raw),
+      hasBuildDefines: BUILD_DEFINE_SOURCE_RE.test(raw),
     };
     rawScriptCache.set(absFile, entry);
     return entry;
@@ -2440,9 +2478,34 @@ export function createWorkspaceModuleLoader({
       tracer = createSymTracer({ maxLoops, ioBoundary });
     }
 
+    const entryRawSource = readSourceCached(absEntry);
+    const defineGlobals = {};
+    const defineRe = /\b(__[A-Z][A-Z0-9_]{2,}__)\b/g;
+    let dm;
+    while ((dm = defineRe.exec(entryRawSource)) !== null) {
+      const name = dm[1];
+      if (name === "__SYM__" || name in defineGlobals || name in globalThis) continue;
+      if (/(?:TIMEOUT|PORT|INTERVAL|LIMIT|COUNT|SIZE|MS)__$/.test(name)) {
+        defineGlobals[name] = 0;
+      } else if (/(?:DEV|DEBUG|PROD|SSR|TEST|ENABLE)__$/.test(name)) {
+        defineGlobals[name] = false;
+      } else {
+        defineGlobals[name] = "";
+      }
+    }
+
     const mergedGlobals = ioBoundary
-      ? { ...ioBoundary.globals, ...extraGlobals, ...(tracer ? { __SYM__: tracer.__SYM__ } : {}) }
-      : { ...extraGlobals, ...(tracer ? { __SYM__: tracer.__SYM__ } : {}) };
+      ? {
+          ...defineGlobals,
+          ...ioBoundary.globals,
+          ...extraGlobals,
+          ...(tracer ? { __SYM__: tracer.__SYM__ } : {}),
+        }
+      : {
+          ...defineGlobals,
+          ...extraGlobals,
+          ...(tracer ? { __SYM__: tracer.__SYM__ } : {}),
+        };
 
     const { ctx } = createSandboxContext(mergedMocks, mergedGlobals, {
       isolatePromise: instrumented,
@@ -2485,7 +2548,10 @@ export function createWorkspaceModuleLoader({
       // This avoids re-running 50+ transitive barrel/schema modules on every target load.
       if (!useInst && canSharePureDeps) {
         const rawEntry = getRawScriptEntry(absFile, root);
-        if (!ioBoundary || !rawEntry.usesIoBuiltins) {
+        if (
+          !rawEntry.hasBuildDefines &&
+          (!ioBoundary || !usesIoBuiltinsTransitive(absFile, root))
+        ) {
           const sharedExports = loadSharedRawModule(absFile, root, activeStubs);
           sandboxModules.set(absFile, { exports: sharedExports });
           loadedFiles.push(rawEntry.relFile);
@@ -2594,7 +2660,8 @@ export function createWorkspaceModuleLoader({
       childRequire.cache = Object.create(null);
       childRequire.extensions = { ".js": () => {}, ".json": () => {}, ".node": () => {} };
 
-      const useHostRealm = Object.keys(extraGlobals).length === 0;
+      const useHostRealm =
+        Object.keys(extraGlobals).length === 0 && Object.keys(defineGlobals).length === 0;
       if (useHostRealm) {
         ensureHostBrowserGlobals(absFile);
         const sandboxPromise =
@@ -2661,12 +2728,12 @@ export function createWorkspaceModuleLoader({
           instrumented ? tracer.__SYM__ : undefined,
           ctx.process,
           ctx.console,
-          ctx.fetch,
+          ctx.fetch ?? globalThis.fetch,
           ctx.setTimeout,
           ctx.setInterval,
           ctx.setImmediate,
           ctx.queueMicrotask,
-          ctx.Promise,
+          ctx.Promise ?? Promise,
         );
       }
       return mod.exports;

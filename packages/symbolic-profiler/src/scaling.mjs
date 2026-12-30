@@ -68,7 +68,14 @@ function snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoint
   });
 }
 
-function finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits) {
+function finalizeScaling(
+  symPoints,
+  perFnUnits,
+  perFnCalls,
+  ioPoints,
+  lastFnSelfUnits,
+  fallbackToBatch = false,
+) {
   const globalFit = fitPowerLaw(symPoints);
   const fnAlphas = new Map();
 
@@ -101,6 +108,7 @@ function finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelf
     ioPoints,
     fnAlphas,
     lastFnSelfUnits,
+    fallbackToBatch,
   };
 }
 
@@ -133,6 +141,7 @@ export function measureParametricScaling({
   templateInput,
   scaleSymbolicInput,
   smallNs = [16, 32, 64],
+  allowThrow = false,
 }) {
   const symPoints = [];
   const ioPoints = [];
@@ -145,8 +154,20 @@ export function measureParametricScaling({
   async function invokeBatched(n) {
     const reps = Math.min(n, 64);
     for (let r = 0; r < reps; r++) {
-      const res = invoke(instFn, templateInput);
-      if (res && typeof res.then === "function") await res;
+      try {
+        const res = invoke(instFn, templateInput);
+        if (res && typeof res.then === "function") await res;
+      } catch (err) {
+        const msg = String(err?.message ?? err);
+        if (
+          allowThrow &&
+          !msg.includes("SYM_UNSETTLED_PROMISE") &&
+          !msg.includes("SYM_LOOP_LIMIT")
+        ) {
+          continue;
+        }
+        throw err;
+      }
     }
   }
 
@@ -167,7 +188,14 @@ export function measureParametricScaling({
             snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
             if (j === smallNs.length - 1) lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
           }
-          return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
+          return finalizeScaling(
+            symPoints,
+            perFnUnits,
+            perFnCalls,
+            ioPoints,
+            lastFnSelfUnits,
+            fallbackToBatch,
+          );
         })();
       }
       ret = invoke(instFn, scaled);
@@ -190,7 +218,14 @@ export function measureParametricScaling({
           snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
           if (j === smallNs.length - 1) lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
         }
-        return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
+        return finalizeScaling(
+          symPoints,
+          perFnUnits,
+          perFnCalls,
+          ioPoints,
+          lastFnSelfUnits,
+          fallbackToBatch,
+        );
       })();
     }
 
@@ -202,7 +237,14 @@ export function measureParametricScaling({
           if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
             snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
-            return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
+            return finalizeScaling(
+              symPoints,
+              perFnUnits,
+              perFnCalls,
+              ioPoints,
+              lastFnSelfUnits,
+              fallbackToBatch,
+            );
           }
           if (String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")) {
             throw err;
@@ -220,10 +262,10 @@ export function measureParametricScaling({
           inst.resetTrace();
           try {
             if (fallbackToBatch) {
-              await invokeBatched(nj);
+              await awaitWithSettleCap(invokeBatched(nj));
             } else {
               const scaledJ = scaleSymbolicInput(templateInput, nj);
-              await invoke(instFn, scaledJ);
+              await awaitWithSettleCap(Promise.resolve(invoke(instFn, scaledJ)));
             }
           } catch (err) {
             if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
@@ -231,16 +273,26 @@ export function measureParametricScaling({
               lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
               break;
             }
+            if (String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")) {
+              throw err;
+            }
             fallbackToBatch = true;
             inst.resetTrace();
-            await invokeBatched(nj);
+            await awaitWithSettleCap(invokeBatched(nj));
           }
           snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
           if (j === smallNs.length - 1) {
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
           }
         }
-        return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
+        return finalizeScaling(
+          symPoints,
+          perFnUnits,
+          perFnCalls,
+          ioPoints,
+          lastFnSelfUnits,
+          fallbackToBatch,
+        );
       })();
     }
 
@@ -250,7 +302,14 @@ export function measureParametricScaling({
     }
   }
 
-  return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
+  return finalizeScaling(
+    symPoints,
+    perFnUnits,
+    perFnCalls,
+    ioPoints,
+    lastFnSelfUnits,
+    fallbackToBatch,
+  );
 }
 
 /**
