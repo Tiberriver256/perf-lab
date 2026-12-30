@@ -26,6 +26,10 @@ export function parseArgs(argv) {
     perTargetTimeoutMs: 15000,
     concurrency: 1,
     skipTrivial: false,
+    riskFunnel: false,
+    minRiskTier: "medium",
+    useTypeChecker: false,
+    seedFromTests: false,
     include: [],
     exclude: [],
     includeTests: false,
@@ -64,6 +68,15 @@ export function parseArgs(argv) {
       opts.skipTrivial = true;
     } else if (arg === "--include-trivial") {
       opts.skipTrivial = false;
+    } else if (arg === "--funnel") {
+      opts.riskFunnel = true;
+    } else if (arg === "--min-risk" && argv[i + 1]) {
+      opts.minRiskTier = argv[++i];
+      opts.riskFunnel = true;
+    } else if (arg === "--type-checker") {
+      opts.useTypeChecker = true;
+    } else if (arg === "--seed-from-tests") {
+      opts.seedFromTests = true;
     } else if (arg === "--timeout-ms" && argv[i + 1]) {
       opts.perTargetTimeoutMs = Number(argv[++i]);
     } else if (arg === "--include" && argv[i + 1]) {
@@ -363,6 +376,10 @@ export async function runCli(argv = process.argv.slice(2)) {
       maxTargets: opts.maxTargets,
       concurrency: opts.concurrency,
       skipTrivial: opts.skipTrivial,
+      riskFunnel: opts.riskFunnel,
+      minRiskTier: opts.minRiskTier,
+      useTypeChecker: opts.useTypeChecker,
+      seedFromTests: opts.seedFromTests,
       perTargetTimeoutMs: opts.perTargetTimeoutMs,
       include: opts.include.length > 0 ? opts.include : undefined,
       exclude: opts.exclude.length > 0 ? opts.exclude : undefined,

@@ -1677,7 +1677,17 @@ export function createWorkspaceModuleLoader({
     }
     stats.transpileMs += performance.now() - t0;
     const wrapped = `(function(exports, require, module, __filename, __dirname, __SYM_IMPORT_META_ENV__, __SYM__, process, console, fetch, setTimeout, setInterval, setImmediate, queueMicrotask, Promise) {\n${cjsCode}\n})`;
-    return new vm.Script(wrapped, { filename: absFile });
+    try {
+      return new vm.Script(wrapped, { filename: absFile });
+    } catch (err) {
+      // Handle ESM files containing top-level `await` (e.g. CLI entry scripts) cleanly in CJS wrapper.
+      if (err instanceof SyntaxError && /\bawait\b/.test(cjsCode)) {
+        const noTopAwait = cjsCode.replace(/\bawait\s+/g, "/*top-await*/ ");
+        const retryWrapped = `(function(exports, require, module, __filename, __dirname, __SYM_IMPORT_META_ENV__, __SYM__, process, console, fetch, setTimeout, setInterval, setImmediate, queueMicrotask, Promise) {\n${noTopAwait}\n})`;
+        return new vm.Script(retryWrapped, { filename: absFile });
+      }
+      throw err;
+    }
   }
 
   const IO_BUILTIN_SOURCE_RE = /\b(?:node:)?(?:fs|fs\/promises|http|https|net|dns|child_process)\b|\bfetch\b/;

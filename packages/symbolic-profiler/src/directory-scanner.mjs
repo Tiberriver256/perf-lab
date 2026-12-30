@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { profileTarget } from "./index.mjs";
 import { detectRepoRoot } from "./slice-bundler.mjs";
+import { buildStaticRiskFunnel } from "./static-risk-funnel.mjs";
+import { captureAndProfileFromTests } from "./test-seed-capture.mjs";
+import { getWorkspaceTypeChecker, inferParameterSchemasWithChecker } from "./ts-type-checker.mjs";
 
 const WORKER_PATH = fileURLToPath(new URL("./profile-worker.mjs", import.meta.url));
 const ITERATION_HOFS = new Set([
@@ -34,7 +37,7 @@ const SKIP_DIRS = new Set([
 
 const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs)$/i;
 const TEST_FILE_RE =
-  /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:ContractSuite|ContractTests)\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i;
+  /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:ContractSuite|ContractTests)\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|testing|test-utils|test-helpers|e2e|__fixtures__|fixtures)\/)/i;
 const SCRIPT_FILE_RE = /(?:^|\/)scripts\//i;
 const CLI_ENTRYPOINT_RE =
   /^(?:main|cmd[A-Z].*|runCli|run[A-Z].*(?:Command|Subcommand|Cli)|(?:try)?[Dd]ispatch[A-Z].*Command|start[A-Z].*Server)$/;
@@ -878,6 +881,12 @@ export async function scanDirectory({
   testsOnly = false,
   skipTrivial = false,
   skipScripts = false,
+  riskFunnel = false,
+  minRiskTier = "medium",
+  useTypeChecker = false,
+  seedFromTests = false,
+  testSearchRoot = null,
+  maxTestSeedFiles = 6,
   fastSweep = true,
   concurrency = 1,
   priorityFiles = [],
@@ -894,40 +903,141 @@ export async function scanDirectory({
   const startAll = performance.now();
   const absDir = path.resolve(dir);
   const resolvedRepoRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absDir);
-  const sourceFiles = discoverSourceFiles(absDir, {
-    include,
-    exclude,
-    includeTests,
-    testsOnly,
-    skipScripts,
-  });
+  let sourceFiles;
+  let allDiscovered;
+  let candidateTargets;
+  let targetsFilteredTrivial = 0;
+  let funnelSummary = null;
 
-  const allDiscovered = [];
-  for (const { file, relPath } of sourceFiles) {
-    let exportsInFile = [];
-    try {
-      exportsInFile = discoverExportedFunctions(file);
-    } catch {
-      continue;
+  if (riskFunnel) {
+    const funnel = buildStaticRiskFunnel({
+      dir: absDir,
+      include,
+      exclude,
+      skipScripts,
+      includeTests,
+      minRiskTier,
+      testSearchRoot: testSearchRoot ?? resolvedRepoRoot,
+    });
+    sourceFiles = Array.from({ length: funnel.filesScanned });
+    allDiscovered = funnel.allExports;
+    candidateTargets = funnel.suspects.map((s) => ({
+      file: s.file,
+      relPath: s.relPath,
+      exportName: s.exportName,
+      line: s.line,
+      isAsync: s.isAsync,
+      complexityScore: s.riskScore,
+      staticRiskScore: s.riskScore,
+      staticRiskTier: s.riskTier,
+      staticRiskReasons: s.reasons,
+      matchingTestFiles: s.matchingTestFiles,
+    }));
+    targetsFilteredTrivial = funnel.totalExports - candidateTargets.length;
+    funnelSummary = {
+      filesScanned: funnel.filesScanned,
+      totalExports: funnel.totalExports,
+      counts: funnel.counts,
+      o1GlueSkipped: funnel.counts["o1-glue"] ?? 0,
+      suspectsSelected: candidateTargets.length,
+      testFilesIndexed: funnel.testFilesIndexed,
+      stage1DurationMs: funnel.durationMs,
+      typeCheckerUsed: Boolean(useTypeChecker),
+      testSeededCount: 0,
+    };
+  } else {
+    sourceFiles = discoverSourceFiles(absDir, {
+      include,
+      exclude,
+      includeTests,
+      testsOnly,
+      skipScripts,
+    });
+
+    allDiscovered = [];
+    for (const { file, relPath } of sourceFiles) {
+      let exportsInFile = [];
+      try {
+        exportsInFile = discoverExportedFunctions(file);
+      } catch {
+        continue;
+      }
+      for (const exp of exportsInFile) {
+        if (skipScripts && CLI_ENTRYPOINT_RE.test(exp.exportName)) continue;
+        allDiscovered.push({
+          file,
+          relPath,
+          exportName: exp.exportName,
+          line: exp.line,
+          isAsync: exp.isAsync,
+          complexityScore: exp.complexityScore ?? 0,
+        });
+      }
     }
-    for (const exp of exportsInFile) {
-      if (skipScripts && CLI_ENTRYPOINT_RE.test(exp.exportName)) continue;
-      allDiscovered.push({
-        file,
-        relPath,
-        exportName: exp.exportName,
-        line: exp.line,
-        isAsync: exp.isAsync,
-        complexityScore: exp.complexityScore ?? 0,
-      });
-    }
+
+    candidateTargets = skipTrivial
+      ? allDiscovered.filter((t) => t.complexityScore > 0)
+      : allDiscovered;
+    targetsFilteredTrivial = allDiscovered.length - candidateTargets.length;
   }
 
-  const candidateTargets = skipTrivial
-    ? allDiscovered.filter((t) => t.complexityScore > 0)
-    : allDiscovered;
-  const targetsFilteredTrivial = allDiscovered.length - candidateTargets.length;
   const targetsToRun = selectTargetsBalanced(candidateTargets, maxTargets, priorityFiles);
+
+  // Stage 2a: When useTypeChecker is enabled, group targets by nearest tsconfig.json and create
+  // ONE scoped ts.Program per package in the coordinator so monorepos use each package's exact
+  // compilerOptions/@/* aliases and workers never duplicate createProgram.
+  if (useTypeChecker && targetsToRun.length > 0) {
+    const tTc = performance.now();
+    const groupsByTsconfig = new Map();
+    for (const target of targetsToRun) {
+      let dir = path.dirname(path.resolve(target.file));
+      let cfgKey = dir;
+      while (true) {
+        const cand = path.join(dir, "tsconfig.json");
+        if (fs.existsSync(cand)) {
+          cfgKey = cand;
+          break;
+        }
+        if (dir === resolvedRepoRoot) break;
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+      if (!groupsByTsconfig.has(cfgKey)) groupsByTsconfig.set(cfgKey, []);
+      groupsByTsconfig.get(cfgKey).push(target);
+    }
+
+    const ctorCache = new Map();
+    for (const groupTargets of groupsByTsconfig.values()) {
+      const uniqueFiles = [...new Set(groupTargets.map((t) => t.file))];
+      try {
+        getWorkspaceTypeChecker(uniqueFiles[0], resolvedRepoRoot, { rootFiles: uniqueFiles });
+        for (const target of groupTargets) {
+          target.checkerInferred = inferParameterSchemasWithChecker(target.file, target.exportName, {
+            repoRoot: resolvedRepoRoot,
+          });
+          if (target.exportName.includes(".")) {
+            const clsName = target.exportName.split(".")[0];
+            const ctorKey = `${target.file}#${clsName}`;
+            if (!ctorCache.has(ctorKey)) {
+              ctorCache.set(
+                ctorKey,
+                inferParameterSchemasWithChecker(target.file, `${clsName}.constructor`, {
+                  repoRoot: resolvedRepoRoot,
+                }),
+              );
+            }
+            target.checkerCtorInferred = ctorCache.get(ctorKey);
+          }
+        }
+      } catch {
+        // Fall back gracefully to AST-only synthesis for this package
+      }
+    }
+    if (funnelSummary) {
+      funnelSummary.typeCheckerDurationMs = +(performance.now() - tTc).toFixed(1);
+    }
+  }
   const groupedSeqTargets = groupTargetsByFile(targetsToRun).flat();
   const effectiveConcurrency =
     profileFn === profileTarget && concurrency > 1 && targetsToRun.length > 1
@@ -1017,6 +1127,8 @@ export async function scanDirectory({
                 largeN,
                 maxSteps,
                 calibrationDurationMs,
+                checkerInferred: target.checkerInferred ?? null,
+                checkerCtorInferred: target.checkerCtorInferred ?? null,
               }),
             perTargetTimeoutMs,
           );
@@ -1095,6 +1207,84 @@ export async function scanDirectory({
     }
   }
 
+  // Stage 2b: Test-Seeded Capture-and-Scale fallback for stateful/branded targets that failed
+  // isolated synthetic profiling but have matching unit tests in the repo.
+  if (seedFromTests && !aborted && failures.length > 0) {
+    const failedByKey = new Map();
+    for (const f of failures) {
+      failedByKey.set(`${f.file}#${f.exportName}`, f);
+    }
+    const testGroups = new Map();
+    for (const target of targetsToRun) {
+      const key = `${target.file}#${target.exportName}`;
+      if (!failedByKey.has(key)) continue;
+      const testFile = target.matchingTestFiles?.[0];
+      if (!testFile) continue;
+      if (!testGroups.has(testFile)) testGroups.set(testFile, []);
+      testGroups.get(testFile).push(target);
+    }
+    let testRuns = 0;
+    const recoveredKeys = new Set();
+    for (const [testFile, groupTargets] of testGroups.entries()) {
+      if (testRuns >= maxTestSeedFiles || signal?.aborted) break;
+      testRuns++;
+      const seedRes = await captureAndProfileFromTests({
+        testFile,
+        targets: groupTargets,
+        cwd: resolvedRepoRoot,
+        timeoutMs: Math.max(perTargetTimeoutMs, 15000),
+        largeN,
+        smallNs: effectiveSmallNs,
+      });
+      for (const cap of seedRes.captured ?? []) {
+        const key = `${cap.file}#${cap.exportName}`;
+        if (recoveredKeys.has(key)) continue;
+        recoveredKeys.add(key);
+        const isSuperlinear = cap.globalAlpha >= 1.55 && cap.r2 >= 0.85;
+        ranked.push({
+          rank: 0,
+          file: cap.file,
+          relPath: cap.relPath,
+          exportName: cap.exportName,
+          line: failedByKey.get(key)?.line ?? 1,
+          source: "test-seeded",
+          riskScore: isSuperlinear ? Math.round(50 + cap.globalAlpha * 20) : Math.round(cap.globalAlpha * 10),
+          riskTier: isSuperlinear ? "high" : "low",
+          isSuperlinear,
+          isSerialWaterfall: false,
+          reasons: isSuperlinear
+            ? [`Test-seeded superlinear CPU: alpha=${cap.globalAlpha} (R^2=${cap.r2})`]
+            : [`Test-seeded live profile (alpha=${cap.globalAlpha})`],
+          globalAlpha: cap.globalAlpha,
+          globalR2: cap.r2,
+          ioPattern: "none",
+          ioAlpha: 0,
+          serialAwaitDepth: 0,
+          totalIoOps: 0,
+          predictedCpuMs: cap.predictedMs,
+          predictedIoWallMs: 0,
+          predictedTotalWallMs: cap.predictedMs,
+          wallAlpha: cap.globalAlpha,
+          calN: effectiveSmallNs[effectiveSmallNs.length - 1],
+          largeN,
+          topHotspot: null,
+          hotspots: [],
+          pathsExplored: 1,
+          slowPathGain: 1,
+          durationMs: seedRes.durationMs,
+        });
+      }
+    }
+    if (recoveredKeys.size > 0) {
+      for (let i = failures.length - 1; i >= 0; i--) {
+        if (recoveredKeys.has(`${failures[i].file}#${failures[i].exportName}`)) {
+          failures.splice(i, 1);
+        }
+      }
+      if (funnelSummary) funnelSummary.testSeededCount = recoveredKeys.size;
+    }
+  }
+
   ranked.sort((a, b) => {
     if (b.riskScore !== a.riskScore) return b.riskScore - a.riskScore;
     if (b.predictedTotalWallMs !== a.predictedTotalWallMs) {
@@ -1126,6 +1316,7 @@ export async function scanDirectory({
     concurrency: effectiveConcurrency,
     aborted,
     ranked,
+    ...(funnelSummary ? { funnelSummary } : {}),
     summary: {
       largeN,
       maxTargets,

@@ -43,6 +43,8 @@ process.on("message", async (msg) => {
       largeN: options.largeN,
       maxSteps: options.maxSteps,
       calibrationDurationMs: options.calibrationDurationMs,
+      checkerInferred: target.checkerInferred ?? null,
+      checkerCtorInferred: target.checkerCtorInferred ?? null,
     });
 
     const risk = computeBottleneckRiskScore(result);

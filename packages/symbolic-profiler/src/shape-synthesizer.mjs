@@ -2227,6 +2227,7 @@ function schemaNeedsDiscovery(schema) {
 function buildAsyncClientProxyFromSchema(schema, { propName = null, ioBoundary = null, mode = "active" } = {}) {
   const clientName = schema.name ?? propName ?? "client";
   const methods = {};
+  const syncMethodHandlers = {};
 
   for (const m of schema.asyncMethods ?? []) {
     const retSchema = m.returnSchema;
@@ -2240,15 +2241,20 @@ function buildAsyncClientProxyFromSchema(schema, { propName = null, ioBoundary =
 
   for (const m of schema.syncMethods ?? []) {
     const retSchema = m.returnSchema;
-    methods[m.name] = () =>
+    syncMethodHandlers[m.name] = () =>
       generateValueFromSchema(retSchema, { mode, propName: m.name, ioBoundary });
   }
 
   for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+    if (k in syncMethodHandlers || k in methods) continue;
     methods[k] = generateValueFromSchema(propInfo.schema, { mode, propName: k, ioBoundary });
   }
 
-  const proxyOpts = { methods, ...(schema.recursive ? { recursive: true } : {}) };
+  const proxyOpts = {
+    methods,
+    syncMethods: syncMethodHandlers,
+    recursive: true,
+  };
   if (ioBoundary && typeof ioBoundary.createClientProxy === "function") {
     return ioBoundary.createClientProxy(clientName, proxyOpts);
   }
@@ -2503,7 +2509,23 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
       }
       const retSchema = schema.returnSchema;
       if (!retSchema || retSchema.kind === "undefined" || retSchema.kind === "null") {
-        return () => {};
+        return schema.isAsync ? async () => undefined : () => {};
+      }
+      if (schema.isAsync) {
+        return async () => generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary });
+      }
+      // Guard against infinite tree/parent-walk loops (`while (node.parent) node = store.get(node.parent)`)
+      // when a lookup method returns an optional/nullable object with a non-empty parent pointer.
+      if (propName && /^(?:get|find|lookup|parent|resolve)$/i.test(propName) && (retSchema.optional || retSchema.nullable)) {
+        let calls = 0;
+        let lastTs = 0;
+        return () => {
+          const now = Date.now();
+          if (now - lastTs > 2) calls = 0;
+          lastTs = now;
+          if (++calls > 16) return undefined;
+          return generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary });
+        };
       }
       return () => generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary });
     }
@@ -2572,6 +2594,18 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
       }
       if (mode === "active") {
         correlateObjectGraph(obj, schema, ioBoundary);
+      }
+      if (schema.iterable) {
+        obj[Symbol.iterator] = function* () {
+          yield { id: "item_0", key: "item_0", name: "item_0", value: "sym_0" };
+          yield { id: "item_1", key: "item_1", name: "item_1", value: "sym_1" };
+        };
+      }
+      if (schema.asyncIterable) {
+        obj[Symbol.asyncIterator] = async function* () {
+          yield { id: "item_0", key: "item_0", name: "item_0", value: "sym_0" };
+          yield { id: "item_1", key: "item_1", name: "item_1", value: "sym_1" };
+        };
       }
       return obj;
     }
@@ -3651,10 +3685,20 @@ export function synthesizeConstructorArgs({
   extraTypeSources = [],
   ioBoundary = null,
   Ctor = null,
+  checkerInferred = null,
 }) {
-  const inferred = inferParameterSchemas(sourceText, filename, `${className}.constructor`, {
+  const astInferred = inferParameterSchemas(sourceText, filename, `${className}.constructor`, {
     extraTypeSources,
   });
+  const inferred =
+    checkerInferred?.found && checkerInferred.params?.length > 0
+      ? {
+          ...astInferred,
+          found: true,
+          params: checkerInferred.params,
+          paramNames: checkerInferred.paramNames ?? astInferred.paramNames,
+        }
+      : astInferred;
   if (!inferred.found || inferred.params.length === 0) {
     return [];
   }
@@ -3700,8 +3744,19 @@ export function autoSynthesizeForFunction({
   instFn = null,
   extraTypeSources = [],
   ioBoundary = null,
+  checkerInferred = null,
 }) {
-  const inferred = inferParameterSchemas(sourceText, filename, exportName, { extraTypeSources });
+  const astInferred = inferParameterSchemas(sourceText, filename, exportName, { extraTypeSources });
+  const inferred =
+    checkerInferred?.found && checkerInferred.params?.length > 0
+      ? {
+          ...astInferred,
+          found: true,
+          isAsync: checkerInferred.isAsync ?? astInferred.isAsync,
+          params: checkerInferred.params,
+          paramNames: checkerInferred.paramNames ?? astInferred.paramNames,
+        }
+      : astInferred;
   const refinedParams = discoverShapeWithProxy(rawFn, inferred.params);
 
   const paramCount = refinedParams.length;

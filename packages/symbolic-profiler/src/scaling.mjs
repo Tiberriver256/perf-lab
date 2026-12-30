@@ -132,11 +132,30 @@ export function measureParametricScaling({
     const n = smallNs[i];
     const scaled = scaleSymbolicInput(templateInput, n);
     inst.resetTrace();
-    const ret = invoke(instFn, scaled);
+    let ret;
+    try {
+      ret = invoke(instFn, scaled);
+    } catch (err) {
+      if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+        snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
+        lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+        break;
+      }
+      throw err;
+    }
 
     if (ret && typeof ret.then === "function") {
       return (async () => {
-        await ret;
+        try {
+          await ret;
+        } catch (err) {
+          if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+            snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
+            lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+            return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
+          }
+          throw err;
+        }
         snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
         if (i === smallNs.length - 1) {
           lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
@@ -145,7 +164,16 @@ export function measureParametricScaling({
           const nj = smallNs[j];
           const scaledJ = scaleSymbolicInput(templateInput, nj);
           inst.resetTrace();
-          await invoke(instFn, scaledJ);
+          try {
+            await invoke(instFn, scaledJ);
+          } catch (err) {
+            if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+              snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
+              lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+              break;
+            }
+            throw err;
+          }
           snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
           if (j === smallNs.length - 1) {
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);

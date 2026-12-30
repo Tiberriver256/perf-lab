@@ -883,6 +883,7 @@ export function createIoBoundary(options = {}) {
   function createClientProxy(clientName = "db", proxyOpts = {}) {
     const latencyOverride = proxyOpts.latencyMs ?? null;
     const overrides = proxyOpts.methods ?? {};
+    const syncOverrides = proxyOpts.syncMethods ?? {};
     const disabledMethods = new Set(proxyOpts.disabledMethods ?? []);
     const recursive = Boolean(proxyOpts.recursive);
     const depth = proxyOpts._depth ?? 0;
@@ -918,6 +919,10 @@ export function createIoBoundary(options = {}) {
           }
           if (method === "prepare") {
             return (sql = "") => createStatementProxy(clientName, String(sql), [], latencyOverride);
+          }
+          if (Object.prototype.hasOwnProperty.call(syncOverrides, method)) {
+            const handler = syncOverrides[method];
+            return typeof handler === "function" ? (...args) => handler(...args) : handler;
           }
           if (Object.prototype.hasOwnProperty.call(overrides, method)) {
             const handler = overrides[method];

@@ -98,6 +98,18 @@ import {
   scoreExportComplexity,
 } from "./directory-scanner.mjs";
 import {
+  analyzeFunctionNodeRisk,
+  buildStaticRiskFunnel,
+  discoverTestFileIndex,
+} from "./static-risk-funnel.mjs";
+import {
+  clearWorkspaceTypeCheckerCache,
+  getWorkspaceTypeChecker,
+  inferParameterSchemasWithChecker,
+  tsTypeToSchema,
+} from "./ts-type-checker.mjs";
+import { captureAndProfileFromTests } from "./test-seed-capture.mjs";
+import {
   createElement,
   createHookRuntime,
   createSyntheticItems,
@@ -252,6 +264,15 @@ export {
   discoverSourceFiles,
   scanDirectory,
   scoreExportComplexity,
+  // 3-Stage Architecture: Static Risk Funnel + Cached TS TypeChecker + Test-Seeded Capture
+  analyzeFunctionNodeRisk,
+  buildStaticRiskFunnel,
+  discoverTestFileIndex,
+  getWorkspaceTypeChecker,
+  inferParameterSchemasWithChecker,
+  tsTypeToSchema,
+  clearWorkspaceTypeCheckerCache,
+  captureAndProfileFromTests,
   // Blind Spots #1 & #19: Post-mount UI interactions, stateful sequences & store synthesis
   createElement,
   createHookRuntime,
@@ -644,6 +665,9 @@ async function prepareAndSearchTarget({
   scaleSymbolicInput,
   schemaHint,
   maxSteps = 40,
+  checkerInferred = null,
+  checkerCtorInferred = null,
+  useTypeChecker = false,
 }) {
   const resolvedSource =
     sourceText !== undefined ? sourceText : file ? fs.readFileSync(file, "utf8") : undefined;
@@ -897,6 +921,17 @@ async function prepareAndSearchTarget({
     });
   }
 
+  const resolvedCheckerInferred =
+    checkerInferred ??
+    (useTypeChecker && file
+      ? inferParameterSchemasWithChecker(file, exportName, { repoRoot })
+      : null);
+  const resolvedCheckerCtorInferred =
+    checkerCtorInferred ??
+    (useTypeChecker && file && exportName.includes(".")
+      ? inferParameterSchemasWithChecker(file, `${exportName.split(".")[0]}.constructor`, { repoRoot })
+      : null);
+
   let instFn;
   let rawFn;
   if (exportName.includes(".")) {
@@ -908,7 +943,12 @@ async function prepareAndSearchTarget({
     if (typeof InstClass !== "function" || typeof RawClass !== "function") {
       throw new Error(`Exported class "${className}" not found in ${resolvedFilename}`);
     }
-    if (typeof InstClass[methodName] === "function" && typeof RawClass[methodName] === "function") {
+    if (
+      Object.prototype.hasOwnProperty.call(InstClass, methodName) &&
+      Object.prototype.hasOwnProperty.call(RawClass, methodName) &&
+      typeof InstClass[methodName] === "function" &&
+      typeof RawClass[methodName] === "function"
+    ) {
       instFn = InstClass[methodName].bind(InstClass);
       rawFn = RawClass[methodName].bind(RawClass);
     } else {
@@ -919,6 +959,7 @@ async function prepareAndSearchTarget({
         extraTypeSources,
         ioBoundary: instIoBoundary,
         Ctor: InstClass,
+        checkerInferred: resolvedCheckerCtorInferred,
       });
       const rawCtorArgs = synthesizeConstructorArgs({
         sourceText: resolvedSource,
@@ -927,6 +968,7 @@ async function prepareAndSearchTarget({
         extraTypeSources,
         ioBoundary: rawIoBoundary,
         Ctor: RawClass,
+        checkerInferred: resolvedCheckerCtorInferred,
       });
       const instInstance = new InstClass(...instCtorArgs);
       const rawInstance = new RawClass(...rawCtorArgs);
@@ -975,6 +1017,7 @@ async function prepareAndSearchTarget({
       instFn,
       extraTypeSources,
       ioBoundary: instIoBoundary,
+      checkerInferred: resolvedCheckerInferred,
     });
   }
 
@@ -1356,6 +1399,9 @@ export async function profileTarget({
   maxSteps = 40,
   calibrationDurationMs = 80,
   samplingIntervalUs = 50,
+  checkerInferred = null,
+  checkerCtorInferred = null,
+  useTypeChecker = false,
 }) {
   const prepared = await prepareAndSearchTarget({
     file,
@@ -1363,6 +1409,9 @@ export async function profileTarget({
     filename,
     exportName,
     mocks,
+    checkerInferred,
+    checkerCtorInferred,
+    useTypeChecker,
     extraGlobals,
     ioBoundary,
     bundle,
