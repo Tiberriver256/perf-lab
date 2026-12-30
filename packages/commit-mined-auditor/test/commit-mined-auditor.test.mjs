@@ -610,3 +610,105 @@ declare function useEffect(fn: () => void | (() => void), deps?: unknown[]): voi
     },
   );
 });
+
+test("React Spectrum mined rules (35-39) detect real perf/leak patterns and produce zero FPs on fixed code", () => {
+  withTempRepo(
+    {
+      "rs-bad.tsx": `
+declare function useMemo<T>(fn: () => T, deps: unknown[]): T;
+declare function useEffect(fn: () => void | (() => void), deps?: unknown[]): void;
+declare function flushSync(fn: () => void): void;
+
+export function useListFormatterBad(options: Intl.ListFormatOptions = {}) {
+  return useMemo(() => options.type ?? "conjunction", [options]);
+}
+
+const registry = new FinalizationRegistry<string>(() => {});
+export function registerWithLeak(target: object, id: string) {
+  registry.register(target, id);
+  return () => registry.unregister(target);
+}
+
+export function observeResizeBad(el: HTMLElement, setSize: (w: number) => void) {
+  const ro = new ResizeObserver((entries) => {
+    flushSync(() => setSize(entries[0]?.contentRect.width ?? 0));
+  });
+  ro.observe(el);
+  return () => ro.disconnect();
+}
+
+export function waitExitBad(el: HTMLElement, onEnd: () => void) {
+  const animations = el.getAnimations();
+  Promise.all(animations.map((a) => a.finished)).then(() => onEnd());
+}
+
+export function useUnclosedObserverBad(el: HTMLElement | null) {
+  useEffect(() => {
+    if (!el) return;
+    const observer = new ResizeObserver(() => {});
+    observer.observe(el);
+  }, [el]);
+}
+`,
+      "rs-good.tsx": `
+declare function useMemo<T>(fn: () => T, deps: unknown[]): T;
+declare function useEffect(fn: () => void | (() => void), deps?: unknown[]): void;
+declare function flushSync(fn: () => void): void;
+
+const EMPTY_OPTIONS: Intl.ListFormatOptions = {};
+export function useListFormatterGood(options: Intl.ListFormatOptions = EMPTY_OPTIONS) {
+  return useMemo(() => options.type ?? "conjunction", [options]);
+}
+
+const registry = new FinalizationRegistry<string>(() => {});
+export function registerClean(target: object, id: string) {
+  registry.register(target, id, target);
+  return () => registry.unregister(target);
+}
+
+export function observeResizeGood(el: HTMLElement, setSize: (w: number) => void) {
+  const ro = new ResizeObserver((entries) => {
+    setSize(entries[0]?.contentRect.width ?? 0);
+  });
+  ro.observe(el);
+  return () => ro.disconnect();
+}
+
+export function waitExitGood(el: HTMLElement, onEnd: () => void) {
+  const animations = el.getAnimations();
+  Promise.allSettled(animations.map((a) => a.finished)).then(() => onEnd());
+}
+
+export function waitExitPerItemCatchGood(el: HTMLElement, onEnd: () => void) {
+  const animations = el.getAnimations();
+  Promise.all(animations.map((a) => a.finished.catch(() => undefined))).then(() => onEnd());
+}
+
+export function useClosedObserverGood(el: HTMLElement | null) {
+  useEffect(() => {
+    if (!el) return;
+    const observer = new ResizeObserver(() => {});
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [el]);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("rs-bad.tsx"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("rs-good.tsx"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("default-object-in-hook-deps"), true);
+      assert.equal(rules.has("finalization-registry-missing-unregister-token"), true);
+      assert.equal(rules.has("flush-sync-in-observer-callback"), true);
+      assert.equal(rules.has("promise-all-animation-finished"), true);
+      assert.equal(rules.has("uncleaned-observer-in-effect"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

@@ -1569,6 +1569,280 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // Rule 35: default-object-in-hook-deps (React Spectrum #10961 useListFormatter)
+    // Flags a React hook or component parameter with a fresh inline `{}` or `[]`
+    // default value passed directly into a `useMemo`/`useCallback`/`useEffect`/
+    // `useLayoutEffect` dependency array, defeating memoization on every render.
+    // -----------------------------------------------------------------------
+    if (
+      (ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node)) &&
+      node.body &&
+      ts.isBlock(node.body)
+    ) {
+      const fnName =
+        (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) &&
+        node.name &&
+        ts.isIdentifier(node.name)
+          ? node.name.text
+          : null;
+      const isTsxFile = /\.tsx$|\.jsx$/i.test(filePath);
+      const isHookFn = Boolean(fnName && /^use[A-Z]/.test(fnName));
+      const isCompFn = Boolean(
+        isTsxFile && fnName && /^[A-Z]/.test(fnName) && /<[A-Za-z]/.test(node.body.getText(sf)),
+      );
+      if (isHookFn || isCompFn) {
+        const unstableDefaults = new Map(); // name -> initializer kind ("{}" | "[]")
+        const collectDefaultBindings = (bindingName, init) => {
+          if (
+            init &&
+            (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init)) &&
+            ts.isIdentifier(bindingName)
+          ) {
+            unstableDefaults.set(bindingName.text, ts.isArrayLiteralExpression(init) ? "[]" : "{}");
+          }
+          if (ts.isObjectBindingPattern(bindingName) || ts.isArrayBindingPattern(bindingName)) {
+            for (const el of bindingName.elements) {
+              if (ts.isBindingElement(el)) {
+                collectDefaultBindings(el.name, el.initializer);
+              }
+            }
+          }
+        };
+        for (const param of node.parameters) {
+          collectDefaultBindings(param.name, param.initializer);
+        }
+        if (unstableDefaults.size > 0) {
+          const reassigned = new Set();
+          const depUses = [];
+          const scanHookBody = (n) => {
+            if (!n) return;
+            // Don't descend into nested hooks or components
+            if (
+              n !== node &&
+              (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n))
+            ) {
+              const innerName =
+                (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) &&
+                n.name &&
+                ts.isIdentifier(n.name)
+                  ? n.name.text
+                  : null;
+              if (innerName && (/^use[A-Z]/.test(innerName) || /^[A-Z]/.test(innerName))) return;
+            }
+            if (
+              ts.isBinaryExpression(n) &&
+              n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isIdentifier(n.left) &&
+              unstableDefaults.has(n.left.text)
+            ) {
+              reassigned.add(n.left.text);
+            }
+            if (ts.isCallExpression(n) && n.arguments.length >= 2) {
+              let hookCallee = null;
+              if (ts.isIdentifier(n.expression)) hookCallee = n.expression.text;
+              else if (
+                ts.isPropertyAccessExpression(n.expression) &&
+                ts.isIdentifier(n.expression.expression) &&
+                n.expression.expression.text === "React"
+              ) {
+                hookCallee = n.expression.name.text;
+              }
+              if (
+                hookCallee === "useMemo" ||
+                hookCallee === "useCallback" ||
+                hookCallee === "useEffect" ||
+                hookCallee === "useLayoutEffect"
+              ) {
+                const depsArg = n.arguments[1];
+                if (ts.isArrayLiteralExpression(depsArg)) {
+                  for (const el of depsArg.elements) {
+                    if (ts.isIdentifier(el) && unstableDefaults.has(el.text)) {
+                      depUses.push({ name: el.text, hookCallee, node: el });
+                    }
+                  }
+                }
+              }
+            }
+            ts.forEachChild(n, scanHookBody);
+          };
+          scanHookBody(node.body);
+          for (const use of depUses) {
+            if (reassigned.has(use.name)) continue;
+            const lit = unstableDefaults.get(use.name);
+            push(
+              "default-object-in-hook-deps",
+              "high",
+              use.node,
+              `Parameter \`${use.name} = ${lit}\` allocates a fresh reference on every render when omitted, causing \`${use.hookCallee}\` to invalidate/re-run on every render.`,
+              `Hoist the default to a module-level constant (e.g. \`const EMPTY = ${lit}\`) or stabilize \`${use.name}\` by value before passing it to \`${use.hookCallee}\`.`,
+            );
+          }
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 37: flush-sync-in-observer-callback (React Spectrum #11027 TagGroup)
+    // Flags `flushSync(...)` called synchronously inside a ResizeObserver,
+    // IntersectionObserver, or MutationObserver callback, causing observer loop
+    // errors and multi-pass layout thrashing.
+    // -----------------------------------------------------------------------
+    if (
+      ts.isNewExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "ResizeObserver" ||
+        node.expression.text === "IntersectionObserver" ||
+        node.expression.text === "MutationObserver") &&
+      node.arguments &&
+      node.arguments.length >= 1
+    ) {
+      const obsCtor = node.expression.text;
+      const cb = node.arguments[0];
+      if ((ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && cb.body) {
+        const findFlushSync = (n) => {
+          if (!n) return;
+          // Skip deferred callbacks (rAF / setTimeout / queueMicrotask / Promise.then)
+          if (ts.isCallExpression(n)) {
+            const calleeText = ts.isIdentifier(n.expression)
+              ? n.expression.text
+              : ts.isPropertyAccessExpression(n.expression)
+                ? n.expression.name.text
+                : "";
+            if (
+              calleeText === "requestAnimationFrame" ||
+              calleeText === "setTimeout" ||
+              calleeText === "queueMicrotask" ||
+              calleeText === "then"
+            ) {
+              return;
+            }
+            if (
+              calleeText === "flushSync" &&
+              (ts.isIdentifier(n.expression) ||
+                (ts.isPropertyAccessExpression(n.expression) &&
+                  ts.isIdentifier(n.expression.expression) &&
+                  n.expression.expression.text === "ReactDOM"))
+            ) {
+              push(
+                "flush-sync-in-observer-callback",
+                "high",
+                n,
+                `\`flushSync()\` called synchronously inside a \`${obsCtor}\` callback triggers synchronous layout/reconciliation mid-observation, causing observer loop errors and jank.`,
+                `Update React state asynchronously without \`flushSync()\` inside \`${obsCtor}\`, or defer to \`requestAnimationFrame\`.`,
+              );
+              return;
+            }
+          }
+          ts.forEachChild(n, findFlushSync);
+        };
+        findFlushSync(cb.body);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 38: promise-all-animation-finished (React Spectrum #10783 animation.ts)
+    // Flags `Promise.all(...)` awaiting Web Animations `.finished` promises,
+    // which reject with AbortError when cancelled and skip cleanup/unmount.
+    // -----------------------------------------------------------------------
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === "Promise" &&
+      node.expression.name.text === "all" &&
+      node.arguments.length >= 1
+    ) {
+      const arg0 = node.arguments[0];
+      const argText = arg0.getText(sf);
+      if (
+        /\.finished\b/.test(argText) &&
+        !/\.finished\s*\.catch\s*\(/.test(argText) &&
+        (/(?:getAnimations|animate\s*\(|animation)/i.test(argText) ||
+          /\bgetAnimations\s*\(/.test(sourceText))
+      ) {
+        push(
+          "promise-all-animation-finished",
+          "high",
+          node,
+          "`Promise.all(...)` awaiting Web Animation `.finished` promises rejects on cancelled animations (`AbortError`), skipping exit/cleanup callbacks and leaking overlays.",
+          "Use `Promise.allSettled(...)` so cancelled animations still run cleanup/unmount logic.",
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 39: uncleaned-observer-in-effect (React Spectrum observer lifecycle)
+    // Flags `new ResizeObserver`/`IntersectionObserver`/`MutationObserver`
+    // created and `.observe()`d inside `useEffect`/`useLayoutEffect` with no
+    // `.disconnect()`/`.unobserve()` cleanup in the effect.
+    // -----------------------------------------------------------------------
+    if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      let effName = null;
+      if (ts.isIdentifier(node.expression)) effName = node.expression.text;
+      else if (
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "React"
+      ) {
+        effName = node.expression.name.text;
+      }
+      if (effName === "useEffect" || effName === "useLayoutEffect") {
+        const effCb = node.arguments[0];
+        if (
+          (ts.isArrowFunction(effCb) || ts.isFunctionExpression(effCb)) &&
+          ts.isBlock(effCb.body)
+        ) {
+          const bodyText = effCb.body.getText(sf);
+          if (
+            /\bnew\s+(?:ResizeObserver|IntersectionObserver|MutationObserver)\b/.test(bodyText) &&
+            /\.observe\s*\(/.test(bodyText) &&
+            !/\.(?:disconnect|unobserve)\s*\(/.test(bodyText)
+          ) {
+            // Find the local observer variable declarations to ensure they aren't handed off to a ref/helper
+            for (const stmt of effCb.body.statements) {
+              if (!ts.isVariableStatement(stmt)) continue;
+              for (const decl of stmt.declarationList.declarations) {
+                if (
+                  !ts.isIdentifier(decl.name) ||
+                  !decl.initializer ||
+                  !ts.isNewExpression(decl.initializer) ||
+                  !ts.isIdentifier(decl.initializer.expression)
+                ) {
+                  continue;
+                }
+                const obsCtor = decl.initializer.expression.text;
+                if (
+                  obsCtor !== "ResizeObserver" &&
+                  obsCtor !== "IntersectionObserver" &&
+                  obsCtor !== "MutationObserver"
+                ) {
+                  continue;
+                }
+                const obsVar = decl.name.text;
+                const escVar = obsVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                const observesVar = new RegExp(`\\b${escVar}\\.observe\\s*\\(`).test(bodyText);
+                const escapesToRefOrHelper =
+                  new RegExp(`\\.current\\s*=\\s*${escVar}\\b`).test(bodyText) ||
+                  new RegExp(`\\b\\w+\\([^)]*\\b${escVar}\\b[^)]*\\)`).test(bodyText);
+                if (observesVar && !escapesToRefOrHelper) {
+                  push(
+                    "uncleaned-observer-in-effect",
+                    "high",
+                    decl,
+                    `\`${effName}\` creates a \`${obsCtor}\` and calls \`.observe()\` without calling \`.disconnect()\` or \`.unobserve()\` in a cleanup function — every re-run or unmount leaks a live DOM observer.`,
+                    `Return a cleanup function \`return () => ${obsVar}.disconnect();\` from \`${effName}\`.`,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     // Recurse with updated loop / sort / function / React context
     const isTsx = /\.tsx$|\.jsx$/i.test(filePath);
     if (isLoopStatement(node)) {
@@ -1705,6 +1979,79 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         '`addEventListener("abort", ...)` has no paired `removeEventListener("abort", ...)` in this module — long-lived caller AbortSignals will retain the listener closure even with `{ once: true }`.',
         'Detach the listener in a `finally` / settle cleanup block via `signal.removeEventListener("abort", onAbort)`.',
       );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 36: finalization-registry-missing-unregister-token (React Spectrum #9853 useId)
+  // Flags `registry.register(target, heldValue)` (< 3 args) on a FinalizationRegistry
+  // that also calls `registry.unregister(...)`, because ECMA-262 ignores `unregister`
+  // when no 3rd `unregisterToken` argument was passed to `register`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("FinalizationRegistry") && sourceText.includes(".unregister(")) {
+    const frNames = new Set();
+    const collectFr = (n) => {
+      if (!n) return;
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        ts.isNewExpression(n.initializer) &&
+        ts.isIdentifier(n.initializer.expression) &&
+        n.initializer.expression.text === "FinalizationRegistry"
+      ) {
+        frNames.add(n.name.text);
+      } else if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(n.left) &&
+        ts.isNewExpression(n.right) &&
+        ts.isIdentifier(n.right.expression) &&
+        n.right.expression.text === "FinalizationRegistry"
+      ) {
+        frNames.add(n.left.text);
+      }
+      ts.forEachChild(n, collectFr);
+    };
+    collectFr(sf);
+
+    if (frNames.size > 0) {
+      const unregistered = new Set();
+      const shortRegisters = [];
+      const scanFrCalls = (n) => {
+        if (!n) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          ts.isIdentifier(n.expression.expression) &&
+          frNames.has(n.expression.expression.text)
+        ) {
+          const recv = n.expression.expression.text;
+          const meth = n.expression.name.text;
+          if (meth === "unregister") {
+            unregistered.add(recv);
+          } else if (
+            meth === "register" &&
+            n.arguments.length < 3 &&
+            !n.arguments.some((a) => ts.isSpreadElement(a))
+          ) {
+            shortRegisters.push({ recv, node: n });
+          }
+        }
+        ts.forEachChild(n, scanFrCalls);
+      };
+      scanFrCalls(sf);
+
+      for (const item of shortRegisters) {
+        if (!unregistered.has(item.recv)) continue;
+        push(
+          "finalization-registry-missing-unregister-token",
+          "high",
+          item.node,
+          `\`${item.recv}.register()\` is called with fewer than 3 arguments (missing \`unregisterToken\`), so \`${item.recv}.unregister()\` is a silent no-op and entries leak until GC.`,
+          `Pass a 3rd \`unregisterToken\` argument to \`${item.recv}.register(target, heldValue, token)\` matching the token passed to \`.unregister(token)\`.`,
+        );
+      }
     }
   }
 
