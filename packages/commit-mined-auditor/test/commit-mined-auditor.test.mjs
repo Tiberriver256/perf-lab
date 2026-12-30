@@ -74,6 +74,59 @@ export function pruneTtl(cache: Map<string, { expiresAt: number }>, now: number)
     }
   }
 }
+
+export function readHeadBad(chunks: string[], maxBytes: number) {
+  let text = "";
+  for (const chunk of chunks) {
+    text += chunk;
+    if (Buffer.byteLength(text) > maxBytes) return text;
+  }
+  return text;
+}
+
+export function validateConfigBad(Ajv: any, schema: object, data: unknown) {
+  const ajv = new Ajv();
+  const validate = ajv.compile(schema);
+  return validate(data);
+}
+
+export function shallowCopyBad(value: Record<string, unknown>) {
+  const result: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    Object.defineProperty(result, key, {
+      value: value[key],
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return result;
+}
+
+export function spliceLoopBad(n: number) {
+  let i = 0;
+  let at = 0;
+  while (i < n) {
+    [i, at] = [i + 1, at + 1];
+  }
+  return at;
+}
+
+export async function findLinksBad(roots: string[], walk: (r: string) => Promise<string[]>) {
+  const linked: string[] = [];
+  await Promise.all(
+    roots.map(async (r) => {
+      for (const item of await walk(r)) linked.push(item);
+    }),
+  );
+  return { linked };
+}
+`,
+      "src/List.tsx": `
+export function MoveLevel({ items }: { items: string[] }) {
+  const rows = [...items].sort();
+  return <ul>{rows.map((r) => <li key={r}>{r}</li>)}</ul>;
+}
 `,
       "src/spinner.css": `
 .activity-spinner {
@@ -91,6 +144,12 @@ export function pruneTtl(cache: Map<string, { expiresAt: number }>, now: number)
       assert.equal(res.summary.byRule["abort-signal-listener-leak"], 1);
       assert.equal(res.summary.byRule["ttl-map-full-scan"], 1);
       assert.equal(res.summary.byRule["infinite-vsync-css-animation"], 1);
+      assert.equal(res.summary.byRule["cumulative-byte-length-in-loop"], 1);
+      assert.equal(res.summary.byRule["ajv-compile-in-function"], 2);
+      assert.equal(res.summary.byRule["define-property-copy-loop"], 1);
+      assert.equal(res.summary.byRule["array-destructure-assign-in-loop"], 1);
+      assert.equal(res.summary.byRule["unsorted-concurrent-push"], 1);
+      assert.equal(res.summary.byRule["unmemoized-sort-in-render"], 1);
     },
   );
 });
@@ -148,6 +207,49 @@ export function pruneTtlGood(cache: Map<string, { expiresAt: number }>, now: num
       break;
     }
   }
+}
+
+export function readHeadGood(chunks: string[], maxBytes: number) {
+  let text = "";
+  let size = 0;
+  for (const chunk of chunks) {
+    text += chunk;
+    size += Buffer.byteLength(chunk);
+    if (size > maxBytes) return text;
+  }
+  return text;
+}
+
+export function shallowCopyGood(value: Record<string, unknown>) {
+  return { ...value };
+}
+
+export function spliceLoopGood(n: number) {
+  let i = 0;
+  let at = 0;
+  while (i < n) {
+    i++;
+    at++;
+  }
+  return at;
+}
+
+export async function findLinksGood(roots: string[], walk: (r: string) => Promise<string[]>) {
+  const linked: string[] = [];
+  await Promise.all(
+    roots.map(async (r) => {
+      for (const item of await walk(r)) linked.push(item);
+    }),
+  );
+  linked.sort();
+  return { linked };
+}
+`,
+      "src/List.tsx": `
+import { useMemo } from "react";
+export function MoveLevelGood({ items }: { items: string[] }) {
+  const rows = useMemo(() => [...items].sort(), [items]);
+  return <ul>{rows.map((r) => <li key={r}>{r}</li>)}</ul>;
 }
 `,
       "src/spinner.css": `

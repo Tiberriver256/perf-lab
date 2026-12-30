@@ -244,9 +244,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       let appendedBuf = null;
       let appendedChunk = null;
       let appendStmt = null;
+      let appendIdx = -1;
       let hasChunkNewlineGuard = false;
 
-      for (const stmt of stmts) {
+      for (let idx = 0; idx < stmts.length; idx++) {
+        const stmt = stmts[idx];
         const text = stmt.getText(sf);
         if (
           ts.isExpressionStatement(stmt) &&
@@ -259,20 +261,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             appendedBuf = lhs;
             appendedChunk = rhs;
             appendStmt = stmt;
+            appendIdx = idx;
           }
         }
         if (appendedChunk && text.includes(".includes(") && text.includes("\\n")) {
           hasChunkNewlineGuard = true;
         }
       }
-      if (appendedBuf && !hasChunkNewlineGuard) {
-        const blockText = node.getText(sf);
+      if (appendedBuf && appendIdx >= 0 && !hasChunkNewlineGuard) {
+        const trailingText = stmts
+          .slice(appendIdx + 1)
+          .map((s) => s.getText(sf))
+          .join("\n");
         const escapedBuf = appendedBuf.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const singleArgIndexOf = new RegExp(
           `${escapedBuf}\\.indexOf\\(\\s*["'\`]\\\\n(?:\\\\n)?["'\`]\\s*\\)`,
         );
         const fullSplit = new RegExp(`${escapedBuf}\\.split\\(\\s*["'\`]\\\\r?\\\\n["'\`]`);
-        if (singleArgIndexOf.test(blockText) || fullSplit.test(blockText)) {
+        if (singleArgIndexOf.test(trailingText) || fullSplit.test(trailingText)) {
           push(
             "stream-buffer-rescan",
             "high",
@@ -280,6 +286,44 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             `Streaming buffer \`${appendedBuf} += ${appendedChunk}\` rescans from index 0 on every chunk (O(N^2) on large partial lines/SSE events).`,
             `Guard with \`if (!${appendedChunk}.includes("\\n")) return;\` or pass a tracked \`searchFrom\` offset to \`${appendedBuf}.indexOf(..., searchFrom)\`.`,
           );
+        }
+      }
+
+      // ---------------------------------------------------------------------
+      // Rule 9: cumulative-byte-length-in-loop (Pi df24abf2cd)
+      // Flags `acc += chunk` inside a loop followed by `byteLength(acc)` /
+      // `Buffer.byteLength(acc)` / `utf8ByteLength(acc)` / `encode(acc).length`
+      // on the accumulated string (O(N^2) at large maxBytes).
+      // ---------------------------------------------------------------------
+      if (ctx.inLoop) {
+        for (let idx = 0; idx < stmts.length; idx++) {
+          const stmt = stmts[idx];
+          if (
+            ts.isExpressionStatement(stmt) &&
+            ts.isBinaryExpression(stmt.expression) &&
+            stmt.expression.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken &&
+            ts.isIdentifier(stmt.expression.left)
+          ) {
+            const accName = stmt.expression.left.text;
+            const chunkText = stmt.expression.right.getText(sf);
+            const afterText = stmts
+              .slice(idx + 1)
+              .map((s) => s.getText(sf))
+              .join("\n");
+            const escapedAcc = accName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const fullByteLenRe = new RegExp(
+              `(?:Buffer\\.byteLength|utf8ByteLength|byteLength)\\(\\s*${escapedAcc}\\b|\\.encode\\(\\s*${escapedAcc}\\s*\\)\\.(?:byteLength|length)\\b`,
+            );
+            if (fullByteLenRe.test(afterText)) {
+              push(
+                "cumulative-byte-length-in-loop",
+                "high",
+                stmt,
+                `Computing UTF-8 byte length of accumulated string \`${accName}\` on every loop chunk is O(N^2) at large limits.`,
+                `Track \`size += byteLength(${chunkText})\` incrementally per chunk instead of re-measuring \`${accName}\`.`,
+              );
+            }
+          }
         }
       }
     }
@@ -414,9 +458,213 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           "For monotonic TTL caches (insertion-ordered Map), add an `else break;` (or track `unorderedUntil` when variable TTLs occur).",
         );
       }
+
+      // ---------------------------------------------------------------------
+      // Rule 11: define-property-copy-loop (Pi d0aa218cb1)
+      // Flags shallow-copying an object key-by-key via `Object.defineProperty`
+      // inside `for (const k of Object.keys(...))` (~25x slower than spread/assign).
+      // ---------------------------------------------------------------------
+      const exprText = node.expression.getText(sf);
+      if (
+        /\bObject\.keys\s*\(/.test(exprText) &&
+        /\bObject\.defineProperty\s*\(/.test(bodyText) &&
+        /\bwritable\s*:\s*true\b/.test(bodyText) &&
+        /\benumerable\s*:\s*true\b/.test(bodyText) &&
+        /\bconfigurable\s*:\s*true\b/.test(bodyText)
+      ) {
+        push(
+          "define-property-copy-loop",
+          "medium",
+          node,
+          "`Object.defineProperty(...)` per key inside `Object.keys(...)` loop is ~25x slower than `{ ...obj }` or `Object.assign(Object.create(null), obj)`.",
+          "Replace the key-by-key `Object.defineProperty` loop with `{ ...value }` (or `Object.assign(Object.create(null), value)` for null-prototype objects).",
+        );
+      }
     }
 
-    // Recurse with updated loop / sort context
+    // -----------------------------------------------------------------------
+    // Rule 10: ajv-compile-in-function (Pi 993d916e56)
+    // Flags `new Ajv(...)` or `ajv.compile(...)` called inside a function/method
+    // body instead of hoisting and caching the compiled validator at module scope.
+    // -----------------------------------------------------------------------
+    if (ctx.inFunction) {
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "Ajv"
+      ) {
+        push(
+          "ajv-compile-in-function",
+          "high",
+          node,
+          "`new Ajv()` instantiated inside a function/method — recompiling JSON Schema validators runs JS codegen (`new Function`) on every call.",
+          "Hoist `const ajv = new Ajv()` and `ajv.compile(schema)` to module scope (or memoize by schema).",
+        );
+      } else if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "compile" &&
+        ts.isIdentifier(node.expression.expression) &&
+        /^ajv$/i.test(node.expression.expression.text)
+      ) {
+        push(
+          "ajv-compile-in-function",
+          "high",
+          node,
+          "`ajv.compile(...)` called inside a function/method — triggers dynamic schema codegen on every invocation.",
+          "Compile and cache the validator once at module scope via `const validate = ajv.compile(schema)` or `ajv.addSchema` / `ajv.getSchema`.",
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 12: array-destructure-assign-in-loop (Pi 5bf34cad29)
+    // Flags `[a, b] = [expr1, expr2]` inside a `for`/`while`/`do` loop (allocates
+    // a temporary array on every iteration).
+    // -----------------------------------------------------------------------
+    if (
+      ctx.inLoop &&
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isArrayLiteralExpression(node.left) &&
+      ts.isArrayLiteralExpression(node.right) &&
+      node.left.elements.length >= 2 &&
+      node.left.elements.length === node.right.elements.length
+    ) {
+      // Ignore pure 2-variable swaps `[a, b] = [b, a]` only when it's a literal swap;
+      // flag multi-counter updates like `[i, at] = [i + 1, at + 1]`.
+      const isSimpleTwoVarSwap =
+        node.left.elements.length === 2 &&
+        ts.isIdentifier(node.left.elements[0]) &&
+        ts.isIdentifier(node.left.elements[1]) &&
+        ts.isIdentifier(node.right.elements[0]) &&
+        ts.isIdentifier(node.right.elements[1]) &&
+        node.left.elements[0].text === node.right.elements[1].text &&
+        node.left.elements[1].text === node.right.elements[0].text;
+      if (!isSimpleTwoVarSwap) {
+        push(
+          "array-destructure-assign-in-loop",
+          "medium",
+          node,
+          `Array destructuring assignment \`${node.getText(sf)}\` inside a loop allocates a temporary array on every iteration.`,
+          "Assign each variable in separate statements (`i++; at++;`) to avoid per-iteration array allocation.",
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 13: unsorted-concurrent-push (Pi 30658531)
+    // Flags async functions that run `Promise.all(...)` pushing into a local array
+    // and return that array without sorting it — non-deterministic I/O completion
+    // order causes endless watcher restarts / React effect churn.
+    // -----------------------------------------------------------------------
+    if (
+      (ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)) &&
+      node.body &&
+      ts.isBlock(node.body) &&
+      node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+    ) {
+      const fnText = node.body.getText(sf);
+      if (/\bPromise\.all\s*\(/.test(fnText)) {
+        // Find local arrays declared in this function body (`const arr = []`)
+        const localArrays = new Set();
+        for (const stmt of node.body.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+              if (
+                ts.isIdentifier(decl.name) &&
+                decl.initializer &&
+                ts.isArrayLiteralExpression(decl.initializer) &&
+                decl.initializer.elements.length === 0
+              ) {
+                localArrays.add(decl.name.text);
+              }
+            }
+          }
+        }
+        if (localArrays.size > 0) {
+          // Check if any `Promise.all(...)` call subtree pushes into a local array
+          const pushedInConcurrent = new Set();
+          function findPromiseAllPushes(n, inPromiseAll) {
+            if (!n) return;
+            const nowIn =
+              inPromiseAll ||
+              (ts.isCallExpression(n) &&
+                ts.isPropertyAccessExpression(n.expression) &&
+                ts.isIdentifier(n.expression.expression) &&
+                n.expression.expression.text === "Promise" &&
+                (n.expression.name.text === "all" || n.expression.name.text === "allSettled"));
+            if (
+              nowIn &&
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "push" &&
+              ts.isIdentifier(n.expression.expression) &&
+              localArrays.has(n.expression.expression.text)
+            ) {
+              pushedInConcurrent.add(n.expression.expression.text);
+            }
+            ts.forEachChild(n, (c) => findPromiseAllPushes(c, nowIn));
+          }
+          findPromiseAllPushes(node.body, false);
+
+          for (const arrName of pushedInConcurrent) {
+            const escaped = arrName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const sortedRe = new RegExp(`\\b${escaped}\\.(?:sort|toSorted)\\s*\\(`);
+            const returnedRe = new RegExp(`\\breturn\\b[^;]*\\b${escaped}\\b`);
+            if (!sortedRe.test(fnText) && returnedRe.test(fnText)) {
+              push(
+                "unsorted-concurrent-push",
+                "medium",
+                node,
+                `Local array \`${arrName}\` is populated via \`.push()\` inside \`Promise.all\` and returned without \`.sort()\` — non-deterministic I/O order can trigger watcher/effect restart loops.`,
+                `Sort \`${arrName}\` deterministically (e.g. by path or id) after \`Promise.all\` before returning, or map the \`Promise.all\` results in input order.`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 14: unmemoized-sort-in-render (Pi 39781cc8a4)
+    // Flags `[...items].sort(...)` or `items.slice().sort(...)` directly in a
+    // React component render body outside `useMemo(...)`.
+    // -----------------------------------------------------------------------
+    if (
+      ctx.inReactComponent &&
+      !ctx.inUseMemo &&
+      !ctx.inCallback &&
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "sort"
+    ) {
+      const recv = node.expression.expression;
+      const isSpreadCopy =
+        ts.isArrayLiteralExpression(recv) &&
+        recv.elements.length === 1 &&
+        ts.isSpreadElement(recv.elements[0]);
+      const isSliceCopy =
+        ts.isCallExpression(recv) &&
+        ts.isPropertyAccessExpression(recv.expression) &&
+        recv.expression.name.text === "slice" &&
+        recv.arguments.length === 0;
+      if (isSpreadCopy || isSliceCopy) {
+        push(
+          "unmemoized-sort-in-render",
+          "medium",
+          node,
+          `\`${node.getText(sf).slice(0, 60)}\` clones and sorts an array on every React render outside \`useMemo\`.`,
+          "Wrap the sort in `useMemo(() => [...items].sort(...), [items])` so unrelated state updates reuse the sorted array.",
+        );
+      }
+    }
+
+    // Recurse with updated loop / sort / function / React context
+    const isTsx = /\.tsx$|\.jsx$/i.test(filePath);
     if (isLoopStatement(node)) {
       ts.forEachChild(node, (c) => visit(c, { ...ctx, inLoop: true }));
       return;
@@ -427,15 +675,57 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       for (let i = 0; i < node.arguments.length; i++) {
         visit(
           node.arguments[i],
-          i === 0 ? { ...ctx, inLoop: true, inSort: ctx.inSort || sortFlag } : ctx,
+          i === 0 ? { ...ctx, inLoop: true, inSort: ctx.inSort || sortFlag, inCallback: true } : ctx,
         );
       }
+      return;
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "useMemo" || node.expression.text === "useCallback")
+    ) {
+      visit(node.expression, ctx);
+      for (const arg of node.arguments) {
+        visit(arg, { ...ctx, inUseMemo: true });
+      }
+      return;
+    }
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node)
+    ) {
+      const fnName =
+        (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isMethodDeclaration(node)) &&
+        node.name &&
+        ts.isIdentifier(node.name)
+          ? node.name.text
+          : null;
+      const isComponent = Boolean(
+        isTsx && fnName && /^[A-Z]/.test(fnName) && node.body && /<[A-Za-z]/.test(node.body.getText(sf)),
+      );
+      const nextCtx = {
+        ...ctx,
+        inFunction: true,
+        inReactComponent: isComponent ? true : ctx.inReactComponent,
+        inCallback: isComponent ? false : ctx.inReactComponent ? true : ctx.inCallback,
+      };
+      ts.forEachChild(node, (c) => visit(c, nextCtx));
       return;
     }
     ts.forEachChild(node, (c) => visit(c, ctx));
   }
 
-  visit(sf, { inLoop: false, inSort: false });
+  visit(sf, {
+    inLoop: false,
+    inSort: false,
+    inFunction: false,
+    inReactComponent: false,
+    inUseMemo: false,
+    inCallback: false,
+  });
 
   if (abortAdds.length > 0 && !hasAbortRemove) {
     for (const addNode of abortAdds) {
