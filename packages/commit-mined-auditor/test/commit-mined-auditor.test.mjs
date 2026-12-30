@@ -19,7 +19,7 @@ function withTempRepo(files, fn) {
   }
 }
 
-test("detects all 8 commit-mined anti-patterns accurately", () => {
+test("detects all 20 commit-mined anti-patterns accurately", () => {
   withTempRepo(
     {
       "src/bad.ts": `
@@ -121,11 +121,44 @@ export async function findLinksBad(roots: string[], walk: (r: string) => Promise
   );
   return { linked };
 }
+
+export function reorderRowsBad(rows: object[], from: number, to: number) {
+  rows.copyWithin(from, from + 1, to + 1);
+}
+
+export function attachDragBad(el: HTMLElement, host: { onChange: (x: number) => void }) {
+  el.addEventListener("pointermove", (e) => {
+    host.onChange(e.clientX);
+  });
+}
+
+export async function readKeysBad(db: { get: (sql: string, id: string) => Promise<unknown> }, ids: string[]) {
+  const out = [];
+  for (const id of ids) {
+    out.push(await db.get("SELECT * FROM items WHERE id = ?", id));
+  }
+  return out;
+}
+
+export function findLastAssistantBad(messages: { role: string }[]) {
+  let lastAssistant = null;
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i].role === "assistant") {
+      lastAssistant = messages[i];
+    }
+  }
+  return lastAssistant;
+}
 `,
       "src/List.tsx": `
-export function MoveLevel({ items }: { items: string[] }) {
+export function useQueryKeyBad(params: Record<string, unknown>) {
+  return JSON.stringify(params);
+}
+
+export function MoveLevel({ items, entries }: { items: string[]; entries: [string, number][] }) {
   const rows = [...items].sort();
-  return <ul>{rows.map((r) => <li key={r}>{r}</li>)}</ul>;
+  const byId = new Map(entries);
+  return <ul>{rows.map((r) => <li key={r}>{byId.get(r)}</li>)}</ul>;
 }
 `,
       "src/spinner.css": `
@@ -150,11 +183,17 @@ export function MoveLevel({ items }: { items: string[] }) {
       assert.equal(res.summary.byRule["array-destructure-assign-in-loop"], 1);
       assert.equal(res.summary.byRule["unsorted-concurrent-push"], 1);
       assert.equal(res.summary.byRule["unmemoized-sort-in-render"], 1);
+      assert.equal(res.summary.byRule["array-copy-within-hot-path"], 1);
+      assert.equal(res.summary.byRule["drag-move-host-persist"], 1);
+      assert.equal(res.summary.byRule["unbatched-db-read-in-loop"], 1);
+      assert.equal(res.summary.byRule["unmemoized-map-index-in-render"], 1);
+      assert.equal(res.summary.byRule["hot-render-param-serialization"], 1);
+      assert.equal(res.summary.byRule["forward-scan-for-last-match"], 1);
     },
   );
 });
 
-test("produces zero false positives on the fixed versions of all 8 patterns", () => {
+test("produces zero false positives on the fixed versions of all 20 patterns", () => {
   withTempRepo(
     {
       "src/good.ts": `
@@ -244,12 +283,41 @@ export async function findLinksGood(roots: string[], walk: (r: string) => Promis
   linked.sort();
   return { linked };
 }
+
+export function reorderRowsGood(rows: object[], from: number, to: number) {
+  for (let at = from; at < to; at++) rows[at] = rows[at + 1]!;
+}
+
+export function copyTypedBytesGood(bytes: Uint8Array) {
+  bytes.copyWithin(0, 4, 8);
+}
+
+export function attachDragGood(el: HTMLElement, setPreview: (x: number) => void) {
+  el.addEventListener("pointermove", (e) => {
+    setPreview(e.clientX);
+  });
+}
+
+export function findLastAssistantGood(messages: { role: string }[]) {
+  let lastAssistant = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "assistant") {
+      lastAssistant = messages[i];
+      break;
+    }
+  }
+  return lastAssistant;
+}
 `,
       "src/List.tsx": `
 import { useMemo } from "react";
-export function MoveLevelGood({ items }: { items: string[] }) {
+export function useQueryKeyGood(params: Record<string, unknown>) {
+  return useMemo(() => JSON.stringify(params), [params]);
+}
+export function MoveLevelGood({ items, entries }: { items: string[]; entries: [string, number][] }) {
   const rows = useMemo(() => [...items].sort(), [items]);
-  return <ul>{rows.map((r) => <li key={r}>{r}</li>)}</ul>;
+  const byId = useMemo(() => new Map(entries), [entries]);
+  return <ul>{rows.map((r) => <li key={r}>{byId.get(r)}</li>)}</ul>;
 }
 `,
       "src/spinner.css": `

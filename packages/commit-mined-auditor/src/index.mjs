@@ -663,6 +663,177 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // Rule 15: array-copy-within-hot-path (Pi 235217b6e7)
+    // Flags `.copyWithin(...)` on non-TypedArray arrays (V8 takes the slow
+    // generic slot-by-slot path on object arrays; a plain loop is ~7x faster).
+    // -----------------------------------------------------------------------
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "copyWithin"
+    ) {
+      const recvText = node.expression.expression.getText(sf);
+      const looksLikeTypedArray =
+        /(?:buf|buffer|bytes|u8|u16|u32|i8|i16|i32|f32|f64|uint|int|float|view|typed|ring|data|slab|mem|pcm|audio|pixel|rgba)/i.test(
+          recvText,
+        );
+      if (!looksLikeTypedArray) {
+        push(
+          "array-copy-within-hot-path",
+          "medium",
+          node,
+          `\`${recvText}.copyWithin(...)\` on JS object arrays runs V8's slow generic path (~7x slower than an explicit index loop).`,
+          "Replace `arr.copyWithin(...)` on object arrays with an explicit forward/backward `for` loop.",
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 16: drag-move-host-persist (Pi bd5347e9c8)
+    // Flags calling `onChange`/`persist`/`save`/`write` directly inside a
+    // `pointermove`/`mousemove`/`followDrag` move callback instead of previewing
+    // locally and committing once on drag end.
+    // -----------------------------------------------------------------------
+    if (ts.isCallExpression(node)) {
+      const exprText = node.expression.getText(sf);
+      let moveCallback = null;
+      if (
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "addEventListener" &&
+        node.arguments.length >= 2 &&
+        (ts.isStringLiteral(node.arguments[0]) || ts.isNoSubstitutionTemplateLiteral(node.arguments[0])) &&
+        (node.arguments[0].text === "pointermove" || node.arguments[0].text === "mousemove")
+      ) {
+        moveCallback = node.arguments[1];
+      } else if (/(?:^|\.)followDrag$/.test(exprText) && node.arguments.length >= 2) {
+        moveCallback = node.arguments[1];
+      }
+      if (moveCallback && (ts.isArrowFunction(moveCallback) || ts.isFunctionExpression(moveCallback))) {
+        const cbText = moveCallback.getText(sf);
+        if (/\.(?:onChange|persist|saveLayout|saveState|writeFile|putLayout)\s*\(/.test(cbText)) {
+          push(
+            "drag-move-host-persist",
+            "medium",
+            moveCallback,
+            "Drag move handler calls host `onChange`/persistence directly on every pointermove frame.",
+            "Keep live drag preview in local component state and invoke host `onChange`/persistence once on `pointerup` / drag end.",
+          );
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 17: unbatched-db-read-in-loop (Pi b4212209f2)
+    // Flags `await db/step/tx/stmt.get(...)` or `.findUnique(...)` inside a loop
+    // instead of batching keys in a single `IN (...)` / prepared statement.
+    // -----------------------------------------------------------------------
+    if (
+      ctx.inLoop &&
+      ts.isAwaitExpression(node) &&
+      ts.isCallExpression(node.expression) &&
+      ts.isPropertyAccessExpression(node.expression.expression)
+    ) {
+      const recvText = node.expression.expression.expression.getText(sf);
+      const meth = node.expression.expression.name.text;
+      const isDbRecv = /(?:^|\.)(?:db|tx|step|sqlite|conn|connection|prisma|store|stmt|executor|knex)$/i.test(
+        recvText,
+      );
+      const isPointRead =
+        meth === "get" || meth === "findUnique" || meth === "findFirst" || meth === "selectOne";
+      if (isDbRecv && isPointRead) {
+        push(
+          "unbatched-db-read-in-loop",
+          "high",
+          node,
+          `Unbatched point database read \`await ${recvText}.${meth}(...)\` inside a loop (N+1 round-trips/statements).`,
+          "Batch keys into chunks (e.g. `WHERE id IN (?, ...)` with a fixed-size prepared statement) outside the inner loop.",
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 18: unmemoized-map-index-in-render (Pi 589a0f33db)
+    // Flags `new Map(iterable)` or `new Set(iterable)` directly in a React
+    // component render body outside `useMemo(...)`.
+    // -----------------------------------------------------------------------
+    if (
+      ctx.inReactComponent &&
+      !ctx.inUseMemo &&
+      !ctx.inCallback &&
+      ts.isNewExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "Map" || node.expression.text === "Set") &&
+      node.arguments &&
+      node.arguments.length >= 1
+    ) {
+      push(
+        "unmemoized-map-index-in-render",
+        "medium",
+        node,
+        `\`new ${node.expression.text}(...)\` rebuilt on every React render outside \`useMemo\` — allocates a fresh index and breaks \`React.memo\` on child rows.`,
+        `Wrap \`new ${node.expression.text}(...)\` in \`useMemo(() => new ${node.expression.text}(...), [deps])\`.`,
+      );
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 19: hot-render-param-serialization (Pi 813db677d6)
+    // Flags unconditional `JSON.stringify(...)` in a React component or custom
+    // hook (`use*`) render body outside `useMemo`/`useEffect`/event callbacks.
+    // -----------------------------------------------------------------------
+    if (
+      (ctx.inReactComponent || ctx.inReactHook) &&
+      !ctx.inUseMemo &&
+      !ctx.inCallback &&
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === "JSON" &&
+      node.expression.name.text === "stringify"
+    ) {
+      push(
+        "hot-render-param-serialization",
+        "medium",
+        node,
+        "`JSON.stringify(...)` runs unconditionally on every React render/hook call.",
+        "Compare flat param fields against a `useRef` cache first (or memoize the serialized key) so unchanged renders skip serialization.",
+      );
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 20: forward-scan-for-last-match (Pi a8f33fd630, fb693fbc90, 1a97331af1)
+    // Flags `for (let i = 0; i < arr.length; i++)` that overwrites `lastX = ...`
+    // inside an `if` without `break`/`return` instead of scanning backward.
+    // -----------------------------------------------------------------------
+    if (ts.isForStatement(node) && node.initializer && node.condition && node.incrementor) {
+      const initText = node.initializer.getText(sf);
+      const condText = node.condition.getText(sf);
+      const incText = node.incrementor.getText(sf);
+      const isForwardFromZero =
+        /=\s*0\b/.test(initText) &&
+        /<\s*[\w$.]+\.length\b/.test(condText) &&
+        /\+\+|\+=\s*1\b/.test(incText);
+      if (isForwardFromZero) {
+        const bodyText = node.statement.getText(sf);
+        const hasBreakOrReturn = /\b(?:break|return)\b/.test(bodyText);
+        const lastAssignMatch = bodyText.match(/\bif\s*\([\s\S]*?\)\s*\{?[\s\S]*?\b(last[A-Z]\w*)\s*=\s*([^;\n]+)/);
+        if (!hasBreakOrReturn && lastAssignMatch) {
+          const varName = lastAssignMatch[1];
+          const rhs = lastAssignMatch[2];
+          // Ignore accumulators that reference `varName` on the RHS (e.g. `lastEnd = Math.max(lastEnd, ...)`)
+          if (!new RegExp(`\\b${varName}\\b`).test(rhs)) {
+            push(
+              "forward-scan-for-last-match",
+              "medium",
+              node,
+              `Forward loop scans all elements from 0 to find \`${varName}\` without \`break\`.`,
+              `Scan backward (\`for (let i = arr.length - 1; i >= 0; i--)\`) and \`break\` on the first match.`,
+            );
+          }
+        }
+      }
+    }
+
     // Recurse with updated loop / sort / function / React context
     const isTsx = /\.tsx$|\.jsx$/i.test(filePath);
     if (isLoopStatement(node)) {
@@ -683,11 +854,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
-      (node.expression.text === "useMemo" || node.expression.text === "useCallback")
+      (node.expression.text === "useMemo" ||
+        node.expression.text === "useCallback" ||
+        node.expression.text === "useEffect" ||
+        node.expression.text === "useLayoutEffect")
     ) {
       visit(node.expression, ctx);
       for (const arg of node.arguments) {
-        visit(arg, { ...ctx, inUseMemo: true });
+        visit(arg, { ...ctx, inUseMemo: true, inCallback: true });
       }
       return;
     }
@@ -706,11 +880,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const isComponent = Boolean(
         isTsx && fnName && /^[A-Z]/.test(fnName) && node.body && /<[A-Za-z]/.test(node.body.getText(sf)),
       );
+      const isHook = Boolean(fnName && /^use[A-Z]/.test(fnName));
       const nextCtx = {
         ...ctx,
         inFunction: true,
         inReactComponent: isComponent ? true : ctx.inReactComponent,
-        inCallback: isComponent ? false : ctx.inReactComponent ? true : ctx.inCallback,
+        inReactHook: isHook ? true : ctx.inReactHook,
+        inCallback: isComponent || isHook ? false : ctx.inReactComponent || ctx.inReactHook ? true : ctx.inCallback,
       };
       ts.forEachChild(node, (c) => visit(c, nextCtx));
       return;
@@ -723,6 +899,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     inSort: false,
     inFunction: false,
     inReactComponent: false,
+    inReactHook: false,
     inUseMemo: false,
     inCallback: false,
   });
