@@ -35,6 +35,9 @@ const SKIP_DIRS = new Set([
 const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs)$/i;
 const TEST_FILE_RE =
   /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i;
+const SCRIPT_FILE_RE = /(?:^|\/)scripts\//i;
+const CLI_ENTRYPOINT_RE =
+  /^(?:main|cmd[A-Z]|run[A-Z].*(?:Command|Subcommand|Cli)|start[A-Z].*Server)$/;
 const ALWAYS_SKIP_FILE_RE = /(?:\.d\.(?:ts|mts|cts)$|^(?:schema|types)\.ts$)/i;
 
 function normalizeMatcherList(pattern) {
@@ -76,7 +79,7 @@ function matchesAny(relPath, matchers) {
  */
 export function discoverSourceFiles(
   dir,
-  { include, exclude, includeTests = false, testsOnly = false } = {},
+  { include, exclude, includeTests = false, testsOnly = false, skipScripts = false } = {},
 ) {
   const absDir = path.resolve(dir);
   if (!fs.existsSync(absDir)) {
@@ -104,6 +107,7 @@ export function discoverSourceFiles(
       const isTest = TEST_FILE_RE.test(relPath);
       if (testsOnly && !isTest) continue;
       if (!includeTests && !testsOnly && isTest) continue;
+      if (skipScripts && !testsOnly && SCRIPT_FILE_RE.test(relPath)) continue;
       if (includeMatchers.length > 0 && !matchesAny(relPath, includeMatchers)) continue;
       if (excludeMatchers.length > 0 && matchesAny(relPath, excludeMatchers)) continue;
       files.push({ file: absFile, relPath });
@@ -561,11 +565,21 @@ function runWithTimeout(promiseFactory, timeoutMs) {
   });
 }
 
+function groupTargetsByFile(targets) {
+  const groups = new Map();
+  for (const t of targets) {
+    if (!groups.has(t.file)) groups.set(t.file, []);
+    groups.get(t.file).push(t);
+  }
+  return [...groups.values()];
+}
+
 async function runTargetsInWorkerPool({
   targetsToRun,
   concurrency,
   resolvedRepoRoot,
   bundle,
+  fastSweep,
   external,
   smallNs,
   largeN,
@@ -578,8 +592,9 @@ async function runTargetsInWorkerPool({
   ranked,
   failures,
 }) {
-  const poolSize = Math.max(1, Math.min(concurrency, targetsToRun.length));
-  let nextIdx = 0;
+  const fileGroups = groupTargetsByFile(targetsToRun);
+  const poolSize = Math.max(1, Math.min(concurrency, fileGroups.length));
+  let nextGroupIdx = 0;
   let completed = 0;
   let aborted = false;
   const activeWorkers = new Set();
@@ -684,6 +699,7 @@ async function runTargetsInWorkerPool({
           repoRoot: resolvedRepoRoot,
           platform: targetPlatform,
           bundle,
+          fastSweep,
           external,
           smallNs,
           largeN,
@@ -697,61 +713,66 @@ async function runTargetsInWorkerPool({
     let worker = spawnWorker();
     try {
       while (!aborted && !signal?.aborted) {
-        const idx = nextIdx++;
-        if (idx >= targetsToRun.length) break;
-        const target = targetsToRun[idx];
-        onProgress?.({
-          phase: "target:start",
-          index: completed + 1,
-          total: targetsToRun.length,
-          relPath: target.relPath,
-          exportName: target.exportName,
-          elapsedMs: +(performance.now() - startAll).toFixed(1),
-        });
-
-        const res = await runOneOnWorker(worker, target, `${slotId}:${idx}`);
-        if (res.abortedBySignal || aborted) break;
-
-        completed++;
-        if (res.ok) {
-          ranked.push(res.entry);
+        const gIdx = nextGroupIdx++;
+        if (gIdx >= fileGroups.length) break;
+        const group = fileGroups[gIdx];
+        for (let tIdx = 0; tIdx < group.length; tIdx++) {
+          if (aborted || signal?.aborted) break;
+          const target = group[tIdx];
           onProgress?.({
-            phase: "target:done",
-            index: completed,
+            phase: "target:start",
+            index: completed + 1,
             total: targetsToRun.length,
             relPath: target.relPath,
             exportName: target.exportName,
-            entry: res.entry,
-            durationMs: res.entry.durationMs,
             elapsedMs: +(performance.now() - startAll).toFixed(1),
           });
-        } else {
-          const failure = {
-            file: target.file,
-            relPath: target.relPath,
-            exportName: target.exportName,
-            line: target.line,
-            timedOut: Boolean(res.timedOut),
-            error: res.error,
-            durationMs: res.durationMs,
-          };
-          failures.push(failure);
-          onProgress?.({
-            phase: "target:error",
-            index: completed,
-            total: targetsToRun.length,
-            relPath: target.relPath,
-            exportName: target.exportName,
-            timedOut: failure.timedOut,
-            error: failure.error,
-            durationMs: failure.durationMs,
-            elapsedMs: +(performance.now() - startAll).toFixed(1),
-          });
-        }
 
-        if (res.needsRespawn && !aborted && nextIdx < targetsToRun.length) {
-          activeWorkers.delete(worker);
-          worker = spawnWorker();
+          const res = await runOneOnWorker(worker, target, `${slotId}:${gIdx}:${tIdx}`);
+          if (res.abortedBySignal || aborted) break;
+
+          completed++;
+          if (res.ok) {
+            ranked.push(res.entry);
+            onProgress?.({
+              phase: "target:done",
+              index: completed,
+              total: targetsToRun.length,
+              relPath: target.relPath,
+              exportName: target.exportName,
+              entry: res.entry,
+              durationMs: res.entry.durationMs,
+              elapsedMs: +(performance.now() - startAll).toFixed(1),
+            });
+          } else {
+            const failure = {
+              file: target.file,
+              relPath: target.relPath,
+              exportName: target.exportName,
+              line: target.line,
+              timedOut: Boolean(res.timedOut),
+              error: res.error,
+              durationMs: res.durationMs,
+            };
+            failures.push(failure);
+            onProgress?.({
+              phase: "target:error",
+              index: completed,
+              total: targetsToRun.length,
+              relPath: target.relPath,
+              exportName: target.exportName,
+              timedOut: failure.timedOut,
+              error: failure.error,
+              durationMs: failure.durationMs,
+              elapsedMs: +(performance.now() - startAll).toFixed(1),
+            });
+          }
+
+          const hasMore = tIdx + 1 < group.length || nextGroupIdx < fileGroups.length;
+          if (res.needsRespawn && !aborted && hasMore) {
+            activeWorkers.delete(worker);
+            worker = spawnWorker();
+          }
         }
       }
     } finally {
@@ -796,6 +817,8 @@ export async function scanDirectory({
   includeTests = false,
   testsOnly = false,
   skipTrivial = false,
+  skipScripts = false,
+  fastSweep = true,
   concurrency = 1,
   priorityFiles = [],
   onProgress = null,
@@ -810,7 +833,13 @@ export async function scanDirectory({
   const startAll = performance.now();
   const absDir = path.resolve(dir);
   const resolvedRepoRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absDir);
-  const sourceFiles = discoverSourceFiles(absDir, { include, exclude, includeTests, testsOnly });
+  const sourceFiles = discoverSourceFiles(absDir, {
+    include,
+    exclude,
+    includeTests,
+    testsOnly,
+    skipScripts,
+  });
 
   const allDiscovered = [];
   for (const { file, relPath } of sourceFiles) {
@@ -821,6 +850,7 @@ export async function scanDirectory({
       continue;
     }
     for (const exp of exportsInFile) {
+      if (skipScripts && CLI_ENTRYPOINT_RE.test(exp.exportName)) continue;
       allDiscovered.push({
         file,
         relPath,
@@ -837,9 +867,10 @@ export async function scanDirectory({
     : allDiscovered;
   const targetsFilteredTrivial = allDiscovered.length - candidateTargets.length;
   const targetsToRun = selectTargetsBalanced(candidateTargets, maxTargets, priorityFiles);
+  const groupedSeqTargets = groupTargetsByFile(targetsToRun).flat();
   const effectiveConcurrency =
     profileFn === profileTarget && concurrency > 1 && targetsToRun.length > 1
-      ? Math.min(concurrency, targetsToRun.length)
+      ? Math.min(concurrency, groupTargetsByFile(targetsToRun).length)
       : 1;
 
   onProgress?.({
@@ -866,6 +897,7 @@ export async function scanDirectory({
       concurrency: effectiveConcurrency,
       resolvedRepoRoot,
       bundle,
+      fastSweep,
       external,
       smallNs,
       largeN,
@@ -886,24 +918,24 @@ export async function scanDirectory({
     process.on("uncaughtException", swallowSweepAsyncError);
 
     try {
-      for (let i = 0; i < targetsToRun.length; i++) {
+      for (let i = 0; i < groupedSeqTargets.length; i++) {
         if (signal?.aborted) {
           aborted = true;
           onProgress?.({
             phase: "aborted",
             completed: i,
-            total: targetsToRun.length,
+            total: groupedSeqTargets.length,
             elapsedMs: +(performance.now() - startAll).toFixed(1),
           });
           break;
         }
-        const target = targetsToRun[i];
+        const target = groupedSeqTargets[i];
         const t0 = performance.now();
         const targetPlatform = /\.(?:tsx|jsx)$/i.test(target.file) ? "browser" : "node";
         onProgress?.({
           phase: "target:start",
           index: i + 1,
-          total: targetsToRun.length,
+          total: groupedSeqTargets.length,
           relPath: target.relPath,
           exportName: target.exportName,
           elapsedMs: +(performance.now() - startAll).toFixed(1),
@@ -917,6 +949,8 @@ export async function scanDirectory({
                 repoRoot: resolvedRepoRoot,
                 platform: targetPlatform,
                 bundle,
+                reuseFileBundle: true,
+                fastSweep,
                 external,
                 smallNs,
                 largeN,

@@ -33,10 +33,11 @@ const opts = {
   symbolic: true,
   symbolicOnly: false,
   symbolicMaxTargets: 40,
-  symbolicTimeoutMs: 8000,
+  symbolicTimeoutMs: 5000,
   symbolicLargeN: 200,
   symbolicConcurrency: undefined,
   skipTrivial: true,
+  skipScripts: true,
   quiet: false,
   listTools: false,
   help: false,
@@ -61,6 +62,7 @@ for (let i = 0; i < argv.length; i++) {
   } else if (a === "--symbolic-max" && argv[i + 1]) opts.symbolicMaxTargets = Number(argv[++i]);
   else if (a === "--symbolic-all") opts.symbolicMaxTargets = 0;
   else if (a === "--include-trivial") opts.skipTrivial = false;
+  else if (a === "--include-scripts") opts.skipScripts = false;
   else if ((a === "--concurrency" || a === "--symbolic-concurrency") && argv[i + 1]) {
     opts.symbolicConcurrency = Math.max(1, Number(argv[++i]));
   } else if (a === "--symbolic-timeout" && argv[i + 1]) opts.symbolicTimeoutMs = Number(argv[++i]);
@@ -97,8 +99,9 @@ Options:
   --symbolic-max <n>        Max candidate exports to symbolically profile (default: 40; 0 = all)
   --symbolic-all            Profile all non-trivial candidate exports (same as --symbolic-max 0)
   --include-trivial         Include trivial exports (no loops/HOFs/recursion/awaits) in symbolic pass
-  --concurrency <n>         Worker threads for symbolic profiling (default: min(4, cpus - 1))
-  --symbolic-timeout <ms>   Per-target symbolic timeout in ms (default: 8000)
+  --include-scripts         Include scripts/ and CLI command entrypoints in symbolic pass
+  --concurrency <n>         Worker processes for symbolic profiling (default: min(4, cpus - 1))
+  --symbolic-timeout <ms>   Per-target symbolic timeout in ms (default: 5000)
   --symbolic-large-n <n>    Target N for symbolic latency projection (default: 200)
   --include-tests           Include test/spec files in results (excluded by default)
   --tests-only              Scan only test/spec files (for hunting slow test suites)
@@ -181,6 +184,7 @@ try {
     symbolicLargeN: opts.symbolicLargeN,
     symbolicConcurrency: opts.symbolicConcurrency,
     skipTrivial: opts.skipTrivial,
+    skipScripts: opts.skipScripts,
     signal: controller.signal,
     onStaticProgress: (ev) => progress.onStaticProgress(ev),
     onStaticDone: (r) => progress.endStatic(r),

@@ -310,6 +310,9 @@ function isIoBoundaryInstance(val) {
   );
 }
 
+const FILE_BUNDLE_CACHE = new Map();
+const MAX_FILE_BUNDLE_CACHE = 24;
+
 async function prepareAndSearchTarget({
   file,
   sourceText,
@@ -320,6 +323,7 @@ async function prepareAndSearchTarget({
   ioBoundary = "auto",
   bundle = "auto",
   instrumentWorkspace = true,
+  reuseFileBundle = false,
   repoRoot,
   platform = "node",
   external = [],
@@ -358,50 +362,89 @@ async function prepareAndSearchTarget({
     if (!file) {
       throw new Error("profileTarget with `bundle: true` requires `file`");
     }
-    const commonBundleOpts = {
-      entryFile: file,
-      exportName,
-      sourceText,
-      repoRoot,
-      platform,
-      external,
-      stubs,
-    };
-    if (instrumentWorkspace) {
-      bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
-      // Extract only the workspace files that actually survived tree-shaking so dead barrel
-      // re-exports are never AST-instrumented.
-      let allowlist = null;
-      const outKeys = Object.keys(bundleInfo.metafile?.outputs ?? {});
-      if (outKeys.length > 0) {
-        const outInputs = bundleInfo.metafile.outputs[outKeys[0]]?.inputs ?? {};
-        const usedWs = new Set();
-        for (const [relPath, info] of Object.entries(outInputs)) {
-          const norm = relPath.replaceAll("\\", "/");
-          if (info?.bytesInOutput > 0 && !/(?:^|\/)node_modules(?:\/|$)/.test(norm)) {
-            usedWs.add(norm);
-          }
-        }
-        // Always include the entry file itself
-        const relEntry = path.relative(bundleInfo.repoRoot, path.resolve(file)).replaceAll("\\", "/");
-        usedWs.add(relEntry);
-        if (usedWs.size > 0) allowlist = usedWs;
-      }
-      instBundleInfo = await bundleSlice({
-        ...commonBundleOpts,
-        instrumentWorkspace: true,
-        instrumentAllowlist: allowlist,
-      });
-      instSource = instBundleInfo.bundledCode;
-      preInstrumented = instBundleInfo.instrumented;
+    const canReuseBundle =
+      reuseFileBundle &&
+      sourceText === undefined &&
+      !hasMocks &&
+      external.length === 0 &&
+      Object.keys(stubs ?? {}).length === 0;
+    const bundleCacheKey = canReuseBundle
+      ? `${path.resolve(file)}\0${platform}\0${instrumentWorkspace ? 1 : 0}\0${repoRoot ?? ""}`
+      : null;
+    const cachedBundle = bundleCacheKey ? FILE_BUNDLE_CACHE.get(bundleCacheKey) : null;
+
+    if (cachedBundle) {
+      bundleInfo = cachedBundle.bundleInfo;
+      instBundleInfo = cachedBundle.instBundleInfo;
+      instSource = cachedBundle.instSource;
+      preInstrumented = cachedBundle.preInstrumented;
+      execSource = cachedBundle.execSource;
+      execFilename = cachedBundle.execFilename;
+      precompiled = true;
+      extraTypeSources = cachedBundle.extraTypeSources;
     } else {
-      bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
-      instSource = bundleInfo.bundledCode;
+      const commonBundleOpts = {
+        entryFile: file,
+        // Preserve all exports when caching the bundle across multiple exports in the same file.
+        exportName: canReuseBundle ? undefined : exportName,
+        sourceText,
+        repoRoot,
+        platform,
+        external,
+        stubs,
+      };
+      if (instrumentWorkspace) {
+        bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
+        // Extract only the workspace files that actually survived tree-shaking so dead barrel
+        // re-exports are never AST-instrumented.
+        let allowlist = null;
+        const outKeys = Object.keys(bundleInfo.metafile?.outputs ?? {});
+        if (outKeys.length > 0) {
+          const outInputs = bundleInfo.metafile.outputs[outKeys[0]]?.inputs ?? {};
+          const usedWs = new Set();
+          for (const [relPath, info] of Object.entries(outInputs)) {
+            const norm = relPath.replaceAll("\\", "/");
+            if (info?.bytesInOutput > 0 && !/(?:^|\/)node_modules(?:\/|$)/.test(norm)) {
+              usedWs.add(norm);
+            }
+          }
+          // Always include the entry file itself
+          const relEntry = path.relative(bundleInfo.repoRoot, path.resolve(file)).replaceAll("\\", "/");
+          usedWs.add(relEntry);
+          if (usedWs.size > 0) allowlist = usedWs;
+        }
+        instBundleInfo = await bundleSlice({
+          ...commonBundleOpts,
+          instrumentWorkspace: true,
+          instrumentAllowlist: allowlist,
+        });
+        instSource = instBundleInfo.bundledCode;
+        preInstrumented = instBundleInfo.instrumented;
+      } else {
+        bundleInfo = await bundleSlice({ ...commonBundleOpts, instrumentWorkspace: false });
+        instSource = bundleInfo.bundledCode;
+      }
+      execSource = bundleInfo.bundledCode;
+      execFilename = `bundle:${path.basename(file)}.cjs`;
+      precompiled = true;
+      extraTypeSources = collectImportedTypeSources(file, { repoRoot: bundleInfo.repoRoot });
+
+      if (bundleCacheKey) {
+        if (FILE_BUNDLE_CACHE.size >= MAX_FILE_BUNDLE_CACHE) {
+          const oldest = FILE_BUNDLE_CACHE.keys().next().value;
+          if (oldest !== undefined) FILE_BUNDLE_CACHE.delete(oldest);
+        }
+        FILE_BUNDLE_CACHE.set(bundleCacheKey, {
+          bundleInfo,
+          instBundleInfo,
+          instSource,
+          preInstrumented,
+          execSource,
+          execFilename,
+          extraTypeSources,
+        });
+      }
     }
-    execSource = bundleInfo.bundledCode;
-    execFilename = `bundle:${path.basename(file)}.cjs`;
-    precompiled = true;
-    extraTypeSources = collectImportedTypeSources(file, { repoRoot: bundleInfo.repoRoot });
   }
 
   // Set up deterministic symbolic I/O boundary when requested or auto-detected
@@ -601,6 +644,22 @@ async function prepareAndSearchTarget({
   };
 }
 
+async function quickMeasurePerCallMs(fn, minDurationMs = 5) {
+  // Single warmup call
+  const warm = fn();
+  if (warm && typeof warm.then === "function") await warm;
+  let iters = 0;
+  const start = performance.now();
+  let elapsed = 0;
+  while (elapsed < minDurationMs && iters < 2000) {
+    const ret = fn();
+    if (ret && typeof ret.then === "function") await ret;
+    iters++;
+    elapsed = performance.now() - start;
+  }
+  return { perCallMs: iters > 0 ? elapsed / iters : 0, iters };
+}
+
 async function projectSinglePath({
   prepared,
   templateInput,
@@ -608,6 +667,7 @@ async function projectSinglePath({
   largeN,
   calibrationDurationMs,
   samplingIntervalUs,
+  fastSweep = false,
 }) {
   const {
     inst,
@@ -630,14 +690,62 @@ async function projectSinglePath({
     smallNs,
   });
 
-  // 3. Single tiny real V8 CPU profile at calN on the uninstrumented target
-  // Detach symbolic clock bridge during raw V8 calibration so proxies bound to instIoBoundary
-  // do not record symbolic trace state during calibration.
+  // 3. Calibration at calN on the uninstrumented target
   if (instIoBoundary) {
     instIoBoundary.attachClockBridge(null);
   }
   const calN = smallNs[smallNs.length - 1];
   const calInput = resolvedScale(templateInput, calN);
+
+  if (fastSweep) {
+    // Stage 1: cheap ~5ms wall-clock probe without node:inspector overhead.
+    // Only escalate to full V8 CPU profiling if the target is superlinear, a serial waterfall, or slow.
+    const quick = await quickMeasurePerCallMs(() => resolvedInvoke(rawFn, calInput), 5);
+    const defaultLargeN = typeof largeN === "number" ? largeN : 500;
+    const scaleFactor =
+      calN > 0 ? Math.pow(defaultLargeN / calN, Math.max(0, scaling.globalAlpha)) : 1;
+    const estCpuMs = quick.perCallMs * scaleFactor;
+    const quickIo = computeIoWallTimeModel({
+      ioPoints: scaling.ioPoints,
+      calN,
+      largeN: defaultLargeN,
+      calCpuMs: quick.perCallMs,
+      predictedCpuMs: estCpuMs,
+    });
+    const needsFullV8 =
+      scaling.globalAlpha >= 1.25 ||
+      quickIo.ioPattern === "serial-waterfall" ||
+      estCpuMs >= 10 ||
+      quickIo.predictedTotalWallMs >= 10;
+
+    if (!needsFullV8) {
+      if (instIoBoundary) {
+        instIoBoundary.attachClockBridge(inst.clockBridge);
+      }
+      return {
+        scaling,
+        calN,
+        calProfile: {
+          perCallMs: quick.perCallMs,
+          iters: quick.iters,
+          totalHits: 0,
+          hotspots: [],
+          profile: null,
+        },
+        projection: {
+          predictedLargeMs: estCpuMs,
+          effectiveScale: scaleFactor,
+          hotspots: [],
+          frameScales: {},
+          cpuProfile: null,
+        },
+        ioBreakdown: quickIo,
+        effectiveLargeN: defaultLargeN,
+        largeNRec: null,
+      };
+    }
+  }
+
   const calProfile = await captureRealV8Profile(() => resolvedInvoke(rawFn, calInput), {
     minDurationMs: calibrationDurationMs,
     samplingIntervalUs,
@@ -705,6 +813,8 @@ export async function profileTarget({
   ioBoundary = "auto",
   bundle = "auto",
   instrumentWorkspace = true,
+  reuseFileBundle = false,
+  fastSweep = false,
   repoRoot,
   platform = "node",
   external = [],
@@ -729,6 +839,7 @@ export async function profileTarget({
     ioBoundary,
     bundle,
     instrumentWorkspace,
+    reuseFileBundle,
     repoRoot,
     platform,
     external,
@@ -751,6 +862,7 @@ export async function profileTarget({
       largeN,
       calibrationDurationMs,
       samplingIntervalUs,
+      fastSweep,
     });
 
   const seedCost = search.discovered[0]?.cost ?? 0;

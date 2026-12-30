@@ -18,6 +18,8 @@ process.on("message", async (msg) => {
       repoRoot: options.repoRoot,
       platform: options.platform,
       bundle: options.bundle,
+      reuseFileBundle: true,
+      fastSweep: options.fastSweep !== false,
       external: options.external,
       smallNs: options.smallNs,
       largeN: options.largeN,

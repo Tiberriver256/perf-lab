@@ -1,10 +1,17 @@
-import fs from "node:fs";
-import path from "node:path";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { builtinModules } from "node:module";
+import os from "node:os";
+import path from "node:path";
 import esbuild from "esbuild";
 import ts from "typescript";
 import { instrumentSource } from "./instrument.mjs";
+
+const DISK_AST_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-ast-cache-v2");
+let diskAstCacheReady = false;
+let diskAstCacheHits = 0;
+const importedTypeSourcesCache = new Map();
+const MAX_TYPE_SOURCES_CACHE = 128;
 
 const NODE_BUILTINS = new Set([
   ...builtinModules,
@@ -129,6 +136,61 @@ function rebaseInstrumentedEntry(entry, idState) {
   };
 }
 
+function readDiskAstCache(key) {
+  try {
+    const filePath = path.join(DISK_AST_CACHE_DIR, `${key}.json`);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (!raw || typeof raw.code !== "string") return null;
+    return {
+      code: raw.code,
+      branchMeta: new Map(raw.branchMeta ?? []),
+      awaitMeta: new Map(raw.awaitMeta ?? []),
+      fnMeta: new Map(raw.fnMeta ?? []),
+      bodyRegexes: raw.bodyRegexes ?? [],
+      branchCount: raw.branchCount ?? 0,
+      loopCount: raw.loopCount ?? 0,
+      awaitCount: raw.awaitCount ?? 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeDiskAstCache(key, entry) {
+  try {
+    if (!diskAstCacheReady) {
+      fs.mkdirSync(DISK_AST_CACHE_DIR, { recursive: true });
+      diskAstCacheReady = true;
+    }
+    const finalPath = path.join(DISK_AST_CACHE_DIR, `${key}.json`);
+    if (fs.existsSync(finalPath)) return;
+    const tmpPath = `${finalPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    const payload = JSON.stringify({
+      code: entry.code,
+      branchMeta: [...entry.branchMeta.entries()],
+      awaitMeta: [...entry.awaitMeta.entries()],
+      fnMeta: [...entry.fnMeta.entries()],
+      bodyRegexes: entry.bodyRegexes,
+      branchCount: entry.branchCount,
+      loopCount: entry.loopCount,
+      awaitCount: entry.awaitCount,
+    });
+    fs.writeFileSync(tmpPath, payload);
+    try {
+      fs.renameSync(tmpPath, finalPath);
+    } catch {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup race
+      }
+    }
+  } catch {
+    // Disk cache is strictly best-effort; never fail bundling on FS errors.
+  }
+}
+
 function instrumentWithCache(raw, relFile, idState, useAstCache) {
   if (!useAstCache) {
     const res = instrumentSource(raw, relFile, { transpile: false, idState });
@@ -143,19 +205,28 @@ function instrumentWithCache(raw, relFile, idState, useAstCache) {
     cacheHit = true;
     astCacheTotalHits++;
   } else {
-    astCacheTotalMisses++;
-    const localIds = { nextBranchId: 1, nextLoopId: 1, nextAwaitId: 1 };
-    const fresh = instrumentSource(raw, relFile, { transpile: false, idState: localIds });
-    entry = {
-      code: fresh.code,
-      branchMeta: fresh.branchMeta,
-      awaitMeta: fresh.awaitMeta,
-      fnMeta: fresh.fnMeta,
-      bodyRegexes: fresh.bodyRegexes,
-      branchCount: localIds.nextBranchId - 1,
-      loopCount: localIds.nextLoopId - 1,
-      awaitCount: localIds.nextAwaitId - 1,
-    };
+    const diskEntry = readDiskAstCache(key);
+    if (diskEntry) {
+      entry = diskEntry;
+      cacheHit = true;
+      astCacheTotalHits++;
+      diskAstCacheHits++;
+    } else {
+      astCacheTotalMisses++;
+      const localIds = { nextBranchId: 1, nextLoopId: 1, nextAwaitId: 1 };
+      const fresh = instrumentSource(raw, relFile, { transpile: false, idState: localIds });
+      entry = {
+        code: fresh.code,
+        branchMeta: fresh.branchMeta,
+        awaitMeta: fresh.awaitMeta,
+        fnMeta: fresh.fnMeta,
+        bodyRegexes: fresh.bodyRegexes,
+        branchCount: localIds.nextBranchId - 1,
+        loopCount: localIds.nextLoopId - 1,
+        awaitCount: localIds.nextAwaitId - 1,
+      };
+      writeDiskAstCache(key, entry);
+    }
     if (astInstrumentCache.size >= MAX_AST_CACHE_ENTRIES) {
       const oldestKey = astInstrumentCache.keys().next().value;
       if (oldestKey !== undefined) astInstrumentCache.delete(oldestKey);
@@ -186,7 +257,14 @@ export function getAstCacheStats() {
 export function clearAstCache() {
   astInstrumentCache.clear();
   astCacheTotalHits = 0;
+  diskAstCacheHits = 0;
   astCacheTotalMisses = 0;
+  diskAstCacheReady = false;
+  try {
+    fs.rmSync(DISK_AST_CACHE_DIR, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
 }
 
 function fileExists(p) {
@@ -540,6 +618,10 @@ export function collectImportedTypeSources(
 ) {
   const absEntry = path.resolve(entryFile);
   const root = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absEntry);
+  const cacheKey = `${absEntry}\0${root}\0${maxDepth}\0${maxFiles}`;
+  if (importedTypeSourcesCache.has(cacheKey)) {
+    return importedTypeSourcesCache.get(cacheKey);
+  }
   const workspacePackages = discoverWorkspacePackages(root);
 
   const visited = new Set([absEntry]);
@@ -633,6 +715,11 @@ export function collectImportedTypeSources(
     }
   }
 
+  if (importedTypeSourcesCache.size >= MAX_TYPE_SOURCES_CACHE) {
+    const oldest = importedTypeSourcesCache.keys().next().value;
+    if (oldest !== undefined) importedTypeSourcesCache.delete(oldest);
+  }
+  importedTypeSourcesCache.set(cacheKey, extraTypeSources);
   return extraTypeSources;
 }
 
