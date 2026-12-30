@@ -784,17 +784,11 @@ function collectMembersIntoSchema(
 ) {
   let hasCallSignature = false;
   let callSignatureReturn = null;
+  let hasConstructSignature = false;
+  let constructSignatureReturn = null;
   for (const member of members) {
-    if (isNonPublicClassMember(member)) continue;
-    if (ts.isCallSignatureDeclaration(member)) {
-      hasCallSignature = true;
-      if (!callSignatureReturn) {
-        callSignatureReturn = member.type
-          ? typeNodeToSchema(member.type, decls, sf, seen)
-          : { kind: "undefined" };
-      }
-      continue;
-    }
+    // Constructor parameter properties (`public readonly foo: T`) are public instance fields
+    // even when the constructor itself is `private` or `protected` (factory-instantiated classes).
     if (ts.isConstructorDeclaration(member)) {
       for (const param of member.parameters) {
         if (!ts.isIdentifier(param.name)) continue;
@@ -811,6 +805,25 @@ function collectMembersIntoSchema(
           schema: param.type ? typeNodeToSchema(param.type, decls, sf, seen) : { kind: "unknown" },
           optional: Boolean(param.questionToken),
         };
+      }
+      continue;
+    }
+    if (isNonPublicClassMember(member)) continue;
+    if (ts.isCallSignatureDeclaration(member)) {
+      hasCallSignature = true;
+      if (!callSignatureReturn) {
+        callSignatureReturn = member.type
+          ? typeNodeToSchema(member.type, decls, sf, seen)
+          : { kind: "undefined" };
+      }
+      continue;
+    }
+    if (ts.isConstructSignatureDeclaration(member)) {
+      hasConstructSignature = true;
+      if (!constructSignatureReturn) {
+        constructSignatureReturn = member.type
+          ? typeNodeToSchema(member.type, decls, sf, seen)
+          : { kind: "object", props: {} };
       }
       continue;
     }
@@ -909,6 +922,14 @@ function collectMembersIntoSchema(
       asyncMethods,
       syncMethods,
       props,
+    };
+  }
+  if (hasConstructSignature) {
+    return {
+      kind: "constructor",
+      ...(name ? { name } : {}),
+      props,
+      instanceSchema: constructSignatureReturn ?? { kind: "object", props: {} },
     };
   }
   if (hasCallSignature && Object.keys(props).length === 0) {
@@ -2018,11 +2039,24 @@ function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {
     delete target.length;
     delete target.name;
   }
+  const childProxyCache = new Map();
+  let returnProxyCache = null;
+  let arrayElemProxyCache = null;
+  let mapValueProxyCache = null;
+  let applyCalls = 0;
+
   const proxy = new Proxy(target, {
     apply(_t, _thisArg, _args) {
       record.isCallable = true;
       if (!record.returnRecord) record.returnRecord = createShapeRecord(`${record.name ?? "fn"}()`);
-      return createRecordingProxy(record.returnRecord, { depth: depth + 1, fixedKeyValue });
+      if (++applyCalls > 8) return undefined;
+      if (!returnProxyCache) {
+        returnProxyCache = createRecordingProxy(record.returnRecord, {
+          depth: depth + 1,
+          fixedKeyValue,
+        });
+      }
+      return returnProxyCache;
     },
     construct(_t, _args) {
       record.isConstructor = true;
@@ -2061,7 +2095,13 @@ function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {
         record.isArray = true;
         if (!record.arrayElemRecord) record.arrayElemRecord = createShapeRecord("item");
         return function* () {
-          yield createRecordingProxy(record.arrayElemRecord, { depth: depth + 1, fixedKeyValue });
+          if (!arrayElemProxyCache) {
+            arrayElemProxyCache = createRecordingProxy(record.arrayElemRecord, {
+              depth: depth + 1,
+              fixedKeyValue,
+            });
+          }
+          yield arrayElemProxyCache;
         };
       }
       if (
@@ -2117,15 +2157,28 @@ function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {
         record.methods.add(prop);
         if (!record.mapValueRecord) record.mapValueRecord = createShapeRecord("value");
         if (prop === "get") {
-          return () =>
-            createRecordingProxy(record.mapValueRecord, { depth: depth + 1, fixedKeyValue });
+          return () => {
+            if (!mapValueProxyCache) {
+              mapValueProxyCache = createRecordingProxy(record.mapValueRecord, {
+                depth: depth + 1,
+                fixedKeyValue,
+              });
+            }
+            return mapValueProxyCache;
+          };
         }
         if (prop === "has") return () => true;
         if (prop === "keys") return () => [fixedKeyValue];
         if (prop === "values") {
-          return () => [
-            createRecordingProxy(record.mapValueRecord, { depth: depth + 1, fixedKeyValue }),
-          ];
+          return () => {
+            if (!mapValueProxyCache) {
+              mapValueProxyCache = createRecordingProxy(record.mapValueRecord, {
+                depth: depth + 1,
+                fixedKeyValue,
+              });
+            }
+            return [mapValueProxyCache];
+          };
         }
         if (prop === "entries") {
           return () => [
@@ -2217,14 +2270,21 @@ function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {
       }
       const childRecord = record.props.get(prop);
 
-      // For key-like primitive properties (e.g. `id`), return a concrete string so
-      // `previousRowsById.get(row.id)` matches the Map key `"sym_0"`!
+      // For key-like primitive properties (e.g. `id`, `parentId`), return a concrete string so
+      // `previousRowsById.get(row.id)` matches the Map key `"sym_0"` and `Set.add(node.parentId)`
+      // does not mint unbounded unique Proxy identities.
       if (prop === "id" || prop === "key") {
         childRecord.isString = true;
         return fixedKeyValue;
       }
 
-      return createRecordingProxy(childRecord, { depth: depth + 1, fixedKeyValue });
+      if (!childProxyCache.has(prop)) {
+        childProxyCache.set(
+          prop,
+          createRecordingProxy(childRecord, { depth: depth + 1, fixedKeyValue }),
+        );
+      }
+      return childProxyCache.get(prop);
     },
     ownKeys(_t) {
       const extra = depth > 0 ? ["prototype"] : [];
@@ -2356,6 +2416,139 @@ function makeBuiltinExternalValue(typeName, index = 0) {
   if (!typeName) return undefined;
   const short = typeName.includes(".") ? typeName.split(".").pop() : typeName;
   switch (short) {
+    case "HTMLElement":
+    case "Element":
+    case "SVGElement":
+    case "HTMLDivElement":
+    case "HTMLCanvasElement":
+    case "HTMLInputElement":
+    case "HTMLTextAreaElement":
+    case "Node": {
+      return {
+        tagName: "DIV",
+        nodeName: "DIV",
+        children: [],
+        childNodes: [],
+        style: {
+          setProperty() {},
+          removeProperty() {},
+          getPropertyValue: () => "",
+        },
+        dataset: {},
+        classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+        textContent: "",
+        innerHTML: "",
+        scrollWidth: 100,
+        scrollHeight: 20,
+        offsetWidth: 100,
+        offsetHeight: 20,
+        clientWidth: 100,
+        clientHeight: 20,
+        setAttribute() {},
+        getAttribute: () => null,
+        removeAttribute() {},
+        appendChild(child) {
+          this.children.push(child);
+          this.childNodes.push(child);
+          return child;
+        },
+        removeChild(child) {
+          return child;
+        },
+        remove() {},
+        focus() {},
+        blur() {},
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: () => true,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getBoundingClientRect: () => ({
+          top: 0,
+          left: 0,
+          right: 100,
+          bottom: 20,
+          width: 100,
+          height: 20,
+          x: 0,
+          y: 0,
+        }),
+        getContext: () => null,
+      };
+    }
+    case "Document":
+    case "HTMLDocument":
+    case "ShadowRoot": {
+      const makeEl = (tag = "div") => {
+        const el = {
+          tagName: String(tag).toUpperCase(),
+          nodeName: String(tag).toUpperCase(),
+          children: [],
+          childNodes: [],
+          style: {
+            setProperty() {},
+            removeProperty() {},
+            getPropertyValue: () => "",
+          },
+          dataset: {},
+          classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+          textContent: "",
+          innerHTML: "",
+          scrollWidth: 100,
+          scrollHeight: 20,
+          offsetWidth: 100,
+          offsetHeight: 20,
+          clientWidth: 100,
+          clientHeight: 20,
+          setAttribute() {},
+          getAttribute: () => null,
+          removeAttribute() {},
+          appendChild(child) {
+            this.children.push(child);
+            this.childNodes.push(child);
+            return child;
+          },
+          removeChild(child) {
+            return child;
+          },
+          remove() {},
+          addEventListener() {},
+          removeEventListener() {},
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          getBoundingClientRect: () => ({
+            top: 0,
+            left: 0,
+            right: 100,
+            bottom: 20,
+            width: 100,
+            height: 20,
+            x: 0,
+            y: 0,
+          }),
+          getContext: () => null,
+        };
+        return el;
+      };
+      const body = makeEl("body");
+      const head = makeEl("head");
+      const documentElement = makeEl("html");
+      return {
+        nodeName: "#document",
+        body,
+        head,
+        documentElement,
+        createElement: (tag) => makeEl(tag),
+        createElementNS: (_ns, tag) => makeEl(tag),
+        createTextNode: (text) => ({ nodeType: 3, textContent: String(text ?? "") }),
+        createDocumentFragment: () => makeEl("#document-fragment"),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      };
+    }
     case "ReadableStream": {
       const chunk = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
       if (typeof ReadableStream === "function") {
@@ -2587,7 +2780,14 @@ function buildFluentDbProxyFromSchema(schema, { propName = null, ioBoundary = nu
   return createFluentDbProxy(clientName);
 }
 
-function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null, depth = 0) {
+function buildProbeValue(
+  schema,
+  recordsByTag,
+  tagPrefix,
+  ioBoundary = null,
+  depth = 0,
+  { omitOptional = false } = {},
+) {
   if (depth > 8) return undefined;
   if (schema?.kind === "async-client") {
     return buildAsyncClientProxyFromSchema(schema, { propName: tagPrefix, ioBoundary });
@@ -2623,9 +2823,41 @@ function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null, dep
     }
     const ret = schema.returnSchema;
     if (ret && ret.kind !== "undefined" && ret.kind !== "null") {
-      return () => buildProbeValue(ret, recordsByTag, `${tagPrefix}()`, ioBoundary, depth + 1);
+      let calls = 0;
+      return () => {
+        if (++calls > 8) {
+          if (ret.kind === "array") return [];
+          if (ret.kind === "map") return new Map();
+          if (ret.kind === "set") return new Set();
+          return undefined;
+        }
+        return buildProbeValue(ret, recordsByTag, `${tagPrefix}()`, ioBoundary, depth + 1);
+      };
     }
     return () => {};
+  }
+  if (schema.kind === "constructor") {
+    const instSchema = schema.instanceSchema;
+    const ctorFn = function ProbeCtor() {
+      return instSchema
+        ? buildProbeValue(instSchema, recordsByTag, `new ${tagPrefix}()`, ioBoundary, depth + 1, {
+            omitOptional,
+          })
+        : {};
+    };
+    for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+      if (k === "prototype" || k === "length" || k === "name") continue;
+      if (omitOptional && propInfo.optional) continue;
+      ctorFn[k] = buildProbeValue(
+        propInfo.schema,
+        recordsByTag,
+        `${tagPrefix}.${k}`,
+        ioBoundary,
+        depth + 1,
+        { omitOptional },
+      );
+    }
+    return ctorFn;
   }
   if (schema.kind === "react-node") return "sym_node";
   if (schema.kind === "array") {
@@ -2661,12 +2893,14 @@ function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null, dep
   if (schema.kind === "object") {
     const obj = {};
     for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+      if (omitOptional && propInfo.optional) continue;
       obj[k] = buildProbeValue(
         propInfo.schema,
         recordsByTag,
         `${tagPrefix}.${k}`,
         ioBoundary,
         depth + 1,
+        { omitOptional },
       );
     }
     if (schema.incomplete) {
@@ -2777,12 +3011,14 @@ function mergeDiscoveredIntoSchema(schema, recordsByTag, tagPrefix) {
  * Run `rawFn` once with recording Proxy values for any `unknown` or `external`
  * schema nodes, returning refined parameter schemas with discovered nested shapes.
  */
-export function discoverShapeWithProxy(rawFn, params) {
+export function discoverShapeWithProxy(rawFn, params, { omitOptional = false } = {}) {
   const needs = params.some((p) => schemaNeedsDiscovery(p.schema));
   if (!needs || typeof rawFn !== "function") return params;
 
   const recordsByTag = new Map();
-  const probeArgs = params.map((p, i) => buildProbeValue(p.schema, recordsByTag, `p${i}`));
+  const probeArgs = params.map((p, i) =>
+    buildProbeValue(p.schema, recordsByTag, `p${i}`, null, 0, { omitOptional }),
+  );
 
   try {
     const ret = rawFn(...probeArgs);
@@ -2833,7 +3069,7 @@ function makeSampleString(propName, index = 0) {
     return "global";
   }
   if (propName && /kind|type/i.test(propName)) {
-    return "item";
+    return index === 0 ? "item" : `item_${index}`;
   }
   return index === 0 ? "sample" : `sample_${index}`;
 }
@@ -2899,7 +3135,7 @@ function generateValueFromSchema(
     case "boolean":
       if (
         propName &&
-        /^_?(?:closing|closed|isClosed|aborted|isAborted|destroyed|isDestroyed|disposed|isDisposed|stopped|isStopped|cancell?ed|isCancell?ed|disabled|isDisabled)$/i.test(
+        /^_?(?:closing|closed|isClosed|aborted|isAborted|destroyed|isDestroyed|disposed|isDisposed|stopped|isStopped|cancell?ed|isCancell?ed|disabled|isDisabled|ignore|ignored|isIgnored|skip|skipped|hidden|isHidden)$/i.test(
           propName,
         )
       ) {
@@ -2975,7 +3211,7 @@ function generateValueFromSchema(
       // shared per-method budget so freshly-minted chained closures (`index().get().values()`) are bounded too.
       if (
         (propName &&
-          /^(?:get|find|lookup|parent|resolve)/i.test(propName) &&
+          /(?:get|find|lookup|parent|resolve)/i.test(propName) &&
           (retSchema.optional || retSchema.nullable || retSchema.kind === "object")) ||
         retSchema.kind === "array" ||
         retSchema.kind === "map" ||
@@ -3133,9 +3369,39 @@ function generateValueFromSchema(
       };
     }
     case "constructor": {
-      return function MockCtor() {
+      const instSchema = schema.instanceSchema;
+      const ctorFn = function MockCtor() {
+        if (instSchema && depth < 10) {
+          return generateValueFromSchema(instSchema, {
+            mode,
+            propName,
+            index,
+            ioBoundary,
+            depth: depth + 1,
+            ancestors,
+            currentObjectName,
+            inFnReturn: true,
+          });
+        }
         return {};
       };
+      for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+        if (k === "prototype" || k === "length" || k === "name") continue;
+        const subSchema = propInfo.optional
+          ? { ...propInfo.schema, optional: true }
+          : propInfo.schema;
+        ctorFn[k] = generateValueFromSchema(subSchema, {
+          mode,
+          propName: k,
+          index,
+          ioBoundary,
+          depth: depth + 1,
+          ancestors,
+          currentObjectName: schema.name ?? currentObjectName,
+          inFnReturn,
+        });
+      }
+      return ctorFn;
     }
     case "map": {
       if (mode === "minimal" || schemaContainsRecursiveRef(schema.value) || depth >= 4) {
@@ -4510,7 +4776,7 @@ export function synthesizeConstructorArgs({
   if (!inferred.found || inferred.params.length === 0) {
     return [];
   }
-  const buildArgs = (params) =>
+  const buildArgs = (params, mode = "active") =>
     params.map((p) =>
       p.hasDefault &&
       p.schema &&
@@ -4519,20 +4785,43 @@ export function synthesizeConstructorArgs({
       p.schema.kind !== "number"
         ? undefined
         : generateValueFromSchema(p.schema, {
-            mode: "active",
+            mode,
             propName: p.name,
             hint: inferred.bodyHints.get(p.name) ?? null,
             ioBoundary,
           }),
     );
-  const initialArgs = buildArgs(inferred.params);
+  const initialArgs = buildArgs(inferred.params, "active");
   if (typeof Ctor === "function") {
     try {
       new Ctor(...initialArgs);
       return initialArgs;
     } catch {
-      const refined = discoverShapeWithProxy((...args) => new Ctor(...args), inferred.params);
-      return buildArgs(refined);
+      const minimalArgs = buildArgs(inferred.params, "minimal");
+      try {
+        new Ctor(...minimalArgs);
+        return minimalArgs;
+      } catch {
+        const refinedMinProbe = discoverShapeWithProxy(
+          (...args) => new Ctor(...args),
+          inferred.params,
+          { omitOptional: true },
+        );
+        const refinedMinArgs = buildArgs(refinedMinProbe, "minimal");
+        try {
+          new Ctor(...refinedMinArgs);
+          return refinedMinArgs;
+        } catch {
+          const refined = discoverShapeWithProxy((...args) => new Ctor(...args), inferred.params);
+          const refinedMinimal = buildArgs(refined, "minimal");
+          try {
+            new Ctor(...refinedMinimal);
+            return refinedMinimal;
+          } catch {
+            return buildArgs(refined, "active");
+          }
+        }
+      }
     }
   }
   return initialArgs;

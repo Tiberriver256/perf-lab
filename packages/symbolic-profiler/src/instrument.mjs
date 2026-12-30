@@ -787,6 +787,18 @@ function makeSandboxGlobals(
     process: safeProcess,
     URL,
     URLSearchParams,
+    navigator: {
+      userAgent: "Mozilla/5.0",
+      platform: "Linux x86_64",
+      language: "en-US",
+      languages: ["en-US"],
+      maxTouchPoints: 0,
+    },
+    requestAnimationFrame: (cb) => {
+      queueMicrotask(() => cb(0));
+      return 1;
+    },
+    cancelAnimationFrame: () => {},
     window: {
       location: {
         href: "https://example.com/",
@@ -795,7 +807,18 @@ function makeSandboxGlobals(
         search: "",
         hash: "",
       },
-      navigator: { userAgent: "Mozilla/5.0" },
+      navigator: {
+        userAgent: "Mozilla/5.0",
+        platform: "Linux x86_64",
+        language: "en-US",
+        languages: ["en-US"],
+        maxTouchPoints: 0,
+      },
+      indexedDB: {
+        databases: async () => [],
+        open: () => ({ addEventListener() {}, removeEventListener() {} }),
+        deleteDatabase: () => ({ addEventListener() {}, removeEventListener() {} }),
+      },
       addEventListener: () => {},
       removeEventListener: () => {},
       matchMedia: () => ({

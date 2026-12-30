@@ -2240,10 +2240,31 @@ export function createWorkspaceModuleLoader({
       };
     }
 
+    if (typeof globalThis.requestAnimationFrame === "undefined") {
+      globalThis.requestAnimationFrame = (cb) => {
+        const h = setTimeout(() => cb(Date.now()), 0);
+        if (h?.unref) h.unref();
+        return h;
+      };
+    }
+    if (typeof globalThis.cancelAnimationFrame === "undefined") {
+      globalThis.cancelAnimationFrame = (h) => clearTimeout(h);
+    }
+
     // Whenever `window` exists (including from a previously loaded browser/TSX module in the
     // same process), ensure `document`, `self`, and observer constructors also exist so
     // `typeof window !== "undefined"` guards never crash on missing DOM globals.
     if (typeof globalThis.window !== "undefined") {
+      if (typeof globalThis.window.indexedDB === "undefined") {
+        globalThis.window.indexedDB = {
+          databases: async () => [],
+          open: () => ({ addEventListener() {}, removeEventListener() {} }),
+          deleteDatabase: () => ({ addEventListener() {}, removeEventListener() {} }),
+        };
+      }
+      if (typeof globalThis.indexedDB === "undefined") {
+        globalThis.indexedDB = globalThis.window.indexedDB;
+      }
       if (typeof globalThis.document === "undefined") {
         const doc = globalThis.window.document ?? createLightweightDocumentStub();
         globalThis.document = doc;

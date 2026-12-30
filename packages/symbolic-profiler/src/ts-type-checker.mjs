@@ -493,9 +493,17 @@ export function tsTypeToSchema(
     };
   }
 
-  // Callable function types (with no significant own properties)
+  // Callable / constructible types (with no significant own properties)
   const callSigs = type.getCallSignatures();
+  const constructSigs = type.getConstructSignatures();
   const typeProps = checker.getPropertiesOfType(type);
+  if (constructSigs.length > 0 && typeProps.length === 0) {
+    const retType = constructSigs[0].getReturnType();
+    return {
+      kind: "constructor",
+      instanceSchema: tsTypeToSchema(checker, retType, location, seen, depth + 1, budget),
+    };
+  }
   if (callSigs.length > 0 && typeProps.length === 0) {
     const retType = callSigs[0].getReturnType();
     const prom = unwrapPromiseType(checker, retType);
@@ -626,6 +634,16 @@ export function tsTypeToSchema(
                 ts.TypeFlags.Unknown)) !==
             0,
         ));
+
+    if (constructSigs.length > 0) {
+      const retType = constructSigs[0].getReturnType();
+      return {
+        kind: "constructor",
+        ...(symName && symName !== "__type" ? { name: symName } : {}),
+        props,
+        instanceSchema: tsTypeToSchema(checker, retType, location, nextSeen, depth + 1, budget),
+      };
+    }
 
     return {
       kind: "object",

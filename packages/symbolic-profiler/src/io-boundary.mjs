@@ -965,6 +965,8 @@ export function createIoBoundary(options = {}) {
     const maxDepth = proxyOpts.maxDepth ?? 4;
     let syncIterCalls = 0;
     let syncIterLastTs = 0;
+    const subClientCache = new Map();
+    const chainedSubClientCache = new Map();
 
     const listeners = new Map();
     const emit = (event, ...args) => {
@@ -1062,6 +1064,8 @@ export function createIoBoundary(options = {}) {
           if (recursive && /(?:Url|URL|Href|Uri|URI|Endpoint)$/.test(method)) {
             return "https://example.com/sym-org";
           }
+          const cachedSub = subClientCache.get(method);
+          if (cachedSub) return cachedSub;
           const invokeMethod = (...args) => {
             const lat = latencyOverride ?? config.defaultDbMs;
             const entry = recordOp("db", `${clientName}.${method}`, args[0] ?? method, lat);
@@ -1104,7 +1108,6 @@ export function createIoBoundary(options = {}) {
             if (!recursive || depth >= maxDepth) {
               return promise;
             }
-            let chainedSubClient = null;
             return new Proxy(promise, {
               get(target, prop) {
                 if (prop === "then" || prop === "catch" || prop === "finally") {
@@ -1123,27 +1126,32 @@ export function createIoBoundary(options = {}) {
                   const val = Reflect.get(target, prop);
                   return typeof val === "function" ? val.bind(target) : val;
                 }
+                let chainedSubClient = chainedSubClientCache.get(method);
                 if (!chainedSubClient) {
                   chainedSubClient = createClientProxy(`${clientName}.${method}()`, {
                     ...proxyOpts,
                     recursive: true,
                     _depth: depth + 1,
                   });
+                  chainedSubClientCache.set(method, chainedSubClient);
                 }
                 return chainedSubClient[prop];
               },
             });
           };
           if (!recursive || depth >= maxDepth) {
+            subClientCache.set(method, invokeMethod);
             return invokeMethod;
           }
           // Support namespace-chained SDKs such as `octokit.rest.issues.list(...)` and `prisma.user.findMany(...)`.
+          // Cache per method name so repeated sync property reads (e.g. `Set.add(store.get(id).parentId)`)
+          // yield a stable identity instead of minting unbounded distinct proxies in a loop.
           const subClient = createClientProxy(`${clientName}.${method}`, {
             ...proxyOpts,
             recursive: true,
             _depth: depth + 1,
           });
-          return new Proxy(invokeMethod, {
+          const callableSub = new Proxy(invokeMethod, {
             get(fnTarget, subProp) {
               if (subProp === Symbol.toPrimitive) {
                 return (hint) => (hint === "number" ? 0 : "");
@@ -1162,6 +1170,8 @@ export function createIoBoundary(options = {}) {
               return subClient[subProp];
             },
           });
+          subClientCache.set(method, callableSub);
+          return callableSub;
         },
       },
     );
@@ -1220,6 +1230,7 @@ export function createIoBoundary(options = {}) {
   function createFluentDbProxy(clientName = "db", proxyOpts = {}) {
     const latencyOverride = proxyOpts.latencyMs ?? null;
     let lastOp = "query";
+    const fallbackProxyCache = new Map();
 
     const fluentProxy = new Proxy(
       {},
@@ -1300,17 +1311,13 @@ export function createIoBoundary(options = {}) {
               return [];
             };
           }
-          if (FLUENT_CHAIN_METHODS.has(method)) {
-            return (..._args) => {
-              lastOp = method;
-              return fluentProxy;
-            };
-          }
+          const cachedFallback = fallbackProxyCache.get(method);
+          if (cachedFallback) return cachedFallback;
           const fallbackFn = (..._args) => {
             lastOp = method;
             return fluentProxy;
           };
-          return new Proxy(fallbackFn, {
+          const fallbackProxy = new Proxy(fallbackFn, {
             get(fnTarget, subProp) {
               if (
                 subProp === "then" ||
@@ -1324,6 +1331,8 @@ export function createIoBoundary(options = {}) {
               return fluentProxy[subProp];
             },
           });
+          fallbackProxyCache.set(method, fallbackProxy);
+          return fallbackProxy;
         },
       },
     );
