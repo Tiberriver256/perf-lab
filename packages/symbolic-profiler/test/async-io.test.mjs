@@ -56,7 +56,10 @@ test("instrumentSource & loadInstrumentedModule track async functions, arrows, m
   assert.equal(mod.trace.parallelBatches, 0);
   assert.ok(mod.trace.totalAwaits >= 9, `expected >= 9 awaits, got ${mod.trace.totalAwaits}`);
   assert.equal(mod.trace.stack.length, 0, "stack should be balanced after async settlement");
-  assert.ok((mod.trace.fnSelfUnits.get("load") ?? 0) > 0, "should attribute self units to async method");
+  assert.ok(
+    (mod.trace.fnSelfUnits.get("load") ?? 0) > 0,
+    "should attribute self units to async method",
+  );
 });
 
 test("createIoBoundary provides deterministic fetch, fs/promises, and DB/D1/R2 Proxy stubs", async () => {
@@ -370,7 +373,10 @@ test(
     });
 
     assert.equal(res.bundle.bundled, true);
-    assert.ok(res.bundle.moduleCount >= 20, `expected >= 20 modules, got ${res.bundle.moduleCount}`);
+    assert.ok(
+      res.bundle.moduleCount >= 20,
+      `expected >= 20 modules, got ${res.bundle.moduleCount}`,
+    );
     assert.equal(res.ioBreakdown.ioPattern, "parallel-batched");
     assert.equal(res.ioBreakdown.serialAwaitDepth, 1);
     assert.equal(res.ioBreakdown.parallelBatches, 1);
@@ -412,7 +418,10 @@ test(
     });
 
     assert.equal(res.bundle.bundled, true);
-    assert.ok(res.bundle.moduleCount >= 20, `expected >= 20 modules, got ${res.bundle.moduleCount}`);
+    assert.ok(
+      res.bundle.moduleCount >= 20,
+      `expected >= 20 modules, got ${res.bundle.moduleCount}`,
+    );
     assert.equal(res.ioBreakdown.totalIoOps, 32);
     assert.equal(res.ioBreakdown.parallelBatches, 1);
     assert.ok(

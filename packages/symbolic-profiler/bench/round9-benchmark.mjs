@@ -350,7 +350,9 @@ async function benchPoolingAndCacheSpeedup(synth) {
     await pool.close();
     const cacheStats = getAstCacheStats();
 
-    console.log("\n=== Part 1: Multi-Route Pooling + Content-Hashed AST Cache Speedup (3 routes) ===\n");
+    console.log(
+      "\n=== Part 1: Multi-Route Pooling + Content-Hashed AST Cache Speedup (3 routes) ===\n",
+    );
     console.table([
       {
         config: "Unpooled + Uncached (baseline)",
@@ -417,7 +419,8 @@ async function benchFullEscalationLadder(synth) {
       () => gtMod.detectDuplicates(largeItems.slice(0, 100), true),
       { minDurationMs: 50 },
     );
-    const trueAlpha = Math.log(gt.perCallMs / Math.max(0.001, gtSmall.perCallMs)) / Math.log(400 / 100);
+    const trueAlpha =
+      Math.log(gt.perCallMs / Math.max(0.001, gtSmall.perCallMs)) / Math.log(400 / 100);
     const cmp = compareProfiles(res.cpuProfile, gt.profile, {
       predMs: res.projection.predictedLargeMs,
       browserMs: gt.perCallMs,

@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  autoSynthesizeForFunction,
   bundleSlice,
   captureRealV8Profile,
   composeProfiles,
@@ -19,7 +18,13 @@ function makeSyntheticProfile({ fnName, url, line, samplesCount, deltaUs, childF
   const nodes = [
     {
       id: 1,
-      callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 },
+      callFrame: {
+        functionName: "(root)",
+        scriptId: "0",
+        url: "",
+        lineNumber: -1,
+        columnNumber: -1,
+      },
       hitCount: 0,
       children: [2],
     },
@@ -39,7 +44,13 @@ function makeSyntheticProfile({ fnName, url, line, samplesCount, deltaUs, childF
   if (childFn) {
     nodes.push({
       id: 4,
-      callFrame: { functionName: childFn, scriptId: "1", url, lineNumber: line + 10, columnNumber: 4 },
+      callFrame: {
+        functionName: childFn,
+        scriptId: "1",
+        url,
+        lineNumber: line + 10,
+        columnNumber: 4,
+      },
       hitCount: samplesCount,
     });
   }
@@ -95,19 +106,35 @@ test("composeProfiles merges call-tree nodes, interleaves samples, and preserves
   assert.equal(check.valid, true, `Invalid composed profile: ${check.errors.join("; ")}`);
 
   // Exact predictedTotalMs = 0.7*1 + 0.25*9 + 0.05*1 = 3.0ms
-  assert.ok(Math.abs(composed.predictedTotalMs - 3.0) < 0.001, `Expected 3.0ms, got ${composed.predictedTotalMs}`);
+  assert.ok(
+    Math.abs(composed.predictedTotalMs - 3.0) < 0.001,
+    `Expected 3.0ms, got ${composed.predictedTotalMs}`,
+  );
   assert.equal(composed.totalSamples, 300);
 
   // Shared `entry` frame should be merged into a single node (root + entry + 3 leaves = 5 nodes)
-  assert.equal(composed.mergedNodeCount, 5, `Expected 5 merged nodes, got ${composed.mergedNodeCount}`);
+  assert.equal(
+    composed.mergedNodeCount,
+    5,
+    `Expected 5 merged nodes, got ${composed.mergedNodeCount}`,
+  );
   const entryNodes = composed.cpuProfile.nodes.filter((n) => n.callFrame.functionName === "entry");
   assert.equal(entryNodes.length, 1, "Shared `entry` callFrame must be merged into 1 node");
 
   // Time shares: slow = 2.25/3.0 = 75%, fast = 0.7/3.0 = 23.3%, error = 0.05/3.0 = 1.7%
   const byFn = new Map(composed.hotspots.map((h) => [h.fn, h]));
-  assert.ok(Math.abs(byFn.get("slowDbRecompute").pct - 75.0) < 1.5, `slow pct=${byFn.get("slowDbRecompute").pct}`);
-  assert.ok(Math.abs(byFn.get("fastCacheHit").pct - 23.3) < 1.5, `fast pct=${byFn.get("fastCacheHit").pct}`);
-  assert.ok(Math.abs(byFn.get("handleError").pct - 1.7) < 1.5, `error pct=${byFn.get("handleError").pct}`);
+  assert.ok(
+    Math.abs(byFn.get("slowDbRecompute").pct - 75.0) < 1.5,
+    `slow pct=${byFn.get("slowDbRecompute").pct}`,
+  );
+  assert.ok(
+    Math.abs(byFn.get("fastCacheHit").pct - 23.3) < 1.5,
+    `fast pct=${byFn.get("fastCacheHit").pct}`,
+  );
+  assert.ok(
+    Math.abs(byFn.get("handleError").pct - 1.7) < 1.5,
+    `error pct=${byFn.get("handleError").pct}`,
+  );
 
   // Verify samples are interleaved (transitions between different leaf nodes > 10)
   let transitions = 0;
@@ -207,7 +234,8 @@ test("profileMultiPath matches real mixed-traffic V8 ground-truth (70% fast + 30
 });
 
 test("bundleSlice({ instrumentWorkspace: true }) skips node_modules and speeds up 200+ module instrumentation", async () => {
-  const file = "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts";
+  const file =
+    "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts";
 
   const rawBundle = await bundleSlice({
     entryFile: file,

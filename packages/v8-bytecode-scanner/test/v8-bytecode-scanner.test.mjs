@@ -7,14 +7,14 @@ import { analyzeV8Bytecode, parseIgnitionBytecode } from "../src/index.mjs";
 
 test("parseIgnitionBytecode detects all 5 rules with accurate line mapping", () => {
   const sampleSource = [
-    "function bad(items, obj) {",           // line 1 (offset 0)
-    "  for (let i = 0; i < 10; i++) {",     // line 2
-    "    const r = /abc/g;",                // line 3
-    "    const fn = () => i;",              // line 4
+    "function bad(items, obj) {", // line 1 (offset 0)
+    "  for (let i = 0; i < 10; i++) {", // line 2
+    "    const r = /abc/g;", // line 3
+    "    const fn = () => i;", // line 4
     "    const a = {}; const b = []; const c = {};", // line 5
-    "  }",                                  // line 6
-    "  with (obj) { return eval('1'); }",   // line 7
-    "}",                                    // line 8
+    "  }", // line 6
+    "  with (obj) { return eval('1'); }", // line 7
+    "}", // line 8
   ].join("\n");
 
   const line3Offset = sampleSource.indexOf("const r");
@@ -140,10 +140,7 @@ export function heavyAllocLoop(n: number) {
     );
 
     // 3. Broken syntax file — must not crash the batch
-    fs.writeFileSync(
-      path.join(tmpDir, "src", "broken.js"),
-      `function oops( { return ;;;`,
-    );
+    fs.writeFileSync(path.join(tmpDir, "src", "broken.js"), `function oops( { return ;;;`);
 
     // 4. Ignored test file and ignored directory
     fs.writeFileSync(
@@ -159,7 +156,10 @@ export function heavyAllocLoop(n: number) {
     const res = analyzeV8Bytecode({ rootDir: tmpDir });
 
     assert.equal(res.filesScanned, 3, "should scan patterns.ts, legacy.js, broken.js only");
-    assert.ok(res.functionsCompiled >= 4, `expected >= 4 compiled functions, got ${res.functionsCompiled}`);
+    assert.ok(
+      res.functionsCompiled >= 4,
+      `expected >= 4 compiled functions, got ${res.functionsCompiled}`,
+    );
 
     const rules = new Set(res.findings.map((f) => f.rule));
     assert.ok(rules.has("bytecode-loop-regexp-alloc"), "expected live regexp finding");
@@ -171,7 +171,10 @@ export function heavyAllocLoop(n: number) {
     for (const f of res.findings) {
       assert.ok(!f.file.includes("ignored.test.ts"));
       assert.ok(!f.file.includes("node_modules"));
-      assert.ok(typeof f.line === "number" && f.line > 0, `expected positive 1-based line for ${f.rule}, got ${f.line}`);
+      assert.ok(
+        typeof f.line === "number" && f.line > 0,
+        `expected positive 1-based line for ${f.rule}, got ${f.line}`,
+      );
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

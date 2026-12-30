@@ -3,9 +3,24 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -76,7 +91,13 @@ export function analyzeTanstackQueries(options) {
 
   if (!queryCoreVersion && !options.force) {
     return {
-      stats: { skipped: true, reason: "@tanstack/query-core not installed", filesScanned: 0, queriesIndexed: 0, totalFindings: 0 },
+      stats: {
+        skipped: true,
+        reason: "@tanstack/query-core not installed",
+        filesScanned: 0,
+        queriesIndexed: 0,
+        totalFindings: 0,
+      },
       findings: [],
     };
   }
@@ -91,8 +112,19 @@ export function analyzeTanstackQueries(options) {
 
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
-    if (!/(useQuery|useQueries|useInfiniteQuery|queryOptions|QueryClient|QUERY_POLICY|refetchOnMount|refetchOnWindowFocus)/.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    if (
+      !/(useQuery|useQueries|useInfiniteQuery|queryOptions|QueryClient|QUERY_POLICY|refetchOnMount|refetchOnWindowFocus)/.test(
+        text,
+      )
+    )
+      continue;
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     parsed.push({ relFile: path.relative(rootDir, file), sf, text });
 
     // Pass 1: index QueryClient defaults & policy constants
@@ -104,13 +136,20 @@ export function analyzeTanstackQueries(options) {
           policies.set(node.name.text, extractObjProps(init, sf));
         }
       }
-      if (ts.isNewExpression(node) && node.expression.getText(sf).endsWith("QueryClient") && node.arguments?.[0]) {
+      if (
+        ts.isNewExpression(node) &&
+        node.expression.getText(sf).endsWith("QueryClient") &&
+        node.arguments?.[0]
+      ) {
         const argText = node.arguments[0].getText(sf);
-        if (/refetchOnWindowFocus\s*:\s*(\(|false)/.test(argText)) clientDefaultHasGuardedFocus = true;
+        if (/refetchOnWindowFocus\s*:\s*(\(|false)/.test(argText))
+          clientDefaultHasGuardedFocus = true;
         const m = argText.match(/staleTime\s*:\s*(\d[\d_]*)/);
         if (m) clientDefaultStaleTime = Number(m[1].replace(/_/g, ""));
       }
-      ts.forEachChild(node, (c) => { indexPolicies(c); });
+      ts.forEachChild(node, (c) => {
+        indexPolicies(c);
+      });
     }
     indexPolicies(sf);
   }
@@ -122,7 +161,12 @@ export function analyzeTanstackQueries(options) {
     function walk(node, fnName) {
       let currentFn = fnName;
       if (ts.isFunctionDeclaration(node) && node.name) currentFn = node.name.text;
-      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isFunctionLike(node.initializer)) {
+      else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isFunctionLike(node.initializer)
+      ) {
         currentFn = node.name.text;
       }
 
@@ -130,7 +174,11 @@ export function analyzeTanstackQueries(options) {
         const callee = node.expression.getText(sf);
         const arg0 = node.arguments[0];
 
-        if (/^(useQuery|useInfiniteQuery|useSuspenseQuery|queryOptions)$/.test(callee) && arg0 && ts.isObjectLiteralExpression(arg0)) {
+        if (
+          /^(useQuery|useInfiniteQuery|useSuspenseQuery|queryOptions)$/.test(callee) &&
+          arg0 &&
+          ts.isObjectLiteralExpression(arg0)
+        ) {
           queriesIndexed++;
           const raw = extractObjProps(arg0, sf);
           const merged = {};
@@ -140,7 +188,9 @@ export function analyzeTanstackQueries(options) {
           Object.assign(merged, raw);
 
           if (merged.enabled === "false") {
-            ts.forEachChild(node, (c) => { walk(c, currentFn); });
+            ts.forEachChild(node, (c) => {
+              walk(c, currentFn);
+            });
             return;
           }
 
@@ -153,7 +203,8 @@ export function analyzeTanstackQueries(options) {
               file: relFile,
               fn: currentFn,
               line: getLine(sf, node),
-              detail: '`refetchOnMount: "always"` ignores `staleTime` and refetches on every remount',
+              detail:
+                '`refetchOnMount: "always"` ignores `staleTime` and refetches on every remount',
             });
           }
 
@@ -166,12 +217,17 @@ export function analyzeTanstackQueries(options) {
               file: relFile,
               fn: currentFn,
               line: getLine(sf, node),
-              detail: "`refetchOnWindowFocus: true` bypasses QueryClient's guarded/disabled focus default",
+              detail:
+                "`refetchOnWindowFocus: true` bypasses QueryClient's guarded/disabled focus default",
             });
           }
 
           // 3. Explicit staleTime: 0 overriding non-zero QueryClient default or spread policy
-          if (raw.staleTime === "0" && (clientDefaultStaleTime > 0 || (raw.__spreads ?? []).some((s) => policies.get(s)?.staleTime))) {
+          if (
+            raw.staleTime === "0" &&
+            (clientDefaultStaleTime > 0 ||
+              (raw.__spreads ?? []).some((s) => policies.get(s)?.staleTime))
+          ) {
             findings.push({
               kind: "explicit-zero-stale-time",
               severity: "high",
@@ -187,8 +243,14 @@ export function analyzeTanstackQueries(options) {
         // 4. useQueries with inline unmemoized `combine` arrow fn
         if (callee === "useQueries" && arg0 && ts.isObjectLiteralExpression(arg0)) {
           queriesIndexed++;
-          const combineProp = arg0.properties.find((p) => ts.isPropertyAssignment(p) && p.name.getText(sf) === "combine");
-          if (combineProp && (ts.isArrowFunction(combineProp.initializer) || ts.isFunctionExpression(combineProp.initializer))) {
+          const combineProp = arg0.properties.find(
+            (p) => ts.isPropertyAssignment(p) && p.name.getText(sf) === "combine",
+          );
+          if (
+            combineProp &&
+            (ts.isArrowFunction(combineProp.initializer) ||
+              ts.isFunctionExpression(combineProp.initializer))
+          ) {
             findings.push({
               kind: "usequeries-inline-combine",
               severity: "medium",
@@ -196,13 +258,16 @@ export function analyzeTanstackQueries(options) {
               file: relFile,
               fn: currentFn,
               line: getLine(sf, combineProp),
-              detail: "Inline `combine` function changes identity every render, forcing TanStack QueriesObserver to re-run combine on every parent render",
+              detail:
+                "Inline `combine` function changes identity every render, forcing TanStack QueriesObserver to re-run combine on every parent render",
             });
           }
         }
       }
 
-      ts.forEachChild(node, (c) => { walk(c, currentFn); });
+      ts.forEachChild(node, (c) => {
+        walk(c, currentFn);
+      });
     }
     walk(sf, "<top-level>");
   }

@@ -24,10 +24,10 @@ test("detects unstable effect dep & sync effect cascade while ignoring guarded c
     );
 
     const res = analyzeEffectCascades({ rootDir: dir });
-    assert.deepEqual(
-      res.findings.map((f) => f.kind).sort(),
-      ["effect-cascade", "unstable-effect-dep"],
-    );
+    assert.deepEqual(res.findings.map((f) => f.kind).toSorted(), [
+      "effect-cascade",
+      "unstable-effect-dep",
+    ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

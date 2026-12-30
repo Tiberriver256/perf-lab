@@ -68,10 +68,7 @@ test("SQLite auditor classifies FULL_TABLE_SCAN, INDEX_SEARCH, COVERING_INDEX, T
     assert.equal(indexed.complexityClass, "O(log N)");
 
     // 3. Covering index -> COVERING_INDEX
-    const covering = auditor.auditQuery(
-      "SELECT user_id, ts FROM events WHERE user_id = ?",
-      [42],
-    );
+    const covering = auditor.auditQuery("SELECT user_id, ts FROM events WHERE user_id = ?", [42]);
     assert.equal(covering.classification, PLAN_CLASSIFICATIONS.COVERING_INDEX);
     assert.ok(covering.indexesUsed.includes("idx_events_user_ts"));
     assert.ok(covering.riskScore <= 10);
@@ -110,7 +107,12 @@ test("SQLite auditor classifies FULL_TABLE_SCAN, INDEX_SEARCH, COVERING_INDEX, T
 test("classifyQueryPlan handles REUSE LIST SUBQUERY, automatic covering index, and nested full-table scans", () => {
   const reuseSubquery = classifyQueryPlan(
     [
-      { id: 3, parent: 0, notused: 0, detail: "SEARCH events USING INDEX idx_events_user_ts (user_id=?)" },
+      {
+        id: 3,
+        parent: 0,
+        notused: 0,
+        detail: "SEARCH events USING INDEX idx_events_user_ts (user_id=?)",
+      },
       { id: 7, parent: 0, notused: 0, detail: "REUSE LIST SUBQUERY 1" },
     ],
     "SELECT * FROM events WHERE user_id IN (SELECT id FROM users)",
@@ -120,7 +122,12 @@ test("classifyQueryPlan handles REUSE LIST SUBQUERY, automatic covering index, a
 
   const autoIndex = classifyQueryPlan(
     [
-      { id: 4, parent: 0, notused: 0, detail: "SEARCH users USING AUTOMATIC COVERING INDEX (org_id=?)" },
+      {
+        id: 4,
+        parent: 0,
+        notused: 0,
+        detail: "SEARCH users USING AUTOMATIC COVERING INDEX (org_id=?)",
+      },
     ],
     "SELECT * FROM users WHERE org_id = ?",
   );
@@ -370,7 +377,16 @@ test("trackPayloadPressure supports async runAtBytes callbacks and spawn trackin
 
 test("inferCardinalityPrior maps all domain buckets, compound names, and schemas accurately", () => {
   // 10000 bucket
-  for (const name of ["events", "rows", "messages", "files", "logs", "segments", "audit_events", "traceSegments"]) {
+  for (const name of [
+    "events",
+    "rows",
+    "messages",
+    "files",
+    "logs",
+    "segments",
+    "audit_events",
+    "traceSegments",
+  ]) {
     const res = inferCardinalityPrior(name);
     assert.equal(res.priorN, 10000, `expected 10000 for ${name}, got ${res.priorN}`);
   }
@@ -388,7 +404,14 @@ test("inferCardinalityPrior maps all domain buckets, compound names, and schemas
   }
 
   // 4 bucket
-  for (const name of ["platforms", "themes", "locales", "modes", "supportedLocales", "color_themes"]) {
+  for (const name of [
+    "platforms",
+    "themes",
+    "locales",
+    "modes",
+    "supportedLocales",
+    "color_themes",
+  ]) {
     const res = inferCardinalityPrior(name);
     assert.equal(res.priorN, 4, `expected 4 for ${name}, got ${res.priorN}`);
   }
@@ -425,11 +448,17 @@ test("computePriorWeightedRisk separates critical O(N^2) on events from harmless
     priorN: inferCardinalityPrior("events").priorN, // 10000
   });
 
-  assert.ok(themesRisk.projectedMs < 0.1, `expected tiny projectedMs for themes, got ${themesRisk.projectedMs}`);
+  assert.ok(
+    themesRisk.projectedMs < 0.1,
+    `expected tiny projectedMs for themes, got ${themesRisk.projectedMs}`,
+  );
   assert.equal(themesRisk.riskTier, "low");
   assert.equal(themesRisk.isActionable, false);
 
-  assert.ok(eventsRisk.projectedMs > 100_000, `expected massive projectedMs for events, got ${eventsRisk.projectedMs}`);
+  assert.ok(
+    eventsRisk.projectedMs > 100_000,
+    `expected massive projectedMs for events, got ${eventsRisk.projectedMs}`,
+  );
   assert.equal(eventsRisk.riskTier, "critical");
   assert.equal(eventsRisk.isActionable, true);
   assert.ok(eventsRisk.riskScore > themesRisk.riskScore * 5);

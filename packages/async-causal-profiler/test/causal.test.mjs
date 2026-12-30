@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  CausalProfiler,
-  instrumentSqlite,
-  simulateParallelSpeedup,
-} from "../src/index.mjs";
+import { CausalProfiler, instrumentSqlite, simulateParallelSpeedup } from "../src/index.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -20,8 +16,16 @@ test("measureElasticity distinguishes critical-path vs hidden parallel span", as
   const slow = await profiler.measureElasticity(workflow, "slow-branch", { delayMs: 25, runs: 2 });
   const fast = await profiler.measureElasticity(workflow, "fast-branch", { delayMs: 25, runs: 2 });
 
-  assert.equal(slow.onCriticalPath, true, `expected slow-branch on critical path, got E=${slow.elasticity}`);
-  assert.equal(fast.onCriticalPath, false, `expected fast-branch off critical path, got E=${fast.elasticity}`);
+  assert.equal(
+    slow.onCriticalPath,
+    true,
+    `expected slow-branch on critical path, got E=${slow.elasticity}`,
+  );
+  assert.equal(
+    fast.onCriticalPath,
+    false,
+    `expected fast-branch off critical path, got E=${fast.elasticity}`,
+  );
 });
 
 test("simulateParallelSpeedup computes counterfactual pool savings", () => {

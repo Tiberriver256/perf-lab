@@ -122,9 +122,9 @@ test("Round 3 Fix 4: intersection of async-client interfaces preserves async-cli
   const inferred = inferParameterSchemas(src, "repo-intersection.ts", "runWithRepo");
   const repoSchema = inferred.params[0].schema.props.repository.schema;
   assert.equal(repoSchema.kind, "async-client");
-  const methodNames = repoSchema.asyncMethods.map((m) => m.name);
-  assert.ok(methodNames.includes("getById"));
-  assert.ok(methodNames.includes("getRevisionsByBatch"));
+  const methodNames = new Set(repoSchema.asyncMethods.map((m) => m.name));
+  assert.ok(methodNames.has("getById"));
+  assert.ok(methodNames.has("getRevisionsByBatch"));
 
   const synth = autoSynthesizeForFunction({
     sourceText: src,

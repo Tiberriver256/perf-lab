@@ -96,17 +96,15 @@ function getLine(sf, node) {
 }
 
 function stripSqlComments(sql) {
-  return sql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ");
+  return sql.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
 }
 
 function cleanIdent(raw) {
   if (!raw) return "";
-  const stripped = raw.trim().replace(/^[`"\[]|[`"\]]$/g, "");
+  const stripped = raw.trim().replace(/^[`"[]|[`"\]]$/g, "");
   // Strip optional schema prefix like `main.users` -> `users`
   const parts = stripped.split(".");
-  return parts[parts.length - 1].replace(/^[`"\[]|[`"\]]$/g, "").toLowerCase();
+  return parts[parts.length - 1].replace(/^[`"[]|[`"\]]$/g, "").toLowerCase();
 }
 
 function extractBalancedParens(str, openIdx) {
@@ -192,7 +190,7 @@ function parseIndexColumns(colListStr) {
   for (const part of parts) {
     // Skip expression indexes like `lower(email)`
     if (/^[a-zA-Z_][\w$]*\s*\(/.test(part)) continue;
-    const m = part.match(/^([`"\[]?[a-zA-Z_][\w$]*[`"\]]?)/);
+    const m = part.match(/^([`"[]?[a-zA-Z_][\w$]*[`"\]]?)/);
     if (m) {
       const col = cleanIdent(m[1]);
       if (col) cols.push(col);
@@ -206,7 +204,7 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
 
   // 1. Parse CREATE TABLE ... ( ... )
   const createTableRe =
-    /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([`"\[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s*\(/gi;
+    /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s*\(/gi;
   let m;
   while ((m = createTableRe.exec(cleaned)) !== null) {
     const tableName = cleanIdent(m[1]);
@@ -219,7 +217,9 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
     const defs = splitTopLevel(balanced.content, /^,/);
     for (const def of defs) {
       // Table-level PRIMARY KEY (col1, col2, ...)
-      const pkTableMatch = def.match(/^(?:CONSTRAINT\s+[`"\[]?[\w$]+[`"\]]?\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)/i);
+      const pkTableMatch = def.match(
+        /^(?:CONSTRAINT\s+[`"[]?[\w$]+[`"\]]?\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)/i,
+      );
       if (pkTableMatch) {
         const cols = parseIndexColumns(pkTableMatch[1]);
         if (cols.length > 0) {
@@ -231,7 +231,9 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
       }
 
       // Table-level UNIQUE (col1, col2, ...)
-      const uniqTableMatch = def.match(/^(?:CONSTRAINT\s+[`"\[]?[\w$]+[`"\]]?\s+)?UNIQUE\s*\(([^)]+)\)/i);
+      const uniqTableMatch = def.match(
+        /^(?:CONSTRAINT\s+[`"[]?[\w$]+[`"\]]?\s+)?UNIQUE\s*\(([^)]+)\)/i,
+      );
       if (uniqTableMatch) {
         const cols = parseIndexColumns(uniqTableMatch[1]);
         if (cols.length > 0) {
@@ -245,7 +247,7 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
       if (/^(?:CONSTRAINT|FOREIGN\s+KEY|CHECK)\b/i.test(def)) continue;
 
       // Column definition
-      const colMatch = def.match(/^([`"\[]?[a-zA-Z_][\w$]*[`"\]]?)\s+([\s\S]+)$/);
+      const colMatch = def.match(/^([`"[]?[a-zA-Z_][\w$]*[`"\]]?)\s+([\s\S]+)$/);
       if (colMatch) {
         const colName = cleanIdent(colMatch[1]);
         const rest = colMatch[2];
@@ -263,7 +265,7 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
 
   // 2. Parse CREATE [UNIQUE] INDEX ... ON table (col1, col2, ...)
   const createIndexRe =
-    /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[`"\[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s+ON\s+([`"\[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s*\(/gi;
+    /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s+ON\s+([`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s*\(/gi;
   while ((m = createIndexRe.exec(cleaned)) !== null) {
     const tableName = cleanIdent(m[1]);
     const openIdx = m.index + m[0].length - 1;
@@ -309,7 +311,7 @@ function extractTableAliases(cleanedSql) {
 
   // FROM <table> [AS] [alias]
   const fromRe =
-    /\bFROM\s+([`"\[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
+    /\bFROM\s+([`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
   let m;
   while ((m = fromRe.exec(cleanedSql)) !== null) {
     const tbl = cleanIdent(m[1]);
@@ -323,7 +325,7 @@ function extractTableAliases(cleanedSql) {
 
   // JOIN <table> [AS] [alias]
   const joinRe =
-    /\bJOIN\s+([`"\[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
+    /\bJOIN\s+([`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?/gi;
   while ((m = joinRe.exec(cleanedSql)) !== null) {
     const tbl = cleanIdent(m[1]);
     if (!tbl || SQL_KEYWORDS.has(tbl) || tbl === "json_each") continue;
@@ -335,7 +337,7 @@ function extractTableAliases(cleanedSql) {
 
   // UPDATE <table> [AS] [alias] SET
   const updateMatch = cleanedSql.match(
-    /^\s*UPDATE\s+(?:OR\s+\w+\s+)?([`"\[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?\s+SET\b/i
+    /^\s*UPDATE\s+(?:OR\s+\w+\s+)?([`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)(?:\s+(?:AS\s+)?([a-zA-Z_][\w$]*))?\s+SET\b/i,
   );
   if (updateMatch) {
     const tbl = cleanIdent(updateMatch[1]);
@@ -381,7 +383,9 @@ function extractWhereClause(cleanedSql) {
           i += m[0].length - 1;
         }
       } else {
-        const endMatch = slice.match(/^(?:GROUP\s+BY|ORDER\s+BY|LIMIT|OFFSET|HAVING|UNION|RETURNING)\b|^;/i);
+        const endMatch = slice.match(
+          /^(?:GROUP\s+BY|ORDER\s+BY|LIMIT|OFFSET|HAVING|UNION|RETURNING)\b|^;/i,
+        );
         if (endMatch && /\W/.test(cleanedSql[i - 1])) {
           return cleanedSql.slice(whereStart, i).trim();
         }
@@ -398,7 +402,9 @@ function auditSqlQuery(sqlText, relFile, line, fnName, schemaMap, findings, fnSe
   if (/^\s*CREATE\s+(?:TEMP(?:ORARY)?\s+|UNIQUE\s+)?(?:TABLE|INDEX)\b/i.test(cleaned)) return;
 
   // Rule: unindexed-json-each (skip bulk-insert parameter unpacking like `FROM json_each(?)`)
-  const jsonEachMatch = cleaned.match(/\b(?:FROM|JOIN|EXISTS)\b[\s\S]*?\bjson_each\s*\(\s*([^,)]+)/i);
+  const jsonEachMatch = cleaned.match(
+    /\b(?:FROM|JOIN|EXISTS)\b[\s\S]*?\bjson_each\s*\(\s*([^,)]+)/i,
+  );
   if (jsonEachMatch) {
     const firstArg = jsonEachMatch[1].trim();
     const isBindParam = /^(?:\?\d*|[:@$]\w+|__EXPR__|'[^']*')$/.test(firstArg);
@@ -462,7 +468,7 @@ function auditSqlQuery(sqlText, relFile, line, fnName, schemaMap, findings, fnSe
       // Unwrap outer parens around a single predicate
       const trimmed = term.replace(/^\(\s*|\s*\)$/g, "").trim();
       const predMatch = trimmed.match(
-        /^(?:[`"\[]?([a-zA-Z_][\w$]*)[`"\]]?\.)?[`"\[]?([a-zA-Z_][\w$]*)[`"\]]?\s*(=|\bIN\b|\bI?LIKE\b)/i
+        /^(?:[`"[]?([a-zA-Z_][\w$]*)[`"\]]?\.)?[`"[]?([a-zA-Z_][\w$]*)[`"\]]?\s*(=|\bIN\b|\bI?LIKE\b)/i,
       );
       if (!predMatch) continue;
 
@@ -606,10 +612,7 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
   function getFnNameForNode(node) {
     if (ts.isFunctionDeclaration(node) && node.name) return node.name.text;
     if (ts.isMethodDeclaration(node) && node.name) return node.name.getText(sf);
-    if (
-      (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
-      node.parent
-    ) {
+    if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.parent) {
       if (ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
         return node.parent.name.text;
       }
@@ -665,7 +668,7 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
     if (isFnBoundary) {
       const name = getFnNameForNode(node);
       // Push a new frame for named functions/methods or top-level-ish callbacks (not tiny inline predicates)
-      if (name || node.body && ts.isBlock(node.body)) {
+      if (name || (node.body && ts.isBlock(node.body))) {
         fnStack.push({ name: name ?? currentFrame().name, selects: new Map() });
         pushedFn = true;
       }
@@ -710,7 +713,7 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
             currentFrame().name,
             schemaMap,
             findings,
-            currentFrame().selects
+            currentFrame().selects,
           );
         }
       }
@@ -730,7 +733,7 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
             currentFrame().name,
             schemaMap,
             findings,
-            currentFrame().selects
+            currentFrame().selects,
           );
         }
       }
@@ -753,7 +756,7 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
           currentFrame().name,
           schemaMap,
           findings,
-          currentFrame().selects
+          currentFrame().selects,
         );
       }
     }
@@ -819,9 +822,7 @@ export function analyzeSqlSchema({ rootDir, include = [], ignoreDirs = [] } = {}
   for (const codeFile of collected.code) {
     const text = fs.readFileSync(codeFile, "utf8");
     const scriptKind =
-      codeFile.endsWith(".tsx") || codeFile.endsWith(".jsx")
-        ? ts.ScriptKind.TSX
-        : ts.ScriptKind.TS;
+      codeFile.endsWith(".tsx") || codeFile.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const sf = ts.createSourceFile(codeFile, text, ts.ScriptTarget.Latest, true, scriptKind);
     parsedCode.push({ relFile: path.relative(resolvedRoot, codeFile), sf });
 

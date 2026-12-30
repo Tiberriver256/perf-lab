@@ -24,7 +24,7 @@ function mean(values) {
 
 function median(values) {
   if (!values || values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = [...values].toSorted((a, b) => a - b);
   const mid = sorted.length >> 1;
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
@@ -229,7 +229,8 @@ function analyzeSequenceTimings(stepTimingsMs, windowCount = 8) {
   const alpha_seq = round(Math.max(0, 1 + stepFit.alpha), 3);
   const r2 = stepFit.r2;
 
-  const earlyMed = activeWindows[0]?.wMedian ?? median(stepTimingsMs.slice(0, Math.max(1, Math.floor(K * 0.25))));
+  const earlyMed =
+    activeWindows[0]?.wMedian ?? median(stepTimingsMs.slice(0, Math.max(1, Math.floor(K * 0.25))));
   const lateMed =
     activeWindows[activeWindows.length - 1]?.wMedian ??
     median(stepTimingsMs.slice(K - Math.max(1, Math.floor(K * 0.25))));
@@ -410,9 +411,7 @@ export async function profileStatefulSequence({
     secondHalfListenerDelta > 0;
 
   const isSuperlinear =
-    K >= 8 &&
-    alpha_seq >= superlinearThreshold &&
-    (earlyVsLateRatio >= 1.4 || perStepAlpha >= 0.5);
+    K >= 8 && alpha_seq >= superlinearThreshold && (earlyVsLateRatio >= 1.4 || perStepAlpha >= 0.5);
 
   const findings = [];
   if (isSuperlinear) {
@@ -498,7 +497,9 @@ let activeHookRuntime = null;
 
 function requireHookRuntime(hookName) {
   if (!activeHookRuntime) {
-    throw new Error(`${hookName} must be called inside a component rendered by profileReactInteractions / createHookRuntime`);
+    throw new Error(
+      `${hookName} must be called inside a component rendered by profileReactInteractions / createHookRuntime`,
+    );
   }
   return activeHookRuntime;
 }
@@ -812,7 +813,11 @@ export function createHookRuntime({ browserGlobals = null } = {}) {
     }
   }
 
-  function renderAndFlush(rootComp, props, { phase = "update", step = -1, maxCascadeDepth = 25 } = {}) {
+  function renderAndFlush(
+    rootComp,
+    props,
+    { phase = "update", step = -1, maxCascadeDepth = 25 } = {},
+  ) {
     currentPhase = phase;
     currentStep = step;
     currentCascadeDepth = 0;
@@ -975,7 +980,7 @@ function buildSyntheticEvent(handlerName, action, node) {
     },
     stopPropagation() {},
     persist() {},
-    ...(action.event ?? {}),
+    ...action.event,
   };
 }
 
@@ -1095,7 +1100,8 @@ export async function profileReactInteractions({
         tree: currentTree,
         props: currentProps,
         setProps(next) {
-          currentProps = typeof next === "function" ? next(currentProps) : { ...currentProps, ...next };
+          currentProps =
+            typeof next === "function" ? next(currentProps) : { ...currentProps, ...next };
           propsChanged = true;
         },
         fireEvent,
@@ -1109,7 +1115,7 @@ export async function profileReactInteractions({
       const actionType = rawAction.type;
       const handlerName =
         actionType === "event"
-          ? normalizeEventHandlerName(rawAction.handler) ?? rawAction.handler
+          ? (normalizeEventHandlerName(rawAction.handler) ?? rawAction.handler)
           : normalizeEventHandlerName(actionType);
 
       if (handlerName) {
@@ -1119,7 +1125,7 @@ export async function profileReactInteractions({
         const next =
           typeof rawAction.props === "function"
             ? rawAction.props(currentProps, i)
-            : { ...currentProps, ...(rawAction.props ?? {}) };
+            : { ...currentProps, ...rawAction.props };
         currentProps = next;
         propsChanged = true;
       } else if (actionType === "store" || actionType === "dispatch") {
@@ -1288,7 +1294,9 @@ export function createSyntheticItems(itemCount = 64) {
 }
 
 function normalizeFrameworkName(framework) {
-  const raw = String(framework ?? "").trim().toLowerCase();
+  const raw = String(framework ?? "")
+    .trim()
+    .toLowerCase();
   if (
     raw === "tanstack-query" ||
     raw === "tanstack" ||
@@ -1327,7 +1335,7 @@ function buildTanStackQueryClient({ itemCount, mode, queryKey = ["items"] }) {
 
   function notify(event) {
     version += 1;
-    for (const listener of [...subscribers]) {
+    for (const listener of Array.from(subscribers)) {
       listener(event);
     }
   }
@@ -1350,7 +1358,7 @@ function buildTanStackQueryClient({ itemCount, mode, queryKey = ["items"] }) {
         fetchStatus: "idle",
         isInvalidated: false,
         status: "pending",
-        ...(existing?.state ?? {}),
+        ...existing?.state,
         ...statePatch,
       },
     };
@@ -1535,7 +1543,7 @@ function buildZustandStore({ itemCount, mode }) {
         replace || typeof nextState !== "object" || nextState === null
           ? nextState
           : { ...state, ...nextState };
-      for (const listener of [...listeners]) {
+      for (const listener of Array.from(listeners)) {
         listener(state, prevState);
       }
     }
@@ -1675,7 +1683,7 @@ function buildReduxStore({ itemCount, mode, reducer = defaultReduxReducer }) {
       }
       const nextState = currentReducer(currentState, action);
       currentState = nextState;
-      for (const listener of [...listeners]) {
+      for (const listener of Array.from(listeners)) {
         listener();
       }
       return action;
@@ -1739,7 +1747,7 @@ function buildXStateActorSnapshot({ itemCount, mode }) {
 
   function notify() {
     latestSnapshot = makeImmutableSnapshot();
-    for (const sub of [...subscribers]) {
+    for (const sub of Array.from(subscribers)) {
       if (typeof sub === "function") sub(latestSnapshot);
       else if (sub && typeof sub.next === "function") sub.next(latestSnapshot);
     }

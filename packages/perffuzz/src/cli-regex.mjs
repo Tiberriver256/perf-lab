@@ -10,7 +10,8 @@ for (let i = 0; i < argv.length; i++) {
   const arg = argv[i];
   if (arg === "--help" || arg === "-h") opts.help = true;
   else if (arg === "--root" && argv[i + 1]) opts.rootDir = argv[++i];
-  else if (arg === "--include" && argv[i + 1]) opts.include.push(...argv[++i].split(",").filter(Boolean));
+  else if (arg === "--include" && argv[i + 1])
+    opts.include.push(...argv[++i].split(",").filter(Boolean));
   else if (arg === "--threshold-ms" && argv[i + 1]) opts.thresholdMs = Number(argv[++i]);
   else if (arg === "--json" && argv[i + 1]) opts.jsonOut = argv[++i];
 }
@@ -35,7 +36,9 @@ if (opts.jsonOut) {
   fs.writeFileSync(path.resolve(opts.jsonOut), JSON.stringify(result, null, 2));
 }
 
-console.log(`Scanned ${result.filesScanned} files, tested ${result.regexCandidates} candidate regexes.`);
+console.log(
+  `Scanned ${result.filesScanned} files, tested ${result.regexCandidates} candidate regexes.`,
+);
 if (result.findings.length === 0) {
   console.log(`No regexes exceeded ${opts.thresholdMs}ms.`);
 } else {

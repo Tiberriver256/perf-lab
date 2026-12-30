@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  instrumentSource,
   loadInstrumentedModule,
   loadUninstrumentedModule,
   concolicSearch,
@@ -131,7 +130,10 @@ test("measureParametricScaling computes distinct per-function alpha_f values", (
   const quadAlpha = scaling.fnAlphas.get("quadraticPass")?.alpha;
   assert.ok(Math.abs(linAlpha - 1.0) < 0.05, `expected linearPass alpha ~1.0, got ${linAlpha}`);
   assert.ok(Math.abs(quadAlpha - 2.0) < 0.1, `expected quadraticPass alpha ~2.0, got ${quadAlpha}`);
-  assert.ok(scaling.globalAlpha > 1.7, `expected globalAlpha dominated by quadratic, got ${scaling.globalAlpha}`);
+  assert.ok(
+    scaling.globalAlpha > 1.7,
+    `expected globalAlpha dominated by quadratic, got ${scaling.globalAlpha}`,
+  );
 });
 
 test("projectV8Profile projects per-frame native and JS frames and emits valid .cpuprofile", () => {
@@ -139,11 +141,64 @@ test("projectV8Profile projects per-frame native and JS frames and emits valid .
     startTime: 1000,
     endTime: 1300,
     nodes: [
-      { id: 1, callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 }, hitCount: 0, children: [2, 3] },
-      { id: 2, callFrame: { functionName: "linearStage", scriptId: "1", url: "app.ts", lineNumber: 1, columnNumber: 0 }, hitCount: 2, children: [4] },
-      { id: 3, callFrame: { functionName: "quadStage", scriptId: "1", url: "app.ts", lineNumber: 10, columnNumber: 0 }, hitCount: 1, children: [5] },
-      { id: 4, callFrame: { functionName: "URL.parse", scriptId: "0", url: "node:internal/url", lineNumber: 1, columnNumber: 0 }, hitCount: 2 },
-      { id: 5, callFrame: { functionName: "JSON.stringify", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 }, hitCount: 1 },
+      {
+        id: 1,
+        callFrame: {
+          functionName: "(root)",
+          scriptId: "0",
+          url: "",
+          lineNumber: -1,
+          columnNumber: -1,
+        },
+        hitCount: 0,
+        children: [2, 3],
+      },
+      {
+        id: 2,
+        callFrame: {
+          functionName: "linearStage",
+          scriptId: "1",
+          url: "app.ts",
+          lineNumber: 1,
+          columnNumber: 0,
+        },
+        hitCount: 2,
+        children: [4],
+      },
+      {
+        id: 3,
+        callFrame: {
+          functionName: "quadStage",
+          scriptId: "1",
+          url: "app.ts",
+          lineNumber: 10,
+          columnNumber: 0,
+        },
+        hitCount: 1,
+        children: [5],
+      },
+      {
+        id: 4,
+        callFrame: {
+          functionName: "URL.parse",
+          scriptId: "0",
+          url: "node:internal/url",
+          lineNumber: 1,
+          columnNumber: 0,
+        },
+        hitCount: 2,
+      },
+      {
+        id: 5,
+        callFrame: {
+          functionName: "JSON.stringify",
+          scriptId: "0",
+          url: "",
+          lineNumber: -1,
+          columnNumber: -1,
+        },
+        hitCount: 1,
+      },
     ],
     samples: [4, 4, 5],
     timeDeltas: [100, 100, 100],
@@ -169,7 +224,11 @@ test("projectV8Profile projects per-frame native and JS frames and emits valid .
 
   const validation = validateCpuProfile(proj.cpuProfile);
   assert.equal(validation.valid, true, `invalid cpuProfile: ${validation.errors.join(", ")}`);
-  assert.equal(proj.hotspots[0].fn, "JSON.stringify", "quadratic native child should overtake linear frame at largeN");
+  assert.equal(
+    proj.hotspots[0].fn,
+    "JSON.stringify",
+    "quadratic native child should overtake linear frame at largeN",
+  );
   assert.equal(proj.frameScales["URL.parse"].alpha, 1.0);
   assert.equal(proj.frameScales["URL.parse"].source, "caller:linearStage");
   assert.equal(proj.frameScales["JSON.stringify"].alpha, 2.0);
@@ -232,5 +291,8 @@ test("profileTarget end-to-end discovers hidden O(N^2) path and emits valid proj
   const gtInput = { enabled: true, items: Array.from({ length: 256 }, () => "a") };
   const gt = await captureRealV8Profile(() => raw.findMatches(gtInput), { minDurationMs: 60 });
   const ratio = result.projection.predictedLargeMs / gt.perCallMs;
-  assert.ok(ratio > 0.2 && ratio < 5.0, `expected reasonable largeN latency ratio, got ${ratio.toFixed(2)}x`);
+  assert.ok(
+    ratio > 0.2 && ratio < 5.0,
+    `expected reasonable largeN latency ratio, got ${ratio.toFixed(2)}x`,
+  );
 });

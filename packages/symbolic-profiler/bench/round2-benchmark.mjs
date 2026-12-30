@@ -114,7 +114,10 @@ async function main() {
       smallNs: [16, 32, 64],
       largeN: 500,
       groundTruthInput: (n) =>
-        Array.from({ length: n }, (_, i) => `Census 1920 (sources/s${i}.yaml) , sources/ref${i}`).join(" "),
+        Array.from(
+          { length: n },
+          (_, i) => `Census 1920 (sources/s${i}.yaml) , sources/ref${i}`,
+        ).join(" "),
     }),
   );
 
@@ -162,8 +165,20 @@ async function main() {
         const previousRowsById = new Map();
         for (let i = 0; i < n; i++) {
           const id = `row_${i}`;
-          nextRows.push({ id, kind: "message", sequence: i, text: "a".repeat(80), meta: { turn: i } });
-          previousRowsById.set(id, { id, kind: "message", sequence: i, text: "b".repeat(80), meta: { turn: i } });
+          nextRows.push({
+            id,
+            kind: "message",
+            sequence: i,
+            text: "a".repeat(80),
+            meta: { turn: i },
+          });
+          previousRowsById.set(id, {
+            id,
+            kind: "message",
+            sequence: i,
+            text: "b".repeat(80),
+            meta: { turn: i },
+          });
         }
         return { nextRows, previousRowsById };
       },
@@ -243,7 +258,9 @@ async function main() {
     );
     console.log(`  Projected Top3 : ${r.predTop3}`);
     console.log(`  Real V8 Top3   : ${r.gtTop3}`);
-    console.log(`  Hotspot Match  : Top-1=${r.top1Match ? "YES" : "NO"} | Top-3=${r.top3Overlap}\n`);
+    console.log(
+      `  Hotspot Match  : Top-1=${r.top1Match ? "YES" : "NO"} | Top-3=${r.top3Overlap}\n`,
+    );
   }
 }
 

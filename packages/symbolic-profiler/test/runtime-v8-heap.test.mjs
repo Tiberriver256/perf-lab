@@ -165,18 +165,27 @@ test("#8 createWorkerBoundaryStubs records spawns, structured-clone bytes, trans
   const received = [];
   worker.addEventListener("message", (ev) => received.push(ev.data));
 
-  worker.postMessage({ id: 1, payload: buf1 });
+  worker.postMessage({ id: 1, payload: buf1 }, worker.location.origin);
   const statsAfterClone = stubs.getStats();
   assert.equal(statsAfterClone.workerSpawns, 1);
   assert.equal(statsAfterClone.totalMessages, 1);
-  assert.ok(statsAfterClone.totalCloneBytes >= 4096, "Cloned Uint8Array should count >= 4096 bytes");
+  assert.ok(
+    statsAfterClone.totalCloneBytes >= 4096,
+    "Cloned Uint8Array should count >= 4096 bytes",
+  );
 
   // Transferred buffer should have near-zero clone bytes (handle overhead only)
   const buf2 = new Uint8Array(8192);
   const bytesTransferred = estimateStructuredCloneBytes({ payload: buf2 }, [buf2.buffer]);
   const bytesCloned = estimateStructuredCloneBytes({ payload: buf2 }, []);
-  assert.ok(bytesTransferred < 100, `Expected transferred clone bytes < 100, got ${bytesTransferred}`);
-  assert.ok(bytesCloned >= 8192, `Expected non-transferred clone bytes >= 8192, got ${bytesCloned}`);
+  assert.ok(
+    bytesTransferred < 100,
+    `Expected transferred clone bytes < 100, got ${bytesTransferred}`,
+  );
+  assert.ok(
+    bytesCloned >= 8192,
+    `Expected non-transferred clone bytes >= 8192, got ${bytesCloned}`,
+  );
 
   await Promise.resolve();
   assert.deepEqual(received, [{ echo: 1 }]);
@@ -464,8 +473,16 @@ test("#12 detectNativeAndWasmDeps & modelNativeScaling cover sharp, resvg, bette
   assert.ok(resvgModel.estimatedMs > 50);
 
   // better-sqlite3: indexed O(log N) vs unindexed scan O(N)
-  const sqliteIndexed = modelNativeScaling("better-sqlite3", { dimension: 100000, unit: "rows", indexed: true });
-  const sqliteScan = modelNativeScaling("better-sqlite3", { dimension: 100000, unit: "rows", indexed: false });
+  const sqliteIndexed = modelNativeScaling("better-sqlite3", {
+    dimension: 100000,
+    unit: "rows",
+    indexed: true,
+  });
+  const sqliteScan = modelNativeScaling("better-sqlite3", {
+    dimension: 100000,
+    unit: "rows",
+    indexed: false,
+  });
   assert.ok(sqliteIndexed.alpha < 0.5);
   assert.equal(sqliteScan.alpha, 1.0);
   assert.ok(sqliteScan.estimatedMs > sqliteIndexed.estimatedMs * 10);
@@ -475,8 +492,16 @@ test("#12 detectNativeAndWasmDeps & modelNativeScaling cover sharp, resvg, bette
   assert.ok(ptyModel.fixedOverheadMs >= 15);
 
   // tree-sitter: full vs incremental
-  const tsFull = modelNativeScaling("tree-sitter", { dimension: 50000, unit: "bytes", incremental: false });
-  const tsInc = modelNativeScaling("tree-sitter", { dimension: 50000, unit: "bytes", incremental: true });
+  const tsFull = modelNativeScaling("tree-sitter", {
+    dimension: 50000,
+    unit: "bytes",
+    incremental: false,
+  });
+  const tsInc = modelNativeScaling("tree-sitter", {
+    dimension: 50000,
+    unit: "bytes",
+    incremental: true,
+  });
   assert.equal(tsFull.alpha, 1.0);
   assert.ok(tsInc.alpha < 0.5);
   assert.ok(tsFull.estimatedMs > tsInc.estimatedMs);

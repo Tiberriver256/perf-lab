@@ -3,13 +3,29 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
-const SINK_RE = /\b(fetch|request|execFile|spawn|runGit|readFile|readFileSync|readdir|readdirSync|stat|statSync|invalidate|list|refresh|probe|availability)\b/;
-const GUARD_RE = /\b(visibilityState|hidden|backoff|retryDelay|heartbeat|ping|pong|dirty|cursor|debounce|throttle)\b/i;
+const SINK_RE =
+  /\b(fetch|request|execFile|spawn|runGit|readFile|readFileSync|readdir|readdirSync|stat|statSync|invalidate|list|refresh|probe|availability)\b/;
+const GUARD_RE =
+  /\b(visibilityState|hidden|backoff|retryDelay|heartbeat|ping|pong|dirty|cursor|debounce|throttle)\b/i;
 
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -50,14 +66,26 @@ export function analyzePollingStorms(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(setInterval|refetchInterval|fs\.watch|\bwatch\()/.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
 
     // Index local function bodies for 1-hop sink resolution
     const localFns = new Map();
     function indexFns(n) {
-      if (ts.isFunctionDeclaration(n) && n.name && n.body) localFns.set(n.name.text, n.body.getText(sf));
-      else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isFunctionLike(n.initializer)) {
+      if (ts.isFunctionDeclaration(n) && n.name && n.body)
+        localFns.set(n.name.text, n.body.getText(sf));
+      else if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        ts.isFunctionLike(n.initializer)
+      ) {
         localFns.set(n.name.text, n.initializer.getText(sf));
       }
       ts.forEachChild(n, indexFns);
@@ -70,7 +98,11 @@ export function analyzePollingStorms(options) {
       else if (ts.isMethodDeclaration(node) && node.name) currentFn = node.name.getText(sf);
 
       // 1. setInterval(cb, ms)
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "setInterval") {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "setInterval"
+      ) {
         const cb = node.arguments[0];
         const intervalArg = node.arguments[1];
         if (cb) {
@@ -81,7 +113,8 @@ export function analyzePollingStorms(options) {
             if (bodyText.includes(`${k}(`)) bodyText += " " + v;
           }
           if (SINK_RE.test(bodyText) && !GUARD_RE.test(bodyText)) {
-            const ms = intervalArg && ts.isNumericLiteral(intervalArg) ? Number(intervalArg.text) : null;
+            const ms =
+              intervalArg && ts.isNumericLiteral(intervalArg) ? Number(intervalArg.text) : null;
             findings.push({
               kind: "unbounded-setInterval",
               score: ms !== null && ms <= 10_000 ? 90 : 75,

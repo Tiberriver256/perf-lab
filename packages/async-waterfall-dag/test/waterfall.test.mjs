@@ -30,7 +30,11 @@ test("detects independent read-only await waterfall and skips ordered mutations 
     );
 
     const res = analyzeAsyncWaterfalls({ rootDir: dir });
-    assert.equal(res.findings.length, 1, `expected only loadDashboard waterfall, got ${JSON.stringify(res.findings)}`);
+    assert.equal(
+      res.findings.length,
+      1,
+      `expected only loadDashboard waterfall, got ${JSON.stringify(res.findings)}`,
+    );
     assert.equal(res.findings[0].fn, "loadDashboard");
     assert.equal(res.findings[0].independentCount, 3);
   } finally {

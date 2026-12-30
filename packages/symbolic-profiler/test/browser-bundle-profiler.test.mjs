@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import {
   bundleBrowserSlice,
-  captureChromiumProfile,
   compareProfiles,
   profileBrowserRoute,
   serializePropsForBrowser,
@@ -119,7 +118,13 @@ function makeSyntheticProfile(entries) {
   const nodes = [
     {
       id: 1,
-      callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 },
+      callFrame: {
+        functionName: "(root)",
+        scriptId: "0",
+        url: "",
+        lineNumber: -1,
+        columnNumber: -1,
+      },
       hitCount: 0,
       children: entries.map((_, idx) => idx + 2),
     },
@@ -200,7 +205,10 @@ test("compareProfiles computes Top-1/Top-3/Top-5 overlap, cosine similarity, Spe
   assert.equal(cmp.top1Match, true);
   assert.equal(cmp.top1InTop3, true);
   assert.equal(cmp.top3Overlap, 1);
-  assert.ok(cmp.cosineSimilarity > 0.98, `expected high cosine similarity, got ${cmp.cosineSimilarity}`);
+  assert.ok(
+    cmp.cosineSimilarity > 0.98,
+    `expected high cosine similarity, got ${cmp.cosineSimilarity}`,
+  );
   assert.equal(cmp.spearmanCorrelation, 1);
   assert.equal(cmp.latencyRatio, 1.2);
   assert.equal(cmp.alphaError, 0.07);
@@ -250,7 +258,10 @@ test("profileBrowserRoute runs identical IIFE bundle in Symbolic VM and Real Hea
     });
 
     assert.equal(res.bundle.format, "iife");
-    assert.ok(res.scaling.globalAlpha >= 1.7, `expected O(N^2) alpha >= 1.7, got ${res.scaling.globalAlpha}`);
+    assert.ok(
+      res.scaling.globalAlpha >= 1.7,
+      `expected O(N^2) alpha >= 1.7, got ${res.scaling.globalAlpha}`,
+    );
     assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
     assert.equal(res.projection.hotspots[0]?.fn, "computeRelatedCount");
 
@@ -291,18 +302,27 @@ test("profileBrowserRoute handles real 400+ module BB AppBreadcrumbs route bundl
     captureBrowser: "auto",
   });
 
-  assert.ok(res.bundle.moduleCount >= 200, `expected >= 200 modules, got ${res.bundle.moduleCount}`);
+  assert.ok(
+    res.bundle.moduleCount >= 200,
+    `expected >= 200 modules, got ${res.bundle.moduleCount}`,
+  );
   assert.ok(res.bundle.skippedNodeModulesCount >= 100);
   assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
 
   if (res.chromium?.available) {
     assert.equal(res.chromium.browserRenderMode, "dom");
-    assert.ok(res.chromium.domNodes > 0, `expected real DOM nodes in Chromium, got ${res.chromium.domNodes}`);
+    assert.ok(
+      res.chromium.domNodes > 0,
+      `expected real DOM nodes in Chromium, got ${res.chromium.domNodes}`,
+    );
     assert.equal(res.chromium.valid, true);
     assert.ok(
       res.comparison.latencyRatio > 0.15 && res.comparison.latencyRatio < 8,
       `expected latencyRatio in (0.15, 8), got ${res.comparison.latencyRatio}`,
     );
-    assert.ok(res.comparison.alphaError <= 0.75, `expected alphaError <= 0.75, got ${res.comparison.alphaError}`);
+    assert.ok(
+      res.comparison.alphaError <= 0.75,
+      `expected alphaError <= 0.75, got ${res.comparison.alphaError}`,
+    );
   }
 });

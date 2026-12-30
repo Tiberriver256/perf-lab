@@ -77,7 +77,7 @@ console.log(quadraticViaHelper(["a", "b"]));
     assert.equal(funnel.counts["o1-glue"], 2);
     assert.equal(funnel.counts.high, 2);
 
-    const names = funnel.suspects.map((s) => s.exportName).sort();
+    const names = funnel.suspects.map((s) => s.exportName).toSorted();
     assert.deepEqual(names, ["quadraticViaHelper", "serialWaterfall"]);
 
     const quad = funnel.suspects.find((s) => s.exportName === "quadraticViaHelper");
@@ -152,7 +152,7 @@ export function countPairMatches(view: MappedView, keys: readonly string[]): num
     });
     assert.ok(inferred?.found);
     assert.equal(inferred.checkerUsed, true);
-    const alphaProps = Object.keys(inferred.params[0].schema.props.alpha.schema.props).sort();
+    const alphaProps = Object.keys(inferred.params[0].schema.props.alpha.schema.props).toSorted();
     assert.deepEqual(alphaProps, ["get", "rows"]);
 
     const prof = await profileTarget({

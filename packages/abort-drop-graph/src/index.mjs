@@ -3,15 +3,36 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 // Sinks that natively accept AbortSignal in Node.js / Fetch / subprocess / RPC helpers
 const CANCELLABLE_SINKS = new Set([
-  "fetch", "execFile", "spawn", "runGit", "execGit", "execa",
-  "readFile", "writeFile", "readdir",
+  "fetch",
+  "execFile",
+  "spawn",
+  "runGit",
+  "execGit",
+  "execa",
+  "readFile",
+  "writeFile",
+  "readdir",
 ]);
 const CANCELLABLE_SINK_RE = /^(call\w*Rpc|run\w*Process)$/i;
 
@@ -44,14 +65,21 @@ function extractSignalCarriers(fnNode, sf) {
       if (ts.isIdentifier(param.name)) carriers.add(param.name.text);
       else if (ts.isObjectBindingPattern(param.name)) {
         for (const el of param.name.elements) {
-          if (ts.isBindingElement(el) && /\bsignal\b/i.test(el.getText(sf)) && ts.isIdentifier(el.name)) {
+          if (
+            ts.isBindingElement(el) &&
+            /\bsignal\b/i.test(el.getText(sf)) &&
+            ts.isIdentifier(el.name)
+          ) {
             carriers.add(el.name.text);
           }
         }
       }
     }
     // Common options/context objects that carry signal (eliminates FP class #1)
-    if (ts.isIdentifier(param.name) && /^(opts|options|args|init|ctx|context|c|req|call)$/i.test(param.name.text)) {
+    if (
+      ts.isIdentifier(param.name) &&
+      /^(opts|options|args|init|ctx|context|c|req|call)$/i.test(param.name.text)
+    ) {
       if (/\bAbortSignal\b|RequestInit|Context/i.test(text)) carriers.add(param.name.text);
     }
   }
@@ -80,7 +108,13 @@ export function analyzeAbortDrops(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(AbortSignal|\bsignal\b|req\.raw\.signal)/.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
 
     function visitFn(fnNode, fnName) {
@@ -89,7 +123,11 @@ export function analyzeAbortDrops(options) {
 
       // Also treat Hono route handlers using c.req / context.req as signal-capable
       const bodyText = fnNode.body.getText(sf);
-      if (/\b(c|ctx|context)\.req\b/.test(bodyText) && fnNode.parameters.length > 0 && ts.isIdentifier(fnNode.parameters[0].name)) {
+      if (
+        /\b(c|ctx|context)\.req\b/.test(bodyText) &&
+        fnNode.parameters.length > 0 &&
+        ts.isIdentifier(fnNode.parameters[0].name)
+      ) {
         carriers.add(fnNode.parameters[0].name.text);
       }
 
@@ -116,7 +154,11 @@ export function analyzeAbortDrops(options) {
         if (n !== fnNode.body && ts.isFunctionLike(n)) return;
 
         // Ignore intentionally detached timeout/abort race wrappers
-        if (ts.isCallExpression(n) && /\b(untilAborted|raceWithAbort|withAbort)\b/i.test(n.expression.getText(sf))) return;
+        if (
+          ts.isCallExpression(n) &&
+          /\b(untilAborted|raceWithAbort|withAbort)\b/i.test(n.expression.getText(sf))
+        )
+          return;
 
         if (ts.isCallExpression(n)) {
           const prop = ts.isPropertyAccessExpression(n.expression)
@@ -125,7 +167,11 @@ export function analyzeAbortDrops(options) {
               ? n.expression.text
               : "";
 
-          if (CANCELLABLE_SINKS.has(prop) || CANCELLABLE_SINK_RE.test(prop) || extraSinks.has(prop)) {
+          if (
+            CANCELLABLE_SINKS.has(prop) ||
+            CANCELLABLE_SINK_RE.test(prop) ||
+            extraSinks.has(prop)
+          ) {
             const argsText = n.arguments.map((a) => a.getText(sf)).join(" ");
             // Explicitly detached cleanup (signal: undefined) is intentional
             if (/\bsignal\s*:\s*undefined\b/.test(argsText)) return;
@@ -144,7 +190,12 @@ export function analyzeAbortDrops(options) {
                       ? "disk"
                       : "subprocess";
               findings.push({
-                score: category === "subprocess" || category === "network" ? 90 : category === "rpc" ? 85 : 70,
+                score:
+                  category === "subprocess" || category === "network"
+                    ? 90
+                    : category === "rpc"
+                      ? 85
+                      : 70,
                 category,
                 sink: n.expression.getText(sf).slice(0, 60),
                 file: relFile,

@@ -9,10 +9,7 @@ import {
   createWorkspaceModuleLoader,
   getSharedWorkspaceLoader,
 } from "../src/slice-bundler.mjs";
-import {
-  clearVmScriptCache,
-  loadUninstrumentedModule,
-} from "../src/instrument.mjs";
+import { clearVmScriptCache, loadUninstrumentedModule } from "../src/instrument.mjs";
 import { createIoBoundary } from "../src/io-boundary.mjs";
 
 const BB_ROOT = "/home/tiberriver256/repos/bb";
@@ -207,7 +204,11 @@ test("createWorkspaceModuleLoader handles ioBoundary and shared cache hits acros
       if (e.isDirectory()) {
         if (e.name === "node_modules" || e.name === "dist" || e.name === "__tests__") continue;
         walk(p, max, out);
-      } else if (e.name.endsWith(".ts") && !e.name.endsWith(".test.ts") && !e.name.endsWith(".d.ts")) {
+      } else if (
+        e.name.endsWith(".ts") &&
+        !e.name.endsWith(".test.ts") &&
+        !e.name.endsWith(".d.ts")
+      ) {
         out.push(p);
       }
     }
@@ -237,7 +238,10 @@ test("createWorkspaceModuleLoader handles ioBoundary and shared cache hits acros
   const coldMs = performance.now() - t0;
 
   const stats = loader.getStats();
-  assert.ok(stats.sharedModuleHits > 0, `Expected sharedModuleHits > 0, got ${stats.sharedModuleHits}`);
+  assert.ok(
+    stats.sharedModuleHits > 0,
+    `Expected sharedModuleHits > 0, got ${stats.sharedModuleHits}`,
+  );
   assert.ok(stats.resolveHits > 0, `Expected resolveHits > 0, got ${stats.resolveHits}`);
 
   // Second pass (warm in-memory cache, e.g. multi-export files) must be blazingly fast

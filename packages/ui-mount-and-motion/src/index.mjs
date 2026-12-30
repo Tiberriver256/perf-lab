@@ -3,8 +3,20 @@ import path from "node:path";
 import ts from "typescript";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", ".git", "dist", "build", ".next", ".turbo", "coverage",
-  ".venv", "__pycache__", "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  "coverage",
+  ".venv",
+  "__pycache__",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 const CODE_EXT_RE = /\.(tsx|jsx|ts|js|mts|cts|mjs|cjs)$/;
@@ -13,8 +25,10 @@ const STYLE_EXT_RE = /\.(css|scss)$/;
 const SKIP_FILE_RE = /(\.test\.|\.spec\.|\.d\.ts$)/;
 
 const MODAL_COMPONENT_RE = /(Modal|Dialog|Drawer|Lightbox|Sheet|Popover|Player|Editor|Picker)$/;
-const PRIMITIVE_IMPORT_RE = /^(?:@radix-ui\/|@base-ui\/|lucide-react(?:\/|$)|@headlessui\/|@floating-ui\/)/;
-const UI_PRIMITIVE_PATH_RE = /(?:^|\/)components\/ui\/(?:dialog|modal|drawer|sheet|popover|dropdown-menu|tooltip|select)(?:\/|$|\.)/i;
+const PRIMITIVE_IMPORT_RE =
+  /^(?:@radix-ui\/|@base-ui\/|lucide-react(?:\/|$)|@headlessui\/|@floating-ui\/)/;
+const UI_PRIMITIVE_PATH_RE =
+  /(?:^|\/)components\/ui\/(?:dialog|modal|drawer|sheet|popover|dropdown-menu|tooltip|select)(?:\/|$|\.)/i;
 
 const OPEN_GATE_NAME_RE = /(?:open|expand|show|visible|mount|collaps|active|toggle)/i;
 
@@ -33,11 +47,14 @@ const HIGH_FREQ_DOM_PROPS = new Map([
   ["onpointermove", "pointermove"],
 ]);
 
-const TIMER_WRAPPER_RE = /(?:^|\.)(?:setTimeout|debounce|throttle|useDebounce|useThrottle|debounced|throttled)/i;
+const TIMER_WRAPPER_RE =
+  /(?:^|\.)(?:setTimeout|debounce|throttle|useDebounce|useThrottle|debounced|throttled)/i;
 
-const LAYOUT_PROP_RE = /(?<![a-z-])(width|height|top|left|right|bottom|margin(?:-(?:top|right|bottom|left))?|padding(?:-(?:top|right|bottom|left))?)(?![a-z-])/i;
+const LAYOUT_PROP_RE =
+  /(?<![a-z-])(width|height|top|left|right|bottom|margin(?:-(?:top|right|bottom|left))?|padding(?:-(?:top|right|bottom|left))?)(?![a-z-])/i;
 const TW_LAYOUT_TRANSITION_RE = /\btransition-\[([^\]]+)\]/g;
-const DYNAMIC_MOTION_HINT_RE = /(?:progress|drawer|sidebar|panel|accordion|collaps|slider|bar|meter|sheet|expand|resize|splitter|width|height|drawer|modal|toast|banner)/i;
+const DYNAMIC_MOTION_HINT_RE =
+  /(?:progress|drawer|sidebar|panel|accordion|collaps|slider|bar|meter|sheet|expand|resize|splitter|width|height|drawer|modal|toast|banner)/i;
 
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -89,7 +106,8 @@ function getEnclosingFnName(node, sf) {
 function getScriptKind(file) {
   if (file.endsWith(".tsx")) return ts.ScriptKind.TSX;
   if (file.endsWith(".jsx")) return ts.ScriptKind.JSX;
-  if (file.endsWith(".ts") || file.endsWith(".mts") || file.endsWith(".cts")) return ts.ScriptKind.TS;
+  if (file.endsWith(".ts") || file.endsWith(".mts") || file.endsWith(".cts"))
+    return ts.ScriptKind.TS;
   return ts.ScriptKind.JS;
 }
 
@@ -213,7 +231,12 @@ function getHistoryWriteName(callNode, sf) {
     const prop = expr.name.text;
     if (prop === "replaceState" || prop === "pushState") {
       const recv = expr.expression.getText(sf);
-      if (recv === "history" || recv === "window.history" || recv === "globalThis.history" || recv.endsWith(".history")) {
+      if (
+        recv === "history" ||
+        recv === "window.history" ||
+        recv === "globalThis.history" ||
+        recv.endsWith(".history")
+      ) {
         return `history.${prop}`;
       }
     }
@@ -284,7 +307,11 @@ function scanCssFile(text, relFile, findings) {
     const declName = propMatch[1].toLowerCase();
     const value = propMatch[2].trim();
     if (/^none\b/i.test(value)) continue;
-    if (declName === "transition" && /\b0m?s\b/i.test(value) && !/\b[1-9]\d*(?:\.\d+)?m?s\b|\b0?\.[1-9]\d*s\b/i.test(value)) {
+    if (
+      declName === "transition" &&
+      /\b0m?s\b/i.test(value) &&
+      !/\b[1-9]\d*(?:\.\d+)?m?s\b|\b0?\.[1-9]\d*s\b/i.test(value)
+    ) {
       continue;
     }
     const layoutMatch = value.match(LAYOUT_PROP_RE);
@@ -330,9 +357,18 @@ function hasDynamicLayoutHint(openingEl, classText, sf) {
     if (!ts.isJsxAttribute(attr)) continue;
     const attrName = attr.name.getText(sf);
     const attrText = attr.getText(sf);
-    if (attrName === "role" && /progressbar|slider|dialog|complementary|region/i.test(attrText)) return true;
-    if (attrName === "style" && /\b(width|height|top|left|right|bottom|margin|padding|maxHeight|maxWidth)\b/.test(attrText)) return true;
-    if ((attrName === "id" || attrName.startsWith("data-")) && DYNAMIC_MOTION_HINT_RE.test(attrText)) return true;
+    if (attrName === "role" && /progressbar|slider|dialog|complementary|region/i.test(attrText))
+      return true;
+    if (
+      attrName === "style" &&
+      /\b(width|height|top|left|right|bottom|margin|padding|maxHeight|maxWidth)\b/.test(attrText)
+    )
+      return true;
+    if (
+      (attrName === "id" || attrName.startsWith("data-")) &&
+      DYNAMIC_MOTION_HINT_RE.test(attrText)
+    )
+      return true;
   }
   return false;
 }
@@ -507,7 +543,11 @@ function scanCodeFile(file, relFile, text, findings) {
               });
             }
           }
-        } else if (attrName === "style" && ts.isJsxExpression(attr.initializer) && attr.initializer.expression) {
+        } else if (
+          attrName === "style" &&
+          ts.isJsxExpression(attr.initializer) &&
+          attr.initializer.expression
+        ) {
           const styleExpr = attr.initializer.expression;
           if (ts.isObjectLiteralExpression(styleExpr)) {
             for (const prop of styleExpr.properties) {
@@ -515,9 +555,16 @@ function scanCodeFile(file, relFile, text, findings) {
               const pName = prop.name.getText(sf).replace(/^['"]|['"]$/g, "");
               if (pName !== "transition" && pName !== "transitionProperty") continue;
               const snippets = extractStringSnippets(prop.initializer);
-              const val = snippets.map((s) => s.text).join(" ").trim();
+              const val = snippets
+                .map((s) => s.text)
+                .join(" ")
+                .trim();
               if (!val || /^none\b/i.test(val)) continue;
-              if (pName === "transition" && /\b0m?s\b/i.test(val) && !/\b[1-9]\d*(?:\.\d+)?m?s\b|\b0?\.[1-9]\d*s\b/i.test(val)) {
+              if (
+                pName === "transition" &&
+                /\b0m?s\b/i.test(val) &&
+                !/\b[1-9]\d*(?:\.\d+)?m?s\b|\b0?\.[1-9]\d*s\b/i.test(val)
+              ) {
                 continue;
               }
               const layoutMatch = val.match(LAYOUT_PROP_RE);
@@ -570,7 +617,12 @@ function scanCodeFile(file, relFile, text, findings) {
     }
 
     // 3c. JSX onScroll={...} / onWheel={...} / onMouseMove={...} / onPointerMove={...}
-    if (isJsx && ts.isJsxAttribute(node) && node.initializer && ts.isJsxExpression(node.initializer)) {
+    if (
+      isJsx &&
+      ts.isJsxAttribute(node) &&
+      node.initializer &&
+      ts.isJsxExpression(node.initializer)
+    ) {
       const propName = node.name.getText(sf);
       const eventName = HIGH_FREQ_JSX_PROPS.get(propName);
       if (eventName && node.initializer.expression) {

@@ -90,9 +90,8 @@ function makeSyntheticResponse(url, payload, options = {}) {
             return { ok, text: payload, url: String(url) };
           }
         })()
-      : payload ?? { ok: true, url: String(url) };
-  const rawBytes =
-    payload instanceof Uint8Array ? payload : new TextEncoder().encode(textBody);
+      : (payload ?? { ok: true, url: String(url) });
+  const rawBytes = payload instanceof Uint8Array ? payload : new TextEncoder().encode(textBody);
 
   const response = {
     ok,
@@ -316,7 +315,9 @@ export function createIoBoundary(options = {}) {
         return enc ? fixture : Buffer.from(fixture, "utf8");
       }
       if (Buffer.isBuffer(fixture) || fixture instanceof Uint8Array) {
-        return enc ? Buffer.from(fixture).toString(typeof enc === "string" ? enc : "utf8") : Buffer.from(fixture);
+        return enc
+          ? Buffer.from(fixture).toString(typeof enc === "string" ? enc : "utf8")
+          : Buffer.from(fixture);
       }
       if (fixture && typeof fixture === "object" && "content" in fixture) {
         const c = String(fixture.content);
@@ -421,9 +422,16 @@ export function createIoBoundary(options = {}) {
       const entry = recordOp("fs", "fs.open", filePath, config.defaultDiskMs);
       const handle = {
         fd: 3,
-        read: async (buf, offset = 0, length = 0) => ({ bytesRead: Math.min(length, 64), buffer: buf }),
-        write: async (buf) => ({ bytesWritten: typeof buf === "string" ? buf.length : buf?.byteLength ?? 0, buffer: buf }),
-        readFile: async (opts) => defaultReadFileContent(filePath, typeof opts === "string" ? opts : opts?.encoding),
+        read: async (buf, offset = 0, length = 0) => ({
+          bytesRead: Math.min(length, 64),
+          buffer: buf,
+        }),
+        write: async (buf) => ({
+          bytesWritten: typeof buf === "string" ? buf.length : (buf?.byteLength ?? 0),
+          buffer: buf,
+        }),
+        readFile: async (opts) =>
+          defaultReadFileContent(filePath, typeof opts === "string" ? opts : opts?.encoding),
         writeFile: async () => undefined,
         stat: async () => makeSyntheticStat({}),
         sync: async () => undefined,
@@ -562,7 +570,7 @@ export function createIoBoundary(options = {}) {
     },
     writeSync(_fd, buffer) {
       recordOp("fs", "fs.writeSync", "fd", config.defaultDiskMs);
-      return typeof buffer === "string" ? buffer.length : buffer?.byteLength ?? 0;
+      return typeof buffer === "string" ? buffer.length : (buffer?.byteLength ?? 0);
     },
     fstatSync() {
       recordOp("fs", "fs.fstatSync", "fd", config.defaultDiskMs);
@@ -586,11 +594,21 @@ export function createIoBoundary(options = {}) {
     watch() {
       return {
         close() {},
-        ref() { return this; },
-        unref() { return this; },
-        on() { return this; },
-        once() { return this; },
-        off() { return this; },
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+        on() {
+          return this;
+        },
+        once() {
+          return this;
+        },
+        off() {
+          return this;
+        },
         async *[Symbol.asyncIterator]() {},
       };
     },
@@ -603,11 +621,19 @@ export function createIoBoundary(options = {}) {
           if (ev === "end" || ev === "close") queueMicrotask(() => fn());
           return this;
         },
-        once(ev, fn) { return this.on(ev, fn); },
-        off() { return this; },
-        destroy() { return this; },
+        once(ev, fn) {
+          return this.on(ev, fn);
+        },
+        off() {
+          return this;
+        },
+        destroy() {
+          return this;
+        },
         close() {},
-        pipe(dest) { return dest; },
+        pipe(dest) {
+          return dest;
+        },
         async *[Symbol.asyncIterator]() {
           yield content;
         },
@@ -636,8 +662,12 @@ export function createIoBoundary(options = {}) {
         once(ev, fn) {
           return this.on(ev, fn);
         },
-        off() { return this; },
-        destroy() { return this; },
+        off() {
+          return this;
+        },
+        destroy() {
+          return this;
+        },
         close(cb) {
           if (typeof cb === "function") queueMicrotask(() => cb());
         },
@@ -708,7 +738,11 @@ export function createIoBoundary(options = {}) {
 
     const m = String(method);
     if (m === "all") {
-      return { results: [{ id: "row_0", value: "synthetic" }], success: true, meta: { duration: 1 } };
+      return {
+        results: [{ id: "row_0", value: "synthetic" }],
+        success: true,
+        meta: { duration: 1 },
+      };
     }
     if (m === "first") {
       return { id: "row_0", value: "synthetic" };
@@ -808,8 +842,7 @@ export function createIoBoundary(options = {}) {
     /(?:Api|API|Client|Service|Session|Connection|Pool|Store|Repo|Repository|Bucket|Table|Collection|Channel|Manager|Namespace|Endpoint)$/;
   const COLLECTION_METHOD_RE =
     /^(?:list|search|findMany|findAll|scan|rows|entries|values|iterate|stream|getAll|fetchAll|queryAll)|^(?:get|fetch|query|find|load|read|select)[A-Z][A-Za-z0-9]*s$/;
-  const SINGLE_READ_METHOD_RE =
-    /^(?:get|fetch|query|find|load|read|describe|lookup|resolve)/i;
+  const SINGLE_READ_METHOD_RE = /^(?:get|fetch|query|find|load|read|describe|lookup|resolve)/i;
   const EXACT_DB_METHODS = new Set([
     "all",
     "first",
@@ -981,7 +1014,12 @@ export function createIoBoundary(options = {}) {
               if (now - syncIterLastTs > 2) syncIterCalls = 0;
               syncIterLastTs = now;
               if (++syncIterCalls > 12) return;
-              if (COLLECTION_METHOD_RE.test(method) || method === "values" || method === "keys" || method === "entries") {
+              if (
+                COLLECTION_METHOD_RE.test(method) ||
+                method === "values" ||
+                method === "keys" ||
+                method === "entries"
+              ) {
                 yield makeSyntheticRow(0);
                 yield makeSyntheticRow(1);
               }
@@ -1307,7 +1345,12 @@ export function createIoBoundary(options = {}) {
       return Buffer.alloc(0);
     },
     execFileSync(file) {
-      recordOp("subprocess", "child_process.execFileSync", String(file ?? ""), config.defaultDiskMs);
+      recordOp(
+        "subprocess",
+        "child_process.execFileSync",
+        String(file ?? ""),
+        config.defaultDiskMs,
+      );
       return "";
     },
     exec(cmd, ...rest) {
@@ -1359,9 +1402,7 @@ export function createIoBoundary(options = {}) {
               super(location, options);
             } catch {
               const fallbackOpts =
-                options && typeof options === "object"
-                  ? { ...options, readOnly: false }
-                  : options;
+                options && typeof options === "object" ? { ...options, readOnly: false } : options;
               super(":memory:", fallbackOpts);
             }
           }
@@ -1473,9 +1514,7 @@ export function computeIoWallTimeModel({
   const predictedIoOps = hasIo
     ? Math.max(0, Math.round(last.totalIoOps * scaleRatio ** ioOpsAlpha))
     : 0;
-  const predictedIoWallMs = hasIo
-    ? +(calIoWallMs * scaleRatio ** ioAlpha).toFixed(4)
-    : 0;
+  const predictedIoWallMs = hasIo ? +(calIoWallMs * scaleRatio ** ioAlpha).toFixed(4) : 0;
 
   const predictedTotalWallMs = +(predictedCpuMs + predictedIoWallMs).toFixed(4);
   const calTotalWallMs = +(calCpuMs + calIoWallMs).toFixed(4);

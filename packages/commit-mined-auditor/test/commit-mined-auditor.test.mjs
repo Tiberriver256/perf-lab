@@ -473,7 +473,11 @@ export function MoveLevelGood({ items, entries }: { items: string[]; entries: [s
     },
     (dir) => {
       const res = analyzeCommitMinedPatterns({ rootDir: dir });
-      assert.equal(res.findings.length, 0, `Expected 0 findings, got: ${JSON.stringify(res.findings)}`);
+      assert.equal(
+        res.findings.length,
+        0,
+        `Expected 0 findings, got: ${JSON.stringify(res.findings)}`,
+      );
     },
   );
 });

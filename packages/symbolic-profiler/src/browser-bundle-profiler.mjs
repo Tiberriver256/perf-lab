@@ -16,15 +16,8 @@ import {
   isBatch,
   isMultiArg,
 } from "./shape-synthesizer.mjs";
-import {
-  bundleSlice,
-  collectImportedTypeSources,
-  detectRepoRoot,
-} from "./slice-bundler.mjs";
-import {
-  createBrowserGlobals,
-  patchReactSsrUseSyncExternalStore,
-} from "./react-harness.mjs";
+import { bundleSlice, collectImportedTypeSources, detectRepoRoot } from "./slice-bundler.mjs";
+import { createBrowserGlobals, patchReactSsrUseSyncExternalStore } from "./react-harness.mjs";
 
 const DEFAULT_GLOBAL_NAME = "__PERF_LAB_SLICE__";
 
@@ -254,7 +247,7 @@ async function resolvePlaywright(explicitPath = null, extraSearchRoots = []) {
     const mod = await import(
       path.isAbsolute(explicitPath) ? pathToFileURL(explicitPath).href : explicitPath
     );
-    return mod.chromium ? mod : mod.default ?? mod;
+    return mod.chromium ? mod : (mod.default ?? mod);
   }
 
   if (cachedPlaywrightPromise) {
@@ -594,13 +587,20 @@ export async function captureChromiumProfile({
             if (mode === "staticMarkup") {
               const ReactMod = slice.__SYM_REACT__;
               const wrapDisp = (d) => {
-                if (d && typeof d === "object" && typeof d.useSyncExternalStore === "function" && !d.useSyncExternalStore.__symSsrFallback) {
+                if (
+                  d &&
+                  typeof d === "object" &&
+                  typeof d.useSyncExternalStore === "function" &&
+                  !d.useSyncExternalStore.__symSsrFallback
+                ) {
                   const orig = d.useSyncExternalStore;
                   const fn = function useSyncExternalStore(sub, snap, serverSnap) {
                     return orig.call(this, sub, snap, serverSnap ?? snap);
                   };
                   fn.__symSsrFallback = true;
-                  try { d.useSyncExternalStore = fn; } catch {}
+                  try {
+                    d.useSyncExternalStore = fn;
+                  } catch {}
                 }
                 return d;
               };
@@ -608,15 +608,35 @@ export async function captureChromiumProfile({
               if (r19 && typeof r19 === "object" && !r19.__symHookedH) {
                 let cur = wrapDisp(r19.H);
                 try {
-                  Object.defineProperty(r19, "H", { configurable: true, enumerable: true, get() { return cur; }, set(v) { cur = wrapDisp(v); } });
+                  Object.defineProperty(r19, "H", {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                      return cur;
+                    },
+                    set(v) {
+                      cur = wrapDisp(v);
+                    },
+                  });
                   r19.__symHookedH = true;
                 } catch {}
               }
-              const r18 = ReactMod?.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED?.ReactCurrentDispatcher;
+              const r18 =
+                ReactMod?.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED
+                  ?.ReactCurrentDispatcher;
               if (r18 && typeof r18 === "object" && !r18.__symHookedCurrent) {
                 let cur = wrapDisp(r18.current);
                 try {
-                  Object.defineProperty(r18, "current", { configurable: true, enumerable: true, get() { return cur; }, set(v) { cur = wrapDisp(v); } });
+                  Object.defineProperty(r18, "current", {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                      return cur;
+                    },
+                    set(v) {
+                      cur = wrapDisp(v);
+                    },
+                  });
                   r18.__symHookedCurrent = true;
                 } catch {}
               }
@@ -691,10 +711,10 @@ export async function captureChromiumProfile({
       Array.isArray(scalingPayloads) && scalingPayloads.length > 0
         ? serializeInvocationForBrowser(scalingPayloads[0].props)
         : serializedProps;
-    await page.evaluate(
-      ({ s, mode }) => window.__PERF_LAB_RUNNER__.runBatch(s, mode, 80, 4),
-      { s: warmupPayload, mode: browserRenderMode },
-    );
+    await page.evaluate(({ s, mode }) => window.__PERF_LAB_RUNNER__.runBatch(s, mode, 80, 4), {
+      s: warmupPayload,
+      mode: browserRenderMode,
+    });
 
     // Optional multi-N scaling curve in Chromium (measured before main CDP capture)
     let browserScaling = null;
@@ -773,7 +793,7 @@ export async function captureChromiumProfile({
 // ---------------------------------------------------------------------------
 
 function computeRanks(values) {
-  const indexed = values.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v);
+  const indexed = values.map((v, i) => ({ v, i })).toSorted((a, b) => a.v - b.v);
   const ranks = new Array(values.length);
   let i = 0;
   while (i < indexed.length) {
@@ -837,12 +857,7 @@ function overlapAtK(listA, listB, k) {
   return +(hits / denom).toFixed(4);
 }
 
-const COMPARE_IGNORED_FRAMES = new Set([
-  "(idle)",
-  "(root)",
-  "(program)",
-  "(garbage collector)",
-]);
+const COMPARE_IGNORED_FRAMES = new Set(["(idle)", "(root)", "(program)", "(garbage collector)"]);
 
 function isIgnoredCompareNode(node) {
   if (!node?.callFrame) return true;
@@ -896,7 +911,7 @@ function extractFileShares(profile) {
       shares.set(file, share);
       return { file, pct: +(share * 100).toFixed(1) };
     })
-    .sort((a, b) => b.pct - a.pct);
+    .toSorted((a, b) => b.pct - a.pct);
 
   return { shares, ranked };
 }
@@ -958,7 +973,7 @@ function extractRolledUpShares(profile, sharedFnSet) {
       shares.set(fn, share);
       return { fn, pct: +(share * 100).toFixed(1) };
     })
-    .sort((a, b) => b.pct - a.pct);
+    .toSorted((a, b) => b.pct - a.pct);
 
   return { shares, ranked };
 }
@@ -1010,7 +1025,7 @@ export function compareProfiles(
   const top1Match = Boolean(top1Sym && top1Browser && top1Sym === top1Browser);
   const top1InTop3 = Boolean(
     (top1Browser && symNames.slice(0, 3).includes(top1Browser)) ||
-      (top1Sym && brNames.slice(0, 3).includes(top1Sym)),
+    (top1Sym && brNames.slice(0, 3).includes(top1Sym)),
   );
 
   const top3Overlap = overlapAtK(symNames, brNames, 3);
@@ -1062,7 +1077,7 @@ export function compareProfiles(
       symbolicPct: +((symShares.get(fn) ?? 0) * 100).toFixed(1),
       browserPct: +((brShares.get(fn) ?? 0) * 100).toFixed(1),
     }))
-    .sort((a, b) => b.symbolicPct + b.browserPct - (a.symbolicPct + a.browserPct));
+    .toSorted((a, b) => b.symbolicPct + b.browserPct - (a.symbolicPct + a.browserPct));
 
   // File-level similarity (aggregates self-time by source-mapped file)
   const symFiles = extractFileShares(symbolicProfile);
@@ -1213,9 +1228,7 @@ export async function profileBrowserRoute({
   const rawComp = raw?.__SYM_TARGET__?.[exportName];
 
   if (!isValidReactComponent(instComp) || !isValidReactComponent(rawComp)) {
-    throw new Error(
-      `Export "${exportName}" in ${resolvedFilename} is not a valid React component`,
-    );
+    throw new Error(`Export "${exportName}" in ${resolvedFilename} is not a valid React component`);
   }
 
   const instReact = inst.exports.__SYM_REACT__;
@@ -1227,9 +1240,7 @@ export async function profileBrowserRoute({
       ? inst.exports.__SYM_RENDER_TO_STRING__
       : inst.exports.__SYM_RENDER_TO_STATIC_MARKUP__;
   const rawRenderFn =
-    renderMode === "string"
-      ? raw.__SYM_RENDER_TO_STRING__
-      : raw.__SYM_RENDER_TO_STATIC_MARKUP__;
+    renderMode === "string" ? raw.__SYM_RENDER_TO_STRING__ : raw.__SYM_RENDER_TO_STATIC_MARKUP__;
 
   const instBundledWrapper = inst.exports.Wrapper ?? null;
   const rawBundledWrapper = raw.Wrapper ?? null;
@@ -1277,7 +1288,7 @@ export async function profileBrowserRoute({
   const resolvedScale = scaleProps ?? synthesis.scaleInput;
   const resolvedVariants = schemaHint?.variants ?? synthesis?.seedVariants ?? [];
   const resolvedSchemaHint = {
-    ...(schemaHint ?? {}),
+    ...schemaHint,
     variants: resolvedVariants,
     paramNames: schemaHint?.paramNames ?? synthesis?.paramNames ?? ["props"],
     bodyHints: schemaHint?.bodyHints ?? synthesis?.bodyHints ?? null,

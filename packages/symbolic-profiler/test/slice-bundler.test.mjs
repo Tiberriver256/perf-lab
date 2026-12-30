@@ -4,7 +4,6 @@ import path from "node:path";
 import {
   bundleSlice,
   collectImportedTypeSources,
-  createSourceMapMapper,
   detectRepoRoot,
   discoverWorkspacePackages,
   hasLocalOrWorkspaceImports,
@@ -35,7 +34,10 @@ test("detectRepoRoot and discoverWorkspacePackages find monorepo roots and works
 
 test("hasLocalOrWorkspaceImports distinguishes type-only imports from runtime imports", () => {
   assert.equal(
-    hasLocalOrWorkspaceImports(`import type { Foo } from "@bb/server-contract";\nexport const x = 1;`, "a.ts"),
+    hasLocalOrWorkspaceImports(
+      `import type { Foo } from "@bb/server-contract";\nexport const x = 1;`,
+      "a.ts",
+    ),
     false,
   );
   assert.equal(
@@ -43,17 +45,20 @@ test("hasLocalOrWorkspaceImports distinguishes type-only imports from runtime im
     false,
   );
   assert.equal(
-    hasLocalOrWorkspaceImports(`import { helper } from "./helper.js";\nexport const x = helper();`, "a.ts"),
+    hasLocalOrWorkspaceImports(
+      `import { helper } from "./helper.js";\nexport const x = helper();`,
+      "a.ts",
+    ),
     true,
   );
   assert.equal(
-    hasLocalOrWorkspaceImports(`import { type Foo, bar } from "@bb/text-utils";\nexport const x = bar();`, "a.ts"),
+    hasLocalOrWorkspaceImports(
+      `import { type Foo, bar } from "@bb/text-utils";\nexport const x = bar();`,
+      "a.ts",
+    ),
     true,
   );
-  assert.equal(
-    hasLocalOrWorkspaceImports(`export { thing } from "./other.js";`, "a.ts"),
-    true,
-  );
+  assert.equal(hasLocalOrWorkspaceImports(`export { thing } from "./other.js";`, "a.ts"), true);
 });
 
 test("bundleSlice resolves relative .js->.ts imports and workspace packages with zero mocks", async () => {
@@ -66,9 +71,13 @@ test("bundleSlice resolves relative .js->.ts imports and workspace packages with
   assert.ok(timelineBundle.inputFiles.some((f) => f.endsWith("optimistic-timeline-row.ts")));
   assert.ok(timelineBundle.sourceMap && typeof timelineBundle.sourceMap.mappings === "string");
 
-  const timelineExports = loadUninstrumentedModule(timelineBundle.bundledCode, "bundle:timeline-merge.cjs", {
-    precompiled: true,
-  });
+  const timelineExports = loadUninstrumentedModule(
+    timelineBundle.bundledCode,
+    "bundle:timeline-merge.cjs",
+    {
+      precompiled: true,
+    },
+  );
   assert.equal(typeof timelineExports.mergeLoadedTimelineWithLatest, "function");
 
   // 2. Monorepo workspace package (@bb/text-utils)
@@ -79,9 +88,13 @@ test("bundleSlice resolves relative .js->.ts imports and workspace packages with
   assert.ok(patchBundle.moduleCount >= 5, `Expected >=5 modules, got ${patchBundle.moduleCount}`);
   assert.ok(patchBundle.inputFiles.some((f) => f.includes("packages/text-utils/src/")));
 
-  const patchExports = loadUninstrumentedModule(patchBundle.bundledCode, "bundle:renderable-patch.cjs", {
-    precompiled: true,
-  });
+  const patchExports = loadUninstrumentedModule(
+    patchBundle.bundledCode,
+    "bundle:renderable-patch.cjs",
+    {
+      precompiled: true,
+    },
+  );
   const rendered = patchExports.getRenderablePatchText({
     path: "src/app.ts",
     diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n-old\n+new\n",
@@ -93,7 +106,10 @@ test("bundleSlice resolves relative .js->.ts imports and workspace packages with
     entryFile: path.join(KINLOOM_ROOT, "packages/core/src/domain/timeSnapshot.ts"),
     exportName: "computeTimeSnapshot",
   });
-  assert.ok(snapshotBundle.moduleCount >= 8, `Expected >=8 modules, got ${snapshotBundle.moduleCount}`);
+  assert.ok(
+    snapshotBundle.moduleCount >= 8,
+    `Expected >=8 modules, got ${snapshotBundle.moduleCount}`,
+  );
   assert.ok(snapshotBundle.inputFiles.some((f) => f.endsWith("placesDirectory.ts")));
   assert.ok(snapshotBundle.inputFiles.some((f) => f.endsWith("geoMap.ts")));
 });
@@ -174,7 +190,8 @@ test("profileTarget auto-bundles multi-file slices with ZERO mocks and emits sou
     result.projection.hotspots.some(
       (h) =>
         h.location &&
-        (h.location.startsWith("packages/text-utils/") || h.location.startsWith("packages/client-core/")),
+        (h.location.startsWith("packages/text-utils/") ||
+          h.location.startsWith("packages/client-core/")),
     ),
     `Expected source-mapped repo-relative location in hotspots: ${JSON.stringify(result.projection.hotspots.slice(0, 3))}`,
   );

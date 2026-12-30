@@ -179,20 +179,57 @@ test("Fix 3: deep nested array/Map/Record discovery, depth-3 correlated scaling,
   assert.equal(scaled.outer.middle.inner.items.length, 32);
   assert.equal(scaled.itemsById.size, 32);
   for (const item of scaled.outer.middle.inner.items) {
-    assert.ok(scaled.itemsById.has(item.id), `Expected itemsById to contain correlated key ${item.id}`);
+    assert.ok(
+      scaled.itemsById.has(item.id),
+      `Expected itemsById to contain correlated key ${item.id}`,
+    );
   }
-  assert.ok(scaled.requestedMaxResults >= 32, `Expected requestedMaxResults >= 32, got ${scaled.requestedMaxResults}`);
+  assert.ok(
+    scaled.requestedMaxResults >= 32,
+    `Expected requestedMaxResults >= 32, got ${scaled.requestedMaxResults}`,
+  );
   assert.ok(scaled.limitPerKind >= 32, `Expected limitPerKind >= 32, got ${scaled.limitPerKind}`);
 
   // 3c. extractProfileHotspots filters internal & harness frames
   const syntheticProfile = {
     nodes: [
       { id: 1, callFrame: { functionName: "targetHotFn", url: "target.ts", lineNumber: 10 } },
-      { id: 2, callFrame: { functionName: "processTicksAndRejections", url: "node:internal/process/task_queues", lineNumber: 72 } },
-      { id: 3, callFrame: { functionName: "validateString", url: "node:internal/validators", lineNumber: 120 } },
-      { id: 4, callFrame: { functionName: "NodeError", url: "node:internal/errors", lineNumber: 40 } },
-      { id: 5, callFrame: { functionName: "captureRealV8Profile.minDurationMs", url: "file:///repo/packages/symbolic-profiler/src/index.mjs", lineNumber: 431 } },
-      { id: 6, callFrame: { functionName: "captureRealV8Profile", url: "file:///repo/packages/symbolic-profiler/src/v8-projector.mjs", lineNumber: 90 } },
+      {
+        id: 2,
+        callFrame: {
+          functionName: "processTicksAndRejections",
+          url: "node:internal/process/task_queues",
+          lineNumber: 72,
+        },
+      },
+      {
+        id: 3,
+        callFrame: {
+          functionName: "validateString",
+          url: "node:internal/validators",
+          lineNumber: 120,
+        },
+      },
+      {
+        id: 4,
+        callFrame: { functionName: "NodeError", url: "node:internal/errors", lineNumber: 40 },
+      },
+      {
+        id: 5,
+        callFrame: {
+          functionName: "captureRealV8Profile.minDurationMs",
+          url: "file:///repo/packages/symbolic-profiler/src/index.mjs",
+          lineNumber: 431,
+        },
+      },
+      {
+        id: 6,
+        callFrame: {
+          functionName: "captureRealV8Profile",
+          url: "file:///repo/packages/symbolic-profiler/src/v8-projector.mjs",
+          lineNumber: 90,
+        },
+      },
     ],
     samples: [1, 2, 3, 4, 5, 6],
     timeDeltas: [100, 200, 200, 200, 200, 200],

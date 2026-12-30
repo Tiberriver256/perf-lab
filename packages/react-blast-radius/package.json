@@ -3,9 +3,17 @@
   "version": "0.1.0",
   "description": "Static React Context & external store subscription blast-radius analyzer",
   "type": "module",
-  "exports": { ".": "./src/index.mjs" },
-  "bin": { "react-blast-radius": "./src/cli.mjs" },
-  "scripts": { "test": "node --test test/*.test.mjs" },
-  "dependencies": { "typescript": "^5.7.0" },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "react-blast-radius": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^6.0.3"
+  },
   "license": "MIT"
 }

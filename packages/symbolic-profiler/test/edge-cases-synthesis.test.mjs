@@ -114,7 +114,10 @@ test("Cloudflare Workers bindings (R2Bucket, KVNamespace, D1Database, DurableObj
     exportName: "inspectCloudBindings",
     fastSweep: true,
   });
-  assert.ok(res.scaling, "profileTarget should succeed with real ReadableStream.cancel() and binding proxies");
+  assert.ok(
+    res.scaling,
+    "profileTarget should succeed with real ReadableStream.cancel() and binding proxies",
+  );
 });
 
 test("Cross-file z.infer<typeof XSchema> resolves Zod object/array/enum schemas accurately", async () => {
@@ -168,7 +171,10 @@ test("Cross-file z.infer<typeof XSchema> resolves Zod object/array/enum schemas 
   const bundleSchema = inferred.params[0].schema;
   assert.equal(bundleSchema.kind, "object");
   assert.equal(bundleSchema.props.meta.schema.kind, "object");
-  assert.deepEqual(bundleSchema.props.meta.schema.props.build_mode.schema.literals, ["public", "private"]);
+  assert.deepEqual(bundleSchema.props.meta.schema.props.build_mode.schema.literals, [
+    "public",
+    "private",
+  ]);
   assert.equal(bundleSchema.props.people.schema.kind, "array");
   assert.equal(bundleSchema.props.people.schema.element.props.full_name.schema.kind, "string");
 
@@ -278,7 +284,11 @@ test("Deeply nested domain graph correlates sibling Maps, wrapper Maps, edge tup
   // Scaling from both minimal seed (empty collections, null focalPerson) and active seed must pass
   const scaledFromMinimal = synth.scaleInput(synth.initialInput, 12);
   assert.equal(scaledFromMinimal.people.length, 12);
-  assert.equal(new Set(scaledFromMinimal.placeBands.map((b) => b.id)).size, 12, "placeBands must have distinct ids");
+  assert.equal(
+    new Set(scaledFromMinimal.placeBands.map((b) => b.id)).size,
+    12,
+    "placeBands must have distinct ids",
+  );
   assert.ok(renderGraph(scaledFromMinimal) > 0);
 
   const scaledFromActive = synth.scaleInput(synth.seedVariants[0], 16);
@@ -351,5 +361,8 @@ test("Precision refinements: O(N log N) sort is not superlinear at small N, head
   });
   const scaledTable = tableSynth.scaleInput(tableSynth.seedVariants[0], 24);
   assert.equal(scaledTable.rows.length, 24);
-  assert.ok(scaledTable.headers.length <= 4, `Expected headers to stay fixed, got ${scaledTable.headers.length}`);
+  assert.ok(
+    scaledTable.headers.length <= 4,
+    `Expected headers to stay fixed, got ${scaledTable.headers.length}`,
+  );
 });

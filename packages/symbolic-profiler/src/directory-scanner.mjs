@@ -25,15 +25,7 @@ const ITERATION_HOFS = new Set([
   "toSorted",
 ]);
 
-const SKIP_DIRS = new Set([
-  "node_modules",
-  "dist",
-  "build",
-  ".git",
-  ".next",
-  "coverage",
-  ".turbo",
-]);
+const SKIP_DIRS = new Set(["node_modules", "dist", "build", ".git", ".next", "coverage", ".turbo"]);
 
 const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs)$/i;
 const TEST_FILE_RE =
@@ -150,10 +142,7 @@ function isTinyGetterMethod(member) {
   if (!ts.isReturnStatement(stmt) || !stmt.expression) return false;
   const expr = stmt.expression;
   if (ts.isIdentifier(expr) || ts.isLiteralExpression(expr)) return true;
-  if (
-    ts.isPropertyAccessExpression(expr) &&
-    expr.expression.kind === ts.SyntaxKind.ThisKeyword
-  ) {
+  if (ts.isPropertyAccessExpression(expr) && expr.expression.kind === ts.SyntaxKind.ThisKeyword) {
     return true;
   }
   return false;
@@ -422,17 +411,14 @@ export function computeBottleneckRiskScore(profileResult) {
     profileResult?.projection?.predictedIoWallMs ?? io.predictedIoWallMs ?? 0,
   );
   const predictedTotalWallMs = Number(
-    profileResult?.projection?.predictedTotalWallMs ??
-      io.predictedTotalWallMs ??
-      predictedCpuMs,
+    profileResult?.projection?.predictedTotalWallMs ?? io.predictedTotalWallMs ?? predictedCpuMs,
   );
 
   // At small N (e.g. [6, 12, 24]), O(N log N) sorting has a power-law slope of ~1.47.
   // Require alpha >= 1.55 when max(smallNs) <= 32 (or >= 1.45 at larger N) so standard
   // .sort()/.toSorted() calls are not misclassified as quadratic superlinear bottlenecks.
   const smallNs = profileResult?.scaling?.smallNs;
-  const maxSmallN =
-    Array.isArray(smallNs) && smallNs.length > 0 ? Math.max(...smallNs) : 32;
+  const maxSmallN = Array.isArray(smallNs) && smallNs.length > 0 ? Math.max(...smallNs) : 32;
   const superlinearThreshold = maxSmallN <= 32 ? 1.55 : 1.45;
   const isSuperlinear = Number.isFinite(globalAlpha) && globalAlpha >= superlinearThreshold;
   const isSerialWaterfall =
@@ -454,9 +440,7 @@ export function computeBottleneckRiskScore(profileResult) {
 
   if (isSerialWaterfall) {
     const waterfallPts =
-      75 +
-      Math.min(30, ioAlpha * 18) +
-      Math.min(20, Math.log2(1 + serialAwaitDepth) * 4);
+      75 + Math.min(30, ioAlpha * 18) + Math.min(20, Math.log2(1 + serialAwaitDepth) * 4);
     riskScore += waterfallPts;
     reasons.push(`serial-io-waterfall (ioAlpha=${ioAlpha.toFixed(2)}, depth=${serialAwaitDepth})`);
   }
@@ -506,7 +490,9 @@ export function computeBottleneckRiskScore(profileResult) {
 const WORKSPACE_ROOT_DIRS = new Set(["apps", "packages", "plugins", "libs", "tooling", "services"]);
 
 function bucketKeyForRelPath(relPath) {
-  const parts = String(relPath ?? "").replaceAll("\\", "/").split("/");
+  const parts = String(relPath ?? "")
+    .replaceAll("\\", "/")
+    .split("/");
   if (parts.length <= 1) return ".";
   if (WORKSPACE_ROOT_DIRS.has(parts[0]) && parts.length >= 3) {
     return `${parts[0]}/${parts[1]}`;
@@ -518,7 +504,7 @@ function selectTargetsBalanced(targets, maxTargets, priorityFiles = []) {
   const byComplexity = (a, b) => (b.complexityScore ?? 0) - (a.complexityScore ?? 0);
 
   if (!Number.isFinite(maxTargets) || maxTargets <= 0 || targets.length <= maxTargets) {
-    return [...targets].sort(byComplexity);
+    return [...targets].toSorted(byComplexity);
   }
 
   const prioritySet = new Set(
@@ -551,7 +537,7 @@ function selectTargetsBalanced(targets, maxTargets, priorityFiles = []) {
   }
   for (const q of buckets.values()) q.sort(byComplexity);
   if (buckets.size <= 1) {
-    return [...selected, ...pool.sort(byComplexity).slice(0, leftoverBudget)];
+    return [...selected, ...pool.toSorted(byComplexity).slice(0, leftoverBudget)];
   }
   const queues = [...buckets.values()];
   let idx = 0;
@@ -1013,9 +999,13 @@ export async function scanDirectory({
       try {
         getWorkspaceTypeChecker(uniqueFiles[0], resolvedRepoRoot, { rootFiles: uniqueFiles });
         for (const target of groupTargets) {
-          target.checkerInferred = inferParameterSchemasWithChecker(target.file, target.exportName, {
-            repoRoot: resolvedRepoRoot,
-          });
+          target.checkerInferred = inferParameterSchemasWithChecker(
+            target.file,
+            target.exportName,
+            {
+              repoRoot: resolvedRepoRoot,
+            },
+          );
           if (target.exportName.includes(".")) {
             const clsName = target.exportName.split(".")[0];
             const ctorKey = `${target.file}#${clsName}`;
@@ -1248,7 +1238,9 @@ export async function scanDirectory({
           exportName: cap.exportName,
           line: failedByKey.get(key)?.line ?? 1,
           source: "test-seeded",
-          riskScore: isSuperlinear ? Math.round(50 + cap.globalAlpha * 20) : Math.round(cap.globalAlpha * 10),
+          riskScore: isSuperlinear
+            ? Math.round(50 + cap.globalAlpha * 20)
+            : Math.round(cap.globalAlpha * 10),
           riskTier: isSuperlinear ? "high" : "low",
           isSuperlinear,
           isSerialWaterfall: false,

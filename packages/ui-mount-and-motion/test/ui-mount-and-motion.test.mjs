@@ -112,7 +112,10 @@ test("static-import-gated-modal: flags statically imported gated modals, skips p
       const msgs = hits.map((h) => h.message).join("\n");
       assert.match(msgs, /HeavySettingsModal/);
       assert.match(msgs, /ImageLightbox/);
-      assert.doesNotMatch(msgs, /Dialog|Popover|Sheet|CalendarPicker|AlwaysMountedDrawer|VideoPlayer/);
+      assert.doesNotMatch(
+        msgs,
+        /Dialog|Popover|Sheet|CalendarPicker|AlwaysMountedDrawer|VideoPlayer/,
+      );
     },
   );
 });

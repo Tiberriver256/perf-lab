@@ -112,7 +112,10 @@ async function main() {
       smallNs: [16, 32, 64],
       largeN: 500,
       groundTruthInput: (n) =>
-        Array.from({ length: n }, (_, i) => `Census 1920 (sources/s${i}.yaml) , sources/ref${i}`).join(" "),
+        Array.from(
+          { length: n },
+          (_, i) => `Census 1920 (sources/s${i}.yaml) , sources/ref${i}`,
+        ).join(" "),
     }),
   );
 
@@ -160,8 +163,20 @@ async function main() {
         const previousRowsById = new Map();
         for (let i = 0; i < n; i++) {
           const id = `row_${i}`;
-          nextRows.push({ id, kind: "message", sequence: i, text: "a".repeat(80), meta: { turn: i } });
-          previousRowsById.set(id, { id, kind: "message", sequence: i, text: "b".repeat(80), meta: { turn: i } });
+          nextRows.push({
+            id,
+            kind: "message",
+            sequence: i,
+            text: "a".repeat(80),
+            meta: { turn: i },
+          });
+          previousRowsById.set(id, {
+            id,
+            kind: "message",
+            sequence: i,
+            text: "b".repeat(80),
+            meta: { turn: i },
+          });
         }
         return { nextRows, previousRowsById };
       },
@@ -189,8 +204,11 @@ async function main() {
       exportName: "getRenderablePatchText",
       mocks: {
         "@bb/text-utils": {
-          getFileChangeAction: (c) => (c.action ?? "updated"),
-          getFileChangeDiffLines: (c) => String(c.diff ?? "").split("\n").filter(Boolean),
+          getFileChangeAction: (c) => c.action ?? "updated",
+          getFileChangeDiffLines: (c) =>
+            String(c.diff ?? "")
+              .split("\n")
+              .filter(Boolean),
           isPlainFileContentDiff: () => false,
         },
       },
@@ -216,7 +234,9 @@ async function main() {
       smallNs: [32, 64, 128],
       largeN: 2000,
       groundTruthInput: (n) => [
-        Array.from({ length: n }, (_, i) => `word${i}`).join(" ") + " target_needle " + "tail ".repeat(40),
+        Array.from({ length: n }, (_, i) => `word${i}`).join(" ") +
+          " target_needle " +
+          "tail ".repeat(40),
         "target_needle",
         64,
       ],
@@ -237,7 +257,9 @@ async function main() {
     }),
   );
 
-  console.log("\n=== ROUND 3: SMT-LITE RELATIONAL, INTERVAL, & REGEX CONSTRAINT SOLVER BENCHMARK ===\n");
+  console.log(
+    "\n=== ROUND 3: SMT-LITE RELATIONAL, INTERVAL, & REGEX CONSTRAINT SOLVER BENCHMARK ===\n",
+  );
   for (const r of results) {
     console.log(
       `${r.name}  [zero-hint: ${r.autoSynthesized ? "YES" : "NO"} | valid .cpuprofile: ${r.validCpuProfile ? "YES" : "NO"}]`,
@@ -251,7 +273,9 @@ async function main() {
     );
     console.log(`  Projected Top3 : ${r.predTop3}`);
     console.log(`  Real V8 Top3   : ${r.gtTop3}`);
-    console.log(`  Hotspot Match  : Top-1=${r.top1Match ? "YES" : "NO"} | Top-3=${r.top3Overlap}\n`);
+    console.log(
+      `  Hotspot Match  : Top-1=${r.top1Match ? "YES" : "NO"} | Top-3=${r.top3Overlap}\n`,
+    );
   }
 }
 

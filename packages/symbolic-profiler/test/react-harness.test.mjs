@@ -5,9 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   autoSynthesizeForFunction,
-  bundleReactSlice,
   bundleSlice,
-  captureRealV8Profile,
   createBrowserGlobals,
   inferParameterSchemas,
   loadUninstrumentedModule,
@@ -110,8 +108,14 @@ test("bundleSlice(platform: browser) handles JSX automatic, CSS Modules Proxy, a
     });
 
     assert.equal(bundle.platform, "browser");
-    assert.ok(bundle.stubbedStylesCount >= 2, `expected >=2 stubbed styles, got ${bundle.stubbedStylesCount}`);
-    assert.ok(bundle.stubbedAssetsCount >= 3, `expected >=3 stubbed assets, got ${bundle.stubbedAssetsCount}`);
+    assert.ok(
+      bundle.stubbedStylesCount >= 2,
+      `expected >=2 stubbed styles, got ${bundle.stubbedStylesCount}`,
+    );
+    assert.ok(
+      bundle.stubbedAssetsCount >= 3,
+      `expected >=3 stubbed assets, got ${bundle.stubbedAssetsCount}`,
+    );
     assert.ok(bundle.bundledBytes > 0);
     assert.ok(bundle.bundledKb > 0);
 
@@ -366,7 +370,10 @@ test(
     });
 
     assert.equal(res.bundle.platform, "browser");
-    assert.ok(res.bundle.moduleCount >= 100, `expected >=100 modules, got ${res.bundle.moduleCount}`);
+    assert.ok(
+      res.bundle.moduleCount >= 100,
+      `expected >=100 modules, got ${res.bundle.moduleCount}`,
+    );
     assert.ok(res.bundle.skippedNodeModulesCount >= 50);
     assert.ok(res.react.sampleHtmlBytes > 100);
     assert.ok(res.react.sampleHtmlPreview.includes("<nav"));

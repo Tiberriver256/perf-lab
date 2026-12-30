@@ -141,18 +141,9 @@ const HOISTABLE_NAME_RE =
   /^(getSettings|getConfig|get[A-Z]\w*Ids|(?:load|read|compile|build|parse|prepare|resolve|compute|fetch|query)(?:[A-Z_]\w*)?)$/;
 
 const LOOP_BUILTIN_DIRECT = new Set(["TextEncoder", "TextDecoder", "RegExp"]);
-const LOOP_BUILTIN_INTL = new Set([
-  "DateTimeFormat",
-  "NumberFormat",
-  "Collator",
-  "PluralRules",
-]);
+const LOOP_BUILTIN_INTL = new Set(["DateTimeFormat", "NumberFormat", "Collator", "PluralRules"]);
 
-const COLD_INTL_CTORS = new Set([
-  "DateTimeFormat",
-  "NumberFormat",
-  "Collator",
-]);
+const COLD_INTL_CTORS = new Set(["DateTimeFormat", "NumberFormat", "Collator"]);
 
 const COLD_FN_NAME_RE = /(Error|Fallback|Failure|Exception|Panic|Crash|Diagnos)/i;
 const COLD_IF_COND_RE =
@@ -237,7 +228,11 @@ function getRootIdentifier(expr) {
     if (cur.kind === ts.SyntaxKind.ThisKeyword) return "this";
     if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
       cur = cur.expression;
-    } else if (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur)) {
+    } else if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isNonNullExpression(cur)
+    ) {
       cur = cur.expression;
     } else {
       return null;
@@ -476,9 +471,20 @@ function isPollingOrRetryLoop(loopNode, variantVars, fnName, sf) {
   return false;
 }
 
-function checkInvariantCallExpr(callExpr, loopNode, variantVars, sf, relFile, findings, reportedNodes) {
+function checkInvariantCallExpr(
+  callExpr,
+  loopNode,
+  variantVars,
+  sf,
+  relFile,
+  findings,
+  reportedNodes,
+) {
   if (reportedNodes.has(callExpr.pos)) return;
-  if (callExpr.expression.kind === ts.SyntaxKind.ImportKeyword || callExpr.expression.kind === ts.SyntaxKind.SuperKeyword) {
+  if (
+    callExpr.expression.kind === ts.SyntaxKind.ImportKeyword ||
+    callExpr.expression.kind === ts.SyntaxKind.SuperKeyword
+  ) {
     return;
   }
 
@@ -682,7 +688,11 @@ export function analyzeLoopHoist(options = {}) {
 
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
-    if (!/(\bfor\b|\bwhile\b|\bdo\b|\.(map|forEach|filter|flatMap|some|every|reduce)\s*\(|Intl\.)/.test(text)) {
+    if (
+      !/(\bfor\b|\bwhile\b|\bdo\b|\.(map|forEach|filter|flatMap|some|every|reduce)\s*\(|Intl\.)/.test(
+        text,
+      )
+    ) {
       continue;
     }
 

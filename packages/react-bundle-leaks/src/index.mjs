@@ -3,14 +3,35 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 const CORE_RUNTIME_ALLOWLIST = new Set([
-  "react", "react-dom", "scheduler", "react-router", "react-router-dom",
-  "@tanstack/react-query", "@tanstack/query-core", "tslib",
+  "react",
+  "react-dom",
+  "scheduler",
+  "react-router",
+  "react-router-dom",
+  "@tanstack/react-query",
+  "@tanstack/query-core",
+  "tslib",
 ]);
 
 // Overlapping library groups (companion packages like xstate + @xstate/react are NOT duplicates)
@@ -61,7 +82,12 @@ function resolvePackageEntry(pkgDir, subpath = ".") {
       const exp = pkg.exports[subpath] ?? (subpath === "." ? pkg.exports : null);
       if (typeof exp === "string") target = exp;
       else if (exp && typeof exp === "object") {
-        target = exp.import ?? exp.browser ?? exp.module ?? exp.default ?? (typeof exp.import === "object" ? exp.import.default : null);
+        target =
+          exp.import ??
+          exp.browser ??
+          exp.module ??
+          exp.default ??
+          (typeof exp.import === "object" ? exp.import.default : null);
         if (target && typeof target === "object") target = target.default ?? target.import ?? null;
       }
     }
@@ -81,11 +107,12 @@ function parseModuleEdges(filePath) {
   if (filePath.endsWith(".css")) {
     return { size, staticImports: [], dynamicImports: [], hasRuntimeCode: true, isCss: true };
   }
-  const kind = filePath.endsWith(".tsx") || filePath.endsWith(".jsx")
-    ? ts.ScriptKind.TSX
-    : filePath.endsWith(".ts")
-      ? ts.ScriptKind.TS
-      : ts.ScriptKind.JS;
+  const kind =
+    filePath.endsWith(".tsx") || filePath.endsWith(".jsx")
+      ? ts.ScriptKind.TSX
+      : filePath.endsWith(".ts")
+        ? ts.ScriptKind.TS
+        : ts.ScriptKind.JS;
   const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, kind);
 
   const staticImports = [];
@@ -97,14 +124,24 @@ function parseModuleEdges(filePath) {
       if (stmt.importClause?.isTypeOnly) continue;
       // Check if all named imports are `type`
       const nb = stmt.importClause?.namedBindings;
-      if (nb && ts.isNamedImports(nb) && nb.elements.length > 0 && nb.elements.every((e) => e.isTypeOnly) && !stmt.importClause.name) {
+      if (
+        nb &&
+        ts.isNamedImports(nb) &&
+        nb.elements.length > 0 &&
+        nb.elements.every((e) => e.isTypeOnly) &&
+        !stmt.importClause.name
+      ) {
         continue;
       }
       staticImports.push({
         spec: stmt.moduleSpecifier.text,
         line: sf.getLineAndCharacterOfPosition(stmt.getStart(sf)).line + 1,
       });
-    } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      stmt.moduleSpecifier &&
+      ts.isStringLiteral(stmt.moduleSpecifier)
+    ) {
       if (stmt.isTypeOnly) continue;
       staticImports.push({
         spec: stmt.moduleSpecifier.text,
@@ -117,17 +154,30 @@ function parseModuleEdges(filePath) {
   }
 
   function findDynamic(n) {
-    if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && n.arguments[0] && ts.isStringLiteral(n.arguments[0])) {
+    if (
+      ts.isCallExpression(n) &&
+      n.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      n.arguments[0] &&
+      ts.isStringLiteral(n.arguments[0])
+    ) {
       dynamicImports.push({
         spec: n.arguments[0].text,
         line: sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1,
       });
     }
-    ts.forEachChild(n, (c) => { findDynamic(c); });
+    ts.forEachChild(n, (c) => {
+      findDynamic(c);
+    });
   }
   findDynamic(sf);
 
-  return { size: hasRuntimeCode ? size : 0, staticImports, dynamicImports, hasRuntimeCode, isCss: false };
+  return {
+    size: hasRuntimeCode ? size : 0,
+    staticImports,
+    dynamicImports,
+    hasRuntimeCode,
+    isCss: false,
+  };
 }
 
 /**
@@ -153,14 +203,22 @@ export function analyzeBundleLeaks(options) {
 
   function resolveSpec(fromFile, spec) {
     if (spec.startsWith(".") || spec.startsWith("/")) {
-      return { absPath: resolveFile(path.resolve(path.dirname(fromFile), spec)), pkgName: null, sideEffects: null };
+      return {
+        absPath: resolveFile(path.resolve(path.dirname(fromFile), spec)),
+        pkgName: null,
+        sideEffects: null,
+      };
     }
     if (spec.startsWith("node:")) return { absPath: null, pkgName: null, sideEffects: null };
     const parts = spec.split("/");
     const pkgName = spec.startsWith("@") ? `${parts[0]}/${parts[1]}` : parts[0];
     const subpath = spec.startsWith("@")
-      ? parts.length > 2 ? `./${parts.slice(2).join("/")}` : "."
-      : parts.length > 1 ? `./${parts.slice(1).join("/")}` : ".";
+      ? parts.length > 2
+        ? `./${parts.slice(2).join("/")}`
+        : "."
+      : parts.length > 1
+        ? `./${parts.slice(1).join("/")}`
+        : ".";
     const pkgDir = findPackageDir(path.dirname(fromFile), pkgName);
     if (!pkgDir) return { absPath: null, pkgName, sideEffects: null };
     const { entry, pkg } = resolvePackageEntry(pkgDir, subpath);
@@ -180,7 +238,11 @@ export function analyzeBundleLeaks(options) {
     visited.set(absPath, { ...info, pkgName, sideEffects });
 
     if (pkgName) {
-      const prev = pkgBytes.get(pkgName) ?? { bytes: 0, sideEffects, firstImport: staticImporters.get(absPath)?.[0] ?? null };
+      const prev = pkgBytes.get(pkgName) ?? {
+        bytes: 0,
+        sideEffects,
+        firstImport: staticImporters.get(absPath)?.[0] ?? null,
+      };
       prev.bytes += info.size;
       pkgBytes.set(pkgName, prev);
     }
@@ -189,9 +251,15 @@ export function analyzeBundleLeaks(options) {
       const res = resolveSpec(absPath, imp.spec);
       if (res.absPath) {
         if (!staticImporters.has(res.absPath)) staticImporters.set(res.absPath, []);
-        staticImporters.get(res.absPath).push({ from: path.relative(rootDir, absPath), line: imp.line });
+        staticImporters
+          .get(res.absPath)
+          .push({ from: path.relative(rootDir, absPath), line: imp.line });
         if (!visited.has(res.absPath)) {
-          queue.push({ absPath: res.absPath, pkgName: res.pkgName ?? pkgName, sideEffects: res.sideEffects ?? sideEffects });
+          queue.push({
+            absPath: res.absPath,
+            pkgName: res.pkgName ?? pkgName,
+            sideEffects: res.sideEffects ?? sideEffects,
+          });
         }
       }
     }
@@ -200,7 +268,9 @@ export function analyzeBundleLeaks(options) {
       const res = resolveSpec(absPath, dyn.spec);
       if (res.absPath) {
         if (!dynamicTargets.has(res.absPath)) dynamicTargets.set(res.absPath, []);
-        dynamicTargets.get(res.absPath).push({ from: path.relative(rootDir, absPath), line: dyn.line });
+        dynamicTargets
+          .get(res.absPath)
+          .push({ from: path.relative(rootDir, absPath), line: dyn.line });
       }
     }
   }
@@ -243,7 +313,9 @@ export function analyzeBundleLeaks(options) {
   for (const { group, pkgs } of OVERLAP_GROUPS) {
     const present = pkgs.filter((p) => pkgBytes.has(p));
     if (present.length >= 2) {
-      const totalKb = +(present.reduce((sum, p) => sum + pkgBytes.get(p).bytes, 0) / 1024).toFixed(1);
+      const totalKb = +(present.reduce((sum, p) => sum + pkgBytes.get(p).bytes, 0) / 1024).toFixed(
+        1,
+      );
       findings.push({
         kind: "overlapping-libraries",
         severity: "high",

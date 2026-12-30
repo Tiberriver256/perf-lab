@@ -3,9 +3,17 @@
   "version": "0.1.0",
   "description": "Inter-procedural AbortSignal drop-graph analyzer for finding uncancellable subprocess, network, and disk work",
   "type": "module",
-  "exports": { ".": "./src/index.mjs" },
-  "bin": { "abort-drop-graph": "./src/cli.mjs" },
-  "scripts": { "test": "node --test test/*.test.mjs" },
-  "dependencies": { "typescript": "^5.7.0" },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "abort-drop-graph": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^6.0.3"
+  },
   "license": "MIT"
 }

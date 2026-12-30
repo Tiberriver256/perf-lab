@@ -1,12 +1,7 @@
 import inspector from "node:inspector";
 import { fitPowerLaw } from "./scaling.mjs";
 
-const IGNORED_HEAP_FRAMES = new Set([
-  "(root)",
-  "(program)",
-  "(idle)",
-  "(garbage collector)",
-]);
+const IGNORED_HEAP_FRAMES = new Set(["(root)", "(program)", "(idle)", "(garbage collector)"]);
 
 function isInternalHeapFrame(callFrame) {
   if (!callFrame) return true;
@@ -95,13 +90,10 @@ export function extractHeapProfileHotspots(profile, { includeInternals = false }
       fn: entry.fn,
       bytes: entry.bytes,
       samples: entry.samples,
-      pct:
-        totalAllocatedBytes > 0
-          ? +((entry.bytes / totalAllocatedBytes) * 100).toFixed(1)
-          : 0,
+      pct: totalAllocatedBytes > 0 ? +((entry.bytes / totalAllocatedBytes) * 100).toFixed(1) : 0,
       ...(entry.location ? { location: entry.location } : {}),
     }))
-    .sort((a, b) => b.bytes - a.bytes);
+    .toSorted((a, b) => b.bytes - a.bytes);
 
   return { hotspots, totalAllocatedBytes };
 }
@@ -208,10 +200,9 @@ async function captureSingleHeapRun(
       totalMs: +totalMs.toFixed(2),
       totalAllocatedBytes,
       bytesPerIter: Math.round(bytesPerIter),
-      hotspots: hotspots.map((h) => ({
-        ...h,
-        bytesPerIter: Math.round(h.bytes / Math.max(1, iters)),
-      })),
+      hotspots: hotspots.map((h) =>
+        Object.assign(h, { bytesPerIter: Math.round(h.bytes / Math.max(1, iters)) }),
+      ),
     };
   } finally {
     try {
@@ -290,7 +281,11 @@ export async function captureV8HeapProfile(
   for (const [fn, pts] of perFnPoints.entries()) {
     if (pts.length >= 2) {
       const f = fitPowerLaw(pts);
-      fnAllocAlphas[fn] = { alpha: f.alpha, r2: f.r2, maxBytesPerIter: Math.max(...pts.map((p) => p.val)) };
+      fnAllocAlphas[fn] = {
+        alpha: f.alpha,
+        r2: f.r2,
+        maxBytesPerIter: Math.max(...pts.map((p) => p.val)),
+      };
     }
   }
 

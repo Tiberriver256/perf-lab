@@ -41,8 +41,10 @@ if (opts.json) {
 }
 
 console.log(
-  `Scanned ${res.filesScanned} files in ${(performance.now() - t0).toFixed(0)}ms -> ${res.summary.total} findings`
+  `Scanned ${res.filesScanned} files in ${(performance.now() - t0).toFixed(0)}ms -> ${res.summary.total} findings`,
 );
 for (const [i, f] of res.findings.slice(0, opts.top).entries()) {
-  console.log(`[${i + 1}] [${f.rule}] (${f.severity}, score=${f.score}) ${f.file}:${f.line} (${f.fn}) :: ${f.message}`);
+  console.log(
+    `[${i + 1}] [${f.rule}] (${f.severity}, score=${f.score}) ${f.file}:${f.line} (${f.fn}) :: ${f.message}`,
+  );
 }

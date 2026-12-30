@@ -3,9 +3,24 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -58,7 +73,11 @@ function isInsideDeferredScope(node, stopNode) {
         : ts.isPropertyAccessExpression(cur.expression)
           ? cur.expression.name.text
           : "";
-      if (/^(useMemo|useCallback|useEffect|useLayoutEffect|addEventListener|setTimeout|setInterval|requestAnimationFrame)$/.test(name)) {
+      if (
+        /^(useMemo|useCallback|useEffect|useLayoutEffect|addEventListener|setTimeout|setInterval|requestAnimationFrame)$/.test(
+          name,
+        )
+      ) {
         return true;
       }
     }
@@ -91,7 +110,13 @@ export function analyzeRenderAmplifiers(options) {
 
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
     parsed.push({ file, relFile, sf, text });
 
@@ -110,7 +135,9 @@ export function analyzeRenderAmplifiers(options) {
             hasCustomComparator: node.initializer.arguments.length >= 2,
           });
         }
-        ts.forEachChild(node, (c) => { findMemos(c); });
+        ts.forEachChild(node, (c) => {
+          findMemos(c);
+        });
       }
       findMemos(sf);
     }
@@ -122,7 +149,12 @@ export function analyzeRenderAmplifiers(options) {
     // Index local non-cached helper functions that contain heavy sinks (1-hop amplification)
     const heavyHelpers = new Map(); // helperName -> sinkKind
     function indexHelpers(node) {
-      if (ts.isFunctionDeclaration(node) && node.name && node.body && !/^[A-Z]/.test(node.name.text)) {
+      if (
+        ts.isFunctionDeclaration(node) &&
+        node.name &&
+        node.body &&
+        !/^[A-Z]/.test(node.name.text)
+      ) {
         const bodyText = node.body.getText(sf);
         // Skip cache-guarded helpers
         if (/\bcache\.get\s*\(|\bMap\b/.test(bodyText) && /\breturn\b/.test(bodyText)) return;
@@ -134,7 +166,9 @@ export function analyzeRenderAmplifiers(options) {
           heavyHelpers.set(node.name.text, "JSON.stringify");
         }
       }
-      ts.forEachChild(node, (c) => { indexHelpers(c); });
+      ts.forEachChild(node, (c) => {
+        indexHelpers(c);
+      });
     }
     indexHelpers(sf);
 
@@ -162,9 +196,13 @@ export function analyzeRenderAmplifiers(options) {
           (ts.isJsxExpression(n.parent) || /<[A-Za-z]/.test(n.getText(sf)))
         ) {
           const cb = n.arguments[0];
-          const p0 = cb && ts.isFunctionLike(cb) && cb.parameters[0] && ts.isIdentifier(cb.parameters[0].name)
-            ? cb.parameters[0].name.text
-            : "__map__";
+          const p0 =
+            cb &&
+            ts.isFunctionLike(cb) &&
+            cb.parameters[0] &&
+            ts.isIdentifier(cb.parameters[0].name)
+              ? cb.parameters[0].name.text
+              : "__map__";
           nextMapItemParam = p0;
         }
         const nextInJsxMap = nextMapItemParam !== null;
@@ -188,7 +226,8 @@ export function analyzeRenderAmplifiers(options) {
             } else if (exprText === "JSON.stringify" || exprText === "JSON.parse") {
               // Skip small primitive-tuple dep keys like JSON.stringify([a, b])
               const arg0 = n.arguments[0];
-              const isSmallTuple = arg0 && ts.isArrayLiteralExpression(arg0) && arg0.elements.length <= 4;
+              const isSmallTuple =
+                arg0 && ts.isArrayLiteralExpression(arg0) && arg0.elements.length <= 4;
               if (!isSmallTuple) {
                 findings.push({
                   kind: "map-json-serde",
@@ -203,8 +242,14 @@ export function analyzeRenderAmplifiers(options) {
             } else if (prop === "find" || prop === "indexOf") {
               const recv = n.expression.expression.getText(sf);
               // Skip likely string .indexOf() AND per-item sub-array scans like `item.sources.find(...)`
-              const isPerItemSubarray = nextMapItemParam && nextMapItemParam !== "__map__" && recv.startsWith(`${nextMapItemParam}.`);
-              if (!isPerItemSubarray && !/^(text|str|name|label|title|path|url|line|value)$/i.test(recv)) {
+              const isPerItemSubarray =
+                nextMapItemParam &&
+                nextMapItemParam !== "__map__" &&
+                recv.startsWith(`${nextMapItemParam}.`);
+              if (
+                !isPerItemSubarray &&
+                !/^(text|str|name|label|title|path|url|line|value)$/i.test(recv)
+              ) {
                 findings.push({
                   kind: "map-n2-scan",
                   severity: "high",
@@ -245,10 +290,19 @@ export function analyzeRenderAmplifiers(options) {
           if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
             const tag = n.tagName.getText(sf);
             const memoInfo = memoComponents.get(tag);
-            if (memoInfo && !memoInfo.hasCustomComparator && (!compilerEnabled || isLowercaseHelper)) {
+            if (
+              memoInfo &&
+              !memoInfo.hasCustomComparator &&
+              (!compilerEnabled || isLowercaseHelper)
+            ) {
               const unstableProps = [];
               for (const attr of n.attributes.properties) {
-                if (!ts.isJsxAttribute(attr) || !attr.initializer || !ts.isJsxExpression(attr.initializer)) continue;
+                if (
+                  !ts.isJsxAttribute(attr) ||
+                  !attr.initializer ||
+                  !ts.isJsxExpression(attr.initializer)
+                )
+                  continue;
                 const expr = attr.initializer.expression;
                 if (!expr) continue;
                 if (
@@ -262,7 +316,9 @@ export function analyzeRenderAmplifiers(options) {
               }
               if (unstableProps.length > 0) {
                 findings.push({
-                  kind: isLowercaseHelper ? "memo-defeat-uncompiled-helper" : "memo-defeat-unstable-prop",
+                  kind: isLowercaseHelper
+                    ? "memo-defeat-uncompiled-helper"
+                    : "memo-defeat-unstable-prop",
                   severity: "high",
                   score: 89,
                   file: relFile,
@@ -275,7 +331,9 @@ export function analyzeRenderAmplifiers(options) {
           }
         }
 
-        ts.forEachChild(n, (c) => { walk(c, nextMapItemParam); });
+        ts.forEachChild(n, (c) => {
+          walk(c, nextMapItemParam);
+        });
       }
 
       walk(fnNode.body, null);
@@ -284,10 +342,17 @@ export function analyzeRenderAmplifiers(options) {
     function walkTop(node) {
       if (ts.isFunctionDeclaration(node) && node.name && node.body) {
         inspectFn(node, node.name.text, /^[A-Z]/.test(node.name.text));
-      } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isFunctionLike(node.initializer)) {
+      } else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isFunctionLike(node.initializer)
+      ) {
         inspectFn(node.initializer, node.name.text, /^[A-Z]/.test(node.name.text));
       }
-      ts.forEachChild(node, (c) => { walkTop(c); });
+      ts.forEachChild(node, (c) => {
+        walkTop(c);
+      });
     }
     walkTop(sf);
   }

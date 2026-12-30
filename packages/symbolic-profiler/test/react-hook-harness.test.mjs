@@ -44,10 +44,17 @@ export function useTagPairs(items: Array<{ id: string; tag: string }>) {
       calibrationDurationMs: 30,
     });
 
-    assert.ok(res.scaling.globalAlpha >= 1.5, `Expected O(N^2) alpha >= 1.5, got ${res.scaling.globalAlpha}`);
+    assert.ok(
+      res.scaling.globalAlpha >= 1.5,
+      `Expected O(N^2) alpha >= 1.5, got ${res.scaling.globalAlpha}`,
+    );
     assert.ok(res.hookDiagnostics, "expected hookDiagnostics on React hook target");
     assert.equal(res.hookDiagnostics.renders, 2, "expected mount + 1 re-render");
-    assert.equal(res.hookDiagnostics.memoHits, 1, "expected stable [items] dep to hit useMemo cache on re-render");
+    assert.equal(
+      res.hookDiagnostics.memoHits,
+      1,
+      "expected stable [items] dep to hit useMemo cache on re-render",
+    );
     assert.equal(res.hookDiagnostics.effectCascades, 0);
     assert.equal(res.hookDiagnostics.cleanupsRun, 1);
   } finally {
@@ -165,7 +172,10 @@ export function SummaryPanel(props: { items: Array<{ id: string; group: string }
       calibrationDurationMs: 25,
     });
 
-    assert.ok(res.scaling.globalAlpha >= 1.6, `Expected O(N^2) alpha >= 1.6, got ${res.scaling.globalAlpha}`);
+    assert.ok(
+      res.scaling.globalAlpha >= 1.6,
+      `Expected O(N^2) alpha >= 1.6, got ${res.scaling.globalAlpha}`,
+    );
     assert.ok(res.hookDiagnostics, "expected hookDiagnostics for PascalCase TSX component");
     assert.equal(res.hookDiagnostics.renders, 2);
   } finally {

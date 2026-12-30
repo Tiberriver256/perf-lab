@@ -38,10 +38,23 @@
   },
   "dependencies": {
     "@swc/core": "^1.16.32",
-    "esbuild": "^0.24.0",
-    "typescript": "^5.7.0"
+    "esbuild": "^0.28.2",
+    "typescript": "^6.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "oxfmt": "^0.85.0",
+    "oxlint": "^1.100.0"
   },
   "scripts": {
+    "prepare": "git config core.hooksPath .githooks || true",
+    "lint": "oxlint packages",
+    "lint:fix": "oxlint --fix packages",
+    "format": "oxfmt --write packages package.json README.md",
+    "format:check": "oxfmt --check packages package.json README.md",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck",
+    "prepublishOnly": "pnpm check && pnpm test",
     "test": "pnpm -r test",
     "scan": "node packages/cli/src/cli.mjs",
     "ast-scan": "node packages/ast-path-profiler/src/cli.mjs",

@@ -26,10 +26,11 @@ test("detects forced sync reflow & global passive:false wheel while skipping voi
     );
 
     const res = analyzeReactReflows({ rootDir: dir });
-    assert.deepEqual(
-      res.findings.map((f) => f.kind).sort(),
-      ["css-layout-transition", "forced-sync-reflow", "global-non-passive-listener"],
-    );
+    assert.deepEqual(res.findings.map((f) => f.kind).toSorted(), [
+      "css-layout-transition",
+      "forced-sync-reflow",
+      "global-non-passive-listener",
+    ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

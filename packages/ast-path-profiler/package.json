@@ -13,7 +13,7 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "typescript": "^5.7.0"
+    "typescript": "^6.0.3"
   },
   "license": "MIT"
 }

@@ -83,10 +83,12 @@ declare function compileRule(p: string): RegExp;
       const res = analyzeLoopHoist({ rootDir: dir });
       const licm = res.findings.filter((f) => f.rule === "loop-invariant-call");
       assert.equal(licm.length, 4);
-      assert.deepEqual(
-        licm.map((f) => f.fn).sort(),
-        ["mapInvariant", "processItems", "processItems", "processItems"],
-      );
+      assert.deepEqual(licm.map((f) => f.fn).toSorted(), [
+        "mapInvariant",
+        "processItems",
+        "processItems",
+        "processItems",
+      ]);
       // Awaited fetchConfig should outrank sync calls
       assert.ok(licm[0].message.includes("await fetchConfig"));
     },
@@ -129,10 +131,11 @@ export function dynamicArgsOk(items: Array<{ text: string; pattern: string; loca
       const res = analyzeLoopHoist({ rootDir: dir });
       const allocs = res.findings.filter((f) => f.rule === "loop-builtin-alloc");
       assert.equal(allocs.length, 3);
-      assert.deepEqual(
-        allocs.map((f) => f.fn).sort(),
-        ["encodeAll", "formatDates", "matchAll"],
-      );
+      assert.deepEqual(allocs.map((f) => f.fn).toSorted(), [
+        "encodeAll",
+        "formatDates",
+        "matchAll",
+      ]);
     },
   );
 });

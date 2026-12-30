@@ -29,10 +29,11 @@ test("detects sessionStorage in JSX .map(), O(N*M) .find(), and memo defeat whil
     );
 
     const res = analyzeRenderAmplifiers({ rootDir: dir, reactCompiler: false });
-    assert.deepEqual(
-      res.findings.map((f) => f.kind).sort(),
-      ["map-n2-scan", "map-sync-storage", "memo-defeat-unstable-prop"],
-    );
+    assert.deepEqual(res.findings.map((f) => f.kind).toSorted(), [
+      "map-n2-scan",
+      "map-sync-storage",
+      "memo-defeat-unstable-prop",
+    ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

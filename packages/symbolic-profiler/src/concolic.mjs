@@ -101,9 +101,10 @@ export function makeGenericMutator(branchMeta, schemaHint) {
         if (!mentioned) continue;
 
         if (typeof argVal === "string") {
-          const hintLits = pName && bodyHints?.get(pName)
-            ? [...bodyHints.get(pName).literals].filter((l) => typeof l === "string")
-            : [];
+          const hintLits =
+            pName && bodyHints?.get(pName)
+              ? [...bodyHints.get(pName).literals].filter((l) => typeof l === "string")
+              : [];
           const combinedLits = [...new Set([...strLits, ...hintLits])];
           for (const nextStr of mutateStringValue(argVal, meta, combinedLits)) {
             const nextArgs = args.slice();
@@ -120,7 +121,12 @@ export function makeGenericMutator(branchMeta, schemaHint) {
             nextArgs[i] = n;
             out.push(makeMultiArg(nextArgs));
           }
-        } else if (argVal && typeof argVal === "object" && !Array.isArray(argVal) && !utilTypes.isProxy(argVal)) {
+        } else if (
+          argVal &&
+          typeof argVal === "object" &&
+          !Array.isArray(argVal) &&
+          !utilTypes.isProxy(argVal)
+        ) {
           const subCandidates = mutateFromBranch(argVal, branchId, _wantTaken);
           for (const sub of subCandidates) {
             const nextArgs = args.slice();

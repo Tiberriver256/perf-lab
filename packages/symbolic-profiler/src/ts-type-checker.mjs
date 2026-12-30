@@ -32,18 +32,23 @@ export function getWorkspaceTypeChecker(filePath, repoRoot = null, { rootFiles =
 
   // Reuse ANY cached program for this tsconfig (including scoped batch programs) that already contains absFile!
   for (const [k, entry] of programCache.entries()) {
-    if ((k === baseKey || k.startsWith(`${baseKey}:scoped:`)) && entry.program.getSourceFile(absFile)) {
+    if (
+      (k === baseKey || k.startsWith(`${baseKey}:scoped:`)) &&
+      entry.program.getSourceFile(absFile)
+    ) {
       return entry;
     }
   }
 
-  const scopedKey = Array.isArray(rootFiles) && rootFiles.length > 0 ? `:scoped:${rootFiles.length}` : "";
+  const scopedKey =
+    Array.isArray(rootFiles) && rootFiles.length > 0 ? `:scoped:${rootFiles.length}` : "";
   const cacheKey = baseKey + scopedKey;
   const cached = programCache.get(cacheKey);
 
-  let rootNames = Array.isArray(rootFiles) && rootFiles.length > 0
-    ? [...new Set([...rootFiles.map((f) => path.resolve(f)), absFile])]
-    : [absFile];
+  let rootNames =
+    Array.isArray(rootFiles) && rootFiles.length > 0
+      ? [...new Set([...rootFiles.map((f) => path.resolve(f)), absFile])]
+      : [absFile];
   let compilerOptions = {
     target: ts.ScriptTarget.ES2022,
     module: ts.ModuleKind.ESNext,
@@ -161,15 +166,23 @@ function findExportNodeInSourceFile(sf, exportName) {
 
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.body) {
-      if (exportName === "default" && stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)) {
+      if (
+        exportName === "default" &&
+        stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)
+      ) {
         return stmt;
       }
       if (stmt.name?.text === exportName) return stmt;
     } else if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
-        if (!ts.isIdentifier(decl.name) || decl.name.text !== exportName || !decl.initializer) continue;
+        if (!ts.isIdentifier(decl.name) || decl.name.text !== exportName || !decl.initializer)
+          continue;
         let init = decl.initializer;
-        while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
+        while (
+          ts.isParenthesizedExpression(init) ||
+          ts.isAsExpression(init) ||
+          ts.isSatisfiesExpression(init)
+        ) {
           init = init.expression;
         }
         if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return init;
@@ -308,7 +321,9 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     const prom = unwrapPromiseType(checker, type);
     return {
       kind: "promise",
-      inner: prom.inner ? tsTypeToSchema(checker, prom.inner, location, seen, depth + 1) : { kind: "undefined" },
+      inner: prom.inner
+        ? tsTypeToSchema(checker, prom.inner, location, seen, depth + 1)
+        : { kind: "undefined" },
     };
   }
   if (symName === "ReactNode" || symName === "ReactElement" || symName === "Element") {
@@ -319,10 +334,22 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
       kind: "object",
       name: "AbortSignal",
       props: {
-        aborted: { schema: { kind: "literal", value: false, valueType: "boolean" }, optional: false },
-        throwIfAborted: { schema: { kind: "function", returnSchema: { kind: "undefined" } }, optional: false },
-        addEventListener: { schema: { kind: "function", returnSchema: { kind: "undefined" } }, optional: false },
-        removeEventListener: { schema: { kind: "function", returnSchema: { kind: "undefined" } }, optional: false },
+        aborted: {
+          schema: { kind: "literal", value: false, valueType: "boolean" },
+          optional: false,
+        },
+        throwIfAborted: {
+          schema: { kind: "function", returnSchema: { kind: "undefined" } },
+          optional: false,
+        },
+        addEventListener: {
+          schema: { kind: "function", returnSchema: { kind: "undefined" } },
+          optional: false,
+        },
+        removeEventListener: {
+          schema: { kind: "function", returnSchema: { kind: "undefined" } },
+          optional: false,
+        },
       },
     };
   }
@@ -442,8 +469,7 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
       if (
         decl?.modifiers?.some(
           (m) =>
-            m.kind === ts.SyntaxKind.PrivateKeyword ||
-            m.kind === ts.SyntaxKind.ProtectedKeyword,
+            m.kind === ts.SyntaxKind.PrivateKeyword || m.kind === ts.SyntaxKind.ProtectedKeyword,
         )
       ) {
         continue;

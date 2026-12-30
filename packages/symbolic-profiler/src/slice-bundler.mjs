@@ -379,7 +379,10 @@ export function detectRepoRoot(startPath) {
         // ignore malformed package.json
       }
     }
-    if (!fallbackGitRoot && (dirExists(path.join(current, ".git")) || fileExists(path.join(current, ".git")))) {
+    if (
+      !fallbackGitRoot &&
+      (dirExists(path.join(current, ".git")) || fileExists(path.join(current, ".git")))
+    ) {
       fallbackGitRoot = current;
     }
     const parent = path.dirname(current);
@@ -580,7 +583,13 @@ function resolveWorkspacePackageEntry(pkgInfo, subpath, platform = "node") {
     }
   }
 
-  for (const fallback of ["src/index.ts", "src/index.tsx", "src/index.js", "index.ts", "index.js"]) {
+  for (const fallback of [
+    "src/index.ts",
+    "src/index.tsx",
+    "src/index.js",
+    "index.ts",
+    "index.js",
+  ]) {
     const full = path.join(dir, fallback);
     if (fileExists(full)) return full;
   }
@@ -601,7 +610,12 @@ export function resolveWorkspaceSpecifier(
   }
 
   // Relative import
-  if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+  if (
+    specifier.startsWith("./") ||
+    specifier.startsWith("../") ||
+    specifier === "." ||
+    specifier === ".."
+  ) {
     return resolveFileWithTsExtensions(path.resolve(resolveDir, specifier));
   }
 
@@ -613,7 +627,8 @@ export function resolveWorkspaceSpecifier(
     }
     // Check scoped or unscoped subpath imports
     const parts = specifier.split("/");
-    const pkgName = specifier.startsWith("@") && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+    const pkgName =
+      specifier.startsWith("@") && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
     const subpath = specifier.startsWith("@") ? parts.slice(2).join("/") : parts.slice(1).join("/");
     if (pkgs.has(pkgName)) {
       return resolveWorkspacePackageEntry(pkgs.get(pkgName), subpath, platform);
@@ -897,7 +912,7 @@ export function createSourceMapMapper(sourceMap, { repoRoot, entryFile } = {}) {
     if (!file) return null;
     const origLine0 = best[2];
     const origCol0 = best[3];
-    const origName = best[4] >= 0 ? names[best[4]] ?? null : null;
+    const origName = best[4] >= 0 ? (names[best[4]] ?? null) : null;
 
     return {
       file,
@@ -920,7 +935,10 @@ export function createSourceMapMapper(sourceMap, { repoRoot, entryFile } = {}) {
       const cf = node.callFrame;
       if (!cf) return node;
       const matchesBundle =
-        bundleUrl && (cf.url === bundleUrl || cf.url.endsWith(`/${bundleUrl}`) || cf.url.endsWith(`\\${bundleUrl}`));
+        bundleUrl &&
+        (cf.url === bundleUrl ||
+          cf.url.endsWith(`/${bundleUrl}`) ||
+          cf.url.endsWith(`\\${bundleUrl}`));
       if (!matchesBundle || !Number.isInteger(cf.lineNumber) || cf.lineNumber < 0) {
         return node;
       }
@@ -949,7 +967,8 @@ export function createSourceMapMapper(sourceMap, { repoRoot, entryFile } = {}) {
 // esbuild Multi-File Slice Bundler
 // ---------------------------------------------------------------------------
 
-const INLINE_SOURCEMAP_RE = /\n\/\/# sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)\s*$/;
+const INLINE_SOURCEMAP_RE =
+  /\n\/\/# sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)\s*$/;
 const STYLE_EXT_RE = /\.(?:css|scss|sass|less)$/i;
 const ASSET_EXT_RE = /\.(?:md|mdx|svg|png|jpe?g|webp|gif|ico|avif|woff2?|ttf|eot|otf)$/i;
 const VITE_ASSET_QUERY_RE = /(?:^|&)(?:raw|url|inline)(?:=|&|$)/i;
@@ -1011,7 +1030,11 @@ function isNodeModulesPath(filePath) {
 
 const REL_IMPORT_RE = /(?:import|export)\s+[^'"]*?\s+from\s+['"](\.[^'"]+)['"]/g;
 
-function collectDirectRelativeHelpers(absEntry, sourceText, { repoRoot, workspacePackages, platform = "node", maxHelpers = 6 }) {
+function collectDirectRelativeHelpers(
+  absEntry,
+  sourceText,
+  { repoRoot, workspacePackages, platform = "node", maxHelpers = 6 },
+) {
   const helpers = [];
   const resolveDir = path.dirname(absEntry);
   REL_IMPORT_RE.lastIndex = 0;
@@ -1182,10 +1205,7 @@ export async function bundleSlice({
         }
 
         // Caller-specified externals
-        if (
-          externalSet.has(args.path) ||
-          (external.length > 0 && external.some((ext) => args.path.startsWith(`${ext}/`)))
-        ) {
+        if (externalSet.has(args.path) || external.some((ext) => args.path.startsWith(`${ext}/`))) {
           return { path: args.path, external: true };
         }
 
@@ -1291,12 +1311,7 @@ export async function bundleSlice({
     let entryContents = sourceText;
     if (instrumentWorkspace && instrumentEntry) {
       const t0 = performance.now();
-      const { instRes, cacheHit } = instrumentWithCache(
-        sourceText,
-        relEntry,
-        idState,
-        useAstCache,
-      );
+      const { instRes, cacheHit } = instrumentWithCache(sourceText, relEntry, idState, useAstCache);
       instrumentationMs += performance.now() - t0;
       if (cacheHit) astCacheHits++;
       else astCacheMisses++;
@@ -1335,9 +1350,7 @@ export async function bundleSlice({
     }
   }
 
-  const inputFiles = Object.keys(result.metafile?.inputs ?? {}).map((f) =>
-    f.replaceAll("\\", "/"),
-  );
+  const inputFiles = Object.keys(result.metafile?.inputs ?? {}).map((f) => f.replaceAll("\\", "/"));
   const metaNodeModulesCount = inputFiles.filter((f) => isNodeModulesPath(f)).length;
   if (metaNodeModulesCount > skippedNodeModulesCount) {
     skippedNodeModulesCount = metaNodeModulesCount;
@@ -1518,11 +1531,15 @@ export function createWorkspaceModuleLoader({
 
   function getSharedRawCtx(root) {
     if (!sharedRawCtx) {
-      sharedRawCtx = createSandboxContext({}, {}, {
-        isolatePromise: false,
-        filename: path.join(root, "__sym_shared_raw__.js"),
-        resolveFrom: path.join(root, "package.json"),
-      }).ctx;
+      sharedRawCtx = createSandboxContext(
+        {},
+        {},
+        {
+          isolatePromise: false,
+          filename: path.join(root, "__sym_shared_raw__.js"),
+          resolveFrom: path.join(root, "package.json"),
+        },
+      ).ctx;
     }
     return sharedRawCtx;
   }
@@ -1688,10 +1705,14 @@ export function createWorkspaceModuleLoader({
         let braceDepth = 0;
         let asyncFnDepth = -1;
         const fixed = lines.map((line) => {
-          if (asyncFnDepth === -1 && /\basync\s+(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*\()/.test(line)) {
+          if (
+            asyncFnDepth === -1 &&
+            /\basync\s+(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*\()/.test(line)
+          ) {
             asyncFnDepth = braceDepth;
           }
-          const outLine = asyncFnDepth === -1 ? line.replace(/\bawait\s+/g, "/*top-await*/ ") : line;
+          const outLine =
+            asyncFnDepth === -1 ? line.replace(/\bawait\s+/g, "/*top-await*/ ") : line;
           for (const ch of line) {
             if (ch === "{") braceDepth++;
             else if (ch === "}") {
@@ -1708,7 +1729,8 @@ export function createWorkspaceModuleLoader({
     }
   }
 
-  const IO_BUILTIN_SOURCE_RE = /\b(?:node:)?(?:fs|fs\/promises|http|https|net|dns|child_process)\b|\bfetch\b/;
+  const IO_BUILTIN_SOURCE_RE =
+    /\b(?:node:)?(?:fs|fs\/promises|http|https|net|dns|child_process)\b|\bfetch\b/;
   const REACT_IMPORT_SOURCE_RE = /['"]react(?:\/jsx-runtime)?['"]/;
 
   function getRawScriptEntry(absFile, root) {
@@ -1786,9 +1808,11 @@ export function createWorkspaceModuleLoader({
   }
 
   function tryResolveEsmPackageSubpath(spec, fromFile) {
-    if (!spec || spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("node:")) return null;
+    if (!spec || spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("node:"))
+      return null;
     const parts = spec.split("/");
-    const pkgName = spec.startsWith("@") && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+    const pkgName =
+      spec.startsWith("@") && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
     const subPath = spec.startsWith("@") ? parts.slice(2).join("/") : parts.slice(1).join("/");
     if (!subPath) return null;
     let cur = path.dirname(fromFile);
@@ -1803,8 +1827,9 @@ export function createWorkspaceModuleLoader({
           const target =
             typeof entry === "string"
               ? entry
-              : entry?.import ?? entry?.default ?? entry?.source ?? entry?.node;
-          const resolvedRel = typeof target === "string" ? target : target?.default ?? target?.import;
+              : (entry?.import ?? entry?.default ?? entry?.source ?? entry?.node);
+          const resolvedRel =
+            typeof target === "string" ? target : (target?.default ?? target?.import);
           if (typeof resolvedRel === "string") {
             const full = path.resolve(pkgDir, resolvedRel);
             if (fs.existsSync(full)) return full;
@@ -1886,16 +1911,38 @@ export function createWorkspaceModuleLoader({
 
     try {
       // Ensure lightweight browser `window` global exists for host-realm TSX/web modules.
-      if (typeof globalThis.window === "undefined" && (/\.[jt]sx$/i.test(absFile) || /[/\\](?:web|browser|ui|client|in-page)[/\\]/i.test(absFile))) {
+      if (
+        typeof globalThis.window === "undefined" &&
+        (/\.[jt]sx$/i.test(absFile) || /[/\\](?:web|browser|ui|client|in-page)[/\\]/i.test(absFile))
+      ) {
         globalThis.window = {
-          location: { href: "http://localhost/", origin: "http://localhost", pathname: "/", search: "", hash: "" },
+          location: {
+            href: "http://localhost/",
+            origin: "http://localhost",
+            pathname: "/",
+            search: "",
+            hash: "",
+          },
           navigator: { userAgent: "symbolic-profiler", language: "en-US", languages: ["en-US"] },
           document: undefined,
           addEventListener() {},
           removeEventListener() {},
-          dispatchEvent() { return true; },
-          matchMedia: () => ({ matches: false, media: "", addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }),
-          requestAnimationFrame: (cb) => { const h = setTimeout(() => cb(Date.now()), 0); if (h?.unref) h.unref(); return h; },
+          dispatchEvent() {
+            return true;
+          },
+          matchMedia: () => ({
+            matches: false,
+            media: "",
+            addEventListener() {},
+            removeEventListener() {},
+            addListener() {},
+            removeListener() {},
+          }),
+          requestAnimationFrame: (cb) => {
+            const h = setTimeout(() => cb(Date.now()), 0);
+            if (h?.unref) h.unref();
+            return h;
+          },
           cancelAnimationFrame: (h) => clearTimeout(h),
           getComputedStyle: () => ({ getPropertyValue: () => "" }),
           innerWidth: 1280,
@@ -2100,26 +2147,28 @@ export function createWorkspaceModuleLoader({
 
       const useHostRealm = Object.keys(extraGlobals).length === 0;
       if (useHostRealm) {
-        const sandboxPromise = instrumented && tracer.__SYM__
-          ? new Proxy(Promise, {
-              get(target, prop, receiver) {
-                if (prop === "all" && typeof tracer.__SYM__.pAll === "function") {
-                  return (iterable) => tracer.__SYM__.pAll(iterable, (x) => target.all(x));
-                }
-                if (prop === "allSettled" && typeof tracer.__SYM__.pAllSettled === "function") {
-                  return (iterable) => tracer.__SYM__.pAllSettled(iterable, (x) => target.allSettled(x));
-                }
-                if (prop === "race" && typeof tracer.__SYM__.pRace === "function") {
-                  return (iterable) => tracer.__SYM__.pRace(iterable, (x) => target.race(x));
-                }
-                if (prop === "any" && typeof tracer.__SYM__.pAny === "function") {
-                  return (iterable) => tracer.__SYM__.pAny(iterable, (x) => target.any(x));
-                }
-                const val = Reflect.get(target, prop, receiver);
-                return typeof val === "function" ? val.bind(target) : val;
-              },
-            })
-          : Promise;
+        const sandboxPromise =
+          instrumented && tracer.__SYM__
+            ? new Proxy(Promise, {
+                get(target, prop, receiver) {
+                  if (prop === "all" && typeof tracer.__SYM__.pAll === "function") {
+                    return (iterable) => tracer.__SYM__.pAll(iterable, (x) => target.all(x));
+                  }
+                  if (prop === "allSettled" && typeof tracer.__SYM__.pAllSettled === "function") {
+                    return (iterable) =>
+                      tracer.__SYM__.pAllSettled(iterable, (x) => target.allSettled(x));
+                  }
+                  if (prop === "race" && typeof tracer.__SYM__.pRace === "function") {
+                    return (iterable) => tracer.__SYM__.pRace(iterable, (x) => target.race(x));
+                  }
+                  if (prop === "any" && typeof tracer.__SYM__.pAny === "function") {
+                    return (iterable) => tracer.__SYM__.pAny(iterable, (x) => target.any(x));
+                  }
+                  const val = Reflect.get(target, prop, receiver);
+                  return typeof val === "function" ? val.bind(target) : val;
+                },
+              })
+            : Promise;
         const fn = entry.script.runInThisContext();
         fn.call(
           mod.exports,

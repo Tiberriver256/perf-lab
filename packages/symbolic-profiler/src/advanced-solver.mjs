@@ -90,7 +90,13 @@ function findRootParam(exprText, entryParams) {
  * constraints back to `entryFn`'s input parameters across 1..`maxDepth` call hops.
  */
 export function extractInterproceduralConstraints(sourceText, entryFn, maxDepth = 3) {
-  const sf = ts.createSourceFile("interproc.ts", sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const sf = ts.createSourceFile(
+    "interproc.ts",
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
   const functions = new Map();
 
   function indexFunctions(node) {
@@ -157,7 +163,9 @@ export function extractInterproceduralConstraints(sourceText, entryFn, maxDepth 
       // Do not descend into nested named function declarations
       if (
         node !== info.body &&
-        (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node))
+        (ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isArrowFunction(node))
       ) {
         return;
       }
@@ -211,7 +219,13 @@ export function extractInterproceduralConstraints(sourceText, entryFn, maxDepth 
             }
             const nextStack = new Set(activeStack);
             nextStack.add(calleeName);
-            analyzeFunction(calleeName, nextSubst, [...callChain, calleeName], depth + 1, nextStack);
+            analyzeFunction(
+              calleeName,
+              nextSubst,
+              [...callChain, calleeName],
+              depth + 1,
+              nextStack,
+            );
           }
         }
       }
@@ -270,10 +284,14 @@ export function solveBitwiseConstraint(expr) {
     // Pattern A: (x & mask) op val   or   (mask & x) op val
     let m =
       trimmed.match(
-        new RegExp(`^\\(?\\s*${identPat}\\s*([&|^])\\s*(${numPat})\\s*\\)?\\s*(===|==|!==|!=)\\s*(${numPat})$`),
+        new RegExp(
+          `^\\(?\\s*${identPat}\\s*([&|^])\\s*(${numPat})\\s*\\)?\\s*(===|==|!==|!=)\\s*(${numPat})$`,
+        ),
       ) ||
       trimmed.match(
-        new RegExp(`^\\(?\\s*(${numPat})\\s*([&|^])\\s*${identPat}\\s*\\)?\\s*(===|==|!==|!=)\\s*(${numPat})$`),
+        new RegExp(
+          `^\\(?\\s*(${numPat})\\s*([&|^])\\s*${identPat}\\s*\\)?\\s*(===|==|!==|!=)\\s*(${numPat})$`,
+        ),
       );
 
     let vName, op, mask, cmp, rhs;
@@ -293,7 +311,9 @@ export function solveBitwiseConstraint(expr) {
       }
     } else {
       // Pattern B: bare truthy `(x & mask)` or `(x | mask)`
-      const bare = trimmed.match(new RegExp(`^\\(?\\s*${identPat}\\s*([&|])\\s*(${numPat})\\s*\\)?$`));
+      const bare = trimmed.match(
+        new RegExp(`^\\(?\\s*${identPat}\\s*([&|])\\s*(${numPat})\\s*\\)?$`),
+      );
       if (!bare) {
         return { sat: false, variable, reason: `Unsupported bitwise expression: ${trimmed}` };
       }
@@ -310,7 +330,11 @@ export function solveBitwiseConstraint(expr) {
     if (op === "&") {
       if (isEq) {
         if ((rhs & ~mask) !== 0) {
-          return { sat: false, variable, reason: `Impossible mask equality: (${vName} & ${mask}) === ${rhs}` };
+          return {
+            sat: false,
+            variable,
+            reason: `Impossible mask equality: (${vName} & ${mask}) === ${rhs}`,
+          };
         }
         mustBeOne |= rhs;
         mustBeZero |= mask & ~rhs;
@@ -327,7 +351,11 @@ export function solveBitwiseConstraint(expr) {
     } else if (op === "|") {
       if (isEq) {
         if ((mask & ~rhs) !== 0) {
-          return { sat: false, variable, reason: `Impossible OR equality: (${vName} | ${mask}) === ${rhs}` };
+          return {
+            sat: false,
+            variable,
+            reason: `Impossible OR equality: (${vName} | ${mask}) === ${rhs}`,
+          };
         }
         // Bits that are 1 in rhs and 0 in mask MUST be 1 in x
         mustBeOne |= rhs & ~mask;
@@ -391,7 +419,7 @@ export function solveBitwiseConstraint(expr) {
       let fixed = false;
       for (let bit = 0; bit < 31; bit++) {
         const b = 1 << bit;
-        if ((mustBeOne & b) || (mustBeZero & b)) continue;
+        if (mustBeOne & b || mustBeZero & b) continue;
         const cand = (value ^ b) >>> 0;
         if (holds(cand) && nonZeroMasks.every((m) => (cand & m) !== 0)) {
           value = cand;
@@ -433,11 +461,16 @@ function evalTimeExpression(expr, frozenNowMs) {
 
 function flipComparisonOp(op) {
   switch (op) {
-    case "<": return ">";
-    case "<=": return ">=";
-    case ">": return "<";
-    case ">=": return "<=";
-    default: return op;
+    case "<":
+      return ">";
+    case "<=":
+      return ">=";
+    case ">":
+      return "<";
+    case ">=":
+      return "<=";
+    default:
+      return op;
   }
 }
 
@@ -459,7 +492,12 @@ export function solveDateConstraint(expr, frozenNowMs = Date.now()) {
   for (const clause of clauses) {
     const m = clause.trim().match(/^(.+?)\s*(<=|>=|===|==|!==|!=|<|>)\s*(.+)$/);
     if (!m) {
-      return { sat: false, variable, frozenNowMs, reason: `Unsupported date expression: ${clause}` };
+      return {
+        sat: false,
+        variable,
+        frozenNowMs,
+        reason: `Unsupported date expression: ${clause}`,
+      };
     }
     const lhs = m[1].trim();
     const op = m[2];
@@ -470,7 +508,9 @@ export function solveDateConstraint(expr, frozenNowMs = Date.now()) {
     let boundVal = null;
 
     // Case 1: `Date.now() - x <op> delta`  ==>  `x <flippedOp> Date.now() - delta`
-    const diffMatch = lhs.match(/^(Date\.now\s*\(\s*\)|new\s+Date\s*\(\s*\)\.getTime\s*\(\s*\))\s*-\s*([A-Za-z_$][A-Za-z0-9_$.]*)$/);
+    const diffMatch = lhs.match(
+      /^(Date\.now\s*\(\s*\)|new\s+Date\s*\(\s*\)\.getTime\s*\(\s*\))\s*-\s*([A-Za-z_$][A-Za-z0-9_$.]*)$/,
+    );
     if (diffMatch) {
       const delta = evalTimeExpression(rhs, frozenNowMs);
       if (delta === null) {
@@ -491,7 +531,12 @@ export function solveDateConstraint(expr, frozenNowMs = Date.now()) {
         effOp = flipComparisonOp(op);
         boundVal = lhsNum;
       } else {
-        return { sat: false, variable, frozenNowMs, reason: `Could not isolate variable in: ${clause}` };
+        return {
+          sat: false,
+          variable,
+          frozenNowMs,
+          reason: `Could not isolate variable in: ${clause}`,
+        };
       }
     }
 
@@ -537,8 +582,8 @@ export function solveDateConstraint(expr, frozenNowMs = Date.now()) {
   }
 
   // Check satisfiability (millisecond integer domain)
-  const effLo = lo === -Infinity ? -Infinity : (loInc ? Math.ceil(lo) : Math.floor(lo) + 1);
-  const effHi = hi === Infinity ? Infinity : (hiInc ? Math.floor(hi) : Math.ceil(hi) - 1);
+  const effLo = lo === -Infinity ? -Infinity : loInc ? Math.ceil(lo) : Math.floor(lo) + 1;
+  const effHi = hi === Infinity ? Infinity : hiInc ? Math.floor(hi) : Math.ceil(hi) - 1;
 
   if (effLo > effHi) {
     return { sat: false, variable, frozenNowMs, reason: "Empty date interval" };
@@ -585,13 +630,13 @@ export function solveFloatConvergence(expr, options = {}) {
   let op = null;
   let epsRaw = null;
 
-  let m = raw.match(/^Math\.abs\s*\((.+)\)\s*(<=|>=|<|>|===|==)\s*([0-9eE.+\-]+)$/);
+  let m = raw.match(/^Math\.abs\s*\((.+)\)\s*(<=|>=|<|>|===|==)\s*([0-9eE.+-]+)$/);
   if (m) {
     inner = m[1].trim();
     op = m[2];
     epsRaw = Number(m[3]);
   } else {
-    m = raw.match(/^([0-9eE.+\-]+)\s*(<=|>=|<|>|===|==)\s*Math\.abs\s*\((.+)\)$/);
+    m = raw.match(/^([0-9eE.+-]+)\s*(<=|>=|<|>|===|==)\s*Math\.abs\s*\((.+)\)$/);
     if (m) {
       epsRaw = Number(m[1]);
       op = flipComparisonOp(m[2]);
@@ -604,7 +649,11 @@ export function solveFloatConvergence(expr, options = {}) {
   }
 
   // UNSAT checks for Math.abs(...)
-  if ((op === "<" && epsRaw <= 0) || (op === "<=" && epsRaw < 0) || ((op === "===" || op === "==") && epsRaw < 0)) {
+  if (
+    (op === "<" && epsRaw <= 0) ||
+    (op === "<=" && epsRaw < 0) ||
+    ((op === "===" || op === "==") && epsRaw < 0)
+  ) {
     return { sat: false, epsilon: epsRaw, reason: `Math.abs(...) ${op} ${epsRaw} is UNSAT` };
   }
 
@@ -616,8 +665,12 @@ export function solveFloatConvergence(expr, options = {}) {
         : op === "===" || op === "=="
           ? epsRaw
           : op === ">"
-            ? epsRaw <= 0 ? 1.0 : epsRaw * 2
-            : /* >= */ epsRaw <= 0 ? 0.0 : epsRaw * 2;
+            ? epsRaw <= 0
+              ? 1.0
+              : epsRaw * 2
+            : /* >= */ epsRaw <= 0
+              ? 0.0
+              : epsRaw * 2;
 
   // Parse `a - b` or single variable `x`
   const subMatch = inner.match(/^([A-Za-z0-9_$.+-]+)\s*-\s*([A-Za-z0-9_$.+-]+)$/);
@@ -641,11 +694,15 @@ export function solveFloatConvergence(expr, options = {}) {
     } else {
       const actual = Math.abs(leftNum - rightNum);
       const ok =
-        op === "<" ? actual < epsRaw :
-        op === "<=" ? actual <= epsRaw :
-        op === ">" ? actual > epsRaw :
-        op === ">=" ? actual >= epsRaw :
-        actual === epsRaw;
+        op === "<"
+          ? actual < epsRaw
+          : op === "<="
+            ? actual <= epsRaw
+            : op === ">"
+              ? actual > epsRaw
+              : op === ">="
+                ? actual >= epsRaw
+                : actual === epsRaw;
       return { sat: ok, values: {}, epsilon: epsRaw, satisfied: ok };
     }
   } else if (/^[A-Za-z_$][A-Za-z0-9_$.]*$/.test(inner)) {
@@ -876,7 +933,10 @@ export function synthesizeRelationalGraph({
 
   // Add cross-edges up to target edge count (bounded by n*(n-1))
   const maxPossibleEdges = n > 1 ? n * (n - 1) : 0;
-  const targetEdgeCount = Math.min(maxPossibleEdges, Math.max(edges.length, Math.round(n * edgeRatio)));
+  const targetEdgeCount = Math.min(
+    maxPossibleEdges,
+    Math.max(edges.length, Math.round(n * edgeRatio)),
+  );
   let attempts = 0;
   const maxAttempts = targetEdgeCount * 10 + 20;
 

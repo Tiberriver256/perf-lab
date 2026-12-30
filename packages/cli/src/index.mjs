@@ -32,104 +32,193 @@ import { analyzeV8Bytecode } from "../../v8-bytecode-scanner/src/index.mjs";
 const SEVERITY_RANK = { critical: 3, high: 2, medium: 1, low: 0 };
 
 const RULE_FIX_HINTS = {
-  "catastrophic-backtracking": "Rewrite overlapping quantifiers/alternations into linear character classes or atomic/non-overlapping groups.",
+  "catastrophic-backtracking":
+    "Rewrite overlapping quantifiers/alternations into linear character classes or atomic/non-overlapping groups.",
   "sequential-await-waterfall": "Run independent awaits concurrently via `Promise.all(...)`.",
-  "serial-await-loop": "Replace sequential `for ... of { await ... }` with `Promise.all` or bounded concurrency (e.g. pool of 4–8).",
-  "network-rpc": "Perform remote network/RPC calls outside the lock and re-acquire only for the final atomic state commit.",
-  "subprocess": "Move subprocess spawns (`git`, `npm`, etc.) outside the mutex or narrow the lock key to the minimal resource.",
-  "sync-fs-in-sqlite-tx": "Move synchronous filesystem syscalls outside the SQLite `BEGIN IMMEDIATE` transaction.",
-  "sync-fs-in-lock": "Use async `fs/promises` outside the lock or hold the lock only around the atomic rename/commit.",
+  "serial-await-loop":
+    "Replace sequential `for ... of { await ... }` with `Promise.all` or bounded concurrency (e.g. pool of 4–8).",
+  "network-rpc":
+    "Perform remote network/RPC calls outside the lock and re-acquire only for the final atomic state commit.",
+  subprocess:
+    "Move subprocess spawns (`git`, `npm`, etc.) outside the mutex or narrow the lock key to the minimal resource.",
+  "sync-fs-in-sqlite-tx":
+    "Move synchronous filesystem syscalls outside the SQLite `BEGIN IMMEDIATE` transaction.",
+  "sync-fs-in-lock":
+    "Use async `fs/promises` outside the lock or hold the lock only around the atomic rename/commit.",
   "nested-lock": "Flatten or order lock acquisition to avoid convoying and deadlock risk.",
-  "double-json-roundtrip": "Avoid `JSON.parse(JSON.stringify(...))` before IPC/serialization; validate or clone structurally once.",
-  "base64-over-boundary": "Send binary frames (`Uint8Array`/`Buffer`) or stream chunks instead of base64-in-JSON (saves ~33% bloat + CPU).",
-  "hot-structured-clone": "Use copy-on-write or shallow copies of mutated fields instead of deep-cloning full snapshots/ASTs on every call.",
-  "postMessage-without-transfer": "Pass `[buffer.buffer]` in the `postMessage(msg, transferList)` second argument for zero-copy transfer.",
+  "double-json-roundtrip":
+    "Avoid `JSON.parse(JSON.stringify(...))` before IPC/serialization; validate or clone structurally once.",
+  "base64-over-boundary":
+    "Send binary frames (`Uint8Array`/`Buffer`) or stream chunks instead of base64-in-JSON (saves ~33% bloat + CPU).",
+  "hot-structured-clone":
+    "Use copy-on-write or shallow copies of mutated fields instead of deep-cloning full snapshots/ASTs on every call.",
+  "postMessage-without-transfer":
+    "Pass `[buffer.buffer]` in the `postMessage(msg, transferList)` second argument for zero-copy transfer.",
   "ipc-send-sync": "Replace blocking `ipcRenderer.sendSync()` with async `ipcRenderer.invoke()`.",
-  "abort-drop-subprocess": "Forward `{ signal }` into `spawn`/`execFile`/`runGit` so cancelled requests kill orphaned child processes.",
-  "abort-drop-network": "Forward `{ signal }` into `fetch(..., { signal })` so disconnected callers abort in-flight HTTP requests.",
-  "abort-drop-rpc": "Forward `signal` into the downstream RPC call so cancellation propagates end-to-end.",
-  "abort-drop-disk": "Forward `{ signal }` into `fs/promises` reads/writes or check `signal.aborted` inside the loop.",
-  "n-plus-1-loopback-rpc": "Replace per-item loopback RPCs with a single batched `list({ ids })` call or bounded concurrency.",
-  "duplicate-same-block-rpc": "Reuse the already-fetched response instead of issuing the same RPC twice in one block.",
-  "unbounded-setInterval": "Add `document.visibilityState` / idle pause, overlap guard, and exponential backoff on failures.",
-  "static-refetchInterval": "Gate `refetchInterval` on active/running state (return `false` when idle or completed).",
-  "undebounced-fs-watch": "Debounce `fs.watch` callbacks (e.g. 100–250ms) to coalesce bursty writes.",
-  "event-loop-starvation": "Offload sync I/O/subprocess calls to async APIs, hoist `JSON.stringify` out of loops, or batch DOM reads before writes.",
-  "quadratic-buffer-concat": "Accumulate chunks in an array (`chunks.push(chunk)`) with a max byte cap and `Buffer.concat` once when complete.",
-  "unbounded-read-then-slice": "Pre-check `stat().size` / `Content-Length` or stream-read only the needed prefix bytes before closing/cancelling.",
-  "unbatched-sqlite-write-loop": "Wrap loop writes in a single `db.transaction(...)` / `db.batch(...)` and reuse one prepared statement.",
-  "mixed-high-freq-and-actions-context": "Split high-frequency state (scroll/hover/cursor) into its own Context separate from stable action callbacks.",
-  "unmemoized-provider-value": "Memoize the provider value with `useMemo` and avoid capturing volatile `props.*` objects inside closures.",
-  "unstable-sync-external-store-subscribe": "Wrap `subscribe` in `useCallback` or hoist to module scope so `useSyncExternalStore` doesn't churn subscriptions.",
-  "whole-state-selector": "Select only the specific fields needed (with shallow equality) instead of subscribing to the entire store/actor snapshot.",
-  "allocating-store-selector": "Return primitive/stable references or pass a shallow-equality comparator to `useSelector`.",
-  "broken-lazy-boundary": "Remove the eager static import so the dynamic `import()` code-split boundary stays intact.",
-  "heavy-eager-package": "Lazy-load this package behind `React.lazy()` / dynamic `import()` or add `sideEffects: false` to enable tree-shaking.",
-  "overlapping-libraries": "Consolidate onto a single library to eliminate duplicate bundle weight.",
-  "unstable-effect-dep": "Wrap the render-body array/object/callback in `useMemo`/`useCallback` (or compute inside the effect) so it doesn't re-run every render.",
-  "effect-cascade": "Derive state directly during render (e.g. from props/URL params) instead of syncing via `useEffect` into a second effect.",
-  "sync-set-state-in-effect": "Compute derived state during render or initialize in `useState(() => ...)` to avoid a guaranteed double-render.",
-  "forced-sync-reflow": "Batch all DOM geometry reads (`getBoundingClientRect`/`scrollWidth`) before mutating styles/attributes.",
-  "global-non-passive-listener": "Scope the listener to the target element or use `{ passive: true }` so compositor scrolling isn't blocked.",
-  "css-layout-transition": "Animate compositor-only `transform` / `opacity` instead of layout-triggering `width`/`height`/`top`/`left`.",
-  "map-sync-storage": "Read `sessionStorage`/`localStorage` once in `useMemo` (or a `Map`) outside JSX `.map()`.",
-  "map-json-serde": "Memoize formatted/serialized values per item instead of running `JSON.stringify`/`JSON.parse` inside JSX `.map()`.",
-  "map-n2-scan": "Build a `Map`/`Set` once in `useMemo` for O(1) lookups instead of `.find()`/`.indexOf()` inside JSX `.map()`.",
-  "map-heavy-helper": "Hoist or memoize the heavy helper computation outside the JSX `.map()` render loop.",
-  "map-new-regexp": "Compile `new RegExp(...)` once outside the loop (or in `useMemo`) and reset `.lastIndex = 0`.",
-  "render-new-regexp": "Hoist `new RegExp(...)` to module scope or `useMemo` so it isn't recompiled on every render.",
-  "memo-defeat-unstable-prop": "Memoize callback/object props with `useCallback`/`useMemo` so `React.memo` isn't defeated on every parent render.",
-  "memo-defeat-uncompiled-helper": "Convert the lowercase helper to a PascalCase component (or memoize its props) so React Compiler can optimize it.",
-  "refetch-on-mount-always": "Use a bounded `staleTime` with default `refetchOnMount: true` instead of `\"always\"` (which ignores `staleTime`).",
-  "refetch-on-window-focus-override": "Remove `refetchOnWindowFocus: true` so the QueryClient's guarded/WS-aware default applies.",
-  "explicit-zero-stale-time": "Remove `staleTime: 0` so the shared policy or QueryClient `staleTime` prevents redundant refetches.",
-  "usequeries-inline-combine": "Wrap `combine` in `useCallback` or hoist to module scope so `QueriesObserver` doesn't recompute on every render.",
-  "map-before-filter": "Filter before mapping (`.filter(pred).map(fn)`) so discarded items never pay the transform cost.",
-  "map-before-slice": "Slice before mapping (`.slice(0, k).map(fn)`) or find first before transforming.",
-  "work-before-dedup": "Check the cache/dedup guard before running expensive encoding, hashing, or transformation work.",
-  "clone-of-fresh-parse": "Remove the redundant `structuredClone` — freshly parsed/created objects already have exclusive ownership.",
-  "clone-without-mutation": "Pass or read the original object directly instead of deep-cloning data that is never mutated.",
-  "conditional-mutation-clone": "Clone lazily inside the mutation branch (copy-on-write) instead of unconditionally on the read-only fast path.",
-  "r2-get-for-metadata": "Use `.head(key)` instead of `.get(key)` when only existence or metadata is needed.",
-  "uncancelled-fetch-body": "Call `await res.body?.cancel()` on early-return/error paths so sockets and Worker streams aren't leaked.",
-  "unbounded-error-body-read": "Read only a bounded error snippet (e.g. first 4 KiB via `getReader()`) and cancel the rest of the stream.",
-  "full-read-for-header": "Open a file descriptor (`fs.open`) and read only the header bytes instead of loading the entire file.",
-  "loop-invariant-call": "Hoist this loop-invariant call outside the loop so it executes once instead of per iteration.",
-  "loop-builtin-alloc": "Hoist `new TextEncoder()` / `new Intl.*Format()` / `new RegExp()` to module scope or outside the loop.",
-  "eager-cold-intl-format": "Lazy-initialize cold-path `Intl.*Format` instances on first use to save startup CPU.",
-  "nested-linear-scan": "Build a `Set` or `Map` once outside the loop for O(1) lookups instead of O(N²) `.includes`/`.indexOf`/`.find`.",
-  "sort-comparator-linear-scan": "Precompute an index `Map` before `.sort()` so the comparator runs in O(1) instead of O(N).",
-  "loop-storage-parse": "Read and parse `localStorage`/`sessionStorage` once outside the loop instead of per item.",
-  "unindexed-json-each": "Add a normalized projection table with a covering index instead of scanning `json_each(...)` per row.",
-  "unindexed-where-column": "Add a `CREATE INDEX` on the filtered column (or leading composite index) to avoid full-table scans.",
-  "leading-wildcard-like": "Avoid leading-wildcard `LIKE '%...'` (breaks B-tree indexes); use FTS5 or a prefix/token index.",
-  "unbatched-sql-sequence": "Batch consecutive writes/DDL statements in a single `db.batch([...])` or transaction to collapse RTTs.",
-  "repeated-same-table-select": "Combine repeated `SELECT` queries against the same table into a single grouped/conditional-aggregate query.",
-  "eager-closed-details": "Gate the `.map()` list behind controlled `open` state so closed `<details>` don't mount hidden DOM subtrees.",
-  "static-import-gated-modal": "Lazy-load gated modals/drawers/lightboxes with `React.lazy(() => import(...))` to trim initial JS.",
-  "scroll-bound-history-write": "Debounce or throttle `history.replaceState` / `setSearchParams` instead of calling it on every scroll frame.",
-  "layout-thrashing-transition": "Animate compositor-only `transform` / `opacity` instead of layout-triggering `width`/`height`/`top`/`left`.",
-  "metadata-subprocess-spawn": "Replace subprocess spawns (`git`, `wc`, `stat`) on hot paths with native `fs` reads or cached metadata.",
-  "duplicate-path-decode-or-stat": "Reuse the decoded handle / `sharp(p).clone()` / single `fs.stat` result instead of re-opening the same path.",
-  "bytecode-loop-regexp-alloc": "Hoist the RegExp outside the V8 loop so Ignition doesn't allocate/compile a RegExp on every iteration.",
-  "bytecode-loop-closure-alloc": "Avoid allocating closures capturing per-iteration `let` block contexts inside tight loops.",
-  "bytecode-loop-runtime-call": "Eliminate slow V8 `CallRuntime` transitions (e.g. `delete`, spread, `eval`) inside hot loops.",
-  "bytecode-loop-eval-or-with": "Remove `eval`/`with` — V8's Ignition emits dynamic scope lookups that block TurboFan optimization.",
-  "bytecode-loop-heavy-alloc": "Reduce per-iteration object/array/closure allocations inside tight loops or reuse pre-allocated buffers.",
-  "symbolic-superlinear-cpu": "Replace O(N^2) nested scans, repeated sorts, or quadratic string/array rebuilds with indexed Map/Set lookups or single-pass algorithms.",
-  "symbolic-serial-waterfall": "Batch independent awaited I/O calls with `Promise.all` or bounded concurrency instead of serializing them one by one.",
-  "symbolic-high-latency": "Profile the dominant frame and hoist allocations, memoize repeated work, or reduce per-item work on this hot path.",
+  "abort-drop-subprocess":
+    "Forward `{ signal }` into `spawn`/`execFile`/`runGit` so cancelled requests kill orphaned child processes.",
+  "abort-drop-network":
+    "Forward `{ signal }` into `fetch(..., { signal })` so disconnected callers abort in-flight HTTP requests.",
+  "abort-drop-rpc":
+    "Forward `signal` into the downstream RPC call so cancellation propagates end-to-end.",
+  "abort-drop-disk":
+    "Forward `{ signal }` into `fs/promises` reads/writes or check `signal.aborted` inside the loop.",
+  "n-plus-1-loopback-rpc":
+    "Replace per-item loopback RPCs with a single batched `list({ ids })` call or bounded concurrency.",
+  "duplicate-same-block-rpc":
+    "Reuse the already-fetched response instead of issuing the same RPC twice in one block.",
+  "unbounded-setInterval":
+    "Add `document.visibilityState` / idle pause, overlap guard, and exponential backoff on failures.",
+  "static-refetchInterval":
+    "Gate `refetchInterval` on active/running state (return `false` when idle or completed).",
+  "undebounced-fs-watch":
+    "Debounce `fs.watch` callbacks (e.g. 100–250ms) to coalesce bursty writes.",
+  "event-loop-starvation":
+    "Offload sync I/O/subprocess calls to async APIs, hoist `JSON.stringify` out of loops, or batch DOM reads before writes.",
+  "quadratic-buffer-concat":
+    "Accumulate chunks in an array (`chunks.push(chunk)`) with a max byte cap and `Buffer.concat` once when complete.",
+  "unbounded-read-then-slice":
+    "Pre-check `stat().size` / `Content-Length` or stream-read only the needed prefix bytes before closing/cancelling.",
+  "unbatched-sqlite-write-loop":
+    "Wrap loop writes in a single `db.transaction(...)` / `db.batch(...)` and reuse one prepared statement.",
+  "mixed-high-freq-and-actions-context":
+    "Split high-frequency state (scroll/hover/cursor) into its own Context separate from stable action callbacks.",
+  "unmemoized-provider-value":
+    "Memoize the provider value with `useMemo` and avoid capturing volatile `props.*` objects inside closures.",
+  "unstable-sync-external-store-subscribe":
+    "Wrap `subscribe` in `useCallback` or hoist to module scope so `useSyncExternalStore` doesn't churn subscriptions.",
+  "whole-state-selector":
+    "Select only the specific fields needed (with shallow equality) instead of subscribing to the entire store/actor snapshot.",
+  "allocating-store-selector":
+    "Return primitive/stable references or pass a shallow-equality comparator to `useSelector`.",
+  "broken-lazy-boundary":
+    "Remove the eager static import so the dynamic `import()` code-split boundary stays intact.",
+  "heavy-eager-package":
+    "Lazy-load this package behind `React.lazy()` / dynamic `import()` or add `sideEffects: false` to enable tree-shaking.",
+  "overlapping-libraries":
+    "Consolidate onto a single library to eliminate duplicate bundle weight.",
+  "unstable-effect-dep":
+    "Wrap the render-body array/object/callback in `useMemo`/`useCallback` (or compute inside the effect) so it doesn't re-run every render.",
+  "effect-cascade":
+    "Derive state directly during render (e.g. from props/URL params) instead of syncing via `useEffect` into a second effect.",
+  "sync-set-state-in-effect":
+    "Compute derived state during render or initialize in `useState(() => ...)` to avoid a guaranteed double-render.",
+  "forced-sync-reflow":
+    "Batch all DOM geometry reads (`getBoundingClientRect`/`scrollWidth`) before mutating styles/attributes.",
+  "global-non-passive-listener":
+    "Scope the listener to the target element or use `{ passive: true }` so compositor scrolling isn't blocked.",
+  "css-layout-transition":
+    "Animate compositor-only `transform` / `opacity` instead of layout-triggering `width`/`height`/`top`/`left`.",
+  "map-sync-storage":
+    "Read `sessionStorage`/`localStorage` once in `useMemo` (or a `Map`) outside JSX `.map()`.",
+  "map-json-serde":
+    "Memoize formatted/serialized values per item instead of running `JSON.stringify`/`JSON.parse` inside JSX `.map()`.",
+  "map-n2-scan":
+    "Build a `Map`/`Set` once in `useMemo` for O(1) lookups instead of `.find()`/`.indexOf()` inside JSX `.map()`.",
+  "map-heavy-helper":
+    "Hoist or memoize the heavy helper computation outside the JSX `.map()` render loop.",
+  "map-new-regexp":
+    "Compile `new RegExp(...)` once outside the loop (or in `useMemo`) and reset `.lastIndex = 0`.",
+  "render-new-regexp":
+    "Hoist `new RegExp(...)` to module scope or `useMemo` so it isn't recompiled on every render.",
+  "memo-defeat-unstable-prop":
+    "Memoize callback/object props with `useCallback`/`useMemo` so `React.memo` isn't defeated on every parent render.",
+  "memo-defeat-uncompiled-helper":
+    "Convert the lowercase helper to a PascalCase component (or memoize its props) so React Compiler can optimize it.",
+  "refetch-on-mount-always":
+    'Use a bounded `staleTime` with default `refetchOnMount: true` instead of `"always"` (which ignores `staleTime`).',
+  "refetch-on-window-focus-override":
+    "Remove `refetchOnWindowFocus: true` so the QueryClient's guarded/WS-aware default applies.",
+  "explicit-zero-stale-time":
+    "Remove `staleTime: 0` so the shared policy or QueryClient `staleTime` prevents redundant refetches.",
+  "usequeries-inline-combine":
+    "Wrap `combine` in `useCallback` or hoist to module scope so `QueriesObserver` doesn't recompute on every render.",
+  "map-before-filter":
+    "Filter before mapping (`.filter(pred).map(fn)`) so discarded items never pay the transform cost.",
+  "map-before-slice":
+    "Slice before mapping (`.slice(0, k).map(fn)`) or find first before transforming.",
+  "work-before-dedup":
+    "Check the cache/dedup guard before running expensive encoding, hashing, or transformation work.",
+  "clone-of-fresh-parse":
+    "Remove the redundant `structuredClone` — freshly parsed/created objects already have exclusive ownership.",
+  "clone-without-mutation":
+    "Pass or read the original object directly instead of deep-cloning data that is never mutated.",
+  "conditional-mutation-clone":
+    "Clone lazily inside the mutation branch (copy-on-write) instead of unconditionally on the read-only fast path.",
+  "r2-get-for-metadata":
+    "Use `.head(key)` instead of `.get(key)` when only existence or metadata is needed.",
+  "uncancelled-fetch-body":
+    "Call `await res.body?.cancel()` on early-return/error paths so sockets and Worker streams aren't leaked.",
+  "unbounded-error-body-read":
+    "Read only a bounded error snippet (e.g. first 4 KiB via `getReader()`) and cancel the rest of the stream.",
+  "full-read-for-header":
+    "Open a file descriptor (`fs.open`) and read only the header bytes instead of loading the entire file.",
+  "loop-invariant-call":
+    "Hoist this loop-invariant call outside the loop so it executes once instead of per iteration.",
+  "loop-builtin-alloc":
+    "Hoist `new TextEncoder()` / `new Intl.*Format()` / `new RegExp()` to module scope or outside the loop.",
+  "eager-cold-intl-format":
+    "Lazy-initialize cold-path `Intl.*Format` instances on first use to save startup CPU.",
+  "nested-linear-scan":
+    "Build a `Set` or `Map` once outside the loop for O(1) lookups instead of O(N²) `.includes`/`.indexOf`/`.find`.",
+  "sort-comparator-linear-scan":
+    "Precompute an index `Map` before `.sort()` so the comparator runs in O(1) instead of O(N).",
+  "loop-storage-parse":
+    "Read and parse `localStorage`/`sessionStorage` once outside the loop instead of per item.",
+  "unindexed-json-each":
+    "Add a normalized projection table with a covering index instead of scanning `json_each(...)` per row.",
+  "unindexed-where-column":
+    "Add a `CREATE INDEX` on the filtered column (or leading composite index) to avoid full-table scans.",
+  "leading-wildcard-like":
+    "Avoid leading-wildcard `LIKE '%...'` (breaks B-tree indexes); use FTS5 or a prefix/token index.",
+  "unbatched-sql-sequence":
+    "Batch consecutive writes/DDL statements in a single `db.batch([...])` or transaction to collapse RTTs.",
+  "repeated-same-table-select":
+    "Combine repeated `SELECT` queries against the same table into a single grouped/conditional-aggregate query.",
+  "eager-closed-details":
+    "Gate the `.map()` list behind controlled `open` state so closed `<details>` don't mount hidden DOM subtrees.",
+  "static-import-gated-modal":
+    "Lazy-load gated modals/drawers/lightboxes with `React.lazy(() => import(...))` to trim initial JS.",
+  "scroll-bound-history-write":
+    "Debounce or throttle `history.replaceState` / `setSearchParams` instead of calling it on every scroll frame.",
+  "layout-thrashing-transition":
+    "Animate compositor-only `transform` / `opacity` instead of layout-triggering `width`/`height`/`top`/`left`.",
+  "metadata-subprocess-spawn":
+    "Replace subprocess spawns (`git`, `wc`, `stat`) on hot paths with native `fs` reads or cached metadata.",
+  "duplicate-path-decode-or-stat":
+    "Reuse the decoded handle / `sharp(p).clone()` / single `fs.stat` result instead of re-opening the same path.",
+  "bytecode-loop-regexp-alloc":
+    "Hoist the RegExp outside the V8 loop so Ignition doesn't allocate/compile a RegExp on every iteration.",
+  "bytecode-loop-closure-alloc":
+    "Avoid allocating closures capturing per-iteration `let` block contexts inside tight loops.",
+  "bytecode-loop-runtime-call":
+    "Eliminate slow V8 `CallRuntime` transitions (e.g. `delete`, spread, `eval`) inside hot loops.",
+  "bytecode-loop-eval-or-with":
+    "Remove `eval`/`with` — V8's Ignition emits dynamic scope lookups that block TurboFan optimization.",
+  "bytecode-loop-heavy-alloc":
+    "Reduce per-iteration object/array/closure allocations inside tight loops or reuse pre-allocated buffers.",
+  "symbolic-superlinear-cpu":
+    "Replace O(N^2) nested scans, repeated sorts, or quadratic string/array rebuilds with indexed Map/Set lookups or single-pass algorithms.",
+  "symbolic-serial-waterfall":
+    "Batch independent awaited I/O calls with `Promise.all` or bounded concurrency instead of serializing them one by one.",
+  "symbolic-high-latency":
+    "Profile the dominant frame and hoist allocations, memoize repeated work, or reduce per-item work on this hot path.",
 };
 
 function getFixHint(tool, rule) {
   if (RULE_FIX_HINTS[rule]) return RULE_FIX_HINTS[rule];
   const lr = rule.toLowerCase();
   if (tool === "ast-paths") {
-    if (lr.startsWith("sqlite-")) return "Batch SQLite queries outside the loop (single `WHERE id IN (...)` or `db.batch(...)`).";
-    if (lr.startsWith("io_subprocess-")) return "Avoid spawning subprocesses inside loops; batch arguments or use bounded concurrency.";
-    if (lr.startsWith("io_fs-")) return "Use async `fs/promises` with bounded concurrency and memoize invariant parent-dir stats.";
-    if (lr.startsWith("cpu-new regexp")) return "Hoist `new RegExp(...)` outside the loop or reset `.lastIndex = 0` on a shared regex.";
-    if (lr.startsWith("cpu-")) return "Hoist/memoize repeated CPU work (`JSON.stringify`, hashing) outside nested loops.";
+    if (lr.startsWith("sqlite-"))
+      return "Batch SQLite queries outside the loop (single `WHERE id IN (...)` or `db.batch(...)`).";
+    if (lr.startsWith("io_subprocess-"))
+      return "Avoid spawning subprocesses inside loops; batch arguments or use bounded concurrency.";
+    if (lr.startsWith("io_fs-"))
+      return "Use async `fs/promises` with bounded concurrency and memoize invariant parent-dir stats.";
+    if (lr.startsWith("cpu-new regexp"))
+      return "Hoist `new RegExp(...)` outside the loop or reset `.lastIndex = 0` on a shared regex.";
+    if (lr.startsWith("cpu-"))
+      return "Hoist/memoize repeated CPU work (`JSON.stringify`, hashing) outside nested loops.";
   }
   return "Review and hoist or batch this boundary crossing off the hot path.";
 }
@@ -186,7 +275,8 @@ export function detectRepoProfile(rootDir) {
     "packages/ui/src/KinloomApp.tsx",
     "packages/ui/src/index.ts",
   ];
-  const detectedEntry = entryCandidates.find((rel) => fs.existsSync(path.join(absRoot, rel))) ?? null;
+  const detectedEntry =
+    entryCandidates.find((rel) => fs.existsSync(path.join(absRoot, rel))) ?? null;
 
   return { include, hasReact, hasTanstackQuery, detectedEntry };
 }
@@ -206,30 +296,122 @@ function fingerprint(f) {
 export const ANALYZER_REGISTRY = [
   { id: "ast-paths", group: "context", description: "Multi-hop loop-to-sink N+1 & sync I/O paths" },
   { id: "regex-redos", group: "context", description: "Catastrophic backtracking ReDoS scanner" },
-  { id: "waterfalls", group: "context", description: "Independent sequential awaits & serial async loops" },
+  {
+    id: "waterfalls",
+    group: "context",
+    description: "Independent sequential awaits & serial async loops",
+  },
   { id: "lock-scope", group: "context", description: "Lock & SQLite transaction scope inflation" },
-  { id: "boundary-clones", group: "context", description: "Double-JSON IPC, base64 bloat, hot structuredClone" },
-  { id: "abort-drops", group: "context", description: "Dropped AbortSignal before subprocess/network/disk" },
-  { id: "loopback-detours", group: "context", description: "N+1 loopback/SDK RPCs & duplicate same-block RPCs" },
-  { id: "polling-storms", group: "context", description: "Unbounded setInterval, refetchInterval & fs.watch" },
-  { id: "starvation", group: "context", description: "Event-loop starvation & DOM layout thrash spans" },
-  { id: "io-sizing", group: "context", description: "Quadratic Buffer.concat, unbounded read-then-slice, unbatched SQLite" },
-  { id: "over-materialization", group: "context", description: "Compute-before-filter, map-before-slice & work-before-dedup" },
-  { id: "redundant-clone", group: "context", description: "Redundant structuredClone on fresh parses, read-only & COW paths" },
-  { id: "stream-lifecycle", group: "context", description: "R2 get-for-metadata, uncancelled fetch bodies & header over-reads" },
-  { id: "loop-hoist", group: "context", description: "Loop-invariant call motion & hot/boot-path builtin allocations" },
-  { id: "quadratic-scans", group: "context", description: "Hidden O(N^2) collection/sort scans & in-loop storage parses" },
-  { id: "sql-schema", group: "context", description: "Schema-aware SQL/D1 full-scan, json_each & unbatched DDL auditor" },
-  { id: "subprocess-redundancy", group: "context", description: "Metadata subprocess spawns & duplicate path decode/stat calls" },
-  { id: "v8-bytecode", group: "v8", description: "Zero-exec V8 Ignition bytecode loop allocation & runtime-call scanner" },
-  { id: "react-blast-radius", group: "react", description: "Context & store subscription fan-out & selector bugs" },
-  { id: "react-bundle-leaks", group: "react", description: "node_modules bundle leaks & broken lazy boundaries" },
-  { id: "react-effects", group: "react", description: "Unstable effect deps & sync setState cascades" },
-  { id: "react-reflow", group: "react", description: "Forced sync DOM reflows, non-passive listeners & CSS transitions" },
-  { id: "react-render", group: "react", description: "JSX .map() work amplifiers & Compiler-aware React.memo defeats" },
-  { id: "ui-mount-motion", group: "react", description: "Eager closed <details>, static gated modals & scroll history writes" },
-  { id: "tanstack-query", group: "react", description: "TanStack Query inverted overrides & inline combine" },
-  { id: "symbolic-profiler", group: "symbolic", description: "Concolic + V8-calibrated scaling exponent (α) & serial I/O waterfall profiler" },
+  {
+    id: "boundary-clones",
+    group: "context",
+    description: "Double-JSON IPC, base64 bloat, hot structuredClone",
+  },
+  {
+    id: "abort-drops",
+    group: "context",
+    description: "Dropped AbortSignal before subprocess/network/disk",
+  },
+  {
+    id: "loopback-detours",
+    group: "context",
+    description: "N+1 loopback/SDK RPCs & duplicate same-block RPCs",
+  },
+  {
+    id: "polling-storms",
+    group: "context",
+    description: "Unbounded setInterval, refetchInterval & fs.watch",
+  },
+  {
+    id: "starvation",
+    group: "context",
+    description: "Event-loop starvation & DOM layout thrash spans",
+  },
+  {
+    id: "io-sizing",
+    group: "context",
+    description: "Quadratic Buffer.concat, unbounded read-then-slice, unbatched SQLite",
+  },
+  {
+    id: "over-materialization",
+    group: "context",
+    description: "Compute-before-filter, map-before-slice & work-before-dedup",
+  },
+  {
+    id: "redundant-clone",
+    group: "context",
+    description: "Redundant structuredClone on fresh parses, read-only & COW paths",
+  },
+  {
+    id: "stream-lifecycle",
+    group: "context",
+    description: "R2 get-for-metadata, uncancelled fetch bodies & header over-reads",
+  },
+  {
+    id: "loop-hoist",
+    group: "context",
+    description: "Loop-invariant call motion & hot/boot-path builtin allocations",
+  },
+  {
+    id: "quadratic-scans",
+    group: "context",
+    description: "Hidden O(N^2) collection/sort scans & in-loop storage parses",
+  },
+  {
+    id: "sql-schema",
+    group: "context",
+    description: "Schema-aware SQL/D1 full-scan, json_each & unbatched DDL auditor",
+  },
+  {
+    id: "subprocess-redundancy",
+    group: "context",
+    description: "Metadata subprocess spawns & duplicate path decode/stat calls",
+  },
+  {
+    id: "v8-bytecode",
+    group: "v8",
+    description: "Zero-exec V8 Ignition bytecode loop allocation & runtime-call scanner",
+  },
+  {
+    id: "react-blast-radius",
+    group: "react",
+    description: "Context & store subscription fan-out & selector bugs",
+  },
+  {
+    id: "react-bundle-leaks",
+    group: "react",
+    description: "node_modules bundle leaks & broken lazy boundaries",
+  },
+  {
+    id: "react-effects",
+    group: "react",
+    description: "Unstable effect deps & sync setState cascades",
+  },
+  {
+    id: "react-reflow",
+    group: "react",
+    description: "Forced sync DOM reflows, non-passive listeners & CSS transitions",
+  },
+  {
+    id: "react-render",
+    group: "react",
+    description: "JSX .map() work amplifiers & Compiler-aware React.memo defeats",
+  },
+  {
+    id: "ui-mount-motion",
+    group: "react",
+    description: "Eager closed <details>, static gated modals & scroll history writes",
+  },
+  {
+    id: "tanstack-query",
+    group: "react",
+    description: "TanStack Query inverted overrides & inline combine",
+  },
+  {
+    id: "symbolic-profiler",
+    group: "symbolic",
+    description: "Concolic + V8-calibrated scaling exponent (α) & serial I/O waterfall profiler",
+  },
 ];
 
 /**
@@ -271,7 +453,13 @@ export function runPerfLabScan(options) {
       runs.push({ id, group, status: "skipped", ms: 0, count: 0 });
       return;
     }
-    onProgress?.({ phase: "tool:start", id, group, completed: completedCount, total: plannedCount });
+    onProgress?.({
+      phase: "tool:start",
+      id,
+      group,
+      completed: completedCount,
+      total: plannedCount,
+    });
     const t0 = performance.now();
     try {
       const items = fn();
@@ -279,12 +467,29 @@ export function runPerfLabScan(options) {
       completedCount++;
       runs.push({ id, group, status: "ok", ms, count: items.length });
       rawFindings.push(...items);
-      onProgress?.({ phase: "tool:done", id, group, completed: completedCount, total: plannedCount, count: items.length, ms });
+      onProgress?.({
+        phase: "tool:done",
+        id,
+        group,
+        completed: completedCount,
+        total: plannedCount,
+        count: items.length,
+        ms,
+      });
     } catch (err) {
       const ms = +(performance.now() - t0).toFixed(0);
       completedCount++;
       runs.push({ id, group, status: "error", ms, count: 0, error: String(err?.message ?? err) });
-      onProgress?.({ phase: "tool:done", id, group, completed: completedCount, total: plannedCount, count: 0, ms, error: String(err?.message ?? err) });
+      onProgress?.({
+        phase: "tool:done",
+        id,
+        group,
+        completed: completedCount,
+        total: plannedCount,
+        count: 0,
+        ms,
+        error: String(err?.message ?? err),
+      });
     }
   };
 
@@ -354,7 +559,10 @@ export function runPerfLabScan(options) {
       file: f.file,
       line: f.line,
       fn: f.fn,
-      message: `Lock \`${f.lockName}\` held across ${f.crossings.map((c) => c.kind).slice(0, 3).join(", ")}`,
+      message: `Lock \`${f.lockName}\` held across ${f.crossings
+        .map((c) => c.kind)
+        .slice(0, 3)
+        .join(", ")}`,
     }));
   });
 
@@ -426,7 +634,10 @@ export function runPerfLabScan(options) {
         file: f.file,
         line: f.line,
         fn: f.fn,
-        message: `Sync starvation span (raw=${f.score}): ${f.sinks.map((s) => s.sink).slice(0, 4).join(", ")}`,
+        message: `Sync starvation span (raw=${f.score}): ${f.sinks
+          .map((s) => s.sink)
+          .slice(0, 4)
+          .join(", ")}`,
       };
     });
   });
@@ -541,16 +752,36 @@ export function runPerfLabScan(options) {
       message: f.message,
     }));
 
-  execTool("over-materialization", "context", () => mapStandard("over-materialization", analyzeOverMaterialization({ rootDir, include })));
-  execTool("redundant-clone", "context", () => mapStandard("redundant-clone", analyzeRedundantClones({ rootDir, include })));
-  execTool("stream-lifecycle", "context", () => mapStandard("stream-lifecycle", analyzeStreamLifecycle({ rootDir, include })));
-  execTool("loop-hoist", "context", () => mapStandard("loop-hoist", analyzeLoopHoist({ rootDir, include })));
-  execTool("quadratic-scans", "context", () => mapStandard("quadratic-scans", analyzeQuadraticScans({ rootDir, include })));
-  execTool("sql-schema", "context", () => mapStandard("sql-schema", analyzeSqlSchema({ rootDir, include })));
-  execTool("subprocess-redundancy", "context", () => mapStandard("subprocess-redundancy", analyzeSubprocessRedundancy({ rootDir, include })));
-  execTool("ui-mount-motion", "react", () => mapStandard("ui-mount-motion", analyzeUiMountAndMotion({ rootDir, include })));
-  execTool("v8-bytecode", "v8", () => mapStandard("v8-bytecode", analyzeV8Bytecode({ rootDir, include })));
-  execTool("commit-mined", "core", () => mapStandard("commit-mined", analyzeCommitMinedPatterns({ rootDir, include })));
+  execTool("over-materialization", "context", () =>
+    mapStandard("over-materialization", analyzeOverMaterialization({ rootDir, include })),
+  );
+  execTool("redundant-clone", "context", () =>
+    mapStandard("redundant-clone", analyzeRedundantClones({ rootDir, include })),
+  );
+  execTool("stream-lifecycle", "context", () =>
+    mapStandard("stream-lifecycle", analyzeStreamLifecycle({ rootDir, include })),
+  );
+  execTool("loop-hoist", "context", () =>
+    mapStandard("loop-hoist", analyzeLoopHoist({ rootDir, include })),
+  );
+  execTool("quadratic-scans", "context", () =>
+    mapStandard("quadratic-scans", analyzeQuadraticScans({ rootDir, include })),
+  );
+  execTool("sql-schema", "context", () =>
+    mapStandard("sql-schema", analyzeSqlSchema({ rootDir, include })),
+  );
+  execTool("subprocess-redundancy", "context", () =>
+    mapStandard("subprocess-redundancy", analyzeSubprocessRedundancy({ rootDir, include })),
+  );
+  execTool("ui-mount-motion", "react", () =>
+    mapStandard("ui-mount-motion", analyzeUiMountAndMotion({ rootDir, include })),
+  );
+  execTool("v8-bytecode", "v8", () =>
+    mapStandard("v8-bytecode", analyzeV8Bytecode({ rootDir, include })),
+  );
+  execTool("commit-mined", "core", () =>
+    mapStandard("commit-mined", analyzeCommitMinedPatterns({ rootDir, include })),
+  );
 
   const isTestFile = (relFile) =>
     /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i.test(
@@ -585,24 +816,38 @@ export function runPerfLabScan(options) {
     });
   }
 
-  findings.sort((a, b) => (SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]) || (b.score - a.score));
+  findings.sort(
+    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || b.score - a.score,
+  );
 
   // Compute hotspot files (files with highest combined severity weight)
   const fileScores = new Map();
   for (const f of findings) {
-    const cur = fileScores.get(f.file) ?? { file: f.file, count: 0, maxSeverity: "low", weight: 0, tools: new Set() };
+    const cur = fileScores.get(f.file) ?? {
+      file: f.file,
+      count: 0,
+      maxSeverity: "low",
+      weight: 0,
+      tools: new Set(),
+    };
     cur.count++;
-    const sevWeight = f.severity === "critical" ? 60 : f.severity === "high" ? 25 : f.severity === "medium" ? 8 : 2;
+    const sevWeight =
+      f.severity === "critical" ? 60 : f.severity === "high" ? 25 : f.severity === "medium" ? 8 : 2;
     cur.weight += sevWeight;
     if (SEVERITY_RANK[f.severity] > SEVERITY_RANK[cur.maxSeverity]) cur.maxSeverity = f.severity;
     cur.tools.add(f.tool);
     fileScores.set(f.file, cur);
   }
   const hotspots = [...fileScores.values()]
-    .map((h) => ({ ...h, weight: h.weight + (h.tools.size - 1) * 30 }))
-    .sort((a, b) => b.weight - a.weight)
+    .map((h) => Object.assign(h, { weight: h.weight + (h.tools.size - 1) * 30 }))
+    .toSorted((a, b) => b.weight - a.weight)
     .slice(0, 10)
-    .map((h) => ({ file: h.file, count: h.count, maxSeverity: h.maxSeverity, tools: [...h.tools] }));
+    .map((h) => ({
+      file: h.file,
+      count: h.count,
+      maxSeverity: h.maxSeverity,
+      tools: [...h.tools],
+    }));
 
   const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
   for (const f of findings) bySeverity[f.severity]++;
@@ -764,7 +1009,8 @@ export async function runFullPerfLabScan(options) {
   const minSevRank = SEVERITY_RANK[options.minSeverity ?? "low"] ?? 0;
   const baselineSet = new Set(options.baselineFingerprints ?? []);
   const actionableSymbolic = symResult.ranked.filter(
-    (r) => r.isSuperlinear || r.isSerialWaterfall || r.riskTier === "critical" || r.riskTier === "high",
+    (r) =>
+      r.isSuperlinear || r.isSerialWaterfall || r.riskTier === "critical" || r.riskTier === "high",
   );
 
   let symAdded = 0;
@@ -813,10 +1059,15 @@ export async function runFullPerfLabScan(options) {
     fileScores.set(f.file, cur);
   }
   report.hotspots = [...fileScores.values()]
-    .map((h) => ({ ...h, weight: h.weight + (h.tools.size - 1) * 30 }))
-    .sort((a, b) => b.weight - a.weight)
+    .map((h) => Object.assign(h, { weight: h.weight + (h.tools.size - 1) * 30 }))
+    .toSorted((a, b) => b.weight - a.weight)
     .slice(0, 10)
-    .map((h) => ({ file: h.file, count: h.count, maxSeverity: h.maxSeverity, tools: [...h.tools] }));
+    .map((h) => ({
+      file: h.file,
+      count: h.count,
+      maxSeverity: h.maxSeverity,
+      tools: [...h.tools],
+    }));
 
   report.summary = {
     totalFindings: report.findings.length,
@@ -909,16 +1160,28 @@ export function formatMarkdown(report, limit = 30) {
   ];
 
   if (report.hotspots.length > 0) {
-    lines.push(`## Top Hotspot Files`, ``, `| File | Findings | Max Severity | Analyzers |`, `| --- | ---: | --- | --- |`);
+    lines.push(
+      `## Top Hotspot Files`,
+      ``,
+      `| File | Findings | Max Severity | Analyzers |`,
+      `| --- | ---: | --- | --- |`,
+    );
     for (const h of report.hotspots.slice(0, 8)) {
-      lines.push(`| \`${h.file}\` | ${h.count} | **${h.maxSeverity.toUpperCase()}** | ${h.tools.map((t) => `\`${t}\``).join(", ")} |`);
+      lines.push(
+        `| \`${h.file}\` | ${h.count} | **${h.maxSeverity.toUpperCase()}** | ${h.tools.map((t) => `\`${t}\``).join(", ")} |`,
+      );
     }
     lines.push(``);
   }
 
   if (activeRuns.length > 0) {
-    lines.push(`## Analyzer Breakdown`, ``, `| Analyzer | Findings | Time |`, `| --- | ---: | ---: |`);
-    for (const r of activeRuns.sort((a, b) => b.count - a.count)) {
+    lines.push(
+      `## Analyzer Breakdown`,
+      ``,
+      `| Analyzer | Findings | Time |`,
+      `| --- | ---: | ---: |`,
+    );
+    for (const r of activeRuns.toSorted((a, b) => b.count - a.count)) {
       lines.push(`| \`${r.id}\` | ${r.count} | ${r.ms} ms |`);
     }
     lines.push(``);
@@ -927,9 +1190,7 @@ export function formatMarkdown(report, limit = 30) {
   if (report.symbolic) {
     const s = report.symbolic;
     const trivialNote =
-      s.targetsFilteredTrivial > 0
-        ? `, ${s.targetsFilteredTrivial} trivial skipped`
-        : "";
+      s.targetsFilteredTrivial > 0 ? `, ${s.targetsFilteredTrivial} trivial skipped` : "";
     const workersNote = s.concurrency > 1 ? `, ${s.concurrency} workers` : "";
     lines.push(
       `## Symbolic Profiling Summary`,
@@ -939,16 +1200,24 @@ export function formatMarkdown(report, limit = 30) {
       ``,
     );
     if (s.topRanked?.length > 0) {
-      lines.push(`| # | Target | Tier | α | I/O | Wall @ N=${s.largeN} |`, `| ---: | --- | --- | ---: | --- | ---: |`);
+      lines.push(
+        `| # | Target | Tier | α | I/O | Wall @ N=${s.largeN} |`,
+        `| ---: | --- | --- | ---: | --- | ---: |`,
+      );
       for (const r of s.topRanked.slice(0, 5)) {
-        lines.push(`| ${r.rank} | \`${r.relPath}:${r.line}#${r.exportName}\` | **${r.riskTier.toUpperCase()}** | ${r.globalAlpha.toFixed(2)} | ${r.ioPattern} | ${r.predictedTotalWallMs.toFixed(2)} ms |`);
+        lines.push(
+          `| ${r.rank} | \`${r.relPath}:${r.line}#${r.exportName}\` | **${r.riskTier.toUpperCase()}** | ${r.globalAlpha.toFixed(2)} | ${r.ioPattern} | ${r.predictedTotalWallMs.toFixed(2)} ms |`,
+        );
       }
       lines.push(``);
     }
   }
 
   const shownCount = Math.min(limit, report.findings.length);
-  const truncNote = report.findings.length > shownCount ? ` (showing top ${shownCount} of ${report.findings.length})` : "";
+  const truncNote =
+    report.findings.length > shownCount
+      ? ` (showing top ${shownCount} of ${report.findings.length})`
+      : "";
   lines.push(
     `## Top Findings${truncNote}`,
     ``,
@@ -959,7 +1228,9 @@ export function formatMarkdown(report, limit = 30) {
     const msg = f.message.replace(/\|/g, "\\|").replace(/\n/g, " ");
     const fix = f.fix.replace(/\|/g, "\\|");
     const code = f.codeLine ? `<br>\`${f.codeLine.replace(/\|/g, "\\|").replace(/`/g, "'")}\`` : "";
-    lines.push(`| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${f.file}:${f.line}\` | ${msg}${code}<br>*Fix:* ${fix} |`);
+    lines.push(
+      `| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${f.file}:${f.line}\` | ${msg}${code}<br>*Fix:* ${fix} |`,
+    );
   }
   return lines.join("\n") + "\n";
 }
@@ -974,14 +1245,18 @@ export function formatText(report, limit = 25) {
   ];
 
   if (activeRuns.length > 0) {
-    const summaryParts = activeRuns.sort((a, b) => b.count - a.count).map((r) => `${r.id}:${r.count}`);
+    const summaryParts = activeRuns
+      .toSorted((a, b) => b.count - a.count)
+      .map((r) => `${r.id}:${r.count}`);
     lines.push(`  by tool: ${summaryParts.join(", ")}`);
   }
 
   if (report.hotspots.length > 0) {
     lines.push("", "Top Hotspot Files:");
     for (const h of report.hotspots.slice(0, 5)) {
-      lines.push(`  - ${h.file} (${h.count} findings, max=${h.maxSeverity.toUpperCase()}, tools=[${h.tools.join(", ")}])`);
+      lines.push(
+        `  - ${h.file} (${h.count} findings, max=${h.maxSeverity.toUpperCase()}, tools=[${h.tools.join(", ")}])`,
+      );
     }
   }
 
@@ -1009,7 +1284,9 @@ export function formatText(report, limit = 25) {
       : "";
   lines.push("", `Top ${shownCount}${truncNote} Findings:`);
   for (const [i, f] of report.findings.slice(0, limit).entries()) {
-    lines.push(`[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line} (${f.fn})`);
+    lines.push(
+      `[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line} (${f.fn})`,
+    );
     lines.push(`    Issue: ${f.message}`);
     if (f.codeLine) lines.push(`    Code:  ${f.codeLine}`);
     lines.push(`    Fix:   ${f.fix}`);

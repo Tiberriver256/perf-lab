@@ -3,9 +3,17 @@
   "version": "0.1.0",
   "description": "Static detector for unbounded setInterval, refetchInterval, and un-debounced fs.watch polling storms",
   "type": "module",
-  "exports": { ".": "./src/index.mjs" },
-  "bin": { "polling-storm-graph": "./src/cli.mjs" },
-  "scripts": { "test": "node --test test/*.test.mjs" },
-  "dependencies": { "typescript": "^5.7.0" },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "polling-storm-graph": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^6.0.3"
+  },
   "license": "MIT"
 }

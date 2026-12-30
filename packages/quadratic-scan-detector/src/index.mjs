@@ -95,7 +95,10 @@ function extractBindingNames(binding, out = new Set()) {
     }
   } else if (ts.isVariableDeclarationList(binding)) {
     for (const decl of binding.declarations) extractBindingNames(decl.name, out);
-  } else if (ts.isBinaryExpression(binding) && binding.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+  } else if (
+    ts.isBinaryExpression(binding) &&
+    binding.operatorToken.kind === ts.SyntaxKind.EqualsToken
+  ) {
     extractBindingNames(binding.left, out);
   } else if (ts.isArrayLiteralExpression(binding)) {
     for (const el of binding.elements) extractBindingNames(el, out);
@@ -293,11 +296,7 @@ function analyzeFile(relFile, sf, findings) {
     ) {
       return node.name.text;
     }
-    if (
-      ts.isPropertyAssignment(node) &&
-      node.initializer &&
-      ts.isFunctionLike(node.initializer)
-    ) {
+    if (ts.isPropertyAssignment(node) && node.initializer && ts.isFunctionLike(node.initializer)) {
       return node.name.getText(sf);
     }
     return currentFn;
@@ -453,12 +452,18 @@ function analyzeFile(relFile, sf, findings) {
           const isOuterScoped = !rootId || !isLocalToAnyLoop(rootId);
           const isSmallConst = ts.isIdentifier(receiver) && smallConstArrays.has(receiver.text);
           const recvText = receiver.getText(sf);
-          const isConstEnumLike = /^[A-Z][A-Z0-9_]+$/.test(recvText) || /\.options$/.test(recvText);
+          const isConstEnumLike =
+            /^[A-Z][A-Z0-9_]+$/.test(recvText) || recvText.endsWith(".options");
           const isStringNamed =
             !CALLBACK_SCAN_METHODS.has(methodName) &&
-            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query)$/i.test(recvText) ||
-              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output)$/i.test(recvText) ||
-              ((methodName === "indexOf" || methodName === "lastIndexOf") && node.arguments.length >= 2));
+            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query)$/i.test(
+              recvText,
+            ) ||
+              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output)$/i.test(
+                recvText,
+              ) ||
+              ((methodName === "indexOf" || methodName === "lastIndexOf") &&
+                node.arguments.length >= 2));
           const isKnownString =
             (ts.isIdentifier(receiver) &&
               stringVars.has(receiver.text) &&
@@ -522,7 +527,12 @@ function analyzeFile(relFile, sf, findings) {
         walk(node.expression, fnName);
         const cb = node.arguments[0];
         const params = extractParamNames(cb);
-        loopStack.push({ kind: `.${methodName}()`, vars: params, locals: new Set(params), node: cb });
+        loopStack.push({
+          kind: `.${methodName}()`,
+          vars: params,
+          locals: new Set(params),
+          node: cb,
+        });
         walk(cb.body, fnName);
         loopStack.pop();
         for (let i = 1; i < node.arguments.length; i++) walk(node.arguments[i], fnName);

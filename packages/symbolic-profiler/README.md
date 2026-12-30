@@ -43,27 +43,27 @@ pnpm symbolic-profile -- --file path/to/RoutePage.tsx --export RoutePage --mode 
 
 ### Options
 
-| Flag | Description |
-| --- | --- |
-| `--dir <path>` | Sweep a directory of JS/TS/TSX/MJS files and rank exported functions by bottleneck risk |
-| `--max-targets <n>` | Maximum exported functions to profile in `--dir` mode (default: `40`, round-robin balanced across files) |
-| `--timeout-ms <ms>` | Per-target timeout in `--dir` mode (default: `15000`) |
-| `--include <a,b>` | Comma-separated path or glob filters to include in `--dir` mode |
-| `--exclude <a,b>` | Comma-separated path or glob filters to exclude in `--dir` mode |
-| `--file <path>` | Path to JS/TS/JSX/TSX source file (required when `--dir` is omitted) |
-| `--export <name>` | Exported function or React component name (required when `--dir` is omitted) |
-| `--mode <auto\|function\|react\|browser-route>` | Execution mode (default: `auto`) |
-| `--large-n <number\|auto>` | Target `N` to project to, or `auto` for adaptive superlinear crossover |
-| `--multi-path` | Compose a weighted multi-path `.cpuprofile` (`function` mode) |
-| `--compare-chromium` | Run Playwright Chromium CDP on the same IIFE bundle (`browser-route` mode) |
-| `--format <text\|markdown\|json>` | Output format on stdout (default: `text`) |
-| `--out <file.cpuprofile>` | Write Chrome DevTools `.cpuprofile` JSON to disk |
-| `--json <file>` | Write structured summary JSON to disk |
-| `--seed <json>` | Optional initial JSON seed input (auto-synthesized when omitted) |
-| `--small-ns <a,b,c>` | Calibration points (default: `16,32,64`) |
-| `--bundle` / `--no-bundle` | Force or disable multi-file `esbuild` slice bundling (default: `auto`) |
-| `--repo-root <dir>` | Override auto-detected monorepo root for workspace resolution |
-| `--external <a,b>` | Comma-separated module specifiers to keep external |
+| Flag                                            | Description                                                                                              |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `--dir <path>`                                  | Sweep a directory of JS/TS/TSX/MJS files and rank exported functions by bottleneck risk                  |
+| `--max-targets <n>`                             | Maximum exported functions to profile in `--dir` mode (default: `40`, round-robin balanced across files) |
+| `--timeout-ms <ms>`                             | Per-target timeout in `--dir` mode (default: `15000`)                                                    |
+| `--include <a,b>`                               | Comma-separated path or glob filters to include in `--dir` mode                                          |
+| `--exclude <a,b>`                               | Comma-separated path or glob filters to exclude in `--dir` mode                                          |
+| `--file <path>`                                 | Path to JS/TS/JSX/TSX source file (required when `--dir` is omitted)                                     |
+| `--export <name>`                               | Exported function or React component name (required when `--dir` is omitted)                             |
+| `--mode <auto\|function\|react\|browser-route>` | Execution mode (default: `auto`)                                                                         |
+| `--large-n <number\|auto>`                      | Target `N` to project to, or `auto` for adaptive superlinear crossover                                   |
+| `--multi-path`                                  | Compose a weighted multi-path `.cpuprofile` (`function` mode)                                            |
+| `--compare-chromium`                            | Run Playwright Chromium CDP on the same IIFE bundle (`browser-route` mode)                               |
+| `--format <text\|markdown\|json>`               | Output format on stdout (default: `text`)                                                                |
+| `--out <file.cpuprofile>`                       | Write Chrome DevTools `.cpuprofile` JSON to disk                                                         |
+| `--json <file>`                                 | Write structured summary JSON to disk                                                                    |
+| `--seed <json>`                                 | Optional initial JSON seed input (auto-synthesized when omitted)                                         |
+| `--small-ns <a,b,c>`                            | Calibration points (default: `16,32,64`)                                                                 |
+| `--bundle` / `--no-bundle`                      | Force or disable multi-file `esbuild` slice bundling (default: `auto`)                                   |
+| `--repo-root <dir>`                             | Override auto-detected monorepo root for workspace resolution                                            |
+| `--external <a,b>`                              | Comma-separated module specifiers to keep external                                                       |
 
 ## Programmatic API
 
@@ -83,28 +83,28 @@ Main exports from `@perf-lab/symbolic-profiler` (`src/index.mjs`):
 
 ## All 20 Closed Blind Spots (`v0.8.0`)
 
-| # | Blind Spot | Solution & Key APIs | Module |
-| --- | --- | --- | --- |
-| 1 | Post-mount UI interactions & stateful multi-call bugs | `profileStatefulSequence` (`alpha_seq`, retained-state & listener leak detection) + `profileReactInteractions` (mount vs update cost, `useEffect -> setState` cascade detection) | `src/interaction-driver.mjs` |
-| 2 | Real SQLite query-plan cost | In-memory `node:sqlite` (`DatabaseSync(":memory:")`) migration loader + live `EXPLAIN QUERY PLAN` classifier (`COVERING_INDEX`, `INDEX_SEARCH`, `TEMP_B_TREE`, `SUBQUERY_SCAN`, `FULL_TABLE_SCAN`) & `CREATE INDEX` recommender (`createSqlitePlanAuditor`, `createSqliteBackedDbProxy`) | `src/sqlite-plan-auditor.mjs` |
-| 3 | Real Blink Layout/Style/Paint CDP metrics | `captureBlinkMetrics` & `analyzeBlinkMetrics` reading CDP `Performance.getMetrics` (`LayoutCount`, `LayoutDuration`, `RecalcStyleCount`, `Nodes`, `JSHeapUsedSize`, `TaskDuration`, `ScriptDuration`) to flag forced reflow storms, style-recalc storms & DOM bloat | `src/blink-css-profiler.mjs` |
-| 4 | Byte-size & memory-pressure scaling | `trackPayloadPressure` & `createByteWeightedIoModel` modeling quadratic `Buffer.concat`, subprocess spawn cost, JSON serde, peak live buffer bytes & OOM risk | `src/payload-and-cardinality.mjs` |
-| 5 | Domain cardinality priors | `inferCardinalityPrior` (`events`/`rows`/`logs` -> 10k, `users`/`items` -> 1k, `plugins`/`tabs` -> 20, `themes`/`locales` -> 4) & `computePriorWeightedRisk` | `src/payload-and-cardinality.mjs` |
-| 6 | Zod schema synthesis & factory-closure route discovery | `synthesizeFromZodSchema` (live Zod v3 & v4), `synthesizeFromZodAst` (TS AST), and `discoverFactoryRoutes` (`app.*`, `router.*`, `server.tool`, `registerRoute`) | `src/zod-and-format-synth.mjs` |
-| 7 | Generators & `AsyncIterable` / `ReadableStream` | `createSymbolicStream` (sync/async/reader/`ReadableStream`) & `instrumentGeneratorAware` (`function*`, `async function*`, `yield`/`yield*`, `for await`) | `src/runtime-extensions.mjs` |
-| 8 | Worker Threads / `child_process` / Web Worker boundary | `createWorkerBoundaryStubs` & `estimateStructuredCloneBytes` tracking spawns, structured-clone bytes, `transferList` zero-copy & IPC wall time | `src/runtime-extensions.mjs` |
-| 9 | V8 `HeapProfiler` allocation profiling | `captureV8HeapProfile`, `extractHeapProfileHotspots`, & `projectHeapPressure` via `node:inspector` `HeapProfiler.startSampling`/`stopSampling` (`allocAlpha` & GC risk) | `src/heap-and-ic-profiler.mjs` |
-| 10 | Heterogeneous union-element scaling (V8 megamorphism) | `createHeterogeneousArray` & `describeArrayPolymorphism` cycling 4–6+ distinct shapes to expose polymorphic/megamorphic ICs | `src/runtime-extensions.mjs` |
-| 11 | Cold-start module evaluation profiling | `profileModuleColdStart` measuring V8 `vm.Script` parse/compile time, isolated top-level eval CPU, eager `new Intl.*`/RegExp inits & transitive module count | `src/runtime-extensions.mjs` |
-| 12 | Native N-API / WASM scaling model | `detectNativeAndWasmDeps` & `modelNativeScaling` for `sharp`, `resvg`, `better-sqlite3`, `node-pty`, `tree-sitter`, and `.wasm` | `src/runtime-extensions.mjs` |
-| 13 | Inter-procedural constraint propagation | `extractInterproceduralConstraints` propagating callee branch constraints back to caller parameters across 1–3 call hops with local-alias resolution | `src/advanced-solver.mjs` |
-| 14 | Format-gated binary / magic-byte & checksum generators | `synthesizeFormattedPayload` & `crc32` generating spec-valid `png` (CRC32 + zlib IDAT), `jpeg`, `pdf` (byte-offset `xref`), `gzip`, `zip` (EOCD), and `sha256-matched` | `src/zod-and-format-synth.mjs` |
-| 15 | Bitwise, Date/clock, & floating-point convergence solver | `solveBitwiseConstraint`, `solveDateConstraint`, and `solveFloatConvergence` with conjunction & UNSAT detection | `src/advanced-solver.mjs` |
-| 16 | Relational multi-collection graph synthesis & budget prioritization | `synthesizeRelationalGraph` (valid foreign keys, `parentById`/`childrenByParent`, fanout) & `prioritizeBranches` (novelty + cost gradient) | `src/advanced-solver.mjs` |
-| 17 | Deterministic environment & state-reset harness | `createDeterministicSandbox` & `createMulberry32` seeding `Math.random`, freezing `Date.now`/`performance.now`, snapshotting `process.env`, with `reset()`/`restore()` | `src/advanced-solver.mjs` |
-| 18 | Real network & bundle-loading waterfall model | `modelBundleNetworkWaterfall` & `compareNetworkProfiles` modeling transfer (gzip/brotli), V8 parse/compile (~1ms/15KB), dynamic-import RTT waterfall & LCP/INP across `desktop-fast`, `4g-mobile`, and `3g-slow` | `src/blink-css-profiler.mjs` |
-| 19 | Hydrated store / query-cache state synthesis | `synthesizeStoreState` supporting `tanstack-query`, `zustand`, `redux`, and `xstate` in `empty`, `loading`, and `hydrated` modes | `src/interaction-driver.mjs` |
-| 20 | Real compiled CSS cost | `analyzeCssCost` (`:has()`, deep selectors >= 4, `backdrop-filter: blur()`, layout-triggering transitions, complex universal `*`) + live `page.addStyleTag` injection in `captureBlinkMetrics` | `src/blink-css-profiler.mjs` |
+| #   | Blind Spot                                                          | Solution & Key APIs                                                                                                                                                                                                                                                                      | Module                            |
+| --- | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| 1   | Post-mount UI interactions & stateful multi-call bugs               | `profileStatefulSequence` (`alpha_seq`, retained-state & listener leak detection) + `profileReactInteractions` (mount vs update cost, `useEffect -> setState` cascade detection)                                                                                                         | `src/interaction-driver.mjs`      |
+| 2   | Real SQLite query-plan cost                                         | In-memory `node:sqlite` (`DatabaseSync(":memory:")`) migration loader + live `EXPLAIN QUERY PLAN` classifier (`COVERING_INDEX`, `INDEX_SEARCH`, `TEMP_B_TREE`, `SUBQUERY_SCAN`, `FULL_TABLE_SCAN`) & `CREATE INDEX` recommender (`createSqlitePlanAuditor`, `createSqliteBackedDbProxy`) | `src/sqlite-plan-auditor.mjs`     |
+| 3   | Real Blink Layout/Style/Paint CDP metrics                           | `captureBlinkMetrics` & `analyzeBlinkMetrics` reading CDP `Performance.getMetrics` (`LayoutCount`, `LayoutDuration`, `RecalcStyleCount`, `Nodes`, `JSHeapUsedSize`, `TaskDuration`, `ScriptDuration`) to flag forced reflow storms, style-recalc storms & DOM bloat                      | `src/blink-css-profiler.mjs`      |
+| 4   | Byte-size & memory-pressure scaling                                 | `trackPayloadPressure` & `createByteWeightedIoModel` modeling quadratic `Buffer.concat`, subprocess spawn cost, JSON serde, peak live buffer bytes & OOM risk                                                                                                                            | `src/payload-and-cardinality.mjs` |
+| 5   | Domain cardinality priors                                           | `inferCardinalityPrior` (`events`/`rows`/`logs` -> 10k, `users`/`items` -> 1k, `plugins`/`tabs` -> 20, `themes`/`locales` -> 4) & `computePriorWeightedRisk`                                                                                                                             | `src/payload-and-cardinality.mjs` |
+| 6   | Zod schema synthesis & factory-closure route discovery              | `synthesizeFromZodSchema` (live Zod v3 & v4), `synthesizeFromZodAst` (TS AST), and `discoverFactoryRoutes` (`app.*`, `router.*`, `server.tool`, `registerRoute`)                                                                                                                         | `src/zod-and-format-synth.mjs`    |
+| 7   | Generators & `AsyncIterable` / `ReadableStream`                     | `createSymbolicStream` (sync/async/reader/`ReadableStream`) & `instrumentGeneratorAware` (`function*`, `async function*`, `yield`/`yield*`, `for await`)                                                                                                                                 | `src/runtime-extensions.mjs`      |
+| 8   | Worker Threads / `child_process` / Web Worker boundary              | `createWorkerBoundaryStubs` & `estimateStructuredCloneBytes` tracking spawns, structured-clone bytes, `transferList` zero-copy & IPC wall time                                                                                                                                           | `src/runtime-extensions.mjs`      |
+| 9   | V8 `HeapProfiler` allocation profiling                              | `captureV8HeapProfile`, `extractHeapProfileHotspots`, & `projectHeapPressure` via `node:inspector` `HeapProfiler.startSampling`/`stopSampling` (`allocAlpha` & GC risk)                                                                                                                  | `src/heap-and-ic-profiler.mjs`    |
+| 10  | Heterogeneous union-element scaling (V8 megamorphism)               | `createHeterogeneousArray` & `describeArrayPolymorphism` cycling 4–6+ distinct shapes to expose polymorphic/megamorphic ICs                                                                                                                                                              | `src/runtime-extensions.mjs`      |
+| 11  | Cold-start module evaluation profiling                              | `profileModuleColdStart` measuring V8 `vm.Script` parse/compile time, isolated top-level eval CPU, eager `new Intl.*`/RegExp inits & transitive module count                                                                                                                             | `src/runtime-extensions.mjs`      |
+| 12  | Native N-API / WASM scaling model                                   | `detectNativeAndWasmDeps` & `modelNativeScaling` for `sharp`, `resvg`, `better-sqlite3`, `node-pty`, `tree-sitter`, and `.wasm`                                                                                                                                                          | `src/runtime-extensions.mjs`      |
+| 13  | Inter-procedural constraint propagation                             | `extractInterproceduralConstraints` propagating callee branch constraints back to caller parameters across 1–3 call hops with local-alias resolution                                                                                                                                     | `src/advanced-solver.mjs`         |
+| 14  | Format-gated binary / magic-byte & checksum generators              | `synthesizeFormattedPayload` & `crc32` generating spec-valid `png` (CRC32 + zlib IDAT), `jpeg`, `pdf` (byte-offset `xref`), `gzip`, `zip` (EOCD), and `sha256-matched`                                                                                                                   | `src/zod-and-format-synth.mjs`    |
+| 15  | Bitwise, Date/clock, & floating-point convergence solver            | `solveBitwiseConstraint`, `solveDateConstraint`, and `solveFloatConvergence` with conjunction & UNSAT detection                                                                                                                                                                          | `src/advanced-solver.mjs`         |
+| 16  | Relational multi-collection graph synthesis & budget prioritization | `synthesizeRelationalGraph` (valid foreign keys, `parentById`/`childrenByParent`, fanout) & `prioritizeBranches` (novelty + cost gradient)                                                                                                                                               | `src/advanced-solver.mjs`         |
+| 17  | Deterministic environment & state-reset harness                     | `createDeterministicSandbox` & `createMulberry32` seeding `Math.random`, freezing `Date.now`/`performance.now`, snapshotting `process.env`, with `reset()`/`restore()`                                                                                                                   | `src/advanced-solver.mjs`         |
+| 18  | Real network & bundle-loading waterfall model                       | `modelBundleNetworkWaterfall` & `compareNetworkProfiles` modeling transfer (gzip/brotli), V8 parse/compile (~1ms/15KB), dynamic-import RTT waterfall & LCP/INP across `desktop-fast`, `4g-mobile`, and `3g-slow`                                                                         | `src/blink-css-profiler.mjs`      |
+| 19  | Hydrated store / query-cache state synthesis                        | `synthesizeStoreState` supporting `tanstack-query`, `zustand`, `redux`, and `xstate` in `empty`, `loading`, and `hydrated` modes                                                                                                                                                         | `src/interaction-driver.mjs`      |
+| 20  | Real compiled CSS cost                                              | `analyzeCssCost` (`:has()`, deep selectors >= 4, `backdrop-filter: blur()`, layout-triggering transitions, complex universal `*`) + live `page.addStyleTag` injection in `captureBlinkMetrics`                                                                                           | `src/blink-css-profiler.mjs`      |
 
 ## Additional Hardening (`bb` Dogfooding Blind-Spot Fixes)
 
@@ -124,17 +124,17 @@ Validated across 4 real repositories (`perf-lab`, `mcp-server-azure-devops`, `ki
 
 ## Rounds 1–9 Capabilities Summary
 
-| Round | Milestone | Key Modules |
-| --- | --- | --- |
-| 1 | Hybrid V8 frame-level `.cpuprofile` projection & validation | `src/instrument.mjs`, `src/concolic.mjs`, `src/scaling.mjs`, `src/v8-projector.mjs` |
-| 2 | Zero-hint TypeScript AST + recursive `Proxy` shape synthesis | `src/shape-synthesizer.mjs` |
-| 3 | Pure-JS SMT-lite constraint solver (intervals, linear systems, conjunctive strings, regexes, UNSAT pruning) | `src/constraint-solver.mjs` |
-| 4 | Multi-file `esbuild` slice bundler, workspace resolution, VLQ Source Map v3 attribution | `src/slice-bundler.mjs` |
-| 5 | `async`/`await` + `Promise.all` critical-path and deterministic symbolic I/O boundaries | `src/io-boundary.mjs` |
-| 6 | Weighted multi-path `.cpuprofile` composition (`fast`/`typical`/`worst`) | `src/profile-composer.mjs`, `profileMultiPath` |
-| 7 | Browser-bundled React `.tsx` component harness with asset/CSS stubbing | `src/react-harness.mjs` |
-| 8 | Single browser-identical IIFE route bundler + Playwright Chromium CDP validation & `compareProfiles` | `src/browser-bundle-profiler.mjs` |
-| 9 | Shared Chromium browser pool, SHA-256 AST instrumentation cache, selective workspace-only instrumentation, adaptive `recommendLargeN` | `src/browser-bundle-profiler.mjs`, `src/slice-bundler.mjs`, `src/scaling.mjs` |
+| Round | Milestone                                                                                                                             | Key Modules                                                                         |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| 1     | Hybrid V8 frame-level `.cpuprofile` projection & validation                                                                           | `src/instrument.mjs`, `src/concolic.mjs`, `src/scaling.mjs`, `src/v8-projector.mjs` |
+| 2     | Zero-hint TypeScript AST + recursive `Proxy` shape synthesis                                                                          | `src/shape-synthesizer.mjs`                                                         |
+| 3     | Pure-JS SMT-lite constraint solver (intervals, linear systems, conjunctive strings, regexes, UNSAT pruning)                           | `src/constraint-solver.mjs`                                                         |
+| 4     | Multi-file `esbuild` slice bundler, workspace resolution, VLQ Source Map v3 attribution                                               | `src/slice-bundler.mjs`                                                             |
+| 5     | `async`/`await` + `Promise.all` critical-path and deterministic symbolic I/O boundaries                                               | `src/io-boundary.mjs`                                                               |
+| 6     | Weighted multi-path `.cpuprofile` composition (`fast`/`typical`/`worst`)                                                              | `src/profile-composer.mjs`, `profileMultiPath`                                      |
+| 7     | Browser-bundled React `.tsx` component harness with asset/CSS stubbing                                                                | `src/react-harness.mjs`                                                             |
+| 8     | Single browser-identical IIFE route bundler + Playwright Chromium CDP validation & `compareProfiles`                                  | `src/browser-bundle-profiler.mjs`                                                   |
+| 9     | Shared Chromium browser pool, SHA-256 AST instrumentation cache, selective workspace-only instrumentation, adaptive `recommendLargeN` | `src/browser-bundle-profiler.mjs`, `src/slice-bundler.mjs`, `src/scaling.mjs`       |
 
 ## License
 

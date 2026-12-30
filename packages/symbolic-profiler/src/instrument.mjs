@@ -118,10 +118,7 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
           op === ts.SyntaxKind.ExclamationEqualsToken
         ) {
           meta.kind = "neq";
-        } else if (
-          op === ts.SyntaxKind.LessThanToken ||
-          op === ts.SyntaxKind.LessThanEqualsToken
-        ) {
+        } else if (op === ts.SyntaxKind.LessThanToken || op === ts.SyntaxKind.LessThanEqualsToken) {
           meta.kind = "lt";
         } else if (
           op === ts.SyntaxKind.GreaterThanToken ||
@@ -169,9 +166,7 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
       });
     }
 
-    const tryBlock = ts.isBlock(body)
-      ? body
-      : f.createBlock([f.createReturnStatement(body)], true);
+    const tryBlock = ts.isBlock(body) ? body : f.createBlock([f.createReturnStatement(body)], true);
 
     // Async non-generator functions: wrap in an inner async IIFE so __SYM__.trackPromise
     // binds the returned Promise to this invocation's exact logical clock frame.
@@ -343,7 +338,9 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
         const meta = describeCond(node.expression);
         const expr = makeBranchCall(ts.visitNode(node.expression, visit), meta);
         const body = ts.visitNode(node.statement, visit);
-        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        const stmts = ts.isBlock(body)
+          ? [makeLoopStmt(lid), ...body.statements]
+          : [makeLoopStmt(lid), body];
         return f.updateWhileStatement(node, expr, f.createBlock(stmts, true));
       }
       if (ts.isDoStatement(node)) {
@@ -351,7 +348,9 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
         const meta = describeCond(node.expression);
         const expr = makeBranchCall(ts.visitNode(node.expression, visit), meta);
         const body = ts.visitNode(node.statement, visit);
-        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        const stmts = ts.isBlock(body)
+          ? [makeLoopStmt(lid), ...body.statements]
+          : [makeLoopStmt(lid), body];
         return f.updateDoStatement(node, f.createBlock(stmts, true), expr);
       }
       if (ts.isForStatement(node)) {
@@ -360,13 +359,17 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
         const cond = node.condition ? ts.visitNode(node.condition, visit) : undefined;
         const inc = node.incrementor ? ts.visitNode(node.incrementor, visit) : undefined;
         const body = ts.visitNode(node.statement, visit);
-        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        const stmts = ts.isBlock(body)
+          ? [makeLoopStmt(lid), ...body.statements]
+          : [makeLoopStmt(lid), body];
         return f.updateForStatement(node, init, cond, inc, f.createBlock(stmts, true));
       }
       if (ts.isForOfStatement(node)) {
         const lid = ids.nextLoopId++;
         const body = ts.visitNode(node.statement, visit);
-        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        const stmts = ts.isBlock(body)
+          ? [makeLoopStmt(lid), ...body.statements]
+          : [makeLoopStmt(lid), body];
         return f.updateForOfStatement(
           node,
           node.awaitModifier,
@@ -378,7 +381,9 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
       if (ts.isForInStatement(node)) {
         const lid = ids.nextLoopId++;
         const body = ts.visitNode(node.statement, visit);
-        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        const stmts = ts.isBlock(body)
+          ? [makeLoopStmt(lid), ...body.statements]
+          : [makeLoopStmt(lid), body];
         return f.updateForInStatement(
           node,
           node.initializer,
@@ -642,7 +647,10 @@ function makeSandboxGlobals(
   const resolvedFilename =
     typeof filename === "string" && filename.length > 0 && !filename.includes(":")
       ? path.resolve(filename)
-      : path.resolve(process.cwd(), String(filename || "target.ts").replace(/[^a-zA-Z0-9._/-]/g, "_"));
+      : path.resolve(
+          process.cwd(),
+          String(filename || "target.ts").replace(/[^a-zA-Z0-9._/-]/g, "_"),
+        );
   const resolvedDirname = path.dirname(resolvedFilename);
   const targetRequire = resolveFrom ? getCachedTargetRequire(resolveFrom) : null;
   const wrapSafeCallback = (fn, args) => {
@@ -751,8 +759,12 @@ function makeSandboxGlobals(
     __SYM_IMPORT_META_URL__: pathToFileURL(resolvedFilename).href,
     __SYM_IMPORT_META_ENV__: DEFAULT_IMPORT_META_ENV,
     ...(typeof globalThis.Event === "function" ? { Event: globalThis.Event } : {}),
-    ...(typeof globalThis.CustomEvent === "function" ? { CustomEvent: globalThis.CustomEvent } : {}),
-    ...(typeof globalThis.EventTarget === "function" ? { EventTarget: globalThis.EventTarget } : {}),
+    ...(typeof globalThis.CustomEvent === "function"
+      ? { CustomEvent: globalThis.CustomEvent }
+      : {}),
+    ...(typeof globalThis.EventTarget === "function"
+      ? { EventTarget: globalThis.EventTarget }
+      : {}),
     require:
       typeof customRequire === "function"
         ? customRequire
@@ -771,12 +783,25 @@ function makeSandboxGlobals(
     URL,
     URLSearchParams,
     window: {
-      location: { href: "https://example.com/", origin: "https://example.com", pathname: "/", search: "", hash: "" },
+      location: {
+        href: "https://example.com/",
+        origin: "https://example.com",
+        pathname: "/",
+        search: "",
+        hash: "",
+      },
       navigator: { userAgent: "Mozilla/5.0" },
       addEventListener: () => {},
       removeEventListener: () => {},
-      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
-      requestAnimationFrame: (cb) => { queueMicrotask(() => cb(0)); return 1; },
+      matchMedia: () => ({
+        matches: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+      requestAnimationFrame: (cb) => {
+        queueMicrotask(() => cb(0));
+        return 1;
+      },
       cancelAnimationFrame: () => {},
       getComputedStyle: () => new Proxy({}, { get: () => "" }),
     },
@@ -1046,7 +1071,10 @@ export function createSymTracer({ maxLoops = 200_000, ioBoundary = null } = {}) 
           aggSerialDepth = Math.max(base.serialDepth, minRaceDepth);
         }
 
-        if ((combinator === "all" || combinator === "allSettled") && (ioItemCount >= 2 || (hasIo && items.length >= 2))) {
+        if (
+          (combinator === "all" || combinator === "allSettled") &&
+          (ioItemCount >= 2 || (hasIo && items.length >= 2))
+        ) {
           trace.parallelBatches++;
           if (items.length > trace.maxParallelBatchSize) {
             trace.maxParallelBatchSize = items.length;
@@ -1100,7 +1128,11 @@ export function createSymTracer({ maxLoops = 200_000, ioBoundary = null } = {}) 
         pushFrame(frame);
       };
 
-      if (value && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {
+      if (
+        value &&
+        (typeof value === "object" || typeof value === "function") &&
+        typeof value.then === "function"
+      ) {
         return value.then(
           (resolved) => {
             resume();

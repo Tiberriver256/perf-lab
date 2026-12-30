@@ -32,7 +32,7 @@ test("detects mixed high-freq context, inline useSyncExternalStore subscribe, an
     }
 
     const res = analyzeReactBlastRadius({ rootDir: dir, minFanout: 3, reactCompiler: false });
-    const kinds = res.findings.map((f) => f.kind).sort();
+    const kinds = res.findings.map((f) => f.kind).toSorted();
     assert.deepEqual(kinds, [
       "mixed-high-freq-and-actions-context",
       "unstable-sync-external-store-subscribe",

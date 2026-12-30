@@ -117,7 +117,10 @@ function finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelf
 function awaitWithSettleCap(promise, capMs = 1500) {
   let timer;
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error("SYM_UNSETTLED_PROMISE: target awaits external event")), capMs);
+    timer = setTimeout(
+      () => reject(new Error("SYM_UNSETTLED_PROMISE: target awaits external event")),
+      capMs,
+    );
     if (typeof timer.unref === "function") timer.unref();
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
@@ -300,10 +303,7 @@ export function recommendLargeN({
       maxFnAlpha = a;
     }
   }
-  const effectiveAlpha = Math.max(
-    Number.isFinite(globalAlpha) ? globalAlpha : 0,
-    maxFnAlpha,
-  );
+  const effectiveAlpha = Math.max(Number.isFinite(globalAlpha) ? globalAlpha : 0, maxFnAlpha);
 
   if (effectiveAlpha < superlinearThreshold) {
     return {

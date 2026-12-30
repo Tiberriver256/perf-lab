@@ -23,7 +23,8 @@ const CODE_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const SKIP_FILE_RE = /\.(test|spec|d)\.[^.]+$|\.d\.ts$/;
 
 const OBJECT_STORAGE_RECV_RE = /(bucket|r2|storage|blobStore|objectStore|objects)/i;
-const NON_STORAGE_RECV_RE = /^(map|weakMap|cache|headers|searchParams|params|query|cookies|cookie|session|localStorage|sessionStorage|kv|env|req|request|res|response|ctx|context|config|settings|store|state)$/i;
+const NON_STORAGE_RECV_RE =
+  /^(map|weakMap|cache|headers|searchParams|params|query|cookies|cookie|session|localStorage|sessionStorage|kv|env|req|request|res|response|ctx|context|config|settings|store|state)$/i;
 
 const BODY_READ_PROPS = new Set([
   "body",
@@ -104,7 +105,10 @@ function getLine(sf, node) {
 
 function unwrapParens(node) {
   let cur = node;
-  while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur))) {
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur))
+  ) {
     cur = cur.expression;
   }
   return cur;
@@ -129,12 +133,18 @@ function evalConstNumber(node) {
     const right = evalConstNumber(n.right);
     if (left === null || right === null) return null;
     switch (n.operatorToken.kind) {
-      case ts.SyntaxKind.AsteriskToken: return left * right;
-      case ts.SyntaxKind.PlusToken: return left + right;
-      case ts.SyntaxKind.MinusToken: return left - right;
-      case ts.SyntaxKind.SlashToken: return right !== 0 ? left / right : null;
-      case ts.SyntaxKind.LessThanLessThanToken: return left << right;
-      default: return null;
+      case ts.SyntaxKind.AsteriskToken:
+        return left * right;
+      case ts.SyntaxKind.PlusToken:
+        return left + right;
+      case ts.SyntaxKind.MinusToken:
+        return left - right;
+      case ts.SyntaxKind.SlashToken:
+        return right !== 0 ? left / right : null;
+      case ts.SyntaxKind.LessThanLessThanToken:
+        return left << right;
+      default:
+        return null;
     }
   }
   return null;
@@ -165,7 +175,8 @@ function isIdentifierReference(node) {
   if (ts.isParameter(p) && p.name === node) return false;
   if (ts.isBindingElement(p) && p.propertyName === node) return false;
   if (ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)) return false;
-  if (ts.isTypeReferenceNode(p) || ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p)) return false;
+  if (ts.isTypeReferenceNode(p) || ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p))
+    return false;
   return true;
 }
 
@@ -204,7 +215,12 @@ function bindingContainsName(binding, name) {
 function collectReferences(scopeNode, varName, declEndPos) {
   const refs = [];
   function walk(n) {
-    if (n.pos >= declEndPos && ts.isIdentifier(n) && n.text === varName && isIdentifierReference(n)) {
+    if (
+      n.pos >= declEndPos &&
+      ts.isIdentifier(n) &&
+      n.text === varName &&
+      isIdentifierReference(n)
+    ) {
       if (!isShadowedInScope(n, varName, scopeNode)) {
         refs.push(n);
       }
@@ -355,7 +371,10 @@ function isFetchCall(callExpr, sf) {
   let isFetch = false;
   if (ts.isIdentifier(callExpr.expression) && callExpr.expression.text === "fetch") {
     isFetch = true;
-  } else if (ts.isPropertyAccessExpression(callExpr.expression) && callExpr.expression.name.text === "fetch") {
+  } else if (
+    ts.isPropertyAccessExpression(callExpr.expression) &&
+    callExpr.expression.name.text === "fetch"
+  ) {
     isFetch = true;
   }
   if (!isFetch) return false;
@@ -409,14 +428,20 @@ function classifyResponseCondition(cond, varName) {
     if (leftIsStatus) {
       const num = evalConstNumber(n.right);
       // 204 No Content and 304 Not Modified have no body per HTTP spec
-      if ((op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) && (num === 204 || num === 304)) {
+      if (
+        (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) &&
+        (num === 204 || num === 304)
+      ) {
         return "no-body-status";
       }
       if (
         (op === ts.SyntaxKind.GreaterThanEqualsToken && num !== null && num >= 400) ||
         (op === ts.SyntaxKind.GreaterThanToken && num !== null && num >= 399) ||
         (op === ts.SyntaxKind.EqualsEqualsEqualsToken && num !== null && num >= 400) ||
-        (op === ts.SyntaxKind.ExclamationEqualsEqualsToken && num !== null && num >= 200 && num < 300)
+        (op === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+          num !== null &&
+          num >= 200 &&
+          num < 300)
       ) {
         return "error-then";
       }
@@ -540,7 +565,11 @@ function hasEnclosingFinallyCancel(node, varName, stopNode) {
   while (cur && cur !== stopNode) {
     if (ts.isTryStatement(cur) && cur.finallyBlock) {
       const finallyText = cur.finallyBlock.getText();
-      if (new RegExp(`\\b${varName}\\s*\\.\\s*body\\s*\\??\\.\\s*(cancel|destroy)\\s*\\(`).test(finallyText)) {
+      if (
+        new RegExp(`\\b${varName}\\s*\\.\\s*body\\s*\\??\\.\\s*(cancel|destroy)\\s*\\(`).test(
+          finallyText,
+        )
+      ) {
         return true;
       }
     }
@@ -632,7 +661,8 @@ function isFsReadFileCall(callExpr, sf) {
 }
 
 function isSmallPrefixSliceCall(callExpr) {
-  if (!ts.isCallExpression(callExpr) || !ts.isPropertyAccessExpression(callExpr.expression)) return false;
+  if (!ts.isCallExpression(callExpr) || !ts.isPropertyAccessExpression(callExpr.expression))
+    return false;
   const method = callExpr.expression.name.text;
   if (method !== "subarray" && method !== "slice") return false;
   if (callExpr.arguments.length < 2) return false;
@@ -682,7 +712,11 @@ function checkFullReadForHeader(fnBody, fnName, relFile, sf, findings) {
             const p = ref.parent;
             // buf.subarray(0, N) / buf.slice(0, N)
             if (ts.isPropertyAccessExpression(p) && p.expression === ref) {
-              if (ts.isCallExpression(p.parent) && p.parent.expression === p && isSmallPrefixSliceCall(p.parent)) {
+              if (
+                ts.isCallExpression(p.parent) &&
+                p.parent.expression === p &&
+                isSmallPrefixSliceCall(p.parent)
+              ) {
                 hasHeaderUse = true;
                 continue;
               }

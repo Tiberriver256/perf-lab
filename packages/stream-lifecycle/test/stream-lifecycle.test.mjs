@@ -68,10 +68,11 @@ export function mapLookupOk(cache: Map<string, any>, headers: Headers, key: stri
       const res = analyzeStreamLifecycle({ rootDir: dir });
       const r2Findings = res.findings.filter((f) => f.rule === "r2-get-for-metadata");
       assert.equal(r2Findings.length, 3);
-      assert.deepEqual(
-        r2Findings.map((f) => f.fn).sort(),
-        ["checkExists", "getMeta", "s3Meta"],
-      );
+      assert.deepEqual(r2Findings.map((f) => f.fn).toSorted(), [
+        "checkExists",
+        "getMeta",
+        "s3Meta",
+      ]);
       assert.equal(res.summary.byRule["r2-get-for-metadata"], 3);
     },
   );
@@ -162,10 +163,7 @@ export async function boundedErrReadOk(url: string) {
       const uncancelled = res.findings.filter((f) => f.rule === "uncancelled-fetch-body");
       const unbounded = res.findings.filter((f) => f.rule === "unbounded-error-body-read");
 
-      assert.deepEqual(
-        uncancelled.map((f) => f.fn).sort(),
-        ["leakOnNotOk", "leakOnStatus404"],
-      );
+      assert.deepEqual(uncancelled.map((f) => f.fn).toSorted(), ["leakOnNotOk", "leakOnStatus404"]);
       assert.deepEqual(
         unbounded.map((f) => f.fn),
         ["unboundedErrText"],
@@ -218,10 +216,11 @@ declare function uploadWholeBuffer(b: Buffer): Promise<void>;
     (dir) => {
       const res = analyzeStreamLifecycle({ rootDir: dir });
       const headerFindings = res.findings.filter((f) => f.rule === "full-read-for-header");
-      assert.deepEqual(
-        headerFindings.map((f) => f.fn).sort(),
-        ["readForDimensions", "readMagicChained", "readPrefixVar"],
-      );
+      assert.deepEqual(headerFindings.map((f) => f.fn).toSorted(), [
+        "readForDimensions",
+        "readMagicChained",
+        "readPrefixVar",
+      ]);
     },
   );
 });

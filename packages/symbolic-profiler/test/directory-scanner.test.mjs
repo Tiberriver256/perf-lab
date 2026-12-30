@@ -20,13 +20,22 @@ function createFixtureDir() {
 
   // Should be skipped
   fs.mkdirSync(path.join(dir, "node_modules/pkg"), { recursive: true });
-  fs.writeFileSync(path.join(dir, "node_modules/pkg/index.js"), "export function ignoredNm() { return 1; }\n");
+  fs.writeFileSync(
+    path.join(dir, "node_modules/pkg/index.js"),
+    "export function ignoredNm() { return 1; }\n",
+  );
   fs.mkdirSync(path.join(dir, "dist"), { recursive: true });
   fs.writeFileSync(path.join(dir, "dist/out.js"), "export function ignoredDist() { return 1; }\n");
   fs.mkdirSync(path.join(dir, "build"), { recursive: true });
-  fs.writeFileSync(path.join(dir, "build/out.js"), "export function ignoredBuild() { return 1; }\n");
+  fs.writeFileSync(
+    path.join(dir, "build/out.js"),
+    "export function ignoredBuild() { return 1; }\n",
+  );
   fs.writeFileSync(path.join(dir, "foo.test.ts"), "export function ignoredTest() { return 1; }\n");
-  fs.writeFileSync(path.join(dir, "bar.spec.unit.ts"), "export function ignoredSpec() { return 1; }\n");
+  fs.writeFileSync(
+    path.join(dir, "bar.spec.unit.ts"),
+    "export function ignoredSpec() { return 1; }\n",
+  );
   fs.writeFileSync(path.join(dir, "defs.d.ts"), "export declare function ignoredDecl(): void;\n");
   fs.writeFileSync(path.join(dir, "schema.ts"), "export const validate = () => true;\n");
   fs.writeFileSync(path.join(dir, "types.ts"), "export const isType = () => true;\n");
@@ -100,7 +109,7 @@ describe("directory-scanner", () => {
     const dir = createFixtureDir();
     try {
       const files = discoverSourceFiles(dir);
-      const relPaths = files.map((f) => f.relPath).sort();
+      const relPaths = files.map((f) => f.relPath).toSorted();
       assert.deepEqual(relPaths, ["broken.mjs", "cpu.ts", "index.ts", "io.ts"]);
 
       const onlyCpu = discoverSourceFiles(dir, { include: "cpu" });
@@ -203,8 +212,14 @@ export { externalThing } from "./other.ts";
       const wf = byName.get("serialFetchWaterfall");
       const lin = byName.get("linearCount");
 
-      assert.ok(quad && quad.isSuperlinear, `Expected quadraticMatch to be superlinear, got alpha=${quad?.globalAlpha}`);
-      assert.ok(wf && wf.isSerialWaterfall, `Expected serialFetchWaterfall to be serial-waterfall, got ${wf?.ioPattern}`);
+      assert.ok(
+        quad && quad.isSuperlinear,
+        `Expected quadraticMatch to be superlinear, got alpha=${quad?.globalAlpha}`,
+      );
+      assert.ok(
+        wf && wf.isSerialWaterfall,
+        `Expected serialFetchWaterfall to be serial-waterfall, got ${wf?.ioPattern}`,
+      );
       assert.ok(lin && !lin.isSuperlinear && !lin.isSerialWaterfall);
       assert.equal(report.ranked[0].exportName, "quadraticMatch");
       assert.equal(report.ranked[1].exportName, "serialFetchWaterfall");
@@ -251,7 +266,19 @@ export { externalThing } from "./other.ts";
     try {
       const jsonOut = execFileSync(
         process.execPath,
-        [CLI_PATH, "--dir", dir, "--include", "cpu.ts", "--max-targets", "5", "--large-n", "120", "--format", "json"],
+        [
+          CLI_PATH,
+          "--dir",
+          dir,
+          "--include",
+          "cpu.ts",
+          "--max-targets",
+          "5",
+          "--large-n",
+          "120",
+          "--format",
+          "json",
+        ],
         { encoding: "utf8" },
       );
       const parsed = JSON.parse(jsonOut);

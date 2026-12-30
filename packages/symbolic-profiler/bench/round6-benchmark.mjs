@@ -38,7 +38,8 @@ async function benchSelectiveInstrumentation() {
   const targets = [
     {
       name: "@kinloom/server payloadPolicy.ts (prefetchEntitiesByKey)",
-      entryFile: "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts",
+      entryFile:
+        "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts",
       exportName: "prefetchEntitiesByKey",
     },
     {
@@ -166,7 +167,8 @@ async function benchPackageScaleSlices() {
 
   // C. @kinloom/server payloadPolicy.ts — prefetchEntitiesByKey (239 modules, ZERO-HINT async client proxy!)
   {
-    const file = "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts";
+    const file =
+      "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts";
     const t0 = performance.now();
     const res = await profileTarget({
       file,
@@ -310,7 +312,9 @@ async function benchMultiPathComposition() {
     });
   }
 
-  console.log("\n=== 3. Multi-Path Composed .cpuprofile vs Real Mixed-Traffic V8 Ground Truth ===\n");
+  console.log(
+    "\n=== 3. Multi-Path Composed .cpuprofile vs Real Mixed-Traffic V8 Ground Truth ===\n",
+  );
   console.table(rows);
   return rows;
 }

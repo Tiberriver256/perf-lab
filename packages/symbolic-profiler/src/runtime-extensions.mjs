@@ -368,9 +368,7 @@ export function instrumentGeneratorAware(sourceText, filename = "target.ts", opt
         [f.createStringLiteral(fnName)],
       ),
     );
-    const tryBlock = ts.isBlock(body)
-      ? body
-      : f.createBlock([f.createReturnStatement(body)], true);
+    const tryBlock = ts.isBlock(body) ? body : f.createBlock([f.createReturnStatement(body)], true);
     return f.createBlock(
       [enterStmt, f.createTryStatement(tryBlock, undefined, f.createBlock([exitStmt], true))],
       true,
@@ -653,7 +651,10 @@ export function estimateStructuredCloneBytes(value, transferList = []) {
     if (seen.has(v)) return 8;
     seen.add(v);
 
-    if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer)) {
+    if (
+      v instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer !== "undefined" && v instanceof SharedArrayBuffer)
+    ) {
       return 8 + v.byteLength;
     }
     if (ArrayBuffer.isView(v)) {
@@ -728,7 +729,7 @@ class MiniEmitter {
   emit(event, ...args) {
     const list = this._listeners.get(event);
     if (!list) return false;
-    for (const fn of [...list]) {
+    for (const fn of Array.from(list)) {
       fn(...args);
     }
     return list.length > 0;
@@ -1069,7 +1070,14 @@ const DEFAULT_MEGAMORPHIC_VARIANTS = [
   (i) => ({ kind: "number", id: i, value: i * 1.5, unit: "ms", precision: 2 }),
   (i) => ({ kind: "image", id: i, src: `/img/${i}.png`, width: 640, height: 480, alt: `img_${i}` }),
   (i) => ({ kind: "link", id: i, href: `https://example.com/${i}`, external: i % 2 === 0 }),
-  (i) => ({ kind: "badge", id: i, label: `tag_${i}`, severity: "info", dismissible: true, rank: i % 5 }),
+  (i) => ({
+    kind: "badge",
+    id: i,
+    label: `tag_${i}`,
+    severity: "info",
+    dismissible: true,
+    rank: i % 5,
+  }),
   (i) => ({ kind: "metric", id: i, name: `m_${i}`, count: i, ratio: 0.5, tags: ["a", "b"] }),
 ];
 
@@ -1107,7 +1115,7 @@ export function createHeterogeneousArray(variants, n, { pattern = "round-robin",
     Array.isArray(variants) && variants.length > 0 ? variants : DEFAULT_MEGAMORPHIC_VARIANTS;
   const k = specs.length;
 
-  let state = (seed >>> 0) || 1;
+  let state = seed >>> 0 || 1;
   function nextRand() {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
     return state / 0x100000000;
@@ -1126,9 +1134,7 @@ export function createHeterogeneousArray(variants, n, { pattern = "round-robin",
     }
     const spec = specs[variantIdx];
     result[i] =
-      typeof spec === "function"
-        ? spec(i, variantIdx)
-        : cloneTemplateWithDistinctValues(spec, i);
+      typeof spec === "function" ? spec(i, variantIdx) : cloneTemplateWithDistinctValues(spec, i);
   }
   return result;
 }
@@ -1307,7 +1313,11 @@ function makeStubModuleProxy() {
  * - Eager top-level `new Intl.*` and `RegExp` initializations
  * - Static/transitive module count (`moduleCount`)
  */
-export function profileModuleColdStart({ file = "module.mjs", sourceText = null, repoRoot = null } = {}) {
+export function profileModuleColdStart({
+  file = "module.mjs",
+  sourceText = null,
+  repoRoot = null,
+} = {}) {
   const resolvedFile = file && fs.existsSync(file) ? path.resolve(file) : file || "module.mjs";
   const text =
     typeof sourceText === "string"
@@ -1426,7 +1436,10 @@ export function profileModuleColdStart({ file = "module.mjs", sourceText = null,
   const coldStartRisk =
     totalColdStartMs >= 50 || ast.eagerIntlInits.length >= 4 || moduleCount >= 50
       ? "high"
-      : totalColdStartMs >= 10 || ast.eagerIntlInits.length >= 1 || ast.eagerRegExpInits.length >= 5 || moduleCount >= 15
+      : totalColdStartMs >= 10 ||
+          ast.eagerIntlInits.length >= 1 ||
+          ast.eagerRegExpInits.length >= 5 ||
+          moduleCount >= 15
         ? "moderate"
         : "low";
 
@@ -1518,7 +1531,9 @@ const NATIVE_WASM_CATALOG = {
 };
 
 function normalizeDepName(depName) {
-  const lower = String(depName || "").toLowerCase().trim();
+  const lower = String(depName || "")
+    .toLowerCase()
+    .trim();
   if (lower === "sharp") return "sharp";
   if (lower === "resvg" || lower.includes("resvg")) return "resvg";
   if (lower === "better-sqlite3" || lower.includes("sqlite")) return "better-sqlite3";
@@ -1538,7 +1553,10 @@ export function detectNativeAndWasmDeps(inputFilesOrSource) {
 
   if (typeof inputFilesOrSource === "string") {
     if (fs.existsSync(inputFilesOrSource) && fs.statSync(inputFilesOrSource).isFile()) {
-      entries.push({ path: inputFilesOrSource, source: fs.readFileSync(inputFilesOrSource, "utf8") });
+      entries.push({
+        path: inputFilesOrSource,
+        source: fs.readFileSync(inputFilesOrSource, "utf8"),
+      });
     } else {
       entries.push({ path: "<inline>", source: inputFilesOrSource });
     }
@@ -1603,7 +1621,10 @@ export function detectNativeAndWasmDeps(inputFilesOrSource) {
  * projections for `sharp`, `resvg`, `better-sqlite3`, `node-pty`, `tree-sitter`,
  * and `.wasm` workloads.
  */
-export function modelNativeScaling(depName, { dimension = 1000, unit, indexed = true, incremental = false, alpha: customAlpha } = {}) {
+export function modelNativeScaling(
+  depName,
+  { dimension = 1000, unit, indexed = true, incremental = false, alpha: customAlpha } = {},
+) {
   const canonical = normalizeDepName(depName);
   const dim = Math.max(1, Number(dimension) || 1);
 
@@ -1701,8 +1722,11 @@ export function modelNativeScaling(depName, { dimension = 1000, unit, indexed = 
       notes = "Incremental GLR re-parse reuses unchanged syntax subtrees";
     } else {
       alpha = 1.0;
-      variableCostMs = resolvedUnit === "lines" || resolvedUnit === "loc" ? dim * 0.03 : dim * 0.0008;
-      estimatedMemoryBytes = Math.round((resolvedUnit === "lines" || resolvedUnit === "loc" ? dim * 40 : dim) * 12);
+      variableCostMs =
+        resolvedUnit === "lines" || resolvedUnit === "loc" ? dim * 0.03 : dim * 0.0008;
+      estimatedMemoryBytes = Math.round(
+        (resolvedUnit === "lines" || resolvedUnit === "loc" ? dim * 40 : dim) * 12,
+      );
       complexity = "O(N)";
       notes = "Full native C/WASM GLR parse scales linearly with source byte length";
     }
@@ -1729,7 +1753,11 @@ export function modelNativeScaling(depName, { dimension = 1000, unit, indexed = 
 
   const estimatedMs = fixedOverheadMs + boundaryCrossingMs + variableCostMs;
   const project = (mult) =>
-    +(fixedOverheadMs + boundaryCrossingMs * Math.pow(mult, Math.min(1, alpha)) + variableCostMs * Math.pow(mult, alpha)).toFixed(4);
+    +(
+      fixedOverheadMs +
+      boundaryCrossingMs * Math.pow(mult, Math.min(1, alpha)) +
+      variableCostMs * Math.pow(mult, alpha)
+    ).toFixed(4);
 
   return {
     depName,

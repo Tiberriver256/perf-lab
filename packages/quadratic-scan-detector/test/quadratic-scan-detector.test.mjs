@@ -58,17 +58,19 @@ export function whileLoop(queue: string[], visited: string[]) {
       assert.equal(res.filesScanned, 1);
       const nested = res.findings.filter((f) => f.rule === "nested-linear-scan");
       assert.equal(nested.length, 4);
-      assert.deepEqual(
-        nested.map((f) => f.fn).sort(),
-        ["filterUsers", "indexedLoop", "mapOrders", "whileLoop"]
-      );
+      assert.deepEqual(nested.map((f) => f.fn).toSorted(), [
+        "filterUsers",
+        "indexedLoop",
+        "mapOrders",
+        "whileLoop",
+      ]);
       for (const f of nested) {
         assert.equal(f.severity, "high");
         assert.ok(f.score >= 85);
         assert.equal(f.file, "src/scans.ts");
         assert.ok(f.line > 0);
       }
-    }
+    },
   );
 });
 
@@ -100,7 +102,7 @@ export function safeChecks(
       const res = analyzeQuadraticScans({ rootDir: dir });
       assert.equal(res.filesScanned, 1);
       assert.equal(res.findings.length, 0);
-    }
+    },
   );
 });
 
@@ -137,7 +139,7 @@ export function safeSort(items: { priority: string; name: string }[]) {
       assert.equal(sortFindings.length, 4);
       assert.ok(sortFindings.every((f) => f.fn !== "safeSort"));
       assert.ok(sortFindings.every((f) => f.score === 94));
-    }
+    },
   );
 });
 
@@ -175,7 +177,7 @@ export function safeOutsideLoop() {
       assert.equal(withParse.severity, "high");
       assert.equal(withoutParse.severity, "medium");
       assert.ok(withParse.score > withoutParse.score);
-    }
+    },
   );
 });
 
@@ -212,6 +214,6 @@ export function ignoredDir(a: string[], b: string[]) {
       assert.equal(parsed.filesScanned, 1);
       assert.equal(parsed.summary.total, 1);
       assert.equal(parsed.findings[0].rule, "nested-linear-scan");
-    }
+    },
   );
 });

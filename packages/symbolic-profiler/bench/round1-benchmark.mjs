@@ -122,7 +122,10 @@ async function main() {
       smallNs: [16, 32, 64],
       largeN: 500,
       groundTruthInput: (n) =>
-        Array.from({ length: n }, (_, i) => `Census 1920 (sources/s${i}.yaml) , sources/ref${i}`).join(" "),
+        Array.from(
+          { length: n },
+          (_, i) => `Census 1920 (sources/s${i}.yaml) , sources/ref${i}`,
+        ).join(" "),
     }),
   );
 
@@ -180,21 +183,33 @@ async function main() {
         scale: true,
         variants: [
           {
-            nextRows: [{ id: "r1", kind: "message", sequence: 1, text: "hello", payload: { a: 1 } }],
+            nextRows: [
+              { id: "r1", kind: "message", sequence: 1, text: "hello", payload: { a: 1 } },
+            ],
             previousRowsById: new Map([
               ["r1", { id: "r1", kind: "message", sequence: 1, text: "hello", payload: { a: 1 } }],
             ]),
           },
           {
-            nextRows: [{ id: "r1", kind: "message", sequence: 1, text: "hello", payload: { a: 1 } }],
+            nextRows: [
+              { id: "r1", kind: "message", sequence: 1, text: "hello", payload: { a: 1 } },
+            ],
             previousRowsById: new Map([
-              ["r1", { id: "r1", kind: "message", sequence: 1, text: "changed", payload: { a: 2 } }],
+              [
+                "r1",
+                { id: "r1", kind: "message", sequence: 1, text: "changed", payload: { a: 2 } },
+              ],
             ]),
           },
         ],
       },
       scaleSymbolicInput: (tmpl, n) => {
-        const sampleNext = tmpl.nextRows[0] ?? { id: "r0", kind: "message", sequence: 0, text: "x" };
+        const sampleNext = tmpl.nextRows[0] ?? {
+          id: "r0",
+          kind: "message",
+          sequence: 0,
+          text: "x",
+        };
         const samplePrev = [...tmpl.previousRowsById.values()][0] ?? sampleNext;
         const nextRows = [];
         const previousRowsById = new Map();
@@ -212,8 +227,20 @@ async function main() {
         const previousRowsById = new Map();
         for (let i = 0; i < n; i++) {
           const id = `row_${i}`;
-          nextRows.push({ id, kind: "message", sequence: i, text: "a".repeat(80), meta: { turn: i } });
-          previousRowsById.set(id, { id, kind: "message", sequence: i, text: "b".repeat(80), meta: { turn: i } });
+          nextRows.push({
+            id,
+            kind: "message",
+            sequence: i,
+            text: "a".repeat(80),
+            meta: { turn: i },
+          });
+          previousRowsById.set(id, {
+            id,
+            kind: "message",
+            sequence: i,
+            text: "b".repeat(80),
+            meta: { turn: i },
+          });
         }
         return { nextRows, previousRowsById };
       },
@@ -297,10 +324,14 @@ async function main() {
     console.log(`${r.name}  [valid .cpuprofile: ${r.validCpuProfile ? "YES" : "NO"}]`);
     console.log(`  Concolic       : ${r.pathsExplored} paths | slow-path gain=${r.slowPathGain}x`);
     console.log(`  Scaling α      : sym=${r.symAlpha} vs true=${r.trueAlpha}  [err=${r.alphaErr}]`);
-    console.log(`  Large-N latency: pred=${r.predictedLargeMs}ms vs true=${r.trueLargeMs}ms  [ratio=${r.predToTrueRatio}x]`);
+    console.log(
+      `  Large-N latency: pred=${r.predictedLargeMs}ms vs true=${r.trueLargeMs}ms  [ratio=${r.predToTrueRatio}x]`,
+    );
     console.log(`  Projected Top3 : ${r.predTop3}`);
     console.log(`  Real V8 Top3   : ${r.gtTop3}`);
-    console.log(`  Hotspot Match  : Top-1=${r.top1Match ? "YES" : "NO"} | Top-3=${r.top3Overlap}\n`);
+    console.log(
+      `  Hotspot Match  : Top-1=${r.top1Match ? "YES" : "NO"} | Top-3=${r.top3Overlap}\n`,
+    );
   }
 }
 

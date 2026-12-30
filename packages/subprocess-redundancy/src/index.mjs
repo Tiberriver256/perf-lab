@@ -3,8 +3,20 @@ import path from "node:path";
 import ts from "typescript";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", ".git", "dist", "build", ".next", ".turbo", "coverage",
-  ".venv", "__pycache__", "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  ".git",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  "coverage",
+  ".venv",
+  "__pycache__",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 const CODE_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
@@ -14,19 +26,40 @@ const SPAWN_FNS = new Set(["execSync", "spawnSync", "execFileSync", "execFile", 
 const SYNC_SPAWN_FNS = new Set(["execSync", "spawnSync", "execFileSync"]);
 const GIT_META_SUBCMDS = new Set(["ls-files", "rev-parse", "status"]);
 const SHELL_META_UTILS = new Set(["wc", "du", "stat", "file", "identify"]);
-const ITERATOR_METHODS = new Set(["map", "forEach", "filter", "flatMap", "reduce", "some", "every"]);
+const ITERATOR_METHODS = new Set([
+  "map",
+  "forEach",
+  "filter",
+  "flatMap",
+  "reduce",
+  "some",
+  "every",
+]);
 
 const ROUTE_REG_METHODS = new Set(["get", "post", "put", "delete", "patch", "all", "use", "route"]);
-const HANDLER_FN_NAME_RE = /^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|handler|middleware|loader|action)$|(?:handle|handler|route|endpoint|controller|middleware|request|serve|resolve|fetch|onRequest|onMessage|watch|poll|refresh|tick|render|scan|inspect|getStatus|getBranch|getMetadata|listFiles|collect|compute)/i;
-const COLD_LIFECYCLE_FN_RE = /^(?:init|setup|bootstrap|main|cli|migrate|migration|build|release|publish|teardown|shutdown|seed|install|configure)/i;
+const HANDLER_FN_NAME_RE =
+  /^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|handler|middleware|loader|action)$|(?:handle|handler|route|endpoint|controller|middleware|request|serve|resolve|fetch|onRequest|onMessage|watch|poll|refresh|tick|render|scan|inspect|getStatus|getBranch|getMetadata|listFiles|collect|compute)/i;
+const COLD_LIFECYCLE_FN_RE =
+  /^(?:init|setup|bootstrap|main|cli|migrate|migration|build|release|publish|teardown|shutdown|seed|install|configure)/i;
 
 const STAT_FNS = new Set(["stat", "statSync", "lstat", "lstatSync"]);
 const READ_FNS = new Set(["readFile", "readFileSync"]);
 const EXISTS_FNS = new Set(["existsSync", "access", "accessSync"]);
 const MUTATE_FS_FNS = new Set([
-  "writeFile", "writeFileSync", "appendFile", "appendFileSync",
-  "unlink", "unlinkSync", "rm", "rmSync", "rename", "renameSync",
-  "truncate", "truncateSync", "chmod", "chmodSync",
+  "writeFile",
+  "writeFileSync",
+  "appendFile",
+  "appendFileSync",
+  "unlink",
+  "unlinkSync",
+  "rm",
+  "rmSync",
+  "rename",
+  "renameSync",
+  "truncate",
+  "truncateSync",
+  "chmod",
+  "chmodSync",
 ]);
 const FS_RECEIVER_RE = /^(?:fs|fsp|fsPromises|nodeFs|fs\.promises|promises)$/;
 
@@ -52,7 +85,8 @@ function getLine(sf, node) {
 function getScriptKind(file) {
   if (file.endsWith(".tsx")) return ts.ScriptKind.TSX;
   if (file.endsWith(".jsx")) return ts.ScriptKind.JSX;
-  if (file.endsWith(".ts") || file.endsWith(".mts") || file.endsWith(".cts")) return ts.ScriptKind.TS;
+  if (file.endsWith(".ts") || file.endsWith(".mts") || file.endsWith(".cts"))
+    return ts.ScriptKind.TS;
   return ts.ScriptKind.JS;
 }
 
@@ -60,7 +94,11 @@ function getFnName(fnNode, sf) {
   if (ts.isFunctionDeclaration(fnNode) && fnNode.name) return fnNode.name.text;
   if (ts.isMethodDeclaration(fnNode) && fnNode.name) return fnNode.name.getText(sf);
   if (ts.isFunctionExpression(fnNode) && fnNode.name) return fnNode.name.text;
-  if (fnNode.parent && ts.isVariableDeclaration(fnNode.parent) && ts.isIdentifier(fnNode.parent.name)) {
+  if (
+    fnNode.parent &&
+    ts.isVariableDeclaration(fnNode.parent) &&
+    ts.isIdentifier(fnNode.parent.name)
+  ) {
     return fnNode.parent.name.text;
   }
   if (fnNode.parent && ts.isPropertyAssignment(fnNode.parent)) {
@@ -202,7 +240,10 @@ function matchGitArgs(args) {
       return {
         command: `git ${tok}`,
         kind: "git-meta",
-        suggestion: tok === "ls-files" ? "direct .git/index parsing or cached file walk" : "direct .git/HEAD / .git/refs read",
+        suggestion:
+          tok === "ls-files"
+            ? "direct .git/index parsing or cached file walk"
+            : "direct .git/HEAD / .git/refs read",
       };
     }
     if (tok === "branch") hasBranch = true;
@@ -241,8 +282,13 @@ function isRequestHandlerFn(fnNode, fnName) {
       const m = callee.name.text;
       if (ROUTE_REG_METHODS.has(m)) return true;
       if (m === "createServer") return true;
-      if ((m === "on" || m === "addEventListener") && parent.arguments[0] && ts.isStringLiteral(parent.arguments[0])) {
-        if (/^(?:request|fetch|message|connection|change)$/.test(parent.arguments[0].text)) return true;
+      if (
+        (m === "on" || m === "addEventListener") &&
+        parent.arguments[0] &&
+        ts.isStringLiteral(parent.arguments[0])
+      ) {
+        if (/^(?:request|fetch|message|connection|change)$/.test(parent.arguments[0].text))
+          return true;
       }
     }
   }
@@ -336,7 +382,8 @@ function isRedundantGroup(ops) {
   if (counts.sharp >= 1 && counts.probeImage >= 1) return true;
   if (counts.stat >= 2) return true;
   if (counts.readFile >= 2) return true;
-  if (counts.exists >= 1 && (counts.stat >= 1 || counts.readFile >= 1 || counts.exists >= 2)) return true;
+  if (counts.exists >= 1 && (counts.stat >= 1 || counts.readFile >= 1 || counts.exists >= 2))
+    return true;
   return false;
 }
 
@@ -437,7 +484,9 @@ function analyzeFnDuplicatePathOps(fnNode, fnName, relFile, sf, findings) {
     }
 
     if (bestGroup) {
-      const hasDecoder = bestGroup.some((r) => r.category === "sharp" || r.category === "probeImage");
+      const hasDecoder = bestGroup.some(
+        (r) => r.category === "sharp" || r.category === "probeImage",
+      );
       const opsDesc = bestGroup.map((r) => `${r.opName}() (L${r.line})`).join(" + ");
       const score = hasDecoder ? 90 : bestGroup.length >= 3 ? 86 : 80;
       const severity = hasDecoder || bestGroup.length >= 3 ? "high" : "medium";

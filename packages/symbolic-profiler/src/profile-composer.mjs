@@ -11,7 +11,11 @@ function frameKey(cf) {
 }
 
 function inferProfileMs(entry) {
-  if (typeof entry.predictedMs === "number" && Number.isFinite(entry.predictedMs) && entry.predictedMs >= 0) {
+  if (
+    typeof entry.predictedMs === "number" &&
+    Number.isFinite(entry.predictedMs) &&
+    entry.predictedMs >= 0
+  ) {
     return entry.predictedMs;
   }
   if (
@@ -148,10 +152,13 @@ export function composeProfiles(entries, options = {}) {
   }
 
   const validEntries = entries.filter(
-    (e) => e && e.profile && typeof e.weight === "number" && Number.isFinite(e.weight) && e.weight > 0,
+    (e) =>
+      e && e.profile && typeof e.weight === "number" && Number.isFinite(e.weight) && e.weight > 0,
   );
   if (validEntries.length === 0) {
-    throw new Error("composeProfiles requires at least one entry with positive weight and valid profile");
+    throw new Error(
+      "composeProfiles requires at least one entry with positive weight and valid profile",
+    );
   }
 
   const weightSum = validEntries.reduce((acc, e) => acc + e.weight, 0);
@@ -299,7 +306,8 @@ export function composeProfiles(entries, options = {}) {
   // preserving exact inter-path time ratios!
   const rawTotalUs = predictedTotalMs * 1000;
   const minProfileUs = Math.max(1, sampleCounts.reduce((a, b) => a + b, 0) * 50);
-  const durationMultiplier = rawTotalUs > 0 && rawTotalUs < minProfileUs ? minProfileUs / rawTotalUs : 1;
+  const durationMultiplier =
+    rawTotalUs > 0 && rawTotalUs < minProfileUs ? minProfileUs / rawTotalUs : 1;
 
   const streams = normalized.map((e, i) => {
     const count = sampleCounts[i];

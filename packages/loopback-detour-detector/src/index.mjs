@@ -3,12 +3,28 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "cli",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "cli",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
-const RPC_CALL_RE = /\b(sdk|services|ctx|client|api)\.[a-zA-Z0-9_.]+\.(get|list|read|fetch|output|metadata)\b/;
+const RPC_CALL_RE =
+  /\b(sdk|services|ctx|client|api)\.[a-zA-Z0-9_.]+\.(get|list|read|fetch|output|metadata)\b/;
 
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -51,7 +67,13 @@ export function analyzeLoopbackDetours(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(sdk\.|services\.|ctx\.|127\.0\.0\.1|localhost|fetch\()/.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
 
     function visit(node, fnName, inLoop, loopIsPagination) {
@@ -64,9 +86,11 @@ export function analyzeLoopbackDetours(options) {
 
       if (ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node)) {
         const loopText = node.getText(sf);
-        const isPagination = /\boffset\s*\+=|\bcursor\s*=|\b(nextCursor|nextPage|hasMore)\b|\/health/.test(loopText);
+        const isPagination =
+          /\boffset\s*\+=|\bcursor\s*=|\b(nextCursor|nextPage|hasMore)\b|\/health/.test(loopText);
         // Skip first-match fallback loops that return/break early on first hit
-        const isFirstMatchFallback = ts.isForOfStatement(node) && /\breturn\b/.test(node.statement.getText(sf));
+        const isFirstMatchFallback =
+          ts.isForOfStatement(node) && /\breturn\b/.test(node.statement.getText(sf));
         nextInLoop = true;
         nextPagination = loopIsPagination || isPagination || isFirstMatchFallback;
       } else if (
@@ -101,7 +125,9 @@ export function analyzeLoopbackDetours(options) {
           // Only inspect top-level calls in this block (not inside nested if/else branches)
           if (!ts.isVariableStatement(stmt) && !ts.isExpressionStatement(stmt)) continue;
           const stmtText = stmt.getText(sf);
-          const m = stmtText.match(/((?:sdk|services|ctx|client|api)\.[a-zA-Z0-9_.]+\.get\([^)]{1,60}\))/);
+          const m = stmtText.match(
+            /((?:sdk|services|ctx|client|api)\.[a-zA-Z0-9_.]+\.get\([^)]{1,60}\))/,
+          );
           if (m) {
             const key = m[1].replace(/\s+/g, " ");
             if (seenInBlock.has(key)) {

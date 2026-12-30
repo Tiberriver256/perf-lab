@@ -11,7 +11,6 @@ import {
   makeGenericMutator,
   makeMultiArg,
   profileTarget,
-  solvePathCondition,
   synthesizeFromRegex,
   synthesizeNonMatchingFromRegex,
 } from "../src/index.mjs";
@@ -71,7 +70,14 @@ test("LinearConstraintSystem solves 2-variable linear & array-length relations a
   sys1.addBound("arr.length", ">=", 3);
   sys1.addBound("idx", ">=", 0);
   // idx - arr.length < -1
-  sys1.addRelation("<", [{ var: "idx", coeff: 1 }, { var: "arr.length", coeff: -1 }], -1);
+  sys1.addRelation(
+    "<",
+    [
+      { var: "idx", coeff: 1 },
+      { var: "arr.length", coeff: -1 },
+    ],
+    -1,
+  );
   const r1 = sys1.solve();
   assert.equal(r1.sat, true);
   const arrLen = r1.values.get("arr.length");
@@ -83,7 +89,14 @@ test("LinearConstraintSystem solves 2-variable linear & array-length relations a
   const sys2 = new LinearConstraintSystem();
   sys2.addBound("a", ">", 10);
   sys2.addBound("a", "<", 20);
-  sys2.addRelation("===", [{ var: "a", coeff: 1 }, { var: "b", coeff: 1 }], 100);
+  sys2.addRelation(
+    "===",
+    [
+      { var: "a", coeff: 1 },
+      { var: "b", coeff: 1 },
+    ],
+    100,
+  );
   const r2 = sys2.solve();
   assert.equal(r2.sat, true);
   const a = r2.values.get("a");
@@ -95,7 +108,14 @@ test("LinearConstraintSystem solves 2-variable linear & array-length relations a
   const sys3 = new LinearConstraintSystem();
   sys3.addBound("a", ">", 60);
   sys3.addBound("b", ">", 60);
-  sys3.addRelation("===", [{ var: "a", coeff: 1 }, { var: "b", coeff: 1 }], 100);
+  sys3.addRelation(
+    "===",
+    [
+      { var: "a", coeff: 1 },
+      { var: "b", coeff: 1 },
+    ],
+    100,
+  );
   assert.equal(sys3.solve().sat, false);
 });
 
@@ -218,7 +238,11 @@ test("def-use + regex + conjunctive solver reaches deep branches in real Kinloom
   const hitAncestry = search.discovered.some(
     (r) => inst.exports.formatPublicProvenance(r.input) === "Ancestry Family Archive",
   );
-  assert.equal(hitAncestry, true, "should synthesize input matching startsWith('sources/') && /\\bancestry\\b/i");
+  assert.equal(
+    hitAncestry,
+    true,
+    "should synthesize input matching startsWith('sources/') && /\\bancestry\\b/i",
+  );
 
   // 2. formatPublicCitation: body regex /,\s*sources\/[^\s,)]+/g should be matched by winning input!
   const res = await profileTarget({

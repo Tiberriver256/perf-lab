@@ -30,7 +30,8 @@ async function measureRealWallAlpha(fnAtN, nSmall, nLarge) {
   await fnAtN(nLarge);
   const msLarge = performance.now() - t2;
 
-  const alpha = Math.log(Math.max(0.01, msLarge) / Math.max(0.01, msSmall)) / Math.log(nLarge / nSmall);
+  const alpha =
+    Math.log(Math.max(0.01, msLarge) / Math.max(0.01, msSmall)) / Math.log(nLarge / nSmall);
   return {
     msSmall: +msSmall.toFixed(2),
     msLarge: +msLarge.toFixed(2),
@@ -87,7 +88,13 @@ async function runBenchmarks() {
       extraGlobals: {
         fetch: async (url) => {
           await sleep(rttMs);
-          return { ok: true, status: 200, async json() { return { id: url }; } };
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { id: url };
+            },
+          };
         },
       },
     });
@@ -137,7 +144,13 @@ async function runBenchmarks() {
       extraGlobals: {
         fetch: async (url) => {
           await sleep(rttMs);
-          return { ok: true, status: 200, async json() { return { id: url }; } };
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { id: url };
+            },
+          };
         },
       },
     });
@@ -167,7 +180,8 @@ async function runBenchmarks() {
   // 3. Real Kinloom Service: prefetchEntitiesByKey (Promise.all DB prefetch)
   // -------------------------------------------------------------------------
   {
-    const file = "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts";
+    const file =
+      "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts";
     const dbMs = 5;
     const smallNs = [8, 16, 32];
     const largeN = 64;
@@ -175,7 +189,11 @@ async function runBenchmarks() {
     const repo = io.createClientProxy("repository", {
       disabledMethods: ["getEntitiesBatch"],
       methods: {
-        getEntity: (entityType, entityId) => ({ entity_type: entityType, entity_id: entityId, data: {} }),
+        getEntity: (entityType, entityId) => ({
+          entity_type: entityType,
+          entity_id: entityId,
+          data: {},
+        }),
       },
     });
 
@@ -196,7 +214,9 @@ async function runBenchmarks() {
     });
 
     const bundled = await bundleSlice({ entryFile: file, exportName: "prefetchEntitiesByKey" });
-    const gtMod = loadUninstrumentedModule(bundled.bundledCode, "gt-prefetch.cjs", { precompiled: true });
+    const gtMod = loadUninstrumentedModule(bundled.bundledCode, "gt-prefetch.cjs", {
+      precompiled: true,
+    });
     const gtRepo = {
       async getEntity(entityType, entityId) {
         await sleep(dbMs);
@@ -258,8 +278,13 @@ async function runBenchmarks() {
       calibrationDurationMs: 50,
     });
 
-    const bundled = await bundleSlice({ entryFile: file, exportName: "findMediaBlobsLinkedToLiving" });
-    const gtMod = loadUninstrumentedModule(bundled.bundledCode, "gt-media.cjs", { precompiled: true });
+    const bundled = await bundleSlice({
+      entryFile: file,
+      exportName: "findMediaBlobsLinkedToLiving",
+    });
+    const gtMod = loadUninstrumentedModule(bundled.bundledCode, "gt-media.cjs", {
+      precompiled: true,
+    });
     const gtRepo = {
       async isMediaUrlLinkedToLiving() {
         await sleep(dbMs);

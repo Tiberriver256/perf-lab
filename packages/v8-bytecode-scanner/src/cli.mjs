@@ -18,8 +18,10 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "-h" || a === "--help") opts.help = true;
     else if (a === "--root" && argv[i + 1]) opts.rootDir = argv[++i];
-    else if (a === "--include" && argv[i + 1]) opts.include.push(...argv[++i].split(",").filter(Boolean));
-    else if (a === "--ignore" && argv[i + 1]) opts.ignoreDirs.push(...argv[++i].split(",").filter(Boolean));
+    else if (a === "--include" && argv[i + 1])
+      opts.include.push(...argv[++i].split(",").filter(Boolean));
+    else if (a === "--ignore" && argv[i + 1])
+      opts.ignoreDirs.push(...argv[++i].split(",").filter(Boolean));
     else if (a === "--max-files" && argv[i + 1]) opts.maxFiles = Number(argv[++i]);
     else if (a === "--limit" && argv[i + 1]) opts.limit = Number(argv[++i]);
     else if (a === "--rule" && argv[i + 1]) opts.rule = argv[++i];

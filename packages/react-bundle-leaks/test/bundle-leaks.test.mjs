@@ -8,9 +8,18 @@ import { analyzeBundleLeaks } from "../src/index.mjs";
 test("detects broken lazy boundary while ignoring pure-type .ts imports", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bundle-leaks-"));
   try {
-    fs.writeFileSync(path.join(dir, "types.ts"), `export interface HugeType { a: string; }\n`.repeat(500));
-    fs.writeFileSync(path.join(dir, "modal.ts"), `export function openModal() { return "modal"; }\n`);
-    fs.writeFileSync(path.join(dir, "helper.ts"), `import { openModal } from "./modal"; export const x = openModal();\n`);
+    fs.writeFileSync(
+      path.join(dir, "types.ts"),
+      `export interface HugeType { a: string; }\n`.repeat(500),
+    );
+    fs.writeFileSync(
+      path.join(dir, "modal.ts"),
+      `export function openModal() { return "modal"; }\n`,
+    );
+    fs.writeFileSync(
+      path.join(dir, "helper.ts"),
+      `import { openModal } from "./modal"; export const x = openModal();\n`,
+    );
     fs.writeFileSync(
       path.join(dir, "main.ts"),
       `import type { HugeType } from "./types";

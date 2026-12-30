@@ -35,7 +35,11 @@ test("detects N+1 loopback RPC and skips pagination loops & mutually exclusive i
     );
 
     const res = analyzeLoopbackDetours({ rootDir: dir });
-    assert.equal(res.findings.length, 1, `expected only loadTasks N+1, got ${JSON.stringify(res.findings)}`);
+    assert.equal(
+      res.findings.length,
+      1,
+      `expected only loadTasks N+1, got ${JSON.stringify(res.findings)}`,
+    );
     assert.equal(res.findings[0].kind, "n-plus-1-loopback-rpc");
     assert.equal(res.findings[0].fn, "loadTasks");
   } finally {

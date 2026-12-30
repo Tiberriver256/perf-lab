@@ -75,14 +75,7 @@ export async function captureAndProfileFromTests({
   const autoConditions = nodeArgs.some((a) => a.includes("--conditions"))
     ? []
     : detectNodeTestConditions(workDir);
-  const args = [
-    "--import",
-    HOOK_PATH,
-    ...autoConditions,
-    ...nodeArgs,
-    "--test",
-    absTestFile,
-  ];
+  const args = ["--import", HOOK_PATH, ...autoConditions, ...nodeArgs, "--test", absTestFile];
 
   const env = {
     ...process.env,

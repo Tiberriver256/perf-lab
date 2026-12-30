@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn",
+    "perf": "warn"
+  },
+  "rules": {
+    "no-unused-vars": ["warn", { "argsIgnorePattern": "^_", "varsIgnorePattern": "^_" }],
+    "no-control-regex": "off",
+    "no-empty": ["warn", { "allowEmptyCatch": true }],
+    "no-underscore-dangle": "off",
+    "unicorn/no-new-array": "off",
+    "oxc/only-used-in-recursion": "off"
+  },
+  "ignorePatterns": ["node_modules/", "dist/", "build/", "coverage/", "pnpm-lock.yaml"]
+}

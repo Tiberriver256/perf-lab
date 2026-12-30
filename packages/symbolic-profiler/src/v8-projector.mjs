@@ -1,11 +1,6 @@
 import inspector from "node:inspector";
 
-const IGNORED_V8_FRAMES = new Set([
-  "(idle)",
-  "(root)",
-  "(program)",
-  "(garbage collector)",
-]);
+const IGNORED_V8_FRAMES = new Set(["(idle)", "(root)", "(program)", "(garbage collector)"]);
 
 function isNonTargetFrame(node) {
   if (!node?.callFrame) return true;
@@ -54,9 +49,17 @@ export function extractProfileHotspots(profile, { includeInternals = false } = {
     if (!includeInternals && isNonTargetFrame(node)) continue;
     const dt = useTime ? Math.max(0, timeDeltas[i] ?? 0) : 1;
     const url = node.callFrame?.url || "";
-    const lineNumber = Number.isInteger(node.callFrame?.lineNumber) ? node.callFrame.lineNumber : -1;
+    const lineNumber = Number.isInteger(node.callFrame?.lineNumber)
+      ? node.callFrame.lineNumber
+      : -1;
     const location = url && lineNumber >= 0 ? `${url}:${lineNumber + 1}` : url || null;
-    const prev = statsByFn.get(name) ?? { fn: name, hits: 0, timeUs: 0, location: null, bestLocTimeUs: -1 };
+    const prev = statsByFn.get(name) ?? {
+      fn: name,
+      hits: 0,
+      timeUs: 0,
+      location: null,
+      bestLocTimeUs: -1,
+    };
     prev.hits += 1;
     prev.timeUs += dt;
     if (location && dt >= prev.bestLocTimeUs) {
@@ -77,7 +80,7 @@ export function extractProfileHotspots(profile, { includeInternals = false } = {
       pct: denom > 0 ? +(((useTime ? entry.timeUs : entry.hits) / denom) * 100).toFixed(1) : 0,
       ...(entry.location ? { location: entry.location } : {}),
     }))
-    .sort((a, b) => (useTime ? b.timeUs - a.timeUs : b.hits - a.hits));
+    .toSorted((a, b) => (useTime ? b.timeUs - a.timeUs : b.hits - a.hits));
 
   return { hotspots, totalHits, totalTimeUs };
 }
@@ -108,7 +111,10 @@ export async function captureRealV8Profile(
     if (ret && typeof ret.then === "function") {
       let timer;
       const cap = new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error("SYM_UNSETTLED_PROMISE: calibration call awaited external event")), 800);
+        timer = setTimeout(
+          () => reject(new Error("SYM_UNSETTLED_PROMISE: calibration call awaited external event")),
+          800,
+        );
         if (typeof timer.unref === "function") timer.unref();
       });
       try {

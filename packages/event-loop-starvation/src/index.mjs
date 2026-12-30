@@ -3,9 +3,25 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "cli", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "cli",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 const SKIP_FILE_RE = /(migrate|migration|seed|smoke|fixture|fake-|mock|cli\.|bin\.)/i;
@@ -72,8 +88,15 @@ export function analyzeStarvationSpans(options) {
 
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
-    if (!/(Sync\b|JSON\.stringify|JSON\.parse|getBoundingClientRect|getComputedStyle)/.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    if (!/(Sync\b|JSON\.stringify|JSON\.parse|getBoundingClientRect|getComputedStyle)/.test(text))
+      continue;
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
 
     function visitFn(fnNode, fnName) {
@@ -115,16 +138,23 @@ export function analyzeStarvationSpans(options) {
           ) {
             const w = 25 * nextDepth;
             score += w;
-            sinks.push({ sink: `JSON.${prop}`, line: getLine(sf, n), loopDepth: nextDepth, weight: w });
-          } else if (
-            prop === "getBoundingClientRect" ||
-            prop === "getComputedStyle"
-          ) {
+            sinks.push({
+              sink: `JSON.${prop}`,
+              line: getLine(sf, n),
+              loopDepth: nextDepth,
+              weight: w,
+            });
+          } else if (prop === "getBoundingClientRect" || prop === "getComputedStyle") {
             const hasDomWrite = /\.(setAttribute|style\.)/.test(bodyText);
             if (nextDepth >= 1 || hasDomWrite) {
               const w = nextDepth >= 1 ? 45 * nextDepth : 45;
               score += w;
-              sinks.push({ sink: `${prop}(layout-thrash)`, line: getLine(sf, n), loopDepth: nextDepth, weight: w });
+              sinks.push({
+                sink: `${prop}(layout-thrash)`,
+                line: getLine(sf, n),
+                loopDepth: nextDepth,
+                weight: w,
+              });
             }
           }
         }
@@ -148,7 +178,12 @@ export function analyzeStarvationSpans(options) {
     function walkTop(node) {
       if (ts.isFunctionDeclaration(node) && node.name) visitFn(node, node.name.text);
       else if (ts.isMethodDeclaration(node) && node.name) visitFn(node, node.name.getText(sf));
-      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isFunctionLike(node.initializer)) {
+      else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isFunctionLike(node.initializer)
+      ) {
         visitFn(node.initializer, node.name.text);
       }
       ts.forEachChild(node, walkTop);

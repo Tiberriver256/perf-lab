@@ -1,10 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import {
-  discoverExportedFunctions,
-  discoverSourceFiles,
-} from "./directory-scanner.mjs";
+import { discoverExportedFunctions, discoverSourceFiles } from "./directory-scanner.mjs";
 
 const LOOP_ITERATOR_METHODS = new Set([
   "forEach",
@@ -139,10 +136,7 @@ export function analyzeFunctionNodeRisk(fnNode, exportName) {
 
     // Don't descend into nested named function declarations except arrow/func callbacks
     // passed directly to array iterators or React hooks.
-    if (
-      insideFnBoundary &&
-      (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node))
-    ) {
+    if (insideFnBoundary && (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node))) {
       return;
     }
 
@@ -333,7 +327,11 @@ function indexFileFunctionNodes(sourceText, filePath) {
       for (const decl of stmt.declarationList.declarations) {
         if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
         let init = decl.initializer;
-        while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
+        while (
+          ts.isParenthesizedExpression(init) ||
+          ts.isAsExpression(init) ||
+          ts.isSatisfiesExpression(init)
+        ) {
           init = init.expression;
         }
         if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
@@ -360,7 +358,15 @@ function indexFileFunctionNodes(sourceText, filePath) {
 export function discoverTestFileIndex(rootDir, { maxTestFiles = 2000 } = {}) {
   const absRoot = path.resolve(rootDir);
   const testFiles = [];
-  const skipDirs = new Set(["node_modules", ".git", "dist", "build", ".next", "coverage", ".turbo"]);
+  const skipDirs = new Set([
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    ".next",
+    "coverage",
+    ".turbo",
+  ]);
 
   function walk(dir) {
     if (testFiles.length >= maxTestFiles) return;
@@ -408,7 +414,13 @@ export function discoverTestFileIndex(rootDir, { maxTestFiles = 2000 } = {}) {
       if (!spec.startsWith(".")) continue;
       const names = m[1]
         .split(",")
-        .map((s) => s.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0].trim())
+        .map((s) =>
+          s
+            .trim()
+            .replace(/^type\s+/, "")
+            .split(/\s+as\s+/)[0]
+            .trim(),
+        )
         .filter(Boolean);
       for (const name of names) {
         if (!bySymbol.has(name)) bySymbol.set(name, new Set());
@@ -518,7 +530,10 @@ export function buildStaticRiskFunnel({
         if (!propNested && (localTarget.signals.loopCount > 0 || localTarget.signals.hasSort)) {
           propNested = callee;
         }
-        if (!propAwait && (localTarget.signals.isAsync || localTarget.signals.sequentialAwaits > 0)) {
+        if (
+          !propAwait &&
+          (localTarget.signals.isAsync || localTarget.signals.sequentialAwaits > 0)
+        ) {
           propAwait = callee;
         }
       } else {
@@ -572,7 +587,7 @@ export function buildStaticRiskFunnel({
 
   const suspects = allExports
     .filter((e) => (tierRank[e.riskTier] ?? 0) >= minRank)
-    .sort((a, b) => b.riskScore - a.riskScore || a.relPath.localeCompare(b.relPath));
+    .toSorted((a, b) => b.riskScore - a.riskScore || a.relPath.localeCompare(b.relPath));
 
   const counts = { high: 0, medium: 0, low: 0, "o1-glue": 0 };
   for (const e of allExports) counts[e.riskTier] = (counts[e.riskTier] ?? 0) + 1;

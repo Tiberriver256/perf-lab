@@ -20,8 +20,12 @@ test("detects double JSON roundtrip, un-transferred postMessage, and hot structu
     );
 
     const res = analyzeBoundaryClones({ rootDir: dir });
-    const kinds = res.findings.map((f) => f.kind).sort();
-    assert.deepEqual(kinds, ["double-json-roundtrip", "hot-structured-clone", "postMessage-without-transfer"]);
+    const kinds = res.findings.map((f) => f.kind).toSorted();
+    assert.deepEqual(kinds, [
+      "double-json-roundtrip",
+      "hot-structured-clone",
+      "postMessage-without-transfer",
+    ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -380,7 +380,7 @@ export function parseV8Log(logText, options = {}) {
         detail: `${r.icType} on "${r.key}" transitioned to ${stateLabel} (${r.hits} hits across ${distinctMaps} distinct maps: ${[...r.transitions].join(", ")})`,
       };
     })
-    .sort((a, b) => b.score - a.score);
+    .toSorted((a, b) => b.score - a.score);
 
   const elementsFindings = [...elementsDowngradeMap.values()]
     .map((r) => {
@@ -404,7 +404,7 @@ export function parseV8Log(logText, options = {}) {
         detail: `${r.icType} downgraded elements kind (${modifiers.length > 0 ? modifiers.join(", ") : "generic/megamorphic"}; ${r.hits} hits, ${distinctMaps} maps, ${[...r.transitions].join(", ")})`,
       };
     })
-    .sort((a, b) => b.score - a.score);
+    .toSorted((a, b) => b.score - a.score);
 
   // Index codeEntries by function name for correlating --trace-deopt events
   const fnToFile = new Map();
@@ -430,7 +430,12 @@ export function parseV8Log(logText, options = {}) {
 /**
  * Aggregate `code-deopt` events (from V8 log) and `--trace-deopt` events into ranked `deopt-loop` findings.
  */
-function buildDeoptFindings(logDeopts, traceDeopts, fnToFile = new Map(), includeInternals = false) {
+function buildDeoptFindings(
+  logDeopts,
+  traceDeopts,
+  fnToFile = new Map(),
+  includeInternals = false,
+) {
   // Build lookup of trace tiers by (fnName, reason)
   const traceByFnReason = new Map();
   for (const t of traceDeopts) {
@@ -530,7 +535,11 @@ function buildDeoptFindings(logDeopts, traceDeopts, fnToFile = new Map(), includ
 
 function isNodeBinary(command) {
   const base = path.basename(command).toLowerCase();
-  return base === "node" || base === "node.exe" || path.resolve(command) === path.resolve(process.execPath);
+  return (
+    base === "node" ||
+    base === "node.exe" ||
+    path.resolve(command) === path.resolve(process.execPath)
+  );
 }
 
 /**
@@ -622,9 +631,14 @@ export function mineV8Deopts(options = {}) {
     const traceDeopts = parseTraceDeopt(combinedOutput);
     rawStats.traceDeopts = traceDeopts.length;
 
-    const deoptFindings = buildDeoptFindings(allLogDeopts, traceDeopts, allFnToFile, includeInternals);
+    const deoptFindings = buildDeoptFindings(
+      allLogDeopts,
+      traceDeopts,
+      allFnToFile,
+      includeInternals,
+    );
 
-    const findings = [...allMegamorphic, ...deoptFindings, ...allElements].sort((a, b) => {
+    const findings = [...allMegamorphic, ...deoptFindings, ...allElements].toSorted((a, b) => {
       const sevDiff = (SEVERITY_RANK[b.severity] ?? 0) - (SEVERITY_RANK[a.severity] ?? 0);
       if (sevDiff !== 0) return sevDiff;
       return (b.score ?? 0) - (a.score ?? 0);

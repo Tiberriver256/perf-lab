@@ -173,7 +173,8 @@ if (specPath && outPath && fs.existsSync(specPath)) {
         const fileTargets = targetsByFile.get(absPath);
         if (!fileTargets || !res.source) return res;
 
-        let src = typeof res.source === "string" ? res.source : Buffer.from(res.source).toString("utf8");
+        let src =
+          typeof res.source === "string" ? res.source : Buffer.from(res.source).toString("utf8");
         const hookLines = [];
         for (const t of fileTargets) {
           if (t.exportName.includes(".")) {

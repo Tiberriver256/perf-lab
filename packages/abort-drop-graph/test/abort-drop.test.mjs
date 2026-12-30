@@ -20,7 +20,11 @@ test("detects dropped AbortSignal before fetch/runGit while ignoring options-car
     );
 
     const res = analyzeAbortDrops({ rootDir: dir });
-    assert.equal(res.findings.length, 1, `expected exactly 1 drop, got ${JSON.stringify(res.findings)}`);
+    assert.equal(
+      res.findings.length,
+      1,
+      `expected exactly 1 drop, got ${JSON.stringify(res.findings)}`,
+    );
     assert.equal(res.findings[0].sink, "runGit");
     assert.equal(res.findings[0].category, "subprocess");
   } finally {

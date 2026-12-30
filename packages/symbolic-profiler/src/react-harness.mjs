@@ -5,11 +5,7 @@ import { concolicSearchAsync, makeGenericMutator } from "./concolic.mjs";
 import { measureParametricScalingAsync, recommendLargeN } from "./scaling.mjs";
 import { captureRealV8Profile, projectV8Profile } from "./v8-projector.mjs";
 import { autoSynthesizeForFunction, invokeSynthesized } from "./shape-synthesizer.mjs";
-import {
-  bundleSlice,
-  collectImportedTypeSources,
-  detectRepoRoot,
-} from "./slice-bundler.mjs";
+import { bundleSlice, collectImportedTypeSources, detectRepoRoot } from "./slice-bundler.mjs";
 
 // ---------------------------------------------------------------------------
 // 1. Lightweight Browser-Like Sandbox Globals for Node VM
@@ -157,7 +153,9 @@ export function createBrowserGlobals(overrides = {}) {
     }
     contains(other) {
       if (other === this) return true;
-      return this.childNodes.some((c) => c === other || (typeof c.contains === "function" && c.contains(other)));
+      return this.childNodes.some(
+        (c) => c === other || (typeof c.contains === "function" && c.contains(other)),
+      );
     }
     addEventListener() {}
     removeEventListener() {}
@@ -200,7 +198,17 @@ export function createBrowserGlobals(overrides = {}) {
       return this.attributes.has(String(name));
     }
     getBoundingClientRect() {
-      return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) };
+      return {
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
+        width: 0,
+        height: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      };
     }
     getClientRects() {
       return [];
@@ -524,8 +532,12 @@ export function createBrowserGlobals(overrides = {}) {
     clearInterval,
     fetch: fetchStub,
     ...(SafeMessageChannel ? { MessageChannel: SafeMessageChannel } : {}),
-    ...(typeof globalThis.AbortController === "function" ? { AbortController: globalThis.AbortController } : {}),
-    ...(typeof globalThis.AbortSignal === "function" ? { AbortSignal: globalThis.AbortSignal } : {}),
+    ...(typeof globalThis.AbortController === "function"
+      ? { AbortController: globalThis.AbortController }
+      : {}),
+    ...(typeof globalThis.AbortSignal === "function"
+      ? { AbortSignal: globalThis.AbortSignal }
+      : {}),
     ...(typeof globalThis.Headers === "function" ? { Headers: globalThis.Headers } : {}),
     ...(typeof globalThis.Request === "function" ? { Request: globalThis.Request } : {}),
     ...(typeof globalThis.Response === "function" ? { Response: globalThis.Response } : {}),
@@ -800,9 +812,7 @@ export async function profileReactComponent({
   const rawComp = rawTargetMod?.[exportName];
 
   if (!isValidReactComponent(instComp) || !isValidReactComponent(rawComp)) {
-    throw new Error(
-      `Export "${exportName}" in ${resolvedFilename} is not a valid React component`,
-    );
+    throw new Error(`Export "${exportName}" in ${resolvedFilename} is not a valid React component`);
   }
 
   const instReact = inst.exports.__SYM_REACT__;
@@ -814,9 +824,7 @@ export async function profileReactComponent({
       ? inst.exports.__SYM_RENDER_TO_STRING__
       : inst.exports.__SYM_RENDER_TO_STATIC_MARKUP__;
   const rawRenderFn =
-    renderMode === "string"
-      ? raw.__SYM_RENDER_TO_STRING__
-      : raw.__SYM_RENDER_TO_STATIC_MARKUP__;
+    renderMode === "string" ? raw.__SYM_RENDER_TO_STRING__ : raw.__SYM_RENDER_TO_STATIC_MARKUP__;
 
   if (typeof instRenderFn !== "function" || typeof rawRenderFn !== "function") {
     throw new Error(`react-dom/server render function (${renderMode}) not available in bundle`);
@@ -837,8 +845,10 @@ export async function profileReactComponent({
     return el;
   }
 
-  const renderInst = (props) => instRenderFn(makeElement(instReact, instComp, instBundledWrapper, props));
-  const renderRaw = (props) => rawRenderFn(makeElement(rawReact, rawComp, rawBundledWrapper, props));
+  const renderInst = (props) =>
+    instRenderFn(makeElement(instReact, instComp, instBundledWrapper, props));
+  const renderRaw = (props) =>
+    rawRenderFn(makeElement(rawReact, rawComp, rawBundledWrapper, props));
 
   // Zero-hint React props synthesis from original `.tsx` source + imported types
   let synthesis = null;
@@ -866,7 +876,7 @@ export async function profileReactComponent({
   const resolvedScale = scaleProps ?? synthesis.scaleInput;
   const resolvedVariants = schemaHint?.variants ?? synthesis?.seedVariants ?? [];
   const resolvedSchemaHint = {
-    ...(schemaHint ?? {}),
+    ...schemaHint,
     variants: resolvedVariants,
     paramNames: schemaHint?.paramNames ?? synthesis?.paramNames ?? ["props"],
     bodyHints: schemaHint?.bodyHints ?? synthesis?.bodyHints ?? null,

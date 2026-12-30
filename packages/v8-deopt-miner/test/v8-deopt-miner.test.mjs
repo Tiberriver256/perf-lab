@@ -26,7 +26,11 @@ test("parseV8Log extracts megamorphic ICs, elements-kind downgrades, and code-de
   const parsed = parseV8Log(logText, { rootDir: "/repo", includeInternals: false });
 
   // Only user code megamorphic IC should remain
-  assert.equal(parsed.megamorphicFindings.length, 2, "readProp LoadIC (N) + getElem KeyedLoadIC (G)");
+  assert.equal(
+    parsed.megamorphicFindings.length,
+    2,
+    "readProp LoadIC (N) + getElem KeyedLoadIC (G)",
+  );
   const readPropMega = parsed.megamorphicFindings.find((f) => f.fn === "readProp");
   assert.ok(readPropMega);
   assert.equal(readPropMega.file, "src/hot.mjs");
@@ -133,18 +137,27 @@ if (sum === -1) console.log(sum);
     const mega = res.findings.find(
       (f) => f.rule === "megamorphic-ic" && f.fn === "readX" && f.key === "x",
     );
-    assert.ok(mega, `expected megamorphic-ic finding on readX.x, got: ${JSON.stringify(res.findings)}`);
+    assert.ok(
+      mega,
+      `expected megamorphic-ic finding on readX.x, got: ${JSON.stringify(res.findings)}`,
+    );
     assert.equal(mega.file, "workload.mjs");
 
     const deopt = res.findings.find(
       (f) => f.rule === "deopt-loop" && f.fn === "readX" && /wrong map/i.test(f.reason),
     );
-    assert.ok(deopt, `expected deopt-loop (wrong map) on readX, got: ${JSON.stringify(res.findings)}`);
+    assert.ok(
+      deopt,
+      `expected deopt-loop (wrong map) on readX, got: ${JSON.stringify(res.findings)}`,
+    );
 
     const elem = res.findings.find(
       (f) => f.rule === "elements-kind-downgrade" && f.fn === "readKeyed",
     );
-    assert.ok(elem, `expected elements-kind-downgrade on readKeyed, got: ${JSON.stringify(res.findings)}`);
+    assert.ok(
+      elem,
+      `expected elements-kind-downgrade on readKeyed, got: ${JSON.stringify(res.findings)}`,
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

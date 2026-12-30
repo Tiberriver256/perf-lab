@@ -63,7 +63,10 @@ test("Fix 1: sandbox exposes global alias + Event/EventTarget and wraps/unrefs t
     maxSteps: 10,
     calibrationDurationMs: 25,
   });
-  assert.ok(res.scaling.globalAlpha >= 0.5, `expected linear scaling, got ${res.scaling.globalAlpha}`);
+  assert.ok(
+    res.scaling.globalAlpha >= 0.5,
+    `expected linear scaling, got ${res.scaling.globalAlpha}`,
+  );
 });
 
 test("Fix 2: synchronous fluent Drizzle DB & Logger proxies auto-bind and record symbolic DB ops", async () => {
@@ -130,7 +133,10 @@ test("Fix 2: synchronous fluent Drizzle DB & Logger proxies auto-bind and record
   });
 
   assert.ok(res.ioBreakdown.totalIoOps > 0, "expected symbolic DB I/O ops to be recorded");
-  assert.ok(res.scaling.globalAlpha >= 0.7, `expected linear scaling, got ${res.scaling.globalAlpha}`);
+  assert.ok(
+    res.scaling.globalAlpha >= 0.7,
+    `expected linear scaling, got ${res.scaling.globalAlpha}`,
+  );
 });
 
 test("Fix 3: discoverExportedFunctions and profileTarget discover and instantiate export class methods", async () => {
@@ -252,8 +258,14 @@ test("Fix 4: slice-bundler stubs Vite ?raw/?url/?inline and frontend assets in n
       repoRoot: tmpDir,
       platform: "node",
     });
-    assert.ok(bundled.stubbedStylesCount >= 2, `expected >=2 stubbed styles, got ${bundled.stubbedStylesCount}`);
-    assert.ok(bundled.stubbedAssetsCount >= 5, `expected >=5 stubbed assets, got ${bundled.stubbedAssetsCount}`);
+    assert.ok(
+      bundled.stubbedStylesCount >= 2,
+      `expected >=2 stubbed styles, got ${bundled.stubbedStylesCount}`,
+    );
+    assert.ok(
+      bundled.stubbedAssetsCount >= 5,
+      `expected >=5 stubbed assets, got ${bundled.stubbedAssetsCount}`,
+    );
 
     const profile = await profileTarget({
       file: entryFile,
@@ -267,10 +279,7 @@ test("Fix 4: slice-bundler stubs Vite ?raw/?url/?inline and frontend assets in n
     assert.ok(profile.scaling.globalAlpha >= 0.5);
 
     const tsxFile = path.join(tmpDir, "Widget.tsx");
-    fs.writeFileSync(
-      tsxFile,
-      `export function Widget(items: string[]) { return items.length; }\n`,
-    );
+    fs.writeFileSync(tsxFile, `export function Widget(items: string[]) { return items.length; }\n`);
 
     const seenPlatforms = new Map();
     await scanDirectory({
@@ -282,7 +291,14 @@ test("Fix 4: slice-bundler stubs Vite ?raw/?url/?inline and frontend assets in n
           scaling: { globalAlpha: 1, globalR2: 1 },
           calibration: { calN: 8 },
           projection: { largeN: 32, predictedCpuMs: 0.1, predictedLargeMs: 0.1, hotspots: [] },
-          ioBreakdown: { ioPattern: "none", ioAlpha: 0, serialAwaitDepth: 0, totalIoOps: 0, predictedIoWallMs: 0, predictedTotalWallMs: 0.1 },
+          ioBreakdown: {
+            ioPattern: "none",
+            ioAlpha: 0,
+            serialAwaitDepth: 0,
+            totalIoOps: 0,
+            predictedIoWallMs: 0,
+            predictedTotalWallMs: 0.1,
+          },
           concolic: { pathsExplored: 1, slowPathGain: 1 },
         };
       },

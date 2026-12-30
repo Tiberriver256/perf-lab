@@ -19,7 +19,10 @@ test("unified perf-lab scan auto-detects React + context bugs, exports valid SAR
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-cli-"));
   try {
     fs.mkdirSync(path.join(dir, "src"), { recursive: true });
-    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ dependencies: { react: "^19.0.0" } }));
+    fs.writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ dependencies: { react: "^19.0.0" } }),
+    );
     fs.writeFileSync(
       path.join(dir, "src/app.tsx"),
       `import { useEffect } from "react";
@@ -40,8 +43,12 @@ test("unified perf-lab scan auto-detects React + context bugs, exports valid SAR
     assert.ok(report.hotspots.length >= 1);
     assert.ok(report.findings.every((f) => typeof f.fix === "string" && f.fix.length > 10));
     assert.ok(report.findings.some((f) => typeof f.codeLine === "string" && f.codeLine.length > 0));
-    assert.ok(report.findings.some((f) => f.tool === "react-effects" && f.rule === "unstable-effect-dep"));
-    assert.ok(report.findings.some((f) => f.tool === "react-render" && f.rule === "map-sync-storage"));
+    assert.ok(
+      report.findings.some((f) => f.tool === "react-effects" && f.rule === "unstable-effect-dep"),
+    );
+    assert.ok(
+      report.findings.some((f) => f.tool === "react-render" && f.rule === "map-sync-storage"),
+    );
     assert.ok(report.findings.some((f) => f.tool === "waterfalls"));
 
     const sarif = formatSarif(report);

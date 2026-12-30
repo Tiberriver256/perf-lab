@@ -3,16 +3,40 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 const LAYOUT_READ_PROPS = new Set([
-  "getBoundingClientRect", "getComputedStyle", "offsetWidth", "offsetHeight",
-  "offsetTop", "offsetLeft", "scrollWidth", "scrollHeight", "clientWidth", "clientHeight",
+  "getBoundingClientRect",
+  "getComputedStyle",
+  "offsetWidth",
+  "offsetHeight",
+  "offsetTop",
+  "offsetLeft",
+  "scrollWidth",
+  "scrollHeight",
+  "clientWidth",
+  "clientHeight",
 ]);
-const LAYOUT_CSS_PROPS = /\b(width|height|top|left|right|bottom|margin|padding|flex-basis|flex-grow|max-height|max-width)\b/i;
+const LAYOUT_CSS_PROPS =
+  /\b(width|height|top|left|right|bottom|margin|padding|flex-basis|flex-grow|max-height|max-width)\b/i;
 
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -56,9 +80,11 @@ function isDomWrite(node, sf) {
   if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
     const prop = node.expression.name.text;
     const recv = node.expression.expression.getText(sf);
-    if (prop === "setAttribute" || prop === "removeAttribute" || prop === "toggleAttribute") return prop;
+    if (prop === "setAttribute" || prop === "removeAttribute" || prop === "toggleAttribute")
+      return prop;
     if (prop === "setProperty" && /\.style\b/.test(recv)) return "style.setProperty";
-    if ((prop === "add" || prop === "remove" || prop === "toggle") && /\.classList\b/.test(recv)) return `classList.${prop}`;
+    if ((prop === "add" || prop === "remove" || prop === "toggle") && /\.classList\b/.test(recv))
+      return `classList.${prop}`;
   }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
     const leftText = node.left.getText(sf);
@@ -110,18 +136,32 @@ export function analyzeReactReflows(options) {
       continue;
     }
 
-    if (!/(getBoundingClientRect|getComputedStyle|scrollHeight|scrollWidth|offsetHeight|offsetWidth|addEventListener|transition-\[)/.test(text)) {
+    if (
+      !/(getBoundingClientRect|getComputedStyle|scrollHeight|scrollWidth|offsetHeight|offsetWidth|addEventListener|transition-\[)/.test(
+        text,
+      )
+    ) {
       continue;
     }
 
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
 
     // Index top-level const option objects (e.g., const PASSIVE_OPTS = { passive: true })
     const passiveConsts = new Set();
     for (const stmt of sf.statements) {
       if (ts.isVariableStatement(stmt)) {
         for (const decl of stmt.declarationList.declarations) {
-          if (ts.isIdentifier(decl.name) && decl.initializer && /passive\s*:\s*true/.test(decl.initializer.getText(sf))) {
+          if (
+            ts.isIdentifier(decl.name) &&
+            decl.initializer &&
+            /passive\s*:\s*true/.test(decl.initializer.getText(sf))
+          ) {
             passiveConsts.add(decl.name.text);
           }
         }
@@ -132,7 +172,12 @@ export function analyzeReactReflows(options) {
       let currentFn = fnName;
       if (ts.isFunctionDeclaration(node) && node.name) currentFn = node.name.text;
       else if (ts.isMethodDeclaration(node) && node.name) currentFn = node.name.getText(sf);
-      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isFunctionLike(node.initializer)) {
+      else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isFunctionLike(node.initializer)
+      ) {
         currentFn = node.name.text;
       }
 
@@ -159,7 +204,9 @@ export function analyzeReactReflows(options) {
               const w = isDomWrite(n, sf);
               if (w) stmtWrite = { prop: w, line: getLine(sf, n) };
             }
-            ts.forEachChild(n, (c) => { scanStmt(c); });
+            ts.forEachChild(n, (c) => {
+              scanStmt(c);
+            });
           }
           scanStmt(stmt);
 
@@ -213,7 +260,9 @@ export function analyzeReactReflows(options) {
         }
       }
 
-      ts.forEachChild(node, (c) => { walk(c, currentFn); });
+      ts.forEachChild(node, (c) => {
+        walk(c, currentFn);
+      });
     }
 
     walk(sf, "<top-level>");

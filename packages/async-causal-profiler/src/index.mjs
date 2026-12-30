@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 
 function median(values) {
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = [...values].toSorted((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
@@ -70,9 +70,7 @@ export class CausalProfiler {
    * Summarize SQLite time attributed to a span (sync better-sqlite3 => elasticity = 1.0).
    */
   summarizeSql(spanName, totalWallMs) {
-    const recs = spanName
-      ? this.sqlRecords.filter((r) => r.span === spanName)
-      : this.sqlRecords;
+    const recs = spanName ? this.sqlRecords.filter((r) => r.span === spanName) : this.sqlRecords;
     const bySql = new Map();
     let totalSqlMs = 0;
     for (const r of recs) {
@@ -85,7 +83,7 @@ export class CausalProfiler {
       bySql.set(r.sql, prev);
     }
     const topQueries = [...bySql.entries()]
-      .sort((a, b) => b[1].totalMs - a[1].totalMs)
+      .toSorted((a, b) => b[1].totalMs - a[1].totalMs)
       .slice(0, 10)
       .map(([sql, s]) => ({
         sql,

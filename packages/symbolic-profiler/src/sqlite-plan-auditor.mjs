@@ -134,10 +134,7 @@ export function extractDdlStatements(sqlOrArray) {
  * Recursively load `.sql` migration files from a directory in deterministic
  * lexicographical order.
  */
-export function loadMigrationsFromDir(
-  dirPath,
-  { extensions = [".sql"], recursive = true } = {},
-) {
+export function loadMigrationsFromDir(dirPath, { extensions = [".sql"], recursive = true } = {}) {
   const resolved = path.resolve(dirPath);
   const extSet = new Set(extensions.map((e) => e.toLowerCase()));
   const files = [];
@@ -172,15 +169,59 @@ export function loadMigrationsFromDir(
 }
 
 const SQL_KEYWORDS = new Set([
-  "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "TRUE", "FALSE",
-  "ORDER", "BY", "GROUP", "HAVING", "LIMIT", "OFFSET", "ASC", "DESC", "AS", "ON",
-  "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "UNION", "ALL", "DISTINCT",
-  "CASE", "WHEN", "THEN", "ELSE", "END", "LIKE", "GLOB", "BETWEEN", "EXISTS",
-  "SET", "VALUES", "INTO", "UPDATE", "DELETE", "INSERT", "COLLATE", "NOCASE",
+  "SELECT",
+  "FROM",
+  "WHERE",
+  "AND",
+  "OR",
+  "NOT",
+  "IN",
+  "IS",
+  "NULL",
+  "TRUE",
+  "FALSE",
+  "ORDER",
+  "BY",
+  "GROUP",
+  "HAVING",
+  "LIMIT",
+  "OFFSET",
+  "ASC",
+  "DESC",
+  "AS",
+  "ON",
+  "JOIN",
+  "LEFT",
+  "RIGHT",
+  "INNER",
+  "OUTER",
+  "CROSS",
+  "UNION",
+  "ALL",
+  "DISTINCT",
+  "CASE",
+  "WHEN",
+  "THEN",
+  "ELSE",
+  "END",
+  "LIKE",
+  "GLOB",
+  "BETWEEN",
+  "EXISTS",
+  "SET",
+  "VALUES",
+  "INTO",
+  "UPDATE",
+  "DELETE",
+  "INSERT",
+  "COLLATE",
+  "NOCASE",
 ]);
 
 function cleanIdent(raw) {
-  return String(raw ?? "").replace(/^["`\[]|["`\]]$/g, "").trim();
+  return String(raw ?? "")
+    .replace(/^["`[]|["`\]]$/g, "")
+    .trim();
 }
 
 /**
@@ -194,7 +235,7 @@ function parseQueryClauses(sql) {
 
   // Match FROM/JOIN/UPDATE/DELETE FROM table [AS] alias
   const tableRefRegex =
-    /\b(?:FROM|JOIN|UPDATE)\s+["`\[]?([A-Za-z_][\w$]*)["`\]]?(?:\s+(?:AS\s+)?["`\[]?([A-Za-z_][\w$]*)["`\]]?)?/gi;
+    /\b(?:FROM|JOIN|UPDATE)\s+["`[]?([A-Za-z_][\w$]*)["`\]]?(?:\s+(?:AS\s+)?["`[]?([A-Za-z_][\w$]*)["`\]]?)?/gi;
   for (const m of cleaned.matchAll(tableRefRegex)) {
     const table = cleanIdent(m[1]);
     if (!table || SQL_KEYWORDS.has(table.toUpperCase())) continue;
@@ -234,7 +275,11 @@ function parseQueryClauses(sql) {
   const whereMatch = cleaned.match(
     /\bWHERE\b([\s\S]*?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|\bHAVING\b|$)/i,
   );
-  const joinOnMatches = [...cleaned.matchAll(/\bON\b([\s\S]*?)(?:\bWHERE\b|\bJOIN\b|\bLEFT\b|\bRIGHT\b|\bINNER\b|\bOUTER\b|\bCROSS\b|\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|$)/gi)];
+  const joinOnMatches = [
+    ...cleaned.matchAll(
+      /\bON\b([\s\S]*?)(?:\bWHERE\b|\bJOIN\b|\bLEFT\b|\bRIGHT\b|\bINNER\b|\bOUTER\b|\bCROSS\b|\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|$)/gi,
+    ),
+  ];
 
   const filterFragments = [];
   if (whereMatch) filterFragments.push(whereMatch[1]);
@@ -243,7 +288,7 @@ function parseQueryClauses(sql) {
   for (const frag of filterFragments) {
     // Equality & IN predicates: [alias.]col = ... or [alias.]col IN (...) or [alias.]col IS ...
     const eqRegex =
-      /(?:["`\[]?([A-Za-z_][\w$]*)["`\]]?\.)?["`\[]?([A-Za-z_][\w$]*)["`\]]?\s*(?:=|IN\s*\(|IS\s+(?:NOT\s+)?NULL)/gi;
+      /(?:["`[]?([A-Za-z_][\w$]*)["`\]]?\.)?["`[]?([A-Za-z_][\w$]*)["`\]]?\s*(?:=|IN\s*\(|IS\s+(?:NOT\s+)?NULL)/gi;
     for (const m of frag.matchAll(eqRegex)) {
       const { table, col } = resolveRef(cleanIdent(m[1]), cleanIdent(m[2]));
       addCol(equalityCols, table, col);
@@ -251,7 +296,7 @@ function parseQueryClauses(sql) {
 
     // Range predicates: [alias.]col > / >= / < / <= / BETWEEN / LIKE
     const rangeRegex =
-      /(?:["`\[]?([A-Za-z_][\w$]*)["`\]]?\.)?["`\[]?([A-Za-z_][\w$]*)["`\]]?\s*(?:>=|<=|<>|!=|>|<|\bBETWEEN\b|\bLIKE\b)/gi;
+      /(?:["`[]?([A-Za-z_][\w$]*)["`\]]?\.)?["`[]?([A-Za-z_][\w$]*)["`\]]?\s*(?:>=|<=|<>|!=|>|<|\bBETWEEN\b|\bLIKE\b)/gi;
     for (const m of frag.matchAll(rangeRegex)) {
       const { table, col } = resolveRef(cleanIdent(m[1]), cleanIdent(m[2]));
       addCol(rangeCols, table, col);
@@ -267,7 +312,7 @@ function parseQueryClauses(sql) {
     for (const part of clause.split(",")) {
       const m = part
         .trim()
-        .match(/^(?:["`\[]?([A-Za-z_][\w$]*)["`\]]?\.)?["`\[]?([A-Za-z_][\w$]*)["`\]]?/);
+        .match(/^(?:["`[]?([A-Za-z_][\w$]*)["`\]]?\.)?["`[]?([A-Za-z_][\w$]*)["`\]]?/);
       if (m) {
         const { table, col } = resolveRef(cleanIdent(m[1]), cleanIdent(m[2]));
         addCol(sortCols, table, col);
@@ -291,7 +336,7 @@ export function recommendIndexesForQuery(sql, planRows = []) {
 
   for (const detail of details) {
     const scanMatch = detail.match(
-      /\bSCAN\s+(?:TABLE\s+)?["`\[]?([A-Za-z_][\w$]*)["`\]]?(?:\s+AS\s+\w+)?/i,
+      /\bSCAN\s+(?:TABLE\s+)?["`[]?([A-Za-z_][\w$]*)["`\]]?(?:\s+AS\s+\w+)?/i,
     );
     if (
       scanMatch &&
@@ -302,7 +347,7 @@ export function recommendIndexesForQuery(sql, planRows = []) {
       scannedTables.add(scanMatch[1]);
     }
     const autoMatch = detail.match(
-      /\bSEARCH\s+(?:TABLE\s+)?["`\[]?([A-Za-z_][\w$]*)["`\]]?.*\bUSING\s+AUTOMATIC\b/i,
+      /\bSEARCH\s+(?:TABLE\s+)?["`[]?([A-Za-z_][\w$]*)["`\]]?.*\bUSING\s+AUTOMATIC\b/i,
     );
     if (autoMatch) {
       scannedTables.add(autoMatch[1]);
@@ -413,7 +458,7 @@ export function classifyQueryPlan(planRows = [], sql = "") {
 
     // 3. Covering index (non-automatic)
     const coveringMatch = detail.match(
-      /\bUSING\s+COVERING\s+INDEX\s+["`\[]?([A-Za-z_][\w$]*)["`\]]?/i,
+      /\bUSING\s+COVERING\s+INDEX\s+["`[]?([A-Za-z_][\w$]*)["`\]]?/i,
     );
     if (coveringMatch) {
       matchedSet.add(PLAN_CLASSIFICATIONS.COVERING_INDEX);
@@ -423,7 +468,7 @@ export function classifyQueryPlan(planRows = [], sql = "") {
 
     // 4. Index search / primary key lookup
     const indexSearchMatch = detail.match(
-      /\bSEARCH\s+(?:TABLE\s+)?["`\[]?([A-Za-z_][\w$]*)["`\]]?(?:\s+AS\s+\w+)?\s+USING\s+(?:INDEX\s+["`\[]?([A-Za-z_][\w$]*)["`\]]?|INTEGER\s+PRIMARY\s+KEY|PRIMARY\s+KEY)/i,
+      /\bSEARCH\s+(?:TABLE\s+)?["`[]?([A-Za-z_][\w$]*)["`\]]?(?:\s+AS\s+\w+)?\s+USING\s+(?:INDEX\s+["`[]?([A-Za-z_][\w$]*)["`\]]?|INTEGER\s+PRIMARY\s+KEY|PRIMARY\s+KEY)/i,
     );
     if (indexSearchMatch) {
       matchedSet.add(PLAN_CLASSIFICATIONS.INDEX_SEARCH);
@@ -434,7 +479,7 @@ export function classifyQueryPlan(planRows = [], sql = "") {
 
     // 5. Full table scan (`SCAN <table>` without index, excluding constant row & subquery)
     const scanMatch = detail.match(
-      /\bSCAN\s+(?:TABLE\s+)?["`\[]?([A-Za-z_][\w$]*)["`\]]?(?:\s+AS\s+\w+)?/i,
+      /\bSCAN\s+(?:TABLE\s+)?["`[]?([A-Za-z_][\w$]*)["`\]]?(?:\s+AS\s+\w+)?/i,
     );
     if (
       scanMatch &&
@@ -448,7 +493,7 @@ export function classifyQueryPlan(planRows = [], sql = "") {
     }
   }
 
-  const classifications = [...matchedSet].sort(
+  const classifications = [...matchedSet].toSorted(
     (a, b) => (CLASSIFICATION_SEVERITY[b] ?? 0) - (CLASSIFICATION_SEVERITY[a] ?? 0),
   );
   const classification = classifications[0] ?? PLAN_CLASSIFICATIONS.OTHER;
@@ -472,16 +517,13 @@ export function classifyQueryPlan(planRows = [], sql = "") {
   riskScore = Math.min(100, riskScore);
 
   const riskLevel =
-    riskScore >= 85
-      ? "critical"
-      : riskScore >= 65
-        ? "high"
-        : riskScore >= 30
-          ? "medium"
-          : "low";
+    riskScore >= 85 ? "critical" : riskScore >= 65 ? "high" : riskScore >= 30 ? "medium" : "low";
 
   let complexityClass = "O(1)";
-  if (fullScanCount >= 2 || (hasCorrelatedSubquery && matchedSet.has(PLAN_CLASSIFICATIONS.FULL_TABLE_SCAN))) {
+  if (
+    fullScanCount >= 2 ||
+    (hasCorrelatedSubquery && matchedSet.has(PLAN_CLASSIFICATIONS.FULL_TABLE_SCAN))
+  ) {
     complexityClass = "O(N^2)";
   } else if (matchedSet.has(PLAN_CLASSIFICATIONS.FULL_TABLE_SCAN)) {
     complexityClass = matchedSet.has(PLAN_CLASSIFICATIONS.TEMP_B_TREE) ? "O(N log N)" : "O(N)";

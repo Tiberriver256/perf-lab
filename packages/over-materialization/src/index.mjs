@@ -62,17 +62,12 @@ const TRIVIAL_METHOD_NAMES = new Set([
   "valueOf",
 ]);
 
-const REGEX_METHODS = new Set([
-  "replace",
-  "replaceAll",
-  "match",
-  "matchAll",
-  "exec",
-  "split",
-]);
+const REGEX_METHODS = new Set(["replace", "replaceAll", "match", "matchAll", "exec", "split"]);
 
-const DEDUP_OBJ_RE = /(cache|seen|visited|dedup|dedupe|memo|processed|known|existing|registry|index|history|handled|done|set|map)/i;
-const DEDUP_IDENT_RE = /^(cached|cacheHit|hit|existing|duplicate|isDup|isDuplicate|dup|seen|visited|alreadySeen|alreadyProcessed|alreadyHandled|deduped|fromCache|inCache)$/i;
+const DEDUP_OBJ_RE =
+  /(cache|seen|visited|dedup|dedupe|memo|processed|known|existing|registry|index|history|handled|done|set|map)/i;
+const DEDUP_IDENT_RE =
+  /^(cached|cacheHit|hit|existing|duplicate|isDup|isDuplicate|dup|seen|visited|alreadySeen|alreadyProcessed|alreadyHandled|deduped|fromCache|inCache)$/i;
 const DEDUP_FN_RE = /(dedup|dedupe|isDuplicate|hasSeen|isCached|wasProcessed|alreadySeen)/i;
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -99,7 +94,8 @@ function unwrapExpr(node) {
   let cur = node;
   while (cur) {
     if (ts.isParenthesizedExpression(cur)) cur = cur.expression;
-    else if (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur)) cur = cur.expression;
+    else if (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur))
+      cur = cur.expression;
     else if (ts.isAwaitExpression(cur)) cur = cur.expression;
     else break;
   }
@@ -137,7 +133,10 @@ function isCheapCall(callExpr, sf) {
   const { full, method } = getCalleeInfo(callExpr, sf);
   if (CHEAP_PARSE_NAMES.has(full) || CHEAP_PARSE_NAMES.has(method)) return true;
   if (TRIVIAL_MAP_REFS.has(full)) return true;
-  if (ts.isPropertyAccessExpression(unwrapExpr(callExpr.expression)) && TRIVIAL_METHOD_NAMES.has(method)) {
+  if (
+    ts.isPropertyAccessExpression(unwrapExpr(callExpr.expression)) &&
+    TRIVIAL_METHOD_NAMES.has(method)
+  ) {
     return true;
   }
   return false;
@@ -167,7 +166,9 @@ function isExpensiveExpr(node, sf) {
       }
     } else if (ts.isNewExpression(n)) {
       const name = n.expression.getText(sf);
-      if (/^(RegExp|Date|URL|URLSearchParams|Intl\.\w+|TextEncoder|TextDecoder|Buffer)$/.test(name)) {
+      if (
+        /^(RegExp|Date|URL|URLSearchParams|Intl\.\w+|TextEncoder|TextDecoder|Buffer)$/.test(name)
+      ) {
         found = `new ${name}`;
         return;
       }
@@ -202,7 +203,10 @@ function getReturnedExpression(fnNode) {
 function hasNullishReturn(fnNode) {
   if (!fnNode.body || !ts.isBlock(fnNode.body)) {
     const ret = getReturnedExpression(fnNode);
-    return ret && (ret.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(ret) && ret.text === "undefined"));
+    return (
+      ret &&
+      (ret.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(ret) && ret.text === "undefined"))
+    );
   }
   let found = false;
   function walk(n) {
@@ -253,7 +257,12 @@ function classifyMapCallback(arg, sf) {
     if (TRIVIAL_MAP_REFS.has(text) || CHEAP_PARSE_NAMES.has(text)) {
       return { nonTrivial: false };
     }
-    if (EXPENSIVE_MAP_FN_RE.test(leaf) || text === "JSON.parse" || text === "JSON.stringify" || text === "structuredClone") {
+    if (
+      EXPENSIVE_MAP_FN_RE.test(leaf) ||
+      text === "JSON.parse" ||
+      text === "JSON.stringify" ||
+      text === "structuredClone"
+    ) {
       return {
         nonTrivial: true,
         reason: `transform \`${text}\``,
@@ -329,9 +338,15 @@ function classifyMapCallback(arg, sf) {
           computedProps.add(propName);
         }
       } else if (ts.isPropertyAssignment(prop)) {
-        const propName = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : prop.name.getText(sf);
+        const propName =
+          ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)
+            ? prop.name.text
+            : prop.name.getText(sf);
         const init = unwrapExpr(prop.initializer);
-        if (isSimpleParamAccess(init, paramName) || (ts.isIdentifier(init) && destructuredNames.has(init.text))) {
+        if (
+          isSimpleParamAccess(init, paramName) ||
+          (ts.isIdentifier(init) && destructuredNames.has(init.text))
+        ) {
           passthroughProps.add(propName);
         } else {
           computedProps.add(propName);
@@ -348,7 +363,12 @@ function classifyMapCallback(arg, sf) {
       }
     }
 
-    objectInfo = { passthroughProps, computedProps, hasSpread, propCount: retExpr.properties.length };
+    objectInfo = {
+      passthroughProps,
+      computedProps,
+      hasSpread,
+      propCount: retExpr.properties.length,
+    };
     if (retExpr.properties.length >= 2 || hasSpread || hasNestedAllocOrCall) {
       reasons.push("object construction");
     }
@@ -411,7 +431,11 @@ function analyzeFilterPredicate(arg, sf) {
   if (paramName) {
     function walk(n) {
       if (n !== fn && ts.isFunctionLike(n)) return;
-      if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === paramName) {
+      if (
+        ts.isPropertyAccessExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        n.expression.text === paramName
+      ) {
         accessedProps.add(n.name.text);
         return;
       }
@@ -582,7 +606,8 @@ export function analyzeOverMaterialization(options = {}) {
 
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
-    const scriptKind = file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const scriptKind =
+      file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind);
     const relFile = path.relative(rootDir, file);
 
@@ -708,7 +733,11 @@ export function analyzeOverMaterialization(options = {}) {
 
               if (mapInfo.isPureSingleParse) {
                 shouldFlag = false;
-              } else if (predInfo.isTruthyCheck && mapInfo.hasNullishReturn && !mapInfo.objectInfo) {
+              } else if (
+                predInfo.isTruthyCheck &&
+                mapInfo.hasNullishReturn &&
+                !mapInfo.objectInfo
+              ) {
                 // Fallible transform returning null/undefined filtered with Boolean
                 shouldFlag = false;
               } else if (mapInfo.objectInfo) {

@@ -27,10 +27,7 @@ test("flags spawnSync & sync FS in loops while skipping migrations and time-slic
     );
 
     const res = analyzeStarvationSpans({ rootDir: dir });
-    assert.deepEqual(
-      res.findings.map((f) => f.fn).sort(),
-      ["onScroll", "probeRuntime"],
-    );
+    assert.deepEqual(res.findings.map((f) => f.fn).toSorted(), ["onScroll", "probeRuntime"]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

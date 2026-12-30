@@ -3,9 +3,17 @@
   "version": "0.1.0",
   "description": "Static analyzer for compute-before-filter, map-before-slice, and work-before-dedup over-materialization bugs",
   "type": "module",
-  "exports": { ".": "./src/index.mjs" },
-  "bin": { "over-materialization": "./src/cli.mjs" },
-  "scripts": { "test": "node --test test/*.test.mjs" },
-  "dependencies": { "typescript": "^5.7.0" },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "over-materialization": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^6.0.3"
+  },
   "license": "MIT"
 }

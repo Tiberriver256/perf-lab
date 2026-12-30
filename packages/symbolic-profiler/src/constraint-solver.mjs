@@ -189,12 +189,7 @@ function parseRegexAst(source) {
       }
 
       // Check for range a-z
-      if (
-        item.type === "lit" &&
-        peek() === "-" &&
-        pos + 1 < len &&
-        source[pos + 1] !== "]"
-      ) {
+      if (item.type === "lit" && peek() === "-" && pos + 1 < len && source[pos + 1] !== "]") {
         next(); // consume '-'
         let endItem;
         if (peek() === "\\") {
@@ -783,7 +778,7 @@ export class LinearConstraintSystem {
     }
 
     // Order variables: most constrained (smallest finite span) first, then `.length` vars first
-    const varOrder = [...working.keys()].sort((a, b) => {
+    const varOrder = [...working.keys()].toSorted((a, b) => {
       const ba = working.get(a).effectiveBounds();
       const bb = working.get(b).effectiveBounds();
       const spanA = Number.isFinite(ba.hi - ba.lo) ? ba.hi - ba.lo : Infinity;
@@ -856,8 +851,10 @@ function tightenFromBinaryRel(targetDom, targetCoeff, otherBounds, otherCoeff, o
   const beforeMaxInc = targetDom.maxInclusive;
 
   // Range of `rhs - otherCoeff * y`
-  const termLo = otherCoeff > 0 ? rhs - otherCoeff * otherBounds.hi : rhs - otherCoeff * otherBounds.lo;
-  const termHi = otherCoeff > 0 ? rhs - otherCoeff * otherBounds.lo : rhs - otherCoeff * otherBounds.hi;
+  const termLo =
+    otherCoeff > 0 ? rhs - otherCoeff * otherBounds.hi : rhs - otherCoeff * otherBounds.lo;
+  const termHi =
+    otherCoeff > 0 ? rhs - otherCoeff * otherBounds.lo : rhs - otherCoeff * otherBounds.hi;
 
   const effOp = targetCoeff < 0 ? flipComparisonOp(op) : op;
   const divLo = targetCoeff > 0 ? termLo / targetCoeff : termHi / targetCoeff;
@@ -1098,7 +1095,7 @@ export class StringDomain {
 
   _resolvePrefix() {
     if (this.startsWith.length === 0) return { ok: true, value: "" };
-    const sorted = [...this.startsWith].sort((a, b) => b.length - a.length);
+    const sorted = [...this.startsWith].toSorted((a, b) => b.length - a.length);
     const longest = sorted[0];
     for (const p of sorted) {
       if (!longest.startsWith(p)) return { ok: false, value: "" };
@@ -1108,7 +1105,7 @@ export class StringDomain {
 
   _resolveSuffix() {
     if (this.endsWith.length === 0) return { ok: true, value: "" };
-    const sorted = [...this.endsWith].sort((a, b) => b.length - a.length);
+    const sorted = [...this.endsWith].toSorted((a, b) => b.length - a.length);
     const longest = sorted[0];
     for (const s of sorted) {
       if (!longest.endsWith(s)) return { ok: false, value: "" };
@@ -1179,7 +1176,13 @@ export class StringDomain {
     }
 
     let middle = chunks.join(safeSep);
-    if (prefix.length > 0 && middle.length > 0 && safeSep && !prefix.endsWith(safeSep) && !middle.startsWith(safeSep)) {
+    if (
+      prefix.length > 0 &&
+      middle.length > 0 &&
+      safeSep &&
+      !prefix.endsWith(safeSep) &&
+      !middle.startsWith(safeSep)
+    ) {
       // Try without extra separator first (keeps "[bb" + "]" -> "[bb]"), then with separator (helps \b)
       const withoutSep = prefix + middle + suffix;
       const withSep = prefix + safeSep + middle + (suffix ? safeSep + suffix : "");
@@ -1190,7 +1193,12 @@ export class StringDomain {
     let candidate = prefix + middle + suffix;
 
     // Handle tight maxLen overlap between prefix and suffix when middle is empty
-    if (candidate.length > this.maxLen && middle.length === 0 && prefix.length > 0 && suffix.length > 0) {
+    if (
+      candidate.length > this.maxLen &&
+      middle.length === 0 &&
+      prefix.length > 0 &&
+      suffix.length > 0
+    ) {
       const maxOverlap = Math.min(prefix.length, suffix.length);
       for (let ov = maxOverlap; ov >= 1; ov--) {
         if (prefix.endsWith(suffix.slice(0, ov))) {
@@ -1296,7 +1304,10 @@ export class StringDomain {
 // ============================================================================
 
 function unwrapParens(node) {
-  while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node))) {
+  while (
+    node &&
+    (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node))
+  ) {
     node = node.expression;
   }
   return node;
@@ -1344,7 +1355,11 @@ export function extractSymbolicExpr(rawNode, sf, defUseEnv = new Map(), depth = 
     if (node.operator === ts.SyntaxKind.ExclamationToken) {
       return { kind: "not", expr: inner };
     }
-    if (node.operator === ts.SyntaxKind.MinusToken && inner.kind === "lit" && inner.valueType === "number") {
+    if (
+      node.operator === ts.SyntaxKind.MinusToken &&
+      inner.kind === "lit" &&
+      inner.valueType === "number"
+    ) {
       return { kind: "lit", value: -inner.value, valueType: "number" };
     }
     if (node.operator === ts.SyntaxKind.MinusToken) {
@@ -1443,7 +1458,8 @@ export function collectFunctionDefUse(fnNode, sf) {
       mutatedVars.add(n.left.text);
     } else if (
       (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
-      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) &&
+      (n.operator === ts.SyntaxKind.PlusPlusToken ||
+        n.operator === ts.SyntaxKind.MinusMinusToken) &&
       ts.isIdentifier(n.operand)
     ) {
       mutatedVars.add(n.operand.text);
@@ -1483,9 +1499,7 @@ export function extractDefUseMap(sourceText, filename = "target.ts") {
     sourceText,
     ts.ScriptTarget.ES2022,
     true,
-    filename.endsWith(".ts") || filename.endsWith(".tsx")
-      ? ts.ScriptKind.TS
-      : ts.ScriptKind.JS,
+    filename.endsWith(".ts") || filename.endsWith(".tsx") ? ts.ScriptKind.TS : ts.ScriptKind.JS,
   );
   const result = new Map();
   function visit(n) {
@@ -1579,7 +1593,12 @@ function lookupPathValue(path, currentInput, paramNames = []) {
     cur = currentInput.args[idx];
   } else if (paramNames.length === 1 && rootName === paramNames[0]) {
     cur = currentInput;
-  } else if (currentInput && typeof currentInput === "object" && !Array.isArray(currentInput) && rootName in currentInput) {
+  } else if (
+    currentInput &&
+    typeof currentInput === "object" &&
+    !Array.isArray(currentInput) &&
+    rootName in currentInput
+  ) {
     // Destructured parameter: `({ enabled, diff })` -> rootName is a key on currentInput
     cur = currentInput[rootName];
   } else if (paramNames.length === 0 && parts.length === 1 && typeof currentInput !== "object") {
@@ -1635,7 +1654,12 @@ function setPathValue(path, value, rootInput, paramNames = []) {
     return updated.ok ? { ok: true, input: updated.value } : { ok: false, input: rootInput };
   }
 
-  if (rootInput && typeof rootInput === "object" && !Array.isArray(rootInput) && rootName in rootInput) {
+  if (
+    rootInput &&
+    typeof rootInput === "object" &&
+    !Array.isArray(rootInput) &&
+    rootName in rootInput
+  ) {
     const updated = setNestedProp(rootInput, parts, value);
     return updated.ok ? { ok: true, input: updated.value } : { ok: false, input: rootInput };
   }
@@ -1787,7 +1811,12 @@ export function solvePathCondition(pathConstraints, branchMeta, currentInput, sc
       const { lhs, rhs } = expr;
 
       // Pattern 1: `s.indexOf(needle) === -1` / `!== -1` / `>= 0` / `> -1` / `< 0`
-      if (lhs.kind === "methodCall" && (lhs.method === "indexOf" || lhs.method === "lastIndexOf") && rhs.kind === "lit" && rhs.valueType === "number") {
+      if (
+        lhs.kind === "methodCall" &&
+        (lhs.method === "indexOf" || lhs.method === "lastIndexOf") &&
+        rhs.kind === "lit" &&
+        rhs.valueType === "number"
+      ) {
         const info = resolvePathInfo(lhs.target);
         const arg0 = lhs.args[0];
         let needle = null;
@@ -1807,8 +1836,7 @@ export function solvePathCondition(pathConstraints, branchMeta, currentInput, sc
             ((op === "!==" || op === "!=" || op === ">") && rhs.value === -1) ||
             ((op === ">=" || op === ">") && rhs.value >= 0);
           const wantsNotFound =
-            ((op === "===" || op === "==") && rhs.value === -1) ||
-            (op === "<" && rhs.value === 0);
+            ((op === "===" || op === "==") && rhs.value === -1) || (op === "<" && rhs.value === 0);
           if (wantsFound) {
             recognized++;
             getStringDomain(info.path).addIncludes(needle);
@@ -1990,7 +2018,7 @@ export function solvePathCondition(pathConstraints, branchMeta, currentInput, sc
   }
 
   // Apply `.length` assignments before numeric element/index assignments
-  const linearEntries = [...linearRes.values.entries()].sort(([a], [b]) => {
+  const linearEntries = [...linearRes.values.entries()].toSorted(([a], [b]) => {
     const la = a.endsWith(".length") ? 0 : 1;
     const lb = b.endsWith(".length") ? 0 : 1;
     return la - lb;
@@ -2110,7 +2138,8 @@ export function enrichInputWithBodyRegexes(input, bodyRegexes = [], schemaHint =
       if (typeof input.args[i] !== "string") continue;
       const pName = paramNames[i];
       const relevant = bodyRegexes.filter(
-        (r) => !r.targetPath || !pName || r.targetPath === pName || r.targetPath.startsWith(`${pName}.`),
+        (r) =>
+          !r.targetPath || !pName || r.targetPath === pName || r.targetPath.startsWith(`${pName}.`),
       );
       const enriched = enrichString(input.args[i], relevant.length > 0 ? relevant : bodyRegexes);
       if (enriched) {

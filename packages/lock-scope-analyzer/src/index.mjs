@@ -3,12 +3,29 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "cli", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "cli",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
-const LOCK_CALL_RE = /^(with\w*Lock|acquire\w*Lock|serialize\w*|serialized|transaction|runInTransaction|withMutex|withSemaphore)$/i;
+const LOCK_CALL_RE =
+  /^(with\w*Lock|acquire\w*Lock|serialize\w*|serialized|transaction|runInTransaction|withMutex|withSemaphore)$/i;
 const SINGLETON_LOCK_RE = /acquire(Daemon|Process|Instance|Server|App)Lock/i;
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -45,7 +62,9 @@ function classifyCrossing(sf, node, isSqliteTx) {
   if (
     prop === "fetch" ||
     /\b(http|https)\.(request|get)\b/.test(exprText) ||
-    /\b(cloud|remote|api|client|provider|hook)\.(fetch|request|invokeHook|getStatus|lookup\w+|create\w+|redeem\w+|revoke\w+)\b/i.test(exprText)
+    /\b(cloud|remote|api|client|provider|hook)\.(fetch|request|invokeHook|getStatus|lookup\w+|create\w+|redeem\w+|revoke\w+)\b/i.test(
+      exprText,
+    )
   ) {
     return { kind: "network-rpc", severity: 90, detail: exprText.slice(0, 80) };
   }
@@ -56,8 +75,16 @@ function classifyCrossing(sf, node, isSqliteTx) {
   }
 
   // Sync FS inside SQLite transaction or lock
-  if (/\b(readFileSync|writeFileSync|renameSync|unlinkSync|rmSync|mkdirSync|readdirSync|copyFileSync|statSync)\b/.test(prop)) {
-    return { kind: isSqliteTx ? "sync-fs-in-sqlite-tx" : "sync-fs-in-lock", severity: isSqliteTx ? 95 : 75, detail: exprText.slice(0, 80) };
+  if (
+    /\b(readFileSync|writeFileSync|renameSync|unlinkSync|rmSync|mkdirSync|readdirSync|copyFileSync|statSync)\b/.test(
+      prop,
+    )
+  ) {
+    return {
+      kind: isSqliteTx ? "sync-fs-in-sqlite-tx" : "sync-fs-in-lock",
+      severity: isSqliteTx ? 95 : 75,
+      detail: exprText.slice(0, 80),
+    };
   }
 
   // Heavy async FS (readFile/writeFile/cp/rm/copyFile) inside lock
@@ -91,14 +118,26 @@ export function analyzeLockScopes(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(Lock|serialize|transaction|Mutex|Semaphore)/i.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
 
     // Index same-file helper functions for 1-hop tracing into lock bodies
     const localFns = new Map();
     function indexFns(n) {
       if (ts.isFunctionDeclaration(n) && n.name && n.body) localFns.set(n.name.text, n.body);
-      else if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer && ts.isFunctionLike(n.initializer) && n.initializer.body) {
+      else if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        ts.isFunctionLike(n.initializer) &&
+        n.initializer.body
+      ) {
         localFns.set(n.name.text, n.initializer.body);
       }
       ts.forEachChild(n, indexFns);
@@ -134,7 +173,9 @@ export function analyzeLockScopes(options) {
             : "";
 
         if (LOCK_CALL_RE.test(callee) && !SINGLETON_LOCK_RE.test(callee)) {
-          const cb = node.arguments.find((a) => ts.isArrowFunction(a) || ts.isFunctionExpression(a));
+          const cb = node.arguments.find(
+            (a) => ts.isArrowFunction(a) || ts.isFunctionExpression(a),
+          );
           if (cb && cb.body) {
             const isSqliteTx = /transaction/i.test(callee);
             const crossings = [];

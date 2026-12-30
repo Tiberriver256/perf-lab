@@ -11,7 +11,7 @@ const CRC32_TABLE = (() => {
   for (let n = 0; n < 256; n++) {
     let c = n;
     for (let k = 0; k < 8; k++) {
-      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
     table[n] = c >>> 0;
   }
@@ -143,8 +143,8 @@ function synthesizeConstrainedNumber(constraints = {}) {
   }
 
   const eps = isInt ? 1 : 0.5;
-  const effLo = lo === -Infinity ? -Infinity : (loInclusive ? lo : lo + eps);
-  const effHi = hi === Infinity ? Infinity : (hiInclusive ? hi : hi - eps);
+  const effLo = lo === -Infinity ? -Infinity : loInclusive ? lo : lo + eps;
+  const effHi = hi === Infinity ? Infinity : hiInclusive ? hi : hi - eps;
 
   let val;
   if (effLo > -Infinity && effHi < Infinity) {
@@ -399,7 +399,7 @@ export function synthesizeFromZodSchema(schema, options = {}, _depth = 0) {
     }
 
     case "object": {
-      const shape = typeof def.shape === "function" ? def.shape() : (def.shape || {});
+      const shape = typeof def.shape === "function" ? def.shape() : def.shape || {};
       const obj = {};
       for (const [key, fieldSchema] of Object.entries(shape)) {
         const fieldInfo = getZodDef(fieldSchema);
@@ -539,7 +539,11 @@ function unwrapCallChain(node) {
   const calls = [];
   let cur = node;
   while (cur) {
-    if (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur)) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur)
+    ) {
       cur = cur.expression;
       continue;
     }
@@ -559,7 +563,11 @@ function unwrapCallChain(node) {
 
 function getPropertyKeyName(prop) {
   if (!prop.name) return null;
-  if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) || ts.isNumericLiteral(prop.name)) {
+  if (
+    ts.isIdentifier(prop.name) ||
+    ts.isStringLiteral(prop.name) ||
+    ts.isNumericLiteral(prop.name)
+  ) {
     return prop.name.text;
   }
   return null;
@@ -571,7 +579,13 @@ function getPropertyKeyName(prop) {
  * concrete JS value conforming to it.
  */
 export function synthesizeFromZodAst(sourceText, schemaName = null, options = {}) {
-  const sf = ts.createSourceFile("zod-schema.ts", sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const sf = ts.createSourceFile(
+    "zod-schema.ts",
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
   const { variantIndex = 0, includeOptionals = true } = options;
 
   // Index top-level and local variable declarations so schemas can reference other schemas
@@ -604,7 +618,11 @@ export function synthesizeFromZodAst(sourceText, schemaName = null, options = {}
 
   function synthNode(node, depth = 0) {
     if (!node || depth > 12) return null;
-    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) {
+    if (
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isSatisfiesExpression(node)
+    ) {
       return synthNode(node.expression, depth);
     }
     if (ts.isIdentifier(node)) {
@@ -626,14 +644,24 @@ export function synthesizeFromZodAst(sourceText, schemaName = null, options = {}
           const defVal = evalSimpleAstLiteral(call.args[0]);
           if (defVal !== undefined) val = defVal;
         }
-        if (call.method === "extend" && call.args[0] && ts.isObjectLiteralExpression(call.args[0]) && val && typeof val === "object") {
+        if (
+          call.method === "extend" &&
+          call.args[0] &&
+          ts.isObjectLiteralExpression(call.args[0]) &&
+          val &&
+          typeof val === "object"
+        ) {
           Object.assign(val, synthObjectLiteral(call.args[0], depth + 1));
         }
       }
       return val;
     }
 
-    if (!ts.isIdentifier(root) || (root.text !== "z" && root.text !== "zod") || calls.length === 0) {
+    if (
+      !ts.isIdentifier(root) ||
+      (root.text !== "z" && root.text !== "zod") ||
+      calls.length === 0
+    ) {
       return evalSimpleAstLiteral(node) ?? null;
     }
 
@@ -805,7 +833,8 @@ export function synthesizeFromZodAst(sourceText, schemaName = null, options = {}
 
       case "object": {
         const arg0 = baseCall.args[0];
-        let obj = arg0 && ts.isObjectLiteralExpression(arg0) ? synthObjectLiteral(arg0, depth + 1) : {};
+        let obj =
+          arg0 && ts.isObjectLiteralExpression(arg0) ? synthObjectLiteral(arg0, depth + 1) : {};
         for (const c of chain) {
           if (c.method === "extend" && c.args[0] && ts.isObjectLiteralExpression(c.args[0])) {
             obj = { ...obj, ...synthObjectLiteral(c.args[0], depth + 1) };
@@ -873,7 +902,11 @@ export function synthesizeFromZodAst(sourceText, schemaName = null, options = {}
 
       case "discriminatedUnion": {
         const optionsArg = baseCall.args[1];
-        if (optionsArg && ts.isArrayLiteralExpression(optionsArg) && optionsArg.elements.length > 0) {
+        if (
+          optionsArg &&
+          ts.isArrayLiteralExpression(optionsArg) &&
+          optionsArg.elements.length > 0
+        ) {
           const chosen = optionsArg.elements[variantIndex % optionsArg.elements.length];
           return synthNode(chosen, depth + 1);
         }
@@ -936,7 +969,8 @@ const HTTP_ROUTE_METHODS = new Set([
 ]);
 
 const ROUTE_RECEIVER_RE = /(?:app|router|server|fastify|hono|koa|api|express|mcp|routes?)$/i;
-const ROUTE_REG_FN_RE = /^(?:register|add|define|mount|create|handle)(?:Route|Endpoint|Handler|Tool)s?$/i;
+const ROUTE_REG_FN_RE =
+  /^(?:register|add|define|mount|create|handle)(?:Route|Endpoint|Handler|Tool)s?$/i;
 
 function extractHandlerInfo(node) {
   if (!node) return { handlerKind: "unknown", handlerName: null, handlerParams: [] };
@@ -993,7 +1027,13 @@ function getEnclosingFunctionName(node) {
  * that top-level export scanning misses.
  */
 export function discoverFactoryRoutes(sourceText, filename = "source.ts") {
-  const sf = ts.createSourceFile(filename, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const sf = ts.createSourceFile(
+    filename,
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
   const routes = [];
   const fnStack = [];
 
@@ -1090,7 +1130,11 @@ export function discoverFactoryRoutes(sourceText, filename = "source.ts") {
             ...loc,
             filename,
           });
-        } else if (methodName === "route" && args.length === 1 && ts.isObjectLiteralExpression(args[0])) {
+        } else if (
+          methodName === "route" &&
+          args.length === 1 &&
+          ts.isObjectLiteralExpression(args[0])
+        ) {
           // Fastify-style: fastify.route({ method: "POST", url: "/items", handler })
           let method = "ROUTE";
           let routePath = null;
@@ -1235,11 +1279,24 @@ function buildMinimalJpeg({ width = 1, height = 1 } = {}) {
   const soi = Buffer.from([0xff, 0xd8]);
   // APP0 JFIF header
   const app0 = Buffer.from([
-    0xff, 0xe0, 0x00, 0x10,
-    0x4a, 0x46, 0x49, 0x46, 0x00, // "JFIF\0"
-    0x01, 0x01, 0x00,
-    0x00, 0x01, 0x00, 0x01,
-    0x00, 0x00,
+    0xff,
+    0xe0,
+    0x00,
+    0x10,
+    0x4a,
+    0x46,
+    0x49,
+    0x46,
+    0x00, // "JFIF\0"
+    0x01,
+    0x01,
+    0x00,
+    0x00,
+    0x01,
+    0x00,
+    0x01,
+    0x00,
+    0x00,
   ]);
   // SOF0 (Baseline DCT): marker FF C0, length 11 (0x000B), precision 8, height, width, 1 component
   const sof0 = Buffer.alloc(13);
@@ -1355,7 +1412,9 @@ function buildMinimalZip({ filename = "hello.txt", content = "hello zip\n" } = {
  * Supported formats: `"png"`, `"jpeg"`, `"pdf"`, `"gzip"`, `"zip"`, `"sha256-matched"`.
  */
 export function synthesizeFormattedPayload(format, options = {}) {
-  const fmt = String(format || "").toLowerCase().trim();
+  const fmt = String(format || "")
+    .toLowerCase()
+    .trim();
   switch (fmt) {
     case "png":
       return buildMinimalPng(options);

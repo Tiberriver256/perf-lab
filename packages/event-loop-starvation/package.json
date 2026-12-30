@@ -3,9 +3,17 @@
   "version": "0.1.0",
   "description": "Static event-loop starvation span analyzer for blocking sync I/O, spawnSync, and unyielded CPU/SQLite stretches",
   "type": "module",
-  "exports": { ".": "./src/index.mjs" },
-  "bin": { "event-loop-starvation": "./src/cli.mjs" },
-  "scripts": { "test": "node --test test/*.test.mjs" },
-  "dependencies": { "typescript": "^5.7.0" },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "event-loop-starvation": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^6.0.3"
+  },
   "license": "MIT"
 }

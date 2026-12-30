@@ -18,7 +18,8 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--root" && argv[i + 1]) opts.rootDir = argv[++i];
-    else if (arg === "--include" && argv[i + 1]) opts.include.push(...argv[++i].split(",").filter(Boolean));
+    else if (arg === "--include" && argv[i + 1])
+      opts.include.push(...argv[++i].split(",").filter(Boolean));
     else if (arg === "--alias" && argv[i + 1]) {
       const [k, v] = argv[++i].split("=");
       if (k && v) opts.aliases[k] = v;
@@ -53,7 +54,9 @@ if (opts.jsonOut) {
   fs.writeFileSync(path.resolve(opts.jsonOut), JSON.stringify(result, null, 2));
 }
 
-console.log(`Scanned ${result.stats.filesParsed} files (${result.stats.functionsIndexed} functions, ${result.stats.totalCallEdges} edges) in ${elapsedMs}ms`);
+console.log(
+  `Scanned ${result.stats.filesParsed} files (${result.stats.functionsIndexed} functions, ${result.stats.totalCallEdges} edges) in ${elapsedMs}ms`,
+);
 console.log("Summary:", JSON.stringify(result.stats.byCategory));
 
 const categories = opts.category ? [opts.category] : ["SQLITE", "IO_SUBPROCESS", "IO_FS", "CPU"];
@@ -63,7 +66,9 @@ for (const cat of categories) {
   console.log(`\n=== TOP ${cat} PATHS (${hits.length}) ===`);
   for (let i = 0; i < hits.length; i++) {
     const p = hits[i];
-    console.log(`[${i + 1}] score=${p.score} hops=${p.hopCount} depth=${p.totalLoopDepth} awaitLoop=${p.isAwaitInLoop} conf=${p.confidence} (${p.sinkName})`);
+    console.log(
+      `[${i + 1}] score=${p.score} hops=${p.hopCount} depth=${p.totalLoopDepth} awaitLoop=${p.isAwaitInLoop} conf=${p.confidence} (${p.sinkName})`,
+    );
     for (const step of p.chain) console.log(`    -> ${step}`);
   }
 }

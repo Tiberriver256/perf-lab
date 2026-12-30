@@ -112,11 +112,7 @@ export function normalizeCdpMetrics(input) {
   const map = {};
   if (!input) return map;
 
-  const list = Array.isArray(input)
-    ? input
-    : Array.isArray(input.metrics)
-      ? input.metrics
-      : null;
+  const list = Array.isArray(input) ? input : Array.isArray(input.metrics) ? input.metrics : null;
 
   if (list) {
     for (const entry of list) {
@@ -190,8 +186,7 @@ export function analyzeBlinkMetrics(beforeMetrics, afterMetrics, options = {}) {
     recalcStyleDurationMs >= thresholds.styleRecalcDurationMs;
 
   const domBloat =
-    nodesAfter >= thresholds.domBloatTotalNodes ||
-    nodesDelta >= thresholds.domBloatDeltaNodes;
+    nodesAfter >= thresholds.domBloatTotalNodes || nodesDelta >= thresholds.domBloatDeltaNodes;
 
   const longTask = taskDurationMs >= thresholds.longTaskMs;
   const heapSpike = jsHeapDeltaBytes >= thresholds.heapSpikeBytes;
@@ -922,9 +917,7 @@ function normalizeBundleInput(metafileOrStats, options = {}) {
 
     const totalRawBytes = jsRawBytes + cssRawBytes;
     const gzipBytes =
-      typeof options.gzipBytes === "number"
-        ? options.gzipBytes
-        : Math.round(totalRawBytes * 0.3);
+      typeof options.gzipBytes === "number" ? options.gzipBytes : Math.round(totalRawBytes * 0.3);
     const brotliBytes =
       typeof options.brotliBytes === "number"
         ? options.brotliBytes
@@ -1004,8 +997,7 @@ function rateInp(ms) {
 export function modelBundleNetworkWaterfall(metafileOrStats, options = {}) {
   const { profile = "4g-mobile", encoding = "gzip" } = options;
 
-  const profileSpec =
-    typeof profile === "string" ? NETWORK_PROFILES[profile] : profile;
+  const profileSpec = typeof profile === "string" ? NETWORK_PROFILES[profile] : profile;
   if (!profileSpec) {
     const valid = Object.keys(NETWORK_PROFILES).join(", ");
     throw new Error(`Unknown network profile "${profile}". Expected one of: ${valid}`);
@@ -1040,16 +1032,14 @@ export function modelBundleNetworkWaterfall(metafileOrStats, options = {}) {
   const totalLoadTimeBrotliMs = round(
     connectionOverheadMs + brotliTransferMs + dynamicImportWaterfallMs + v8ParseCompileMs,
   );
-  const totalLoadTimeMs =
-    encoding === "brotli" ? totalLoadTimeBrotliMs : totalLoadTimeGzipMs;
+  const totalLoadTimeMs = encoding === "brotli" ? totalLoadTimeBrotliMs : totalLoadTimeGzipMs;
 
   // Projected Web Vitals impact:
   // - LCP is directly gated by connection + transfer + waterfall + JS parse/compile
   // - INP is impacted by main-thread JS parse/compile contention + hydration/dynamic chunk eval
   const projectedLcpImpactMs = totalLoadTimeMs;
   const projectedInpImpactMs = round(
-    v8ParseCompileMs * 0.65 +
-      bundle.dynamicImportDepth * 10 * profileSpec.cpuSlowdown,
+    v8ParseCompileMs * 0.65 + bundle.dynamicImportDepth * 10 * profileSpec.cpuSlowdown,
   );
 
   const stages = [

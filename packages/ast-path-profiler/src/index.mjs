@@ -13,49 +13,194 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "generated",
   "coverage",
   ".git",
-  "test", "tests", "bench", "evals", "vendor",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 const BUILTIN_METHODS = new Set([
-  "get", "set", "has", "delete", "add", "clear", "size",
-  "push", "pop", "shift", "unshift", "slice", "splice", "concat", "join", "split",
-  "trim", "trimStart", "trimEnd", "toLowerCase", "toUpperCase", "replace", "replaceAll",
-  "match", "matchAll", "search", "test", "startsWith", "endsWith", "includes", "indexOf", "lastIndexOf",
-  "map", "forEach", "filter", "reduce", "reduceRight", "flatMap", "flat", "some", "every", "find", "findIndex", "sort", "reverse", "fill", "at",
-  "keys", "values", "entries", "from", "of", "isArray", "assign", "freeze",
-  "toString", "valueOf", "toJSON", "toISOString", "getTime", "now",
-  "then", "catch", "finally", "resolve", "reject", "all", "allSettled", "race",
-  "next", "return", "throw", "close", "end", "destroy", "abort", "unref", "ref",
-  "on", "off", "once", "emit", "addEventListener", "removeEventListener",
-  "log", "warn", "error", "info", "debug", "trace",
-  "parse", "stringify", "bind", "call", "apply",
-  "json", "text", "status", "header", "req", "res", "body", "send", "write",
-  "select", "insert", "update", "where", "limit", "offset", "orderBy", "groupBy", "leftJoin", "innerJoin", "returning", "onConflictDoUpdate", "onConflictDoNothing",
-  "min", "max", "floor", "ceil", "round", "abs",
+  "get",
+  "set",
+  "has",
+  "delete",
+  "add",
+  "clear",
+  "size",
+  "push",
+  "pop",
+  "shift",
+  "unshift",
+  "slice",
+  "splice",
+  "concat",
+  "join",
+  "split",
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "toLowerCase",
+  "toUpperCase",
+  "replace",
+  "replaceAll",
+  "match",
+  "matchAll",
+  "search",
+  "test",
+  "startsWith",
+  "endsWith",
+  "includes",
+  "indexOf",
+  "lastIndexOf",
+  "map",
+  "forEach",
+  "filter",
+  "reduce",
+  "reduceRight",
+  "flatMap",
+  "flat",
+  "some",
+  "every",
+  "find",
+  "findIndex",
+  "sort",
+  "reverse",
+  "fill",
+  "at",
+  "keys",
+  "values",
+  "entries",
+  "from",
+  "of",
+  "isArray",
+  "assign",
+  "freeze",
+  "toString",
+  "valueOf",
+  "toJSON",
+  "toISOString",
+  "getTime",
+  "now",
+  "then",
+  "catch",
+  "finally",
+  "resolve",
+  "reject",
+  "all",
+  "allSettled",
+  "race",
+  "next",
+  "return",
+  "throw",
+  "close",
+  "end",
+  "destroy",
+  "abort",
+  "unref",
+  "ref",
+  "on",
+  "off",
+  "once",
+  "emit",
+  "addEventListener",
+  "removeEventListener",
+  "log",
+  "warn",
+  "error",
+  "info",
+  "debug",
+  "trace",
+  "parse",
+  "stringify",
+  "bind",
+  "call",
+  "apply",
+  "json",
+  "text",
+  "status",
+  "header",
+  "req",
+  "res",
+  "body",
+  "send",
+  "write",
+  "select",
+  "insert",
+  "update",
+  "where",
+  "limit",
+  "offset",
+  "orderBy",
+  "groupBy",
+  "leftJoin",
+  "innerJoin",
+  "returning",
+  "onConflictDoUpdate",
+  "onConflictDoNothing",
+  "min",
+  "max",
+  "floor",
+  "ceil",
+  "round",
+  "abs",
 ]);
 
 const FS_SINKS = new Set([
-  "readFile", "readFileSync", "writeFile", "writeFileSync",
-  "stat", "statSync", "lstat", "lstatSync",
-  "readdir", "readdirSync", "access", "accessSync",
-  "existsSync", "realpath", "realpathSync", "copyFile", "copyFileSync",
-  "rm", "rmSync", "unlink", "unlinkSync", "mkdir", "mkdirSync",
-  "open", "openSync",
+  "readFile",
+  "readFileSync",
+  "writeFile",
+  "writeFileSync",
+  "stat",
+  "statSync",
+  "lstat",
+  "lstatSync",
+  "readdir",
+  "readdirSync",
+  "access",
+  "accessSync",
+  "existsSync",
+  "realpath",
+  "realpathSync",
+  "copyFile",
+  "copyFileSync",
+  "rm",
+  "rmSync",
+  "unlink",
+  "unlinkSync",
+  "mkdir",
+  "mkdirSync",
+  "open",
+  "openSync",
 ]);
 
 const SUBPROCESS_SINKS = new Set([
-  "spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync",
-  "runGit", "execGit", "git", "execa",
+  "spawn",
+  "spawnSync",
+  "exec",
+  "execSync",
+  "execFile",
+  "execFileSync",
+  "runGit",
+  "execGit",
+  "git",
+  "execa",
 ]);
 
-const DB_DIRECT_METHODS = new Set([
-  "select", "insert", "update", "delete", "execute",
-]);
+const DB_DIRECT_METHODS = new Set(["select", "insert", "update", "delete", "execute"]);
 
 const DB_TERMINAL_METHODS = new Set(["all", "get", "run", "first"]);
 
 const ARRAY_LOOP_METHODS = new Set([
-  "map", "forEach", "filter", "reduce", "reduceRight", "flatMap", "some", "every", "find",
+  "map",
+  "forEach",
+  "filter",
+  "reduce",
+  "reduceRight",
+  "flatMap",
+  "some",
+  "every",
+  "find",
 ]);
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -103,20 +248,39 @@ function detectSink(sf, node) {
     if (recvText === "JSON" && (prop === "parse" || prop === "stringify")) {
       return { category: "CPU", sinkName: `JSON.${prop}`, snippet: fullText.slice(0, 100) };
     }
-    if ((prop === "createHash" || prop === "createHmac") && (recvText === "crypto" || recvText.endsWith("crypto"))) {
+    if (
+      (prop === "createHash" || prop === "createHmac") &&
+      (recvText === "crypto" || recvText.endsWith("crypto"))
+    ) {
       return { category: "CPU", sinkName: prop, snippet: fullText.slice(0, 100) };
     }
-    if ((prop === "build" || prop === "transform" || prop === "buildSync" || prop === "transformSync") && recvText.toLowerCase().includes("esbuild")) {
+    if (
+      (prop === "build" ||
+        prop === "transform" ||
+        prop === "buildSync" ||
+        prop === "transformSync") &&
+      recvText.toLowerCase().includes("esbuild")
+    ) {
       return { category: "CPU", sinkName: `esbuild.${prop}`, snippet: fullText.slice(0, 100) };
     }
-    if (prop === "gzipSync" || prop === "gunzipSync" || prop === "deflateSync" || prop === "inflateSync" || prop === "brotliCompressSync") {
+    if (
+      prop === "gzipSync" ||
+      prop === "gunzipSync" ||
+      prop === "deflateSync" ||
+      prop === "inflateSync" ||
+      prop === "brotliCompressSync"
+    ) {
       return { category: "CPU", sinkName: prop, snippet: fullText.slice(0, 100) };
     }
 
     if (DB_TERMINAL_METHODS.has(prop)) {
       const looksLikeDb =
-        /\b(db|tx|sqlite|stmt|statement|database|conn|connection|drizzle|query)\b/i.test(recvText) ||
-        /\.(select|insert|update|delete|from|where|limit|orderBy|prepare|values|set|returning|innerJoin|leftJoin|groupBy)\s*\(/.test(recvText);
+        /\b(db|tx|sqlite|stmt|statement|database|conn|connection|drizzle|query)\b/i.test(
+          recvText,
+        ) ||
+        /\.(select|insert|update|delete|from|where|limit|orderBy|prepare|values|set|returning|innerJoin|leftJoin|groupBy)\s*\(/.test(
+          recvText,
+        );
       if (looksLikeDb && !/^Promise\b/.test(recvText)) {
         return { category: "SQLITE", sinkName: `sqlite.${prop}`, snippet: fullText.slice(0, 120) };
       }
@@ -143,10 +307,17 @@ function detectSink(sf, node) {
     }
 
     if (SUBPROCESS_SINKS.has(prop)) {
-      if (prop === "exec" && !/\b(child_process|childProcess|cp|proc|shell|git|cmd)\b/i.test(recvText)) {
+      if (
+        prop === "exec" &&
+        !/\b(child_process|childProcess|cp|proc|shell|git|cmd)\b/i.test(recvText)
+      ) {
         // Skip RegExp.exec (including names like DIGIT_RE.exec)
       } else {
-        return { category: "IO_SUBPROCESS", sinkName: `${recvText.slice(0, 20)}.${prop}`, snippet: fullText.slice(0, 100) };
+        return {
+          category: "IO_SUBPROCESS",
+          sinkName: `${recvText.slice(0, 20)}.${prop}`,
+          snippet: fullText.slice(0, 100),
+        };
       }
     }
   } else if (ts.isIdentifier(expr)) {
@@ -250,7 +421,9 @@ export function analyzeRepo(options) {
     const endLine = sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
     let id = `${rf}::${name}`;
     if (functions.has(id)) id = `${rf}::${name}@L${line}`;
-    const isAsync = !!(node.modifiers && node.modifiers.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+    const isAsync = !!(
+      node.modifiers && node.modifiers.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+    );
     const fnObj = {
       id,
       file,
@@ -329,7 +502,11 @@ export function analyzeRepo(options) {
         }
       }
 
-      if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      if (
+        ts.isExportDeclaration(stmt) &&
+        stmt.moduleSpecifier &&
+        ts.isStringLiteral(stmt.moduleSpecifier)
+      ) {
         const targetFile = resolveImportPath(file, stmt.moduleSpecifier.text);
         if (targetFile) {
           if (!stmt.exportClause) {
@@ -359,7 +536,14 @@ export function analyzeRepo(options) {
             member.initializer &&
             (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer))
           ) {
-            registerFn(file, sf, `${clsName}.${member.name.getText(sf)}`, member.initializer, clsName, false);
+            registerFn(
+              file,
+              sf,
+              `${clsName}.${member.name.getText(sf)}`,
+              member.initializer,
+              clsName,
+              false,
+            );
           }
         }
       }
@@ -370,7 +554,11 @@ export function analyzeRepo(options) {
           if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
           const vName = decl.name.text;
           let init = decl.initializer;
-          while (ts.isAsExpression(init) || ts.isSatisfiesExpression(init) || ts.isParenthesizedExpression(init)) {
+          while (
+            ts.isAsExpression(init) ||
+            ts.isSatisfiesExpression(init) ||
+            ts.isParenthesizedExpression(init)
+          ) {
             init = init.expression;
           }
           if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
@@ -384,7 +572,14 @@ export function analyzeRepo(options) {
                 prop.name &&
                 (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))
               ) {
-                registerFn(file, sf, `${vName}.${prop.name.getText(sf)}`, prop.initializer, vName, false);
+                registerFn(
+                  file,
+                  sf,
+                  `${vName}.${prop.name.getText(sf)}`,
+                  prop.initializer,
+                  vName,
+                  false,
+                );
               }
             }
           }
@@ -394,22 +589,49 @@ export function analyzeRepo(options) {
 
     function walkNested(node, enclosingFn) {
       if (ts.isFunctionDeclaration(node) && node.name && node.body && enclosingFn) {
-        const fnObj = registerFn(file, sf, `${enclosingFn.name}.${node.name.text}`, node, enclosingFn.name, false);
+        const fnObj = registerFn(
+          file,
+          sf,
+          `${enclosingFn.name}.${node.name.text}`,
+          node,
+          enclosingFn.name,
+          false,
+        );
         if (!fileLocalFns.get(file).has(node.name.text)) {
           fileLocalFns.get(file).set(node.name.text, fnObj.id);
         }
         return;
       }
-      if (ts.isMethodDeclaration(node) && node.name && node.body && enclosingFn && ts.isObjectLiteralExpression(node.parent)) {
-        registerFn(file, sf, `${enclosingFn.name}.${node.name.getText(sf)}`, node, enclosingFn.name, false);
+      if (
+        ts.isMethodDeclaration(node) &&
+        node.name &&
+        node.body &&
+        enclosingFn &&
+        ts.isObjectLiteralExpression(node.parent)
+      ) {
+        registerFn(
+          file,
+          sf,
+          `${enclosingFn.name}.${node.name.getText(sf)}`,
+          node,
+          enclosingFn.name,
+          false,
+        );
         return;
       }
       if (ts.isCallExpression(node) && !enclosingFn) {
         const calleeText = node.expression.getText(sf);
-        if (/\.(get|post|put|patch|delete|all|use|on|register|handle|command|tool|action)$/.test(calleeText)) {
+        if (
+          /\.(get|post|put|patch|delete|all|use|on|register|handle|command|tool|action)$/.test(
+            calleeText,
+          )
+        ) {
           for (const arg of node.arguments) {
             if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) {
-              const routeHint = node.arguments[0] && ts.isStringLiteral(node.arguments[0]) ? node.arguments[0].text : calleeText;
+              const routeHint =
+                node.arguments[0] && ts.isStringLiteral(node.arguments[0])
+                  ? node.arguments[0].text
+                  : calleeText;
               registerFn(file, sf, `handler(${routeHint})`, arg, null, false);
             }
           }
@@ -445,7 +667,8 @@ export function analyzeRepo(options) {
     if (exps && exps.has(exportName)) {
       const entry = exps.get(exportName);
       if (entry.type === "local") return entry.fnId;
-      if (entry.type === "reexport") return resolveExport(entry.targetFile, entry.targetName, visited);
+      if (entry.type === "reexport")
+        return resolveExport(entry.targetFile, entry.targetName, visited);
     }
     const locals = fileLocalFns.get(file);
     if (locals && locals.has(exportName)) return locals.get(exportName);
@@ -513,7 +736,10 @@ export function analyzeRepo(options) {
           const candidates = globalMethodsByName.get(prop);
           if (candidates.size <= 3) {
             for (const cid of candidates) {
-              targets.push({ targetId: cid, confidence: candidates.size === 1 ? "unique-name" : "method-name" });
+              targets.push({
+                targetId: cid,
+                confidence: candidates.size === 1 ? "unique-name" : "method-name",
+              });
             }
           }
         }
@@ -542,12 +768,20 @@ export function analyzeRepo(options) {
         return;
       }
 
-      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "transaction") {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "transaction"
+      ) {
         ts.forEachChild(n, (c) => walkBody(c, { ...ctx, inTransaction: true }));
         return;
       }
 
-      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ARRAY_LOOP_METHODS.has(n.expression.name.text)) {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ARRAY_LOOP_METHODS.has(n.expression.name.text)
+      ) {
         const method = n.expression.name.text;
         walkBody(n.expression.expression, ctx);
         const nextCtx = {
@@ -611,7 +845,15 @@ export function analyzeRepo(options) {
   const paths = [];
   const seenPathKeys = new Set();
 
-  function recordPath(rootFn, hops, sink, totalLoopDepth, isAwaitInLoop, inTransaction, isRecursive) {
+  function recordPath(
+    rootFn,
+    hops,
+    sink,
+    totalLoopDepth,
+    isAwaitInLoop,
+    inTransaction,
+    isRecursive,
+  ) {
     const sinkFn = hops.length > 0 ? hops[hops.length - 1].toFn : rootFn;
     const key = `${rootFn.id}@${hops[0]?.line ?? sink.line}=>${sinkFn.id}@${sink.line}:${sink.sinkName}`;
     if (seenPathKeys.has(key)) return;
@@ -629,7 +871,12 @@ export function analyzeRepo(options) {
       score += 40;
       if (hopCount >= 1) score += 25;
       if (hopCount >= 2) score += 10;
-      if (inTransaction && !sink.sinkName.includes("get") && !sink.sinkName.includes("all") && !sink.sinkName.includes("select")) {
+      if (
+        inTransaction &&
+        !sink.sinkName.includes("get") &&
+        !sink.sinkName.includes("all") &&
+        !sink.sinkName.includes("select")
+      ) {
         score -= 15;
       }
     } else if (sink.category === "IO_SUBPROCESS") {
@@ -668,14 +915,26 @@ export function analyzeRepo(options) {
       rootFn: rootFn.name,
       rootLine: rootFn.line,
       chain: [
-        ...hops.map((h) => `${h.fromFn.relFile}:${h.line} (${h.fromFn.name}${h.inLoop ? ` [${h.loopKind}]` : ""})`),
+        ...hops.map(
+          (h) =>
+            `${h.fromFn.relFile}:${h.line} (${h.fromFn.name}${h.inLoop ? ` [${h.loopKind}]` : ""})`,
+        ),
         `${sinkFn.relFile}:${sink.line} (${sinkFn.name}${sink.inLoop ? ` [${sink.loopKind}]` : ""} -> ${sink.sinkName})`,
       ],
       snippet: sink.snippet,
     });
   }
 
-  function dfsToSinks(rootFn, currentFn, hops, visited, totalLoopDepth, isAwaitInLoop, inTransaction, isRecursive) {
+  function dfsToSinks(
+    rootFn,
+    currentFn,
+    hops,
+    visited,
+    totalLoopDepth,
+    isAwaitInLoop,
+    inTransaction,
+    isRecursive,
+  ) {
     for (const sink of currentFn.sinks) {
       recordPath(
         rootFn,
@@ -740,12 +999,30 @@ export function analyzeRepo(options) {
             confidence: call.confidence,
           },
         ];
-        dfsToSinks(fnObj, nextFn, hops, visited, call.loopDepth, call.isAwaitInLoop, call.inTransaction, fnObj.id === nextFn.id);
+        dfsToSinks(
+          fnObj,
+          nextFn,
+          hops,
+          visited,
+          call.loopDepth,
+          call.isAwaitInLoop,
+          call.inTransaction,
+          fnObj.id === nextFn.id,
+        );
       } else if (nextFn.id === fnObj.id) {
         for (const sink of fnObj.sinks) {
           recordPath(
             fnObj,
-            [{ fromFn: fnObj, toFn: fnObj, line: call.line, inLoop: false, loopKind: "recursion", confidence: call.confidence }],
+            [
+              {
+                fromFn: fnObj,
+                toFn: fnObj,
+                line: call.line,
+                inLoop: false,
+                loopKind: "recursion",
+                confidence: call.confidence,
+              },
+            ],
             sink,
             1 + sink.loopDepth,
             call.isAwaitInLoop || sink.isAwaitInLoop,

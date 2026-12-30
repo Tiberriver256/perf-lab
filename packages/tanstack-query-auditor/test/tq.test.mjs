@@ -24,15 +24,12 @@ test("auto-skips without @tanstack/query-core and detects inverted overrides & i
     assert.equal(skipped.stats.skipped, true);
 
     const res = analyzeTanstackQueries({ rootDir: dir, force: true });
-    assert.deepEqual(
-      res.findings.map((f) => f.kind).sort(),
-      [
-        "explicit-zero-stale-time",
-        "refetch-on-mount-always",
-        "refetch-on-window-focus-override",
-        "usequeries-inline-combine",
-      ],
-    );
+    assert.deepEqual(res.findings.map((f) => f.kind).toSorted(), [
+      "explicit-zero-stale-time",
+      "refetch-on-mount-always",
+      "refetch-on-window-focus-override",
+      "usequeries-inline-combine",
+    ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

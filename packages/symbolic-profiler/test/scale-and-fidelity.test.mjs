@@ -208,10 +208,49 @@ test("compareProfiles computes fileCosine, fileTop1Match, and rolledUpCosine for
   // Symbolic profile: CatalogRoutePage -> RecordCard (100us) -> computeRelatedCount (700us)
   const sym = makeCallTreeProfile(
     [
-      { id: 1, callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 }, children: [2] },
-      { id: 2, callFrame: { functionName: "CatalogRoutePage", scriptId: "1", url: "CatalogRoutePage.tsx", lineNumber: 10, columnNumber: 0 }, children: [3] },
-      { id: 3, callFrame: { functionName: "RecordCard", scriptId: "1", url: "RecordCard.tsx", lineNumber: 8, columnNumber: 0 }, children: [4] },
-      { id: 4, callFrame: { functionName: "computeRelatedCount", scriptId: "1", url: "matcher.ts", lineNumber: 5, columnNumber: 0 } },
+      {
+        id: 1,
+        callFrame: {
+          functionName: "(root)",
+          scriptId: "0",
+          url: "",
+          lineNumber: -1,
+          columnNumber: -1,
+        },
+        children: [2],
+      },
+      {
+        id: 2,
+        callFrame: {
+          functionName: "CatalogRoutePage",
+          scriptId: "1",
+          url: "CatalogRoutePage.tsx",
+          lineNumber: 10,
+          columnNumber: 0,
+        },
+        children: [3],
+      },
+      {
+        id: 3,
+        callFrame: {
+          functionName: "RecordCard",
+          scriptId: "1",
+          url: "RecordCard.tsx",
+          lineNumber: 8,
+          columnNumber: 0,
+        },
+        children: [4],
+      },
+      {
+        id: 4,
+        callFrame: {
+          functionName: "computeRelatedCount",
+          scriptId: "1",
+          url: "matcher.ts",
+          lineNumber: 5,
+          columnNumber: 0,
+        },
+      },
     ],
     [
       { nodeId: 2, timeUs: 100 },
@@ -223,9 +262,38 @@ test("compareProfiles computes fileCosine, fileTop1Match, and rolledUpCosine for
   // Browser profile: V8 TurboFan inlined computeRelatedCount into RecordCard!
   const br = makeCallTreeProfile(
     [
-      { id: 1, callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 }, children: [2] },
-      { id: 2, callFrame: { functionName: "CatalogRoutePage", scriptId: "1", url: "CatalogRoutePage.tsx", lineNumber: 10, columnNumber: 0 }, children: [3] },
-      { id: 3, callFrame: { functionName: "RecordCard", scriptId: "1", url: "RecordCard.tsx", lineNumber: 8, columnNumber: 0 } },
+      {
+        id: 1,
+        callFrame: {
+          functionName: "(root)",
+          scriptId: "0",
+          url: "",
+          lineNumber: -1,
+          columnNumber: -1,
+        },
+        children: [2],
+      },
+      {
+        id: 2,
+        callFrame: {
+          functionName: "CatalogRoutePage",
+          scriptId: "1",
+          url: "CatalogRoutePage.tsx",
+          lineNumber: 10,
+          columnNumber: 0,
+        },
+        children: [3],
+      },
+      {
+        id: 3,
+        callFrame: {
+          functionName: "RecordCard",
+          scriptId: "1",
+          url: "RecordCard.tsx",
+          lineNumber: 8,
+          columnNumber: 0,
+        },
+      },
     ],
     [
       { nodeId: 2, timeUs: 120 },
@@ -234,7 +302,10 @@ test("compareProfiles computes fileCosine, fileTop1Match, and rolledUpCosine for
   );
 
   const cmp = compareProfiles(sym, br);
-  assert.ok(cmp.cosineSimilarity < 0.35, `raw cosine depressed by V8 inlining: ${cmp.cosineSimilarity}`);
+  assert.ok(
+    cmp.cosineSimilarity < 0.35,
+    `raw cosine depressed by V8 inlining: ${cmp.cosineSimilarity}`,
+  );
   assert.ok(
     cmp.rolledUpCosine > 0.99,
     `rolledUpCosine should recover inlined callee attribution: ${cmp.rolledUpCosine}`,
@@ -246,9 +317,38 @@ test("compareProfiles computes fileCosine, fileTop1Match, and rolledUpCosine for
   // Same-file helper inlining should also yield high fileCosine
   const symSameFile = makeCallTreeProfile(
     [
-      { id: 1, callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 }, children: [2] },
-      { id: 2, callFrame: { functionName: "parentFn", scriptId: "1", url: "src/widget.tsx", lineNumber: 5, columnNumber: 0 }, children: [3] },
-      { id: 3, callFrame: { functionName: "tinyHelper", scriptId: "1", url: "src/widget.tsx", lineNumber: 20, columnNumber: 0 } },
+      {
+        id: 1,
+        callFrame: {
+          functionName: "(root)",
+          scriptId: "0",
+          url: "",
+          lineNumber: -1,
+          columnNumber: -1,
+        },
+        children: [2],
+      },
+      {
+        id: 2,
+        callFrame: {
+          functionName: "parentFn",
+          scriptId: "1",
+          url: "src/widget.tsx",
+          lineNumber: 5,
+          columnNumber: 0,
+        },
+        children: [3],
+      },
+      {
+        id: 3,
+        callFrame: {
+          functionName: "tinyHelper",
+          scriptId: "1",
+          url: "src/widget.tsx",
+          lineNumber: 20,
+          columnNumber: 0,
+        },
+      },
     ],
     [
       { nodeId: 2, timeUs: 100 },
@@ -257,8 +357,27 @@ test("compareProfiles computes fileCosine, fileTop1Match, and rolledUpCosine for
   );
   const brSameFile = makeCallTreeProfile(
     [
-      { id: 1, callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 }, children: [2] },
-      { id: 2, callFrame: { functionName: "parentFn", scriptId: "1", url: "src/widget.tsx", lineNumber: 5, columnNumber: 0 } },
+      {
+        id: 1,
+        callFrame: {
+          functionName: "(root)",
+          scriptId: "0",
+          url: "",
+          lineNumber: -1,
+          columnNumber: -1,
+        },
+        children: [2],
+      },
+      {
+        id: 2,
+        callFrame: {
+          functionName: "parentFn",
+          scriptId: "1",
+          url: "src/widget.tsx",
+          lineNumber: 5,
+          columnNumber: 0,
+        },
+      },
     ],
     [{ nodeId: 2, timeUs: 1000 }],
   );
@@ -270,15 +389,53 @@ test("compareProfiles computes fileCosine, fileTop1Match, and rolledUpCosine for
   // Unrelated hotspots must NOT falsely inflate rolledUpCosine
   const unrelatedA = makeCallTreeProfile(
     [
-      { id: 1, callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 }, children: [2] },
-      { id: 2, callFrame: { functionName: "alphaOnly", scriptId: "1", url: "a.ts", lineNumber: 1, columnNumber: 0 } },
+      {
+        id: 1,
+        callFrame: {
+          functionName: "(root)",
+          scriptId: "0",
+          url: "",
+          lineNumber: -1,
+          columnNumber: -1,
+        },
+        children: [2],
+      },
+      {
+        id: 2,
+        callFrame: {
+          functionName: "alphaOnly",
+          scriptId: "1",
+          url: "a.ts",
+          lineNumber: 1,
+          columnNumber: 0,
+        },
+      },
     ],
     [{ nodeId: 2, timeUs: 500 }],
   );
   const unrelatedB = makeCallTreeProfile(
     [
-      { id: 1, callFrame: { functionName: "(root)", scriptId: "0", url: "", lineNumber: -1, columnNumber: -1 }, children: [2] },
-      { id: 2, callFrame: { functionName: "betaOnly", scriptId: "1", url: "b.ts", lineNumber: 1, columnNumber: 0 } },
+      {
+        id: 1,
+        callFrame: {
+          functionName: "(root)",
+          scriptId: "0",
+          url: "",
+          lineNumber: -1,
+          columnNumber: -1,
+        },
+        children: [2],
+      },
+      {
+        id: 2,
+        callFrame: {
+          functionName: "betaOnly",
+          scriptId: "1",
+          url: "b.ts",
+          lineNumber: 1,
+          columnNumber: 0,
+        },
+      },
     ],
     [{ nodeId: 2, timeUs: 500 }],
   );
@@ -307,7 +464,10 @@ test("recommendLargeN keeps linear targets at defaultLargeN and raises superline
     dominanceRatio: 1.5,
   });
   assert.equal(quad.isSuperlinear, true);
-  assert.ok(quad.crossoverN > 300 && quad.crossoverN < 450, `expected crossover ~363..380, got ${quad.crossoverN}`);
+  assert.ok(
+    quad.crossoverN > 300 && quad.crossoverN < 450,
+    `expected crossover ~363..380, got ${quad.crossoverN}`,
+  );
   assert.ok(
     quad.recommendedLargeN >= 500,
     `expected recommendedLargeN >= 500 to dominate linear overhead, got ${quad.recommendedLargeN}`,

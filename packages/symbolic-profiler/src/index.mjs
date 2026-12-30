@@ -69,11 +69,7 @@ import {
   detectAsyncOrIoSource,
 } from "./io-boundary.mjs";
 import { composeProfiles } from "./profile-composer.mjs";
-import {
-  bundleReactSlice,
-  createBrowserGlobals,
-  profileReactComponent,
-} from "./react-harness.mjs";
+import { bundleReactSlice, createBrowserGlobals, profileReactComponent } from "./react-harness.mjs";
 import {
   createJsxRuntimeMock,
   createQueryClientMock,
@@ -344,9 +340,9 @@ export {
 function isIoBoundaryInstance(val) {
   return Boolean(
     val &&
-      typeof val === "object" &&
-      typeof val.attachClockBridge === "function" &&
-      typeof val.getStats === "function",
+    typeof val === "object" &&
+    typeof val.attachClockBridge === "function" &&
+    typeof val.getStats === "function",
   );
 }
 
@@ -534,7 +530,9 @@ function extractExportParamSignature(sourceText, exportName) {
   const esc = escapeRe(exportName);
   const patterns = [
     new RegExp(`\\bfunction\\s+${esc}\\s*(?:<[^>]*>\\s*)?\\(`),
-    new RegExp(`\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(?:async\\s+)?(?:function\\s*)?(?:<[^>]*>\\s*)?\\(`),
+    new RegExp(
+      `\\b(?:const|let|var)\\s+${esc}\\s*(?::[^=]+)?=\\s*(?:async\\s+)?(?:function\\s*)?(?:<[^>]*>\\s*)?\\(`,
+    ),
   ];
   for (const re of patterns) {
     const m = re.exec(sourceText);
@@ -596,7 +594,7 @@ function collectRelevantTypeSourcesFast(file, resolvedSource, exportName, repoRo
     if (allTypes.length <= 4) return allTypes;
 
     // Expand wanted with any external type names referenced in local declarations
-    for (const name of [...wanted]) {
+    for (const name of Array.from(wanted)) {
       if (localIdx.declared.has(name)) {
         for (const r of localIdx.referenced) wanted.add(r);
         break;
@@ -678,13 +676,16 @@ async function prepareAndSearchTarget({
 
   const hasMocks = mocks && Object.keys(mocks).length > 0;
   const isHookTarget =
-    (isReactHookName(exportName) || isReactComponentExport(exportName, resolvedFilename, resolvedSource)) &&
+    (isReactHookName(exportName) ||
+      isReactComponentExport(exportName, resolvedFilename, resolvedSource)) &&
     !(mocks && "react" in mocks);
-  const instHookDispatcher = isHookTarget ? createReactHookDispatcher({ resolveFrom: file ?? null }) : null;
-  const rawHookDispatcher = isHookTarget ? createReactHookDispatcher({ resolveFrom: file ?? null }) : null;
-  const effectiveExternal = isHookTarget
-    ? [...new Set([...external, "react"])]
-    : external;
+  const instHookDispatcher = isHookTarget
+    ? createReactHookDispatcher({ resolveFrom: file ?? null })
+    : null;
+  const rawHookDispatcher = isHookTarget
+    ? createReactHookDispatcher({ resolveFrom: file ?? null })
+    : null;
+  const effectiveExternal = isHookTarget ? [...new Set([...external, "react"])] : external;
   const useWorkspaceVmLoader =
     fastSweep &&
     (platform === "node" || platform === "browser") &&
@@ -863,7 +864,9 @@ async function prepareAndSearchTarget({
                 }
               }
               // Always include the entry file itself
-              const relEntry = path.relative(bundleInfo.repoRoot, path.resolve(file)).replaceAll("\\", "/");
+              const relEntry = path
+                .relative(bundleInfo.repoRoot, path.resolve(file))
+                .replaceAll("\\", "/");
               usedWs.add(relEntry);
               if (usedWs.size > 0) allowlist = usedWs;
             }
@@ -929,7 +932,9 @@ async function prepareAndSearchTarget({
   const resolvedCheckerCtorInferred =
     checkerCtorInferred ??
     (useTypeChecker && file && exportName.includes(".")
-      ? inferParameterSchemasWithChecker(file, `${exportName.split(".")[0]}.constructor`, { repoRoot })
+      ? inferParameterSchemasWithChecker(file, `${exportName.split(".")[0]}.constructor`, {
+          repoRoot,
+        })
       : null);
 
   let instFn;
@@ -1003,11 +1008,7 @@ async function prepareAndSearchTarget({
 
   // 0. Zero-hint automatic shape synthesis from ORIGINAL TypeScript source + imported type defs
   let synthesis = null;
-  if (
-    initialInput === undefined ||
-    scaleSymbolicInput === undefined ||
-    invoke === undefined
-  ) {
+  if (initialInput === undefined || scaleSymbolicInput === undefined || invoke === undefined) {
     synthesis = autoSynthesizeForFunction({
       sourceText: resolvedSource,
       filename: resolvedFilename,
@@ -1021,13 +1022,12 @@ async function prepareAndSearchTarget({
     });
   }
 
-  const resolvedInitialInput =
-    initialInput !== undefined ? initialInput : synthesis.initialInput;
+  const resolvedInitialInput = initialInput !== undefined ? initialInput : synthesis.initialInput;
   const resolvedInvoke = invoke ?? synthesis.invoke;
   const resolvedScale = scaleSymbolicInput ?? synthesis.scaleInput;
   const resolvedVariants = schemaHint?.variants ?? synthesis?.seedVariants ?? [];
   const resolvedSchemaHint = {
-    ...(schemaHint ?? {}),
+    ...schemaHint,
     variants: resolvedVariants,
     paramNames: schemaHint?.paramNames ?? synthesis?.paramNames ?? [],
     bodyHints: schemaHint?.bodyHints ?? synthesis?.bodyHints ?? null,
@@ -1037,10 +1037,7 @@ async function prepareAndSearchTarget({
   const targetFnShortName = exportName.includes(".") ? exportName.split(".").pop() : exportName;
   const relevantBodyRegexes = (inst.bodyRegexes ?? []).filter(
     (r) =>
-      !r.fnName ||
-      r.fnName === exportName ||
-      r.fnName === targetFnShortName ||
-      !(r.fnName in raw),
+      !r.fnName || r.fnName === exportName || r.fnName === targetFnShortName || !(r.fnName in raw),
   );
 
   // 1. Concolic search (async-aware) from trivial seed (plus any synthesized or explicit variants)
@@ -1071,8 +1068,7 @@ async function prepareAndSearchTarget({
   const FAST_SWEEP_CONCOLIC_BUDGET_MS = 200;
 
   const guardedMutator = fastSweep
-    ? (input, branchId, wantTaken) =>
-        earlyStopped ? [] : baseMutator(input, branchId, wantTaken)
+    ? (input, branchId, wantTaken) => (earlyStopped ? [] : baseMutator(input, branchId, wantTaken))
     : baseMutator;
 
   const search = await concolicSearchAsync(
@@ -1216,7 +1212,10 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5) {
   if (warm && typeof warm.then === "function") {
     let warmTimer;
     const warmCap = new Promise((_, reject) => {
-      warmTimer = setTimeout(() => reject(new Error("SYM_UNSETTLED_PROMISE: warmup call awaited external event")), 800);
+      warmTimer = setTimeout(
+        () => reject(new Error("SYM_UNSETTLED_PROMISE: warmup call awaited external event")),
+        800,
+      );
       if (typeof warmTimer.unref === "function") warmTimer.unref();
     });
     try {
@@ -1233,7 +1232,10 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5) {
     if (ret && typeof ret.then === "function") {
       let stepTimer;
       const stepCap = new Promise((_, reject) => {
-        stepTimer = setTimeout(() => reject(new Error("SYM_UNSETTLED_PROMISE: calibration call awaited external event")), 800);
+        stepTimer = setTimeout(
+          () => reject(new Error("SYM_UNSETTLED_PROMISE: calibration call awaited external event")),
+          800,
+        );
         if (typeof stepTimer.unref === "function") stepTimer.unref();
       });
       try {
@@ -1306,10 +1308,7 @@ async function projectSinglePath({
       quickIo.ioPattern === "serial-waterfall" &&
       Number(quickIo.ioAlpha ?? 0) >= 0.8 &&
       Number(quickIo.serialAwaitDepth ?? 0) >= 4;
-    const needsFullV8 =
-      scaling.globalAlpha >= 1.3 ||
-      isRealWaterfall ||
-      estCpuMs >= 35;
+    const needsFullV8 = scaling.globalAlpha >= 1.3 || isRealWaterfall || estCpuMs >= 35;
 
     if (!needsFullV8) {
       if (instIoBoundary) {
@@ -1451,7 +1450,8 @@ export async function profileTarget({
     maxSteps,
   });
 
-  const { search, resolvedInitialInput, resolvedFilename, bundleSummary, synthesisSummary } = prepared;
+  const { search, resolvedInitialInput, resolvedFilename, bundleSummary, synthesisSummary } =
+    prepared;
   const bestInput = search.best ? search.best.input : resolvedInitialInput;
 
   const { scaling, calN, calProfile, projection, ioBreakdown, effectiveLargeN, largeNRec } =
@@ -1631,12 +1631,26 @@ export async function profileMultiPath({
 
   const sorted =
     scaledPoolBySig.size > 0
-      ? [...scaledPoolBySig.values()].sort((a, b) => a.refCost - b.refCost)
-      : [...pool].sort((a, b) => a.cost - b.cost).map((r) => ({ ...r, refCost: r.cost, refSig: r.pathSig }));
+      ? [...scaledPoolBySig.values()].toSorted((a, b) => a.refCost - b.refCost)
+      : [...pool]
+          .toSorted((a, b) => a.cost - b.cost)
+          .map((r) =>
+            Object.assign(r, {
+              refCost: r.cost,
+              refSig: r.pathSig,
+            }),
+          );
 
   function pickRecordForClass(cls) {
     if (sorted.length === 0) {
-      return { input: resolvedInitialInput, cost: 0, refCost: 0, pathSig: "seed", refSig: "seed", ok: true };
+      return {
+        input: resolvedInitialInput,
+        cost: 0,
+        refCost: 0,
+        pathSig: "seed",
+        refSig: "seed",
+        ok: true,
+      };
     }
     if (cls === "fast" || cls === "best" || cls === "min") {
       return sorted[0];

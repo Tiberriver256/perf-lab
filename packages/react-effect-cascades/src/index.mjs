@@ -3,9 +3,24 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -35,7 +50,20 @@ function isUnstableRenderExpr(init, sf) {
   if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return true;
   if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression)) {
     const m = init.expression.name.text;
-    if (["map", "flatMap", "filter", "slice", "concat", "sort", "toSorted", "entries", "keys", "values"].includes(m)) {
+    if (
+      [
+        "map",
+        "flatMap",
+        "filter",
+        "slice",
+        "concat",
+        "sort",
+        "toSorted",
+        "entries",
+        "keys",
+        "values",
+      ].includes(m)
+    ) {
       return true;
     }
   }
@@ -64,7 +92,13 @@ export function analyzeEffectCascades(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(useEffect|useLayoutEffect)\s*\(/.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
 
     function inspectComponent(fnNode, fnName) {
@@ -83,15 +117,29 @@ export function analyzeEffectCascades(options) {
             ts.isArrayBindingPattern(decl.name) &&
             decl.initializer &&
             ts.isCallExpression(decl.initializer) &&
-            /useState$/.test(decl.initializer.expression.getText(sf))
+            decl.initializer.expression.getText(sf).endsWith("useState")
           ) {
             const [g, s] = decl.name.elements;
-            if (g && s && ts.isBindingElement(g) && ts.isBindingElement(s) && ts.isIdentifier(g.name) && ts.isIdentifier(s.name)) {
+            if (
+              g &&
+              s &&
+              ts.isBindingElement(g) &&
+              ts.isBindingElement(s) &&
+              ts.isIdentifier(g.name) &&
+              ts.isIdentifier(s.name)
+            ) {
               stateVars.set(s.name.text, g.name.text);
               getterToSetter.set(g.name.text, s.name.text);
             }
-          } else if (ts.isIdentifier(decl.name) && decl.initializer && isUnstableRenderExpr(decl.initializer, sf)) {
-            unstableVars.set(decl.name.text, { line: getLine(sf, decl), expr: decl.initializer.getText(sf).slice(0, 70) });
+          } else if (
+            ts.isIdentifier(decl.name) &&
+            decl.initializer &&
+            isUnstableRenderExpr(decl.initializer, sf)
+          ) {
+            unstableVars.set(decl.name.text, {
+              line: getLine(sf, decl),
+              expr: decl.initializer.getText(sf).slice(0, 70),
+            });
           }
         }
       }
@@ -122,7 +170,11 @@ export function analyzeEffectCascades(options) {
                     guardedByEarlyReturn = true;
                     break;
                   }
-                  if (ts.isExpressionStatement(st) && ts.isCallExpression(st.expression) && ts.isIdentifier(st.expression.expression)) {
+                  if (
+                    ts.isExpressionStatement(st) &&
+                    ts.isCallExpression(st.expression) &&
+                    ts.isIdentifier(st.expression.expression)
+                  ) {
                     const name = st.expression.expression.text;
                     if (stateVars.has(name)) syncSetters.push(name);
                   }
@@ -132,7 +184,9 @@ export function analyzeEffectCascades(options) {
               const bodyText = cb.body.getText(sf);
               const isDomMeasureRaf =
                 callee.endsWith("useLayoutEffect") &&
-                /(getBoundingClientRect|requestAnimationFrame|offsetHeight|offsetWidth)/.test(bodyText);
+                /(getBoundingClientRect|requestAnimationFrame|offsetHeight|offsetWidth)/.test(
+                  bodyText,
+                );
 
               effects.push({
                 kind: callee.endsWith("useLayoutEffect") ? "useLayoutEffect" : "useEffect",
@@ -145,7 +199,9 @@ export function analyzeEffectCascades(options) {
             }
           }
         }
-        ts.forEachChild(n, (c) => { findEffects(c); });
+        ts.forEachChild(n, (c) => {
+          findEffects(c);
+        });
       }
       findEffects(fnNode.body);
 
@@ -170,9 +226,12 @@ export function analyzeEffectCascades(options) {
       // Rule 2: Unconditional synchronous setState in effect + downstream cascade
       for (const eff of effects) {
         if (eff.syncSetters.length === 0 || eff.isDomMeasureRaf) continue;
-        const writtenGetters = eff.syncSetters.map((s) => stateVars.get(s));
+        const writtenGetters = new Set(eff.syncSetters.map((s) => stateVars.get(s)));
         const downstream = effects.filter(
-          (other) => other !== eff && !other.isDomMeasureRaf && other.deps.some((d) => writtenGetters.includes(d)),
+          (other) =>
+            other !== eff &&
+            !other.isDomMeasureRaf &&
+            other.deps.some((d) => writtenGetters.has(d)),
         );
         if (downstream.length > 0) {
           findings.push({
@@ -202,7 +261,11 @@ export function analyzeEffectCascades(options) {
     }
 
     function walkTop(node) {
-      if (ts.isFunctionDeclaration(node) && node.name && (/^[A-Z]/.test(node.name.text) || /^use[A-Z]/.test(node.name.text))) {
+      if (
+        ts.isFunctionDeclaration(node) &&
+        node.name &&
+        (/^[A-Z]/.test(node.name.text) || /^use[A-Z]/.test(node.name.text))
+      ) {
         inspectComponent(node, node.name.text);
       } else if (
         ts.isVariableDeclaration(node) &&
@@ -213,7 +276,9 @@ export function analyzeEffectCascades(options) {
       ) {
         inspectComponent(node.initializer, node.name.text);
       }
-      ts.forEachChild(node, (c) => { walkTop(c); });
+      ts.forEachChild(node, (c) => {
+        walkTop(c);
+      });
     }
     walkTop(sf);
   }

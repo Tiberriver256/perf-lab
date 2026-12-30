@@ -123,14 +123,22 @@ test("autoSynthesizeForFunction generates correlated Array+Map variants and lock
 
   // At least one correlated variant should trigger `changed > 0`
   const hasDiffVariant = synth.seedVariants.some((v) => diffRows(v) > 0);
-  assert.equal(hasDiffVariant, true, "correlated variant should share keys and differ in non-key field");
+  assert.equal(
+    hasDiffVariant,
+    true,
+    "correlated variant should share keys and differ in non-key field",
+  );
 
   // Generic scaler should scale Array and Map in lockstep to size N
   const diffVariant = synth.seedVariants.find((v) => diffRows(v) > 0);
   const scaled = synth.scaleInput(diffVariant, 25);
   assert.equal(scaled.nextRows.length, 25);
   assert.equal(scaled.previousRowsById.size, 25);
-  assert.equal(diffRows(scaled), 25, "all 25 scaled rows should match Map keys and trigger diff branch");
+  assert.equal(
+    diffRows(scaled),
+    25,
+    "all 25 scaled rows should match Map keys and trigger diff branch",
+  );
 });
 
 test("autoSynthesizeForFunction handles scalar-object batching and multi-parameter functions", () => {

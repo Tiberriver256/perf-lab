@@ -702,14 +702,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "addEventListener" &&
         node.arguments.length >= 2 &&
-        (ts.isStringLiteral(node.arguments[0]) || ts.isNoSubstitutionTemplateLiteral(node.arguments[0])) &&
+        (ts.isStringLiteral(node.arguments[0]) ||
+          ts.isNoSubstitutionTemplateLiteral(node.arguments[0])) &&
         (node.arguments[0].text === "pointermove" || node.arguments[0].text === "mousemove")
       ) {
         moveCallback = node.arguments[1];
       } else if (/(?:^|\.)followDrag$/.test(exprText) && node.arguments.length >= 2) {
         moveCallback = node.arguments[1];
       }
-      if (moveCallback && (ts.isArrowFunction(moveCallback) || ts.isFunctionExpression(moveCallback))) {
+      if (
+        moveCallback &&
+        (ts.isArrowFunction(moveCallback) || ts.isFunctionExpression(moveCallback))
+      ) {
         const cbText = moveCallback.getText(sf);
         if (/\.(?:onChange|persist|saveLayout|saveState|writeFile|putLayout)\s*\(/.test(cbText)) {
           push(
@@ -736,9 +740,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     ) {
       const recvText = node.expression.expression.expression.getText(sf);
       const meth = node.expression.expression.name.text;
-      const isDbRecv = /(?:^|\.)(?:db|tx|step|sqlite|conn|connection|prisma|store|stmt|executor|knex)$/i.test(
-        recvText,
-      );
+      const isDbRecv =
+        /(?:^|\.)(?:db|tx|step|sqlite|conn|connection|prisma|store|stmt|executor|knex)$/i.test(
+          recvText,
+        );
       const isPointRead =
         meth === "get" || meth === "findUnique" || meth === "findFirst" || meth === "selectOne";
       if (isDbRecv && isPointRead) {
@@ -816,7 +821,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (isForwardFromZero) {
         const bodyText = node.statement.getText(sf);
         const hasBreakOrReturn = /\b(?:break|return)\b/.test(bodyText);
-        const lastAssignMatch = bodyText.match(/\bif\s*\([\s\S]*?\)\s*\{?[\s\S]*?\b(last[A-Z]\w*)\s*=\s*([^;\n]+)/);
+        const lastAssignMatch = bodyText.match(
+          /\bif\s*\([\s\S]*?\)\s*\{?[\s\S]*?\b(last[A-Z]\w*)\s*=\s*([^;\n]+)/,
+        );
         if (!hasBreakOrReturn && lastAssignMatch) {
           const varName = lastAssignMatch[1];
           const rhs = lastAssignMatch[2];
@@ -843,7 +850,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     if (
       ts.isCallExpression(node) &&
       ((ts.isIdentifier(node.expression) && node.expression.text === "setInterval") ||
-        (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "setInterval")) &&
+        (ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === "setInterval")) &&
       node.arguments.length >= 1
     ) {
       const cb = node.arguments[0];
@@ -872,22 +880,32 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     // `buf.slice(cursor)` (1-arg) or `buf.slice(0, cursor)` on every step (O(N^2)).
     // -----------------------------------------------------------------------
     if (ts.isWhileStatement(node) || ts.isForStatement(node)) {
-      const condText = node.condition ? node.condition.getText(sf) : node.expression ? node.expression.getText(sf) : "";
+      const condText = node.condition
+        ? node.condition.getText(sf)
+        : node.expression
+          ? node.expression.getText(sf)
+          : "";
       const bodyText = node.statement.getText(sf);
-      const incText = ts.isForStatement(node) && node.incrementor ? node.incrementor.getText(sf) : "";
+      const incText =
+        ts.isForStatement(node) && node.incrementor ? node.incrementor.getText(sf) : "";
       // Match `<cursor> < <buf>.length` or `<cursor> <= <buf>.length`
       const cmp = condText.match(/\b([a-zA-Z_$]\w*)\s*<=?\s*([\w$.]+)\.length\b/);
       if (cmp) {
         const cursor = cmp[1];
         const bufExpr = cmp[2];
-        const looksLikeTextBuf = /(?:buf|buffer|remaining|input|text|data|chunk|str|line|raw)/i.test(bufExpr);
+        const looksLikeTextBuf =
+          /(?:buf|buffer|remaining|input|text|data|chunk|str|line|raw)/i.test(bufExpr);
         const escapedBuf = bufExpr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const escapedCur = cursor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         // Must step cursor incrementally (`pos++`, `++pos`, `pos += 1`), not whole-chunk `read += done.read`
-        const stepRe = new RegExp(`(?:\\b${escapedCur}\\s*(?:\\+\\+|\\+=\\s*1\\b)|\\+\\+\\s*${escapedCur}\\b)`);
+        const stepRe = new RegExp(
+          `(?:\\b${escapedCur}\\s*(?:\\+\\+|\\+=\\s*1\\b)|\\+\\+\\s*${escapedCur}\\b)`,
+        );
         const isIncrementalStep = stepRe.test(incText) || stepRe.test(bodyText);
         const oneArgSlice = new RegExp(`\\b${escapedBuf}\\.slice\\(\\s*${escapedCur}\\s*\\)`);
-        const prefixSlice = new RegExp(`\\b${escapedBuf}\\.slice\\(\\s*0\\s*,\\s*${escapedCur}\\s*\\)`);
+        const prefixSlice = new RegExp(
+          `\\b${escapedBuf}\\.slice\\(\\s*0\\s*,\\s*${escapedCur}\\s*\\)`,
+        );
         // Ignore terminal tail flushes like `if (open === -1) { result += input.slice(pos); break; }` or `return buf.slice(pos)`
         const isOnlyExitFlush = new RegExp(
           `(?:\\breturn\\b[^;\\n]*${escapedBuf}\\.slice\\(\\s*(?:0\\s*,\\s*)?${escapedCur}\\s*\\)|${escapedBuf}\\.slice\\(\\s*${escapedCur}\\s*\\)[^;\\n]*;\\s*\\b(?:break|return)\\b)`,
@@ -919,7 +937,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ts.isPropertyAccessExpression(node.expression) &&
       node.expression.name.text === "addEventListener" &&
       node.arguments.length >= 2 &&
-      (ts.isStringLiteral(node.arguments[0]) || ts.isNoSubstitutionTemplateLiteral(node.arguments[0])) &&
+      (ts.isStringLiteral(node.arguments[0]) ||
+        ts.isNoSubstitutionTemplateLiteral(node.arguments[0])) &&
       (node.arguments[0].text === "pointermove" || node.arguments[0].text === "mousemove")
     ) {
       const cb = node.arguments[1];
@@ -955,12 +974,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const s1 = node.statements[i];
         const s2 = node.statements[i + 1];
         if (!ts.isVariableStatement(s1) || !ts.isVariableStatement(s2)) continue;
-        if (s1.declarationList.declarations.length !== 1 || s2.declarationList.declarations.length !== 1) continue;
+        if (
+          s1.declarationList.declarations.length !== 1 ||
+          s2.declarationList.declarations.length !== 1
+        )
+          continue;
         const d1 = s1.declarationList.declarations[0];
         const d2 = s2.declarationList.declarations[0];
         if (!d1.initializer || !ts.isAwaitExpression(d1.initializer)) continue;
         if (!d2.initializer || !ts.isAwaitExpression(d2.initializer)) continue;
-        if (!ts.isCallExpression(d1.initializer.expression) || !ts.isCallExpression(d2.initializer.expression)) continue;
+        if (
+          !ts.isCallExpression(d1.initializer.expression) ||
+          !ts.isCallExpression(d2.initializer.expression)
+        )
+          continue;
 
         const call1Text = d1.initializer.expression.getText(sf);
         const call2Text = d2.initializer.expression.getText(sf);
@@ -980,7 +1007,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         collectBindings(d1.name);
         if (boundNames.length === 0) continue;
 
-        const dependsOnFirst = boundNames.some((b) => new RegExp(`\\b${b.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(call2Text));
+        const dependsOnFirst = boundNames.some((b) =>
+          new RegExp(`\\b${b.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(call2Text),
+        );
         if (!dependsOnFirst) {
           push(
             "serial-independent-awaits",
@@ -1007,9 +1036,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       node.arguments.length >= 1
     ) {
       const arg0Text = node.arguments[0].getText(sf);
-      const isHistoryArg = /^(?:messages|history|conversation|turns|transcript|prefixMessages|allMessages)$/i.test(
-        arg0Text,
-      );
+      const isHistoryArg =
+        /^(?:messages|history|conversation|turns|transcript|prefixMessages|allMessages)$/i.test(
+          arg0Text,
+        );
       const hasReplacer =
         node.arguments.length >= 2 &&
         node.arguments[1].kind !== ts.SyntaxKind.NullKeyword &&
@@ -1036,12 +1066,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     if (ts.isForOfStatement(node)) {
       const iterText = node.expression.getText(sf);
       const bodyText = node.statement.getText(sf);
-      const isSmallLiteralIter = ts.isArrayLiteralExpression(node.expression) && node.expression.elements.length <= 4;
+      const isSmallLiteralIter =
+        ts.isArrayLiteralExpression(node.expression) && node.expression.elements.length <= 4;
       const hasSerialReadOrBuild =
-        /\bawait\s+(?:[\w$.]+\.)?(?:readFile|esbuildBuild|build|transform|bundle)\s*\(/.test(bodyText);
+        /\bawait\s+(?:[\w$.]+\.)?(?:readFile|esbuildBuild|build|transform|bundle)\s*\(/.test(
+          bodyText,
+        );
       const hasEarlyExit = /\b(?:break|return)\b/.test(bodyText);
-      const hasWriteOrMutate = /\b(?:writeFile|mkdir|rm|unlink|rename|appendFile|copyFile|chmod)\s*\(/.test(bodyText);
-      if (!isSmallLiteralIter && hasSerialReadOrBuild && !hasEarlyExit && !hasWriteOrMutate && !/^\[/.test(iterText)) {
+      const hasWriteOrMutate =
+        /\b(?:writeFile|mkdir|rm|unlink|rename|appendFile|copyFile|chmod)\s*\(/.test(bodyText);
+      if (
+        !isSmallLiteralIter &&
+        hasSerialReadOrBuild &&
+        !hasEarlyExit &&
+        !hasWriteOrMutate &&
+        !iterText.startsWith("[")
+      ) {
         push(
           "serial-fs-loop",
           "medium",
@@ -1081,21 +1121,30 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           return; // Do not descend into nested functions/closures
         }
         if (ts.isAwaitExpression(n)) {
-          if (directIntervalNode === null) lastDirectAwaitPos = Math.max(lastDirectAwaitPos, n.getEnd());
+          if (directIntervalNode === null)
+            lastDirectAwaitPos = Math.max(lastDirectAwaitPos, n.getEnd());
         } else if (
           ts.isCallExpression(n) &&
           ((ts.isIdentifier(n.expression) && n.expression.text === "setInterval") ||
-            (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "setInterval"))
+            (ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "setInterval"))
         ) {
           if (directIntervalNode === null) directIntervalNode = n;
         }
         ts.forEachChild(n, scanOwnScope);
       }
       scanOwnScope(node.body);
-      if (directIntervalNode && lastDirectAwaitPos >= 0 && lastDirectAwaitPos < directIntervalNode.getStart(sf)) {
+      if (
+        directIntervalNode &&
+        lastDirectAwaitPos >= 0 &&
+        lastDirectAwaitPos < directIntervalNode.getStart(sf)
+      ) {
         const between = sourceText.slice(lastDirectAwaitPos, directIntervalNode.getStart(sf));
-        const hasCloseGuard = /\b(?:closed|disposed|stopped|aborted|destroyed|cancelled|canceled)\b/i.test(between);
-        const fileHasLifecycleFlag = /\b(?:#?closed|#?disposed|#?stopped|#?destroyed)\b/.test(sourceText);
+        const hasCloseGuard =
+          /\b(?:closed|disposed|stopped|aborted|destroyed|cancelled|canceled)\b/i.test(between);
+        const fileHasLifecycleFlag = /\b(?:#?closed|#?disposed|#?stopped|#?destroyed)\b/.test(
+          sourceText,
+        );
         if (!hasCloseGuard && fileHasLifecycleFlag) {
           push(
             "async-start-timer-leak",
@@ -1156,7 +1205,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       for (let i = 0; i < node.arguments.length; i++) {
         visit(
           node.arguments[i],
-          i === 0 ? { ...ctx, inLoop: true, inSort: ctx.inSort || sortFlag, inCallback: true } : ctx,
+          i === 0
+            ? { ...ctx, inLoop: true, inSort: ctx.inSort || sortFlag, inCallback: true }
+            : ctx,
         );
       }
       return;
@@ -1182,13 +1233,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ts.isMethodDeclaration(node)
     ) {
       const fnName =
-        (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isMethodDeclaration(node)) &&
+        (ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isMethodDeclaration(node)) &&
         node.name &&
         ts.isIdentifier(node.name)
           ? node.name.text
           : null;
       const isComponent = Boolean(
-        isTsx && fnName && /^[A-Z]/.test(fnName) && node.body && /<[A-Za-z]/.test(node.body.getText(sf)),
+        isTsx &&
+        fnName &&
+        /^[A-Z]/.test(fnName) &&
+        node.body &&
+        /<[A-Za-z]/.test(node.body.getText(sf)),
       );
       const isHook = Boolean(fnName && /^use[A-Z]/.test(fnName));
       const nextCtx = {
@@ -1197,7 +1254,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         inFunction: true,
         inReactComponent: isComponent ? true : ctx.inReactComponent,
         inReactHook: isHook ? true : ctx.inReactHook,
-        inCallback: isComponent || isHook ? false : ctx.inReactComponent || ctx.inReactHook ? true : ctx.inCallback,
+        inCallback:
+          isComponent || isHook
+            ? false
+            : ctx.inReactComponent || ctx.inReactHook
+              ? true
+              : ctx.inCallback,
       };
       ts.forEachChild(node, (c) => visit(c, nextCtx));
       return;
@@ -1227,20 +1289,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   for (const stmt of sf.statements) {
     if (!ts.isVariableStatement(stmt)) continue;
     for (const decl of stmt.declarationList.declarations) {
-      if (!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isNewExpression(decl.initializer)) continue;
+      if (!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isNewExpression(decl.initializer))
+        continue;
       if (!ts.isIdentifier(decl.initializer.expression)) continue;
       const ctor = decl.initializer.expression.text;
       if (ctor !== "Map" && ctor !== "Set") continue;
       // Ignore constant lookup tables initialized with static elements
       if (decl.initializer.arguments && decl.initializer.arguments.length > 0) continue;
       const name = decl.name.text;
-      if (!/(?:session|thread|request|client|connection|stats|fallback|trace|socket|peer)/i.test(name)) continue;
+      if (
+        !/(?:session|thread|request|client|connection|stats|fallback|trace|socket|peer)/i.test(name)
+      )
+        continue;
       const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const mutates = new RegExp(`\\b${escaped}\\.(?:set|add)\\s*\\(`).test(sourceText);
       const evicts = new RegExp(`\\b${escaped}\\.(?:delete|clear)\\s*\\(`).test(sourceText);
       // Skip if passed into a helper in this file that performs `.delete()`/`.clear()` (e.g. `forgetExpired(map, now)`)
       const passedToEvictHelper =
-        fileHasAnyDeleteOrClear && new RegExp(`\\w+\\([^)]*\\b${escaped}\\b[^)]*\\)`).test(sourceText);
+        fileHasAnyDeleteOrClear &&
+        new RegExp(`\\w+\\([^)]*\\b${escaped}\\b[^)]*\\)`).test(sourceText);
       if (mutates && !evicts && !passedToEvictHelper) {
         push(
           "unbounded-session-cache",
@@ -1303,11 +1370,7 @@ function analyzeCssFile(sourceText, relPath) {
 /**
  * Analyze a repository or directory using all 8 commit-mined static performance scanners.
  */
-export function analyzeCommitMinedPatterns({
-  rootDir,
-  include = null,
-  includeTests = false,
-} = {}) {
+export function analyzeCommitMinedPatterns({ rootDir, include = null, includeTests = false } = {}) {
   const absRoot = path.resolve(rootDir);
   const { codeFiles, cssFiles } = walkFiles(absRoot, { include, includeTests });
   const findings = [];

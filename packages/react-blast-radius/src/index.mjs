@@ -3,13 +3,30 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
-const HIGH_FREQ_FIELD_RE = /\b(scroll\w*|hover\w*|cursor\w*|mouse\w*|pointer\w*|isAtBottom|currentTime|draft\w*|streaming|activeIdx|focused\w*|isFocused|rect|position|offset[XY]?)\b/i;
-const ACTION_FIELD_RE = /^(on[A-Z]|set[A-Z]|get[A-Z]|scrollTo|navigate|toggle|open|close|reset|clear|submit|dispatch|hold|focus|blur|register|unregister|emit)/;
+const HIGH_FREQ_FIELD_RE =
+  /\b(scroll\w*|hover\w*|cursor\w*|mouse\w*|pointer\w*|isAtBottom|currentTime|draft\w*|streaming|activeIdx|focused\w*|isFocused|rect|position|offset[XY]?)\b/i;
+const ACTION_FIELD_RE =
+  /^(on[A-Z]|set[A-Z]|get[A-Z]|scrollTo|navigate|toggle|open|close|reset|clear|submit|dispatch|hold|focus|blur|register|unregister|emit)/;
 
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -95,8 +112,15 @@ export function analyzeReactBlastRadius(options) {
   const parsed = [];
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
-    if (!/(createContext|useContext|useSyncExternalStore|useSelector|Provider|atom\()/.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    if (!/(createContext|useContext|useSyncExternalStore|useSelector|Provider|atom\()/.test(text))
+      continue;
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     parsed.push({ file, relFile: path.relative(rootDir, file), sf, text });
   }
 
@@ -109,19 +133,32 @@ export function analyzeReactBlastRadius(options) {
         ts.isIdentifier(node.name) &&
         node.initializer &&
         ts.isCallExpression(node.initializer) &&
-        /createContext$/.test(node.initializer.expression.getText(sf))
+        node.initializer.expression.getText(sf).endsWith("createContext")
       ) {
         const name = node.name.text;
         if (!contexts.has(name)) {
-          contexts.set(name, { name, file: relFile, line: getLine(sf, node), consumerFiles: new Set(), providers: [] });
+          contexts.set(name, {
+            name,
+            file: relFile,
+            line: getLine(sf, node),
+            consumerFiles: new Set(),
+            providers: [],
+          });
         }
       }
-      if ((ts.isFunctionDeclaration(node) && node.name && /^use[A-Z]/.test(node.name.text) && node.body)) {
+      if (
+        ts.isFunctionDeclaration(node) &&
+        node.name &&
+        /^use[A-Z]/.test(node.name.text) &&
+        node.body
+      ) {
         const bodyText = node.body.getText(sf);
         const m = bodyText.match(/\buseContext\s*\(\s*([A-Za-z0-9_]+)\s*\)/);
         if (m) wrapperHooks.set(node.name.text, m[1]);
       }
-      ts.forEachChild(node, (c) => { walk(c); });
+      ts.forEachChild(node, (c) => {
+        walk(c);
+      });
     }
     walk(sf);
   }
@@ -131,7 +168,11 @@ export function analyzeReactBlastRadius(options) {
     function countConsumers(node) {
       if (ts.isCallExpression(node)) {
         const callee = node.expression.getText(sf);
-        if ((callee === "useContext" || callee === "React.useContext") && node.arguments[0] && ts.isIdentifier(node.arguments[0])) {
+        if (
+          (callee === "useContext" || callee === "React.useContext") &&
+          node.arguments[0] &&
+          ts.isIdentifier(node.arguments[0])
+        ) {
           const ctx = contexts.get(node.arguments[0].text);
           if (ctx) ctx.consumerFiles.add(relFile);
         } else if (wrapperHooks.has(callee)) {
@@ -139,7 +180,9 @@ export function analyzeReactBlastRadius(options) {
           if (ctx) ctx.consumerFiles.add(relFile);
         }
       }
-      ts.forEachChild(node, (c) => { countConsumers(c); });
+      ts.forEachChild(node, (c) => {
+        countConsumers(c);
+      });
     }
     countConsumers(sf);
   }
@@ -154,7 +197,9 @@ export function analyzeReactBlastRadius(options) {
         if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
           localVars.set(n.name.text, n.initializer);
         }
-        ts.forEachChild(n, (c) => { collectVars(c); });
+        ts.forEachChild(n, (c) => {
+          collectVars(c);
+        });
       }
       if (fnNode.body) collectVars(fnNode.body);
 
@@ -170,14 +215,23 @@ export function analyzeReactBlastRadius(options) {
             const valAttr = n.attributes.properties.find(
               (p) => ts.isJsxAttribute(p) && p.name.getText(sf) === "value",
             );
-            if (valAttr && valAttr.initializer && ts.isJsxExpression(valAttr.initializer) && valAttr.initializer.expression) {
+            if (
+              valAttr &&
+              valAttr.initializer &&
+              ts.isJsxExpression(valAttr.initializer) &&
+              valAttr.initializer.expression
+            ) {
               const expr = valAttr.initializer.expression;
               const fanout = ctx.consumerFiles.size;
               let resolved = expr;
               let isMemoized = isInsideUseMemo(n);
               if (ts.isIdentifier(expr) && localVars.has(expr.text)) {
                 const init = localVars.get(expr.text);
-                if (ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === "useMemo") {
+                if (
+                  ts.isCallExpression(init) &&
+                  ts.isIdentifier(init.expression) &&
+                  init.expression.text === "useMemo"
+                ) {
                   isMemoized = true;
                   const cb = init.arguments[0];
                   if (cb && ts.isArrowFunction(cb)) {
@@ -211,9 +265,17 @@ export function analyzeReactBlastRadius(options) {
               }
 
               // High-frequency state mixed with stable actions (compiler-proof!)
-              if (ts.isObjectLiteralExpression(resolved) && fanout >= minFanout && !seenMixedCtx.has(ctxName)) {
+              if (
+                ts.isObjectLiteralExpression(resolved) &&
+                fanout >= minFanout &&
+                !seenMixedCtx.has(ctxName)
+              ) {
                 const propNames = resolved.properties
-                  .map((p) => (ts.isShorthandPropertyAssignment(p) || ts.isPropertyAssignment(p)) ? p.name.getText(sf) : "")
+                  .map((p) =>
+                    ts.isShorthandPropertyAssignment(p) || ts.isPropertyAssignment(p)
+                      ? p.name.getText(sf)
+                      : "",
+                  )
                   .filter(Boolean);
                 const highFreq = propNames.filter((k) => HIGH_FREQ_FIELD_RE.test(k));
                 const actions = propNames.filter((k) => ACTION_FIELD_RE.test(k));
@@ -241,8 +303,11 @@ export function analyzeReactBlastRadius(options) {
           const sub = n.arguments[0];
           const isInlineSub = sub && (ts.isArrowFunction(sub) || ts.isFunctionExpression(sub));
           const isUnmemoizedLocalSub =
-            sub && ts.isIdentifier(sub) && localVars.has(sub.text) &&
-            (ts.isArrowFunction(localVars.get(sub.text)) || ts.isFunctionExpression(localVars.get(sub.text)));
+            sub &&
+            ts.isIdentifier(sub) &&
+            localVars.has(sub.text) &&
+            (ts.isArrowFunction(localVars.get(sub.text)) ||
+              ts.isFunctionExpression(localVars.get(sub.text)));
           if (isInlineSub || isUnmemoizedLocalSub) {
             findings.push({
               kind: "unstable-sync-external-store-subscribe",
@@ -253,7 +318,8 @@ export function analyzeReactBlastRadius(options) {
               line: getLine(sf, n),
               context: "useSyncExternalStore",
               fanout: 1,
-              detail: "Unstable `subscribe` callback causes unsubscribe/resubscribe churn on every render",
+              detail:
+                "Unstable `subscribe` callback causes unsubscribe/resubscribe churn on every render",
             });
           }
         }
@@ -266,7 +332,8 @@ export function analyzeReactBlastRadius(options) {
             const paramName = sel.parameters[0]?.name.getText(sf);
             const isIdentity = paramName && bodyText === paramName;
             const allocatesFresh =
-              (ts.isParenthesizedExpression(sel.body) && ts.isObjectLiteralExpression(sel.body.expression)) ||
+              (ts.isParenthesizedExpression(sel.body) &&
+                ts.isObjectLiteralExpression(sel.body.expression)) ||
               ts.isObjectLiteralExpression(sel.body) ||
               ts.isArrayLiteralExpression(sel.body) ||
               /\.(filter|map)\s*\(/.test(bodyText);
@@ -289,7 +356,9 @@ export function analyzeReactBlastRadius(options) {
           }
         }
 
-        ts.forEachChild(n, (c) => { walk(c); });
+        ts.forEachChild(n, (c) => {
+          walk(c);
+        });
       }
 
       if (fnNode.body) walk(fnNode.body);
@@ -297,10 +366,17 @@ export function analyzeReactBlastRadius(options) {
 
     function walkTop(node) {
       if (ts.isFunctionDeclaration(node) && node.name) inspectFn(node, node.name.text);
-      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isFunctionLike(node.initializer)) {
+      else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isFunctionLike(node.initializer)
+      ) {
         inspectFn(node.initializer, node.name.text);
       }
-      ts.forEachChild(node, (c) => { walkTop(c); });
+      ts.forEachChild(node, (c) => {
+        walkTop(c);
+      });
     }
     walkTop(sf);
   }

@@ -101,7 +101,7 @@ export async function goodQueries(db: any) {
       const wildcard = res.findings.filter((f) => f.rule === "leading-wildcard-like");
       assert.equal(wildcard.length, 1);
       assert.equal(wildcard[0].fn, "badQueries");
-    }
+    },
   );
 });
 
@@ -127,7 +127,7 @@ export async function findByTagExists(db: any, tag: string) {
       const jsonEach = res.findings.filter((f) => f.rule === "unindexed-json-each");
       assert.equal(jsonEach.length, 2);
       assert.ok(jsonEach.every((f) => f.severity === "high" && f.score === 90));
-    }
+    },
   );
 });
 
@@ -164,11 +164,8 @@ export async function safeTransaction(db: any, rows: string[]) {
       const res = analyzeSqlSchema({ rootDir: dir });
       const unbatched = res.findings.filter((f) => f.rule === "unbatched-sql-sequence");
       assert.equal(unbatched.length, 2);
-      assert.deepEqual(
-        unbatched.map((f) => f.fn).sort(),
-        ["consecutiveWrites", "loopWrites"]
-      );
-    }
+      assert.deepEqual(unbatched.map((f) => f.fn).toSorted(), ["consecutiveWrites", "loopWrites"]);
+    },
   );
 });
 
@@ -217,6 +214,6 @@ export async function twoSelectsOnly(db: any) {
       const parsed = JSON.parse(out);
       assert.equal(parsed.summary.tablesDiscovered, 1);
       assert.ok(parsed.findings.length >= 4);
-    }
+    },
   );
 });

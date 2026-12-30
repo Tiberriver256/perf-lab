@@ -24,7 +24,11 @@ test("flags network/sync-fs inside locks & SQLite tx, ignores process singleton 
     );
 
     const res = analyzeLockScopes({ rootDir: dir });
-    assert.equal(res.findings.length, 2, `expected 2 findings (excluding singleton lock), got ${res.findings.length}`);
+    assert.equal(
+      res.findings.length,
+      2,
+      `expected 2 findings (excluding singleton lock), got ${res.findings.length}`,
+    );
     assert.ok(res.findings.some((f) => f.crossings.some((c) => c.kind === "sync-fs-in-sqlite-tx")));
     assert.ok(res.findings.some((f) => f.crossings.some((c) => c.kind === "network-rpc")));
   } finally {

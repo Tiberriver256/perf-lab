@@ -128,8 +128,7 @@ function installRealReactDispatchers(reactInstances, dispatcherHooks) {
       });
       continue;
     }
-    const r18 =
-      r.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED?.ReactCurrentDispatcher;
+    const r18 = r.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED?.ReactCurrentDispatcher;
     if (r18 && typeof r18 === "object" && "current" in r18) {
       const prev = r18.current;
       r18.current = dispatcherHooks;
@@ -407,7 +406,11 @@ export function createReactHookDispatcher({ resolveFrom = null } = {}) {
       const idx = cursor++;
       const hasDeps = Array.isArray(deps);
       if (isMount || idx >= slots.length) {
-        slots[idx] = { kind: "layoutEffect", deps: hasDeps ? deps.slice() : null, cleanup: undefined };
+        slots[idx] = {
+          kind: "layoutEffect",
+          deps: hasDeps ? deps.slice() : null,
+          cleanup: undefined,
+        };
         pendingLayoutEffects.push({ slotIdx: idx, create, isFirstMount: true });
         return;
       }
@@ -441,7 +444,11 @@ export function createReactHookDispatcher({ resolveFrom = null } = {}) {
 
     // React 19 `use(Context | Promise)` support
     use(usable) {
-      if (usable && typeof usable === "object" && ("_currentValue" in usable || "$$typeof" in usable)) {
+      if (
+        usable &&
+        typeof usable === "object" &&
+        ("_currentValue" in usable || "$$typeof" in usable)
+      ) {
         return hooks.useContext(usable);
       }
       return usable;
@@ -508,7 +515,8 @@ export function createReactHookDispatcher({ resolveFrom = null } = {}) {
     useOptimistic(passthrough, reducer) {
       const [val, setVal] = hooks.useState(passthrough);
       const addOptimistic = hooks.useCallback(
-        (action) => setVal((cur) => (typeof reducer === "function" ? reducer(cur, action) : action)),
+        (action) =>
+          setVal((cur) => (typeof reducer === "function" ? reducer(cur, action) : action)),
         [],
       );
       return [val, addOptimistic];
@@ -627,7 +635,8 @@ export function createReactHookMock(dispatcher, resolveFrom = null) {
           _currentValue: defaultValue,
           _defaultValue: defaultValue,
           Provider: ({ children }) => children ?? null,
-          Consumer: ({ children }) => (typeof children === "function" ? children(defaultValue) : null),
+          Consumer: ({ children }) =>
+            typeof children === "function" ? children(defaultValue) : null,
         });
 
   const mock = {

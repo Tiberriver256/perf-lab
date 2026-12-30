@@ -78,7 +78,10 @@ test("profileStatefulSequence: detects O(K^2) CPU growth and unbounded array ret
     `expected superlinear alpha_seq >= 1.4 for O(K^2) sequence, got ${res.alpha_seq}`,
   );
   assert.equal(res.isSuperlinear, true);
-  assert.ok(res.earlyVsLateRatio >= 1.4, `expected late/early >= 1.4x, got ${res.earlyVsLateRatio}`);
+  assert.ok(
+    res.earlyVsLateRatio >= 1.4,
+    `expected late/early >= 1.4x, got ${res.earlyVsLateRatio}`,
+  );
   assert.equal(res.retainedState.isUnboundedGrowth, true);
   assert.ok(res.retainedState.collectionBreakdown.arrays >= 140);
 
@@ -268,14 +271,23 @@ test("profileReactInteractions: flags useEffect -> setState cascades and re-rend
   });
 
   assert.equal(report.effectCascades.detected, true);
-  assert.ok(report.effectCascades.updateCascades >= 4, `expected >= 4 update cascades, got ${report.effectCascades.updateCascades}`);
-  assert.ok(report.effectCascades.maxCascadeDepth >= 2, `expected cascade depth >= 2, got ${report.effectCascades.maxCascadeDepth}`);
+  assert.ok(
+    report.effectCascades.updateCascades >= 4,
+    `expected >= 4 update cascades, got ${report.effectCascades.updateCascades}`,
+  );
+  assert.ok(
+    report.effectCascades.maxCascadeDepth >= 2,
+    `expected cascade depth >= 2, got ${report.effectCascades.maxCascadeDepth}`,
+  );
   assert.equal(report.effectCascades.infiniteLoopDetected, false);
-  assert.ok(report.rerenderAmplification >= 2.5, `expected amplification >= 2.5x, got ${report.rerenderAmplification}`);
+  assert.ok(
+    report.rerenderAmplification >= 2.5,
+    `expected amplification >= 2.5x, got ${report.rerenderAmplification}`,
+  );
 
-  const kinds = report.findings.map((f) => f.kind);
-  assert.ok(kinds.includes("effect-setState-cascade"));
-  assert.ok(kinds.includes("rerender-amplification"));
+  const kinds = new Set(report.findings.map((f) => f.kind));
+  assert.ok(kinds.has("effect-setState-cascade"));
+  assert.ok(kinds.has("rerender-amplification"));
 });
 
 test("profileReactInteractions: catches infinite useEffect -> setState loop safely", async () => {
@@ -297,7 +309,9 @@ test("profileReactInteractions: catches infinite useEffect -> setState loop safe
   assert.equal(report.effectCascades.detected, true);
   assert.equal(report.effectCascades.infiniteLoopDetected, true);
   assert.equal(report.effectCascades.maxCascadeDepth, 10);
-  assert.ok(report.findings.some((f) => f.kind === "effect-setState-cascade" && f.infiniteLoopDetected));
+  assert.ok(
+    report.findings.some((f) => f.kind === "effect-setState-cascade" && f.infiniteLoopDetected),
+  );
 });
 
 test("profileReactInteractions: supports nested child components, useReducer, useRef, prop updates, and browser globals", async () => {
@@ -341,13 +355,14 @@ test("profileReactInteractions: detects superlinear update cost across interacti
     const [entries, setEntries] = useState([]);
     // Real-world React interaction bug: unbounded list where every click re-renders
     // and re-sorts all accumulated entries into elements (O(K^2) total work across K clicks).
-    const sorted = [...entries].sort((a, b) => b.localeCompare(a));
+    const sorted = [...entries].toSorted((a, b) => b.localeCompare(a));
     return createElement(
       "div",
       null,
       createElement("button", {
         id: "add",
-        onClick: () => setEntries((prev) => [...prev, `entry-${String(prev.length).padStart(4, "0")}`]),
+        onClick: () =>
+          setEntries((prev) => [...prev, `entry-${String(prev.length).padStart(4, "0")}`]),
       }),
       createElement(
         "ul",
@@ -453,7 +468,10 @@ test("synthesizeStoreState('zustand') supports empty, loading, and hydrated mode
   const hydratedStore = synthesizeStoreState("zustand", { itemCount: 40, mode: "hydrated" });
   assert.equal(hydratedStore.getState().items.length, 40);
   assert.equal(hydratedStore.getState().hydrated, true);
-  assert.equal(hydratedStore((s) => s.items.length), 40);
+  assert.equal(
+    hydratedStore((s) => s.items.length),
+    40,
+  );
 
   let notified = 0;
   const unsub = hydratedStore.subscribe((next, prev) => {
@@ -537,7 +555,10 @@ test("synthesizeStoreState('xstate') supports empty, loading, and hydrated actor
 
 test("synthesizeStoreState throws on unknown framework or mode", () => {
   assert.throws(() => synthesizeStoreState("unknown-store"), /Unsupported store framework/);
-  assert.throws(() => synthesizeStoreState("zustand", { mode: "broken" }), /Unsupported store mode/);
+  assert.throws(
+    () => synthesizeStoreState("zustand", { mode: "broken" }),
+    /Unsupported store mode/,
+  );
 });
 
 // ---------------------------------------------------------------------------

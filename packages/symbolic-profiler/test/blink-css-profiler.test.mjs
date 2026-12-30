@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   NETWORK_PROFILES,
@@ -306,7 +305,10 @@ test("analyzeCssCost detects :has(), deep selectors, backdrop-filter blur, layou
   assert.equal(report.counts.layoutTransitions, 2);
   assert.equal(report.counts.complexUniversal, 1);
   assert.equal(report.riskLevel, "high");
-  assert.ok(report.styleRecalcWeight >= 50, `expected high weight, got ${report.styleRecalcWeight}`);
+  assert.ok(
+    report.styleRecalcWeight >= 50,
+    `expected high weight, got ${report.styleRecalcWeight}`,
+  );
   assert.ok(report.estimatedRecalcMsPer1kNodes > 4);
 
   const layoutTransFindings = report.findings.filter((f) => f.type === "layout-transition");

@@ -48,7 +48,8 @@ for (let i = 0; i < argv.length; i++) {
   if (a === "-h" || a === "--help") opts.help = true;
   else if (a === "--list") opts.listTools = true;
   else if (a === "--root" && argv[i + 1]) opts.rootDir = argv[++i];
-  else if (a === "--include" && argv[i + 1]) opts.include.push(...argv[++i].split(",").filter(Boolean));
+  else if (a === "--include" && argv[i + 1])
+    opts.include.push(...argv[++i].split(",").filter(Boolean));
   else if (a === "--entry" && argv[i + 1]) opts.entry = argv[++i];
   else if (a === "--only" && argv[i + 1]) opts.only.push(...argv[++i].split(",").filter(Boolean));
   else if (a === "--skip" && argv[i + 1]) opts.skip.push(...argv[++i].split(",").filter(Boolean));
@@ -134,7 +135,8 @@ const profile = detectRepoProfile(resolvedRoot);
 const resolvedInclude = opts.include.length > 0 ? opts.include : profile.include;
 const onlySet = opts.only.length > 0 ? new Set(opts.only) : null;
 const skipSet = new Set(opts.skip);
-const willRunStatic = !opts.symbolicOnly && !(onlySet && onlySet.size === 1 && onlySet.has("symbolic-profiler"));
+const willRunStatic =
+  !opts.symbolicOnly && !(onlySet && onlySet.size === 1 && onlySet.has("symbolic-profiler"));
 const willRunSymbolic =
   opts.symbolic !== false &&
   !skipSet.has("symbolic-profiler") &&
@@ -204,12 +206,15 @@ if (opts.writeBaseline) {
 let output = "";
 if (opts.format === "json") output = JSON.stringify(report, null, 2);
 else if (opts.format === "sarif") output = JSON.stringify(formatSarif(report), null, 2);
-else if (opts.format === "markdown" || opts.format === "md") output = formatMarkdown(report, opts.limit);
+else if (opts.format === "markdown" || opts.format === "md")
+  output = formatMarkdown(report, opts.limit);
 else output = formatText(report, opts.limit);
 
 if (opts.outFile) {
   fs.writeFileSync(path.resolve(opts.outFile), output);
-  progress.notice(`Wrote ${opts.format} report (${report.summary.totalFindings} findings) to ${opts.outFile}`);
+  progress.notice(
+    `Wrote ${opts.format} report (${report.summary.totalFindings} findings) to ${opts.outFile}`,
+  );
 } else {
   console.log(output);
 }

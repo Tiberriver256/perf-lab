@@ -263,7 +263,9 @@ async function main() {
     }),
   );
 
-  console.log("\n=== ROUND 4: MULTI-FILE ESBUILD SLICE BUNDLER BENCHMARK (ZERO MANUAL MOCKS!) ===\n");
+  console.log(
+    "\n=== ROUND 4: MULTI-FILE ESBUILD SLICE BUNDLER BENCHMARK (ZERO MANUAL MOCKS!) ===\n",
+  );
   for (const r of results) {
     console.log(
       `${r.name}  [modules=${r.moduleCount} | LOC=${r.bundledLoc} | mocks=0 | valid .cpuprofile=${r.validCpuProfile ? "YES" : "NO"}]`,
@@ -275,7 +277,9 @@ async function main() {
     );
     console.log(`  Projected Top3 : ${r.predTop3}`);
     console.log(`  Real V8 Top3   : ${r.gtTop3}`);
-    console.log(`  Hotspot Match  : Top-1=${r.top1Match ? "YES" : "NO"} | Top-3=${r.top3Overlap}\n`);
+    console.log(
+      `  Hotspot Match  : Top-1=${r.top1Match ? "YES" : "NO"} | Top-3=${r.top3Overlap}\n`,
+    );
   }
 }
 

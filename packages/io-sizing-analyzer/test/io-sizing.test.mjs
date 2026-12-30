@@ -33,7 +33,7 @@ test("detects quadratic Buffer.concat, unbounded response.text().slice(), and un
     );
 
     const res = analyzeIoSizing({ rootDir: dir });
-    const kinds = res.findings.map((f) => f.kind).sort();
+    const kinds = res.findings.map((f) => f.kind).toSorted();
     assert.deepEqual(kinds, [
       "quadratic-buffer-concat",
       "unbatched-sqlite-write-loop",

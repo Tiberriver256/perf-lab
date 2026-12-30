@@ -3,9 +3,25 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "cli", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "cli",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -49,7 +65,13 @@ export function analyzeIoSizing(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(Buffer\.concat|readFile|response\.text|\.prepare\()/.test(text)) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
 
     function visitFn(fnNode, fnName) {
@@ -79,8 +101,13 @@ export function analyzeIoSizing(options) {
       // 2. Unbounded readFile / readFileSync / response.text() followed by slice/subarray/max-size rejection
       // Skip /proc/ reads and tiny thumbnail helpers
       if (!/\/proc\/|qlmanage|thumbnail/i.test(fnText)) {
-        const hasUnboundedRead = /\b(readFile|readFileSync)\s*\(|\bresponse\.text\s*\(/.test(fnText);
-        const hasPostReadCap = /\.(slice|subarray)\s*\(|\.length\s*>\s*[A-Z0-9_]{3,}|\.length\s*<=\s*[A-Z0-9_]{3,}/.test(fnText);
+        const hasUnboundedRead = /\b(readFile|readFileSync)\s*\(|\bresponse\.text\s*\(/.test(
+          fnText,
+        );
+        const hasPostReadCap =
+          /\.(slice|subarray)\s*\(|\.length\s*>\s*[A-Z0-9_]{3,}|\.length\s*<=\s*[A-Z0-9_]{3,}/.test(
+            fnText,
+          );
         const hasPreStatCap = /\b(stat|statSync|fstat|content-length)\b/i.test(fnText);
         if (hasUnboundedRead && hasPostReadCap && !hasPreStatCap) {
           findings.push({
@@ -89,7 +116,9 @@ export function analyzeIoSizing(options) {
             file: relFile,
             fn: fnName,
             line: getLine(sf, fnNode),
-            snippet: fnText.match(/(?:readFileSync?|response\.text)\([^)]*\)/)?.[0]?.slice(0, 100) ?? "unbounded read",
+            snippet:
+              fnText.match(/(?:readFileSync?|response\.text)\([^)]*\)/)?.[0]?.slice(0, 100) ??
+              "unbounded read",
           });
         }
       }
@@ -104,10 +133,7 @@ export function analyzeIoSizing(options) {
               ts.isPropertyAccessExpression(n.expression) &&
               n.expression.name.text === "transaction");
           const nextInLoop =
-            inLoop ||
-            ts.isForStatement(n) ||
-            ts.isForOfStatement(n) ||
-            ts.isWhileStatement(n);
+            inLoop || ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isWhileStatement(n);
 
           if (
             nextInLoop &&

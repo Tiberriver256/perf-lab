@@ -142,10 +142,11 @@ test("duplicate-path-decode-or-stat: flags duplicate sharp/stat/readFile/existsS
       const res = analyzeSubprocessRedundancy({ rootDir: dir });
       const hits = res.findings.filter((f) => f.rule === "duplicate-path-decode-or-stat");
       assert.equal(hits.length, 3);
-      assert.deepEqual(
-        hits.map((h) => h.fn).sort(),
-        ["checkImage", "loadConfig", "processImage"],
-      );
+      assert.deepEqual(hits.map((h) => h.fn).toSorted(), [
+        "checkImage",
+        "loadConfig",
+        "processImage",
+      ]);
       assert.equal(res.summary.total, 3);
       assert.equal(res.summary.byRule["duplicate-path-decode-or-stat"], 3);
     },

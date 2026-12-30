@@ -3,14 +3,31 @@ import path from "node:path";
 import ts from "typescript";
 
 const DEFAULT_IGNORE_DIRS = new Set([
-  "node_modules", "dist", "build", ".turbo", ".next", "__tests__", "__mocks__",
-  "generated", "coverage", ".git", "fixtures", "testing", "scripts",
-  "test", "tests", "bench", "evals", "vendor",
+  "node_modules",
+  "dist",
+  "build",
+  ".turbo",
+  ".next",
+  "__tests__",
+  "__mocks__",
+  "generated",
+  "coverage",
+  ".git",
+  "fixtures",
+  "testing",
+  "scripts",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
-const MUTATING_RE = /\b(write|append|rename|unlink|rm|rmdir|mkdir|chmod|chown|copy|move|delete|remove|insert|update|upsert|create|save|set|put|post|patch|commit|stage|add|push|reset|checkout|install|uninstall|publish|sync|fsync|close|destroy|kill|abort|send|emit|flush|drain|migrate|promote|lock|unlock|acquire|release|waitForSelector|waitFor\w*|click|check|fill|type|press|goto|evaluate)\b/i;
+const MUTATING_RE =
+  /\b(write|append|rename|unlink|rm|rmdir|mkdir|chmod|chown|copy|move|delete|remove|insert|update|upsert|create|save|set|put|post|patch|commit|stage|add|push|reset|checkout|install|uninstall|publish|sync|fsync|close|destroy|kill|abort|send|emit|flush|drain|migrate|promote|lock|unlock|acquire|release|waitForSelector|waitFor\w*|click|check|fill|type|press|goto|evaluate)\b/i;
 
-const IO_BOUNDARY_RE = /\b(readFile|readdir|stat|lstat|realpath|access|open|fsync|fetch|request|get|list|load|resolve|discover|inspect|find|query|select|exec|execFile|spawn|runGit|git|rpc|call|invoke|probe|check|lookup|(?:fetch|read|load|list|resolve|discover|inspect|find)[A-Z]\w*)\b/;
+const IO_BOUNDARY_RE =
+  /\b(readFile|readdir|stat|lstat|realpath|access|open|fsync|fetch|request|get|list|load|resolve|discover|inspect|find|query|select|exec|execFile|spawn|runGit|git|rpc|call|invoke|probe|check|lookup|(?:fetch|read|load|list|resolve|discover|inspect|find)[A-Z]\w*)\b/;
 
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -41,7 +58,9 @@ function collectIdentifiers(node, out = new Set()) {
     out.add(node.text);
     return;
   }
-  ts.forEachChild(node, (c) => { collectIdentifiers(c, out); });
+  ts.forEachChild(node, (c) => {
+    collectIdentifiers(c, out);
+  });
 }
 
 function collectBindingNames(name, out = new Set()) {
@@ -60,12 +79,16 @@ function findAwaitExpressions(node, out = []) {
     out.push(node);
     return;
   }
-  ts.forEachChild(node, (c) => { findAwaitExpressions(c, out); });
+  ts.forEachChild(node, (c) => {
+    findAwaitExpressions(c, out);
+  });
 }
 
 function getStatementInfo(stmt, sf) {
   const awaits = [];
-  ts.forEachChild(stmt, (c) => { findAwaitExpressions(c, awaits); });
+  ts.forEachChild(stmt, (c) => {
+    findAwaitExpressions(c, awaits);
+  });
   const writes = new Set();
   const reads = new Set();
 
@@ -112,14 +135,25 @@ export function analyzeAsyncWaterfalls(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (!text.includes("await")) continue;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
     const relFile = path.relative(rootDir, file);
 
     function visit(node, fnName) {
       let currentFn = fnName;
       if (ts.isFunctionDeclaration(node) && node.name) currentFn = node.name.text;
       else if (ts.isMethodDeclaration(node) && node.name) currentFn = node.name.getText(sf);
-      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && ts.isFunctionLike(node.initializer)) {
+      else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isFunctionLike(node.initializer)
+      ) {
         currentFn = node.name.text;
       }
 
@@ -150,7 +184,9 @@ export function analyzeAsyncWaterfalls(options) {
             for (const w of info.writes) writtenBy.set(w, i);
           }
 
-          const eligible = independentRoots.filter((info) => info.isIoBoundary && (includeMutating || !info.isMutating));
+          const eligible = independentRoots.filter(
+            (info) => info.isIoBoundary && (includeMutating || !info.isMutating),
+          );
           if (eligible.length >= minIndependentAwaits) {
             const anyMut = eligible.some((e) => e.isMutating);
             findings.push({
@@ -162,14 +198,20 @@ export function analyzeAsyncWaterfalls(options) {
               endLine: eligible[eligible.length - 1].line,
               independentCount: eligible.length,
               mutating: anyMut,
-              awaits: eligible.map((e) => ({ line: e.line, expr: e.awaits[0].expression.getText(sf).slice(0, 100) })),
+              awaits: eligible.map((e) => ({
+                line: e.line,
+                expr: e.awaits[0].expression.getText(sf).slice(0, 100),
+              })),
             });
           }
           run = [];
         };
 
         for (const info of infos) {
-          if (info.awaits.length > 0 && (ts.isVariableStatement(info.stmt) || ts.isExpressionStatement(info.stmt))) {
+          if (
+            info.awaits.length > 0 &&
+            (ts.isVariableStatement(info.stmt) || ts.isExpressionStatement(info.stmt))
+          ) {
             run.push(info);
           } else if (ts.isVariableStatement(info.stmt) && info.awaits.length === 0) {
             // Pure sync variable binding between awaits: keep run alive if it doesn't mutate external state
@@ -201,7 +243,10 @@ export function analyzeAsyncWaterfalls(options) {
               endLine: sf.getLineAndCharacterOfPosition(node.getEnd()).line + 1,
               independentCount: ioAwaits.length,
               mutating: mutAwaits.length > 0,
-              awaits: ioAwaits.map((a) => ({ line: getLine(sf, a), expr: a.expression.getText(sf).slice(0, 100) })),
+              awaits: ioAwaits.map((a) => ({
+                line: getLine(sf, a),
+                expr: a.expression.getText(sf).slice(0, 100),
+              })),
             });
           }
         }

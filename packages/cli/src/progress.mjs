@@ -85,14 +85,18 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
       const stack = `include=[${include.join(", ")}]${hasReact ? " · React" : ""}`;
       writeLine(`${c.bold(c.cyan("perf-lab"))} scanning ${c.bold(rootDir)} ${c.dim(`(${stack})`)}`);
       if (isTTY && runSymbolic) {
-        writeLine(c.dim("  Tip: press Ctrl+C anytime during symbolic profiling to render partial results."));
+        writeLine(
+          c.dim("  Tip: press Ctrl+C anytime during symbolic profiling to render partial results."),
+        );
       }
     },
 
     onStaticProgress(ev) {
       if (ev.phase === "start") {
         staticStartMs = performance.now();
-        writeLine(`${c.bold(`Phase 1/${totalPhases}`)} · Static & V8 Bytecode (${ev.total} analyzers)`);
+        writeLine(
+          `${c.bold(`Phase 1/${totalPhases}`)} · Static & V8 Bytecode (${ev.total} analyzers)`,
+        );
         return;
       }
       if (ev.phase === "tool:start") {
@@ -111,7 +115,9 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
           );
         } else if (ev.count > 0 && (ev.ms >= 1500 || now - lastNonTtyLogMs >= 4000)) {
           lastNonTtyLogMs = now;
-          writeLine(`  [${ev.completed}/${ev.total}] ${ev.id}: ${ev.count} findings (${formatDuration(ev.ms)})`);
+          writeLine(
+            `  [${ev.completed}/${ev.total}] ${ev.id}: ${ev.count} findings (${formatDuration(ev.ms)})`,
+          );
         }
       }
     },
@@ -180,7 +186,9 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
       }
       if (ev.phase === "target:error") {
         if (!isTTY && ev.timedOut) {
-          writeLine(`  [${ev.index}/${ev.total}] timeout: ${ev.relPath}#${ev.exportName} (${formatDuration(ev.durationMs)})`);
+          writeLine(
+            `  [${ev.index}/${ev.total}] timeout: ${ev.relPath}#${ev.exportName} (${formatDuration(ev.durationMs)})`,
+          );
         }
         return;
       }
@@ -192,12 +200,11 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
     },
 
     endSymbolic(sym) {
-      const parts = [
-        `${sym.targetsProfiled} profiled`,
-        `${sym.targetsFailed} skipped/failed`,
-      ];
-      if (sym.summary.superlinearCount > 0) parts.push(c.red(`${sym.summary.superlinearCount} superlinear`));
-      if (sym.summary.serialWaterfallCount > 0) parts.push(c.yellow(`${sym.summary.serialWaterfallCount} serial waterfall`));
+      const parts = [`${sym.targetsProfiled} profiled`, `${sym.targetsFailed} skipped/failed`];
+      if (sym.summary.superlinearCount > 0)
+        parts.push(c.red(`${sym.summary.superlinearCount} superlinear`));
+      if (sym.summary.serialWaterfallCount > 0)
+        parts.push(c.yellow(`${sym.summary.serialWaterfallCount} serial waterfall`));
       const suffix = sym.aborted ? " (partial)" : "";
       writeLine(
         `  ${c.green("✓")} Symbolic pass done${suffix} in ${c.bold(formatDuration(sym.summary.totalDurationMs))} — ${parts.join(", ")}`,

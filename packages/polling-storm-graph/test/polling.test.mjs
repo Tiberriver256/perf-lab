@@ -19,11 +19,15 @@ test("flags unbounded setInterval & static refetchInterval, skips visibility-gua
     );
 
     const res = analyzePollingStorms({ rootDir: dir });
-    assert.equal(res.findings.length, 2, `expected 2 findings, got ${JSON.stringify(res.findings)}`);
-    assert.deepEqual(
-      res.findings.map((f) => f.kind).sort(),
-      ["static-refetchInterval", "unbounded-setInterval"],
+    assert.equal(
+      res.findings.length,
+      2,
+      `expected 2 findings, got ${JSON.stringify(res.findings)}`,
     );
+    assert.deepEqual(res.findings.map((f) => f.kind).toSorted(), [
+      "static-refetchInterval",
+      "unbounded-setInterval",
+    ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

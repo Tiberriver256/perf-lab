@@ -149,10 +149,14 @@ function formatHotspotList(hotspots) {
 
 export function formatText(result, { resolvedMode, multiPath }) {
   const lines = [];
-  lines.push(`Target: ${result.filename}#${result.exportName} (mode: ${resolvedMode}${multiPath ? ", multi-path" : ""})`);
+  lines.push(
+    `Target: ${result.filename}#${result.exportName} (mode: ${resolvedMode}${multiPath ? ", multi-path" : ""})`,
+  );
   if (result.bundle?.bundled) {
     const kb = result.bundle.bundledKb != null ? `, ${result.bundle.bundledKb} KB` : "";
-    lines.push(`Bundle: ${result.bundle.moduleCount} modules, ${result.bundle.bundledLoc} LOC${kb}`);
+    lines.push(
+      `Bundle: ${result.bundle.moduleCount} modules, ${result.bundle.bundledLoc} LOC${kb}`,
+    );
   }
   lines.push(
     `Concolic: ${result.concolic.pathsExplored} paths | cost ${result.concolic.seedCost} -> ${result.concolic.bestCost} (${result.concolic.slowPathGain}x)`,
@@ -169,18 +173,24 @@ export function formatText(result, { resolvedMode, multiPath }) {
     }
     lines.push(`Top projected hotspots: ${formatHotspotList(result.hotspots)}`);
   } else {
-    lines.push(`Global symbolic alpha: ${result.scaling.globalAlpha} (R^2=${result.scaling.globalR2})`);
+    lines.push(
+      `Global symbolic alpha: ${result.scaling.globalAlpha} (R^2=${result.scaling.globalR2})`,
+    );
     lines.push(
       `Calibration (N=${result.calibration.calN}): ${result.calibration.calPerCallMs}ms/call -> Projected CPU (N=${result.projection.largeN}): ${result.projection.predictedLargeMs}ms/call (${result.projection.effectiveScale}x)`,
     );
-    if (result.ioBreakdown && (result.ioBreakdown.totalIoOps > 0 || result.ioBreakdown.totalAwaits > 0)) {
+    if (
+      result.ioBreakdown &&
+      (result.ioBreakdown.totalIoOps > 0 || result.ioBreakdown.totalAwaits > 0)
+    ) {
       lines.push(
         `I/O Wall-Time (${result.ioBreakdown.ioPattern}): ops=${result.ioBreakdown.totalIoOps}->${result.ioBreakdown.predictedIoOps}, serialDepth=${result.ioBreakdown.serialAwaitDepth}, parallelBatches=${result.ioBreakdown.parallelBatches}, ioAlpha=${result.ioBreakdown.ioAlpha} -> I/O=${result.ioBreakdown.predictedIoWallMs}ms, TotalWall=${result.ioBreakdown.predictedTotalWallMs}ms (wallAlpha=${result.ioBreakdown.wallAlpha})`,
       );
     }
     if (result.comparison) {
       const c = result.comparison;
-      const engine = result.chromium?.engine ?? (result.chromium?.available ? "chromium-cdp" : "unavailable");
+      const engine =
+        result.chromium?.engine ?? (result.chromium?.available ? "chromium-cdp" : "unavailable");
       lines.push(
         `Chromium comparison (${engine}): top1Match=${c.top1Match}, fileCosine=${c.fileCosine}, rolledUpCosine=${c.rolledUpCosine}, latencyRatio=${c.latencyRatio}`,
       );
@@ -199,7 +209,9 @@ export function formatMarkdown(result, { resolvedMode, multiPath }) {
   lines.push("| --- | --- |");
   lines.push(`| Mode | \`${resolvedMode}${multiPath ? " (multi-path)" : ""}\` |`);
   if (result.bundle?.bundled) {
-    lines.push(`| Bundle | ${result.bundle.moduleCount} modules, ${result.bundle.bundledLoc} LOC |`);
+    lines.push(
+      `| Bundle | ${result.bundle.moduleCount} modules, ${result.bundle.bundledLoc} LOC |`,
+    );
   }
   lines.push(
     `| Concolic Search | ${result.concolic.pathsExplored} paths (cost ${result.concolic.seedCost} -> ${result.concolic.bestCost}, ${result.concolic.slowPathGain}x) |`,
@@ -215,15 +227,24 @@ export function formatMarkdown(result, { resolvedMode, multiPath }) {
     lines.push("| Path | Weight | Alpha | Cal (ms) | Projected CPU (ms) |");
     lines.push("| --- | ---: | ---: | ---: | ---: |");
     for (const p of result.paths ?? []) {
-      lines.push(`| \`${p.label}\` | ${p.weight} | ${p.globalAlpha} | ${p.calPerCallMs} | ${p.predictedLargeMs} |`);
+      lines.push(
+        `| \`${p.label}\` | ${p.weight} | ${p.globalAlpha} | ${p.calPerCallMs} | ${p.predictedLargeMs} |`,
+      );
     }
   } else {
-    lines.push(`| Global Symbolic Alpha | ${result.scaling.globalAlpha} (R^2 = ${result.scaling.globalR2}) |`);
-    lines.push(`| Calibration (N=${result.calibration.calN}) | ${result.calibration.calPerCallMs} ms/call |`);
+    lines.push(
+      `| Global Symbolic Alpha | ${result.scaling.globalAlpha} (R^2 = ${result.scaling.globalR2}) |`,
+    );
+    lines.push(
+      `| Calibration (N=${result.calibration.calN}) | ${result.calibration.calPerCallMs} ms/call |`,
+    );
     lines.push(
       `| Projected CPU (N=${result.projection.largeN}) | ${result.projection.predictedLargeMs} ms/call (${result.projection.effectiveScale}x) |`,
     );
-    if (result.ioBreakdown && (result.ioBreakdown.totalIoOps > 0 || result.ioBreakdown.totalAwaits > 0)) {
+    if (
+      result.ioBreakdown &&
+      (result.ioBreakdown.totalIoOps > 0 || result.ioBreakdown.totalAwaits > 0)
+    ) {
       lines.push(
         `| I/O Wall-Time (${result.ioBreakdown.ioPattern}) | ${result.ioBreakdown.predictedIoWallMs} ms I/O, ${result.ioBreakdown.predictedTotalWallMs} ms total (wallAlpha=${result.ioBreakdown.wallAlpha}) |`,
       );
@@ -232,7 +253,8 @@ export function formatMarkdown(result, { resolvedMode, multiPath }) {
 
   if (result.comparison) {
     const c = result.comparison;
-    const engine = result.chromium?.engine ?? (result.chromium?.available ? "chromium-cdp" : "unavailable");
+    const engine =
+      result.chromium?.engine ?? (result.chromium?.available ? "chromium-cdp" : "unavailable");
     lines.push("");
     lines.push(`## Chromium CDP Comparison (\`${engine}\`)`);
     lines.push("");
@@ -306,7 +328,9 @@ export function formatDirectoryMarkdown(report) {
   lines.push("");
   lines.push("## Ranked Bottlenecks");
   lines.push("");
-  lines.push("| Rank | Risk | Target | Alpha | I/O Pattern | Projected CPU (ms) | Projected Wall (ms) | Top Hotspot | Reasons |");
+  lines.push(
+    "| Rank | Risk | Target | Alpha | I/O Pattern | Projected CPU (ms) | Projected Wall (ms) | Top Hotspot | Reasons |",
+  );
   lines.push("| ---: | --- | --- | ---: | --- | ---: | ---: | --- | --- |");
   for (const r of report.ranked.slice(0, 25)) {
     const hotspot = r.topHotspot ? `\`${r.topHotspot.fn}\` (${r.topHotspot.pct}%)` : "-";
@@ -359,14 +383,20 @@ export async function runCli(argv = process.argv.slice(2)) {
     console.error(`Invalid --format "${opts.format}". Expected one of: text, markdown, json.`);
     return 1;
   }
-  if (opts.largeN !== null && opts.largeN !== "auto" && (!Number.isFinite(opts.largeN) || opts.largeN <= 0)) {
+  if (
+    opts.largeN !== null &&
+    opts.largeN !== "auto" &&
+    (!Number.isFinite(opts.largeN) || opts.largeN <= 0)
+  ) {
     console.error(`Invalid --large-n "${opts.largeN}". Expected a positive number or "auto".`);
     return 1;
   }
 
   if (opts.dir) {
     if (!Number.isFinite(opts.maxTargets) || opts.maxTargets < 0) {
-      console.error(`Invalid --max-targets "${opts.maxTargets}". Expected a non-negative number (0 = all).`);
+      console.error(
+        `Invalid --max-targets "${opts.maxTargets}". Expected a non-negative number (0 = all).`,
+      );
       return 1;
     }
     const report = await scanDirectory({
@@ -402,7 +432,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
 
   if (!VALID_MODES.has(opts.mode)) {
-    console.error(`Invalid --mode "${opts.mode}". Expected one of: auto, function, react, browser-route.`);
+    console.error(
+      `Invalid --mode "${opts.mode}". Expected one of: auto, function, react, browser-route.`,
+    );
     return 1;
   }
 
@@ -410,7 +442,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   const resolvedMode = resolveMode(absFile, opts.mode, opts.compareChromium);
 
   if (opts.multiPath && resolvedMode !== "function") {
-    console.error(`--multi-path is only supported in function mode (resolved mode: ${resolvedMode}).`);
+    console.error(
+      `--multi-path is only supported in function mode (resolved mode: ${resolvedMode}).`,
+    );
     return 1;
   }
 

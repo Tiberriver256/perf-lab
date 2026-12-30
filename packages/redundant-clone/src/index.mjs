@@ -109,7 +109,8 @@ function unwrapExpr(node) {
   let cur = node;
   while (cur) {
     if (ts.isParenthesizedExpression(cur)) cur = cur.expression;
-    else if (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur)) cur = cur.expression;
+    else if (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isNonNullExpression(cur))
+      cur = cur.expression;
     else if (ts.isAwaitExpression(cur)) cur = cur.expression;
     else break;
   }
@@ -136,10 +137,7 @@ function getCloneInfo(node, sf) {
     return { kind: "structuredClone", callNode: u, arg: unwrapExpr(u.arguments[0]) };
   }
 
-  if (
-    ts.isPropertyAccessExpression(callee) &&
-    callee.getText(sf) === "JSON.parse"
-  ) {
+  if (ts.isPropertyAccessExpression(callee) && callee.getText(sf) === "JSON.parse") {
     const inner = unwrapExpr(u.arguments[0]);
     if (
       ts.isCallExpression(inner) &&
@@ -147,7 +145,11 @@ function getCloneInfo(node, sf) {
       ts.isPropertyAccessExpression(unwrapExpr(inner.expression)) &&
       unwrapExpr(inner.expression).getText(sf) === "JSON.stringify"
     ) {
-      return { kind: "JSON.parse(JSON.stringify(...))", callNode: u, arg: unwrapExpr(inner.arguments[0]) };
+      return {
+        kind: "JSON.parse(JSON.stringify(...))",
+        callNode: u,
+        arg: unwrapExpr(inner.arguments[0]),
+      };
     }
   }
 
@@ -278,7 +280,12 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
   // Pass 1: collect local aliases (`const sub = copy.items; const alias = copy;`)
   function collectAliases(node) {
     if (node !== scopeBlock && ts.isFunctionLike(node)) return;
-    if (node.getStart(sf) >= declEndPos && ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+    if (
+      node.getStart(sf) >= declEndPos &&
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer
+    ) {
       const root = getRootIdentifier(node.initializer);
       if (root && aliases.has(root)) {
         aliases.add(node.name.text);
@@ -306,7 +313,10 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
             closureMutates = true;
             mutations.push({ node: inner, reason: `delete ${inner.expression.getText(sf)}` });
           }
-        } else if (ts.isCallExpression(inner) && ts.isPropertyAccessExpression(unwrapExpr(inner.expression))) {
+        } else if (
+          ts.isCallExpression(inner) &&
+          ts.isPropertyAccessExpression(unwrapExpr(inner.expression))
+        ) {
           const expr = unwrapExpr(inner.expression);
           const root = getRootIdentifier(expr.expression);
           if (root && aliases.has(root) && MUTATING_METHODS.has(expr.name.text)) {
@@ -341,7 +351,8 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
       const leftRoot = getRootIdentifier(node.left);
       if (leftRoot && aliases.has(leftRoot)) {
         // Reassigning a bare `let copy = ...` vs mutating a property of `copy`
-        const isBareSelfReassign = ts.isIdentifier(unwrapExpr(node.left)) && unwrapExpr(node.left).text === varName;
+        const isBareSelfReassign =
+          ts.isIdentifier(unwrapExpr(node.left)) && unwrapExpr(node.left).text === varName;
         if (!isBareSelfReassign) {
           mutations.push({ node, reason: `assignment to \`${node.left.getText(sf)}\`` });
         }
@@ -357,7 +368,8 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
     // 2. Prefix/Postfix ++ / -- on property of copy
     if (
       (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
-      (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)
+      (node.operator === ts.SyntaxKind.PlusPlusToken ||
+        node.operator === ts.SyntaxKind.MinusMinusToken)
     ) {
       const root = getRootIdentifier(node.operand);
       if (root && aliases.has(root)) {
@@ -402,7 +414,11 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
             const argU = unwrapExpr(arg);
             const argRoot = getRootIdentifier(argU);
             if (argRoot && aliases.has(argRoot)) {
-              if (ts.isIdentifier(argU) && argU.text === varName && (method === "set" || method === "push" || method === "add" || method === "unshift")) {
+              if (
+                ts.isIdentifier(argU) &&
+                argU.text === varName &&
+                (method === "set" || method === "push" || method === "add" || method === "unshift")
+              ) {
                 escapes = true;
               } else if (MUTATING_HELPER_RE.test(method)) {
                 mutations.push({ node, reason: `passed to mutating helper \`.${method}()\`` });
@@ -538,7 +554,8 @@ export function analyzeRedundantClones(options = {}) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(structuredClone|JSON\.parse)/.test(text)) continue;
 
-    const scriptKind = file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+    const scriptKind =
+      file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind);
     const relFile = path.relative(rootDir, file);
 
@@ -573,7 +590,12 @@ export function analyzeRedundantClones(options = {}) {
             // If referenced in a nested closure, mark as referenced at closure position (prevents false positive)
             function scanNested(inner) {
               if (ts.isIdentifier(inner) && freshVars.has(inner.text)) {
-                if (inner.parent && ts.isPropertyAccessExpression(inner.parent) && inner.parent.name === inner) return;
+                if (
+                  inner.parent &&
+                  ts.isPropertyAccessExpression(inner.parent) &&
+                  inner.parent.name === inner
+                )
+                  return;
                 freshVars.get(inner.text).refPositions.push(inner.getStart(sf));
               }
               ts.forEachChild(inner, scanNested);
@@ -594,8 +616,14 @@ export function analyzeRedundantClones(options = {}) {
             // Ignore declaration name itself
             if (node.parent === info.declNode && info.declNode.name === node) return;
             // Ignore property names (`obj.x`) and object keys (`{ x: 1 }`)
-            if (node.parent && ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) return;
-            if (node.parent && ts.isPropertyAssignment(node.parent) && node.parent.name === node) return;
+            if (
+              node.parent &&
+              ts.isPropertyAccessExpression(node.parent) &&
+              node.parent.name === node
+            )
+              return;
+            if (node.parent && ts.isPropertyAssignment(node.parent) && node.parent.name === node)
+              return;
             info.refPositions.push(node.getStart(sf));
           }
 
@@ -638,7 +666,12 @@ export function analyzeRedundantClones(options = {}) {
             const referencedAfterClone = info.refPositions.some((pos) => pos > cloneEnd);
             const sameLoopDepth = info.loopDepth === cloneLoopDepth;
 
-            if (!info.reassigned && sameLoopDepth && !referencedAfterClone && info.declNode.getEnd() < cloneStart) {
+            if (
+              !info.reassigned &&
+              sameLoopDepth &&
+              !referencedAfterClone &&
+              info.declNode.getEnd() < cloneStart
+            ) {
               flaggedFresh = true;
               findings.push({
                 rule: "clone-of-fresh-parse",
@@ -663,7 +696,12 @@ export function analyzeRedundantClones(options = {}) {
             const copyVar = node.parent.name.text;
             const scopeBlock = getEnclosingBlock(node.parent);
             if (scopeBlock) {
-              const { mutations, escapes } = analyzeCloneUsages(scopeBlock, copyVar, node.parent.getEnd(), sf);
+              const { mutations, escapes } = analyzeCloneUsages(
+                scopeBlock,
+                copyVar,
+                node.parent.getEnd(),
+                sf,
+              );
 
               if (mutations.length === 0 && !escapes) {
                 findings.push({
@@ -675,7 +713,10 @@ export function analyzeRedundantClones(options = {}) {
                   fn: fnName,
                   message: `\`${copyVar}\` is deep-cloned via \`${cloneInfo.kind}\` but never mutated or returned in its lexical scope; read the original directly.`,
                 });
-              } else if (mutations.length > 0 && areAllMutationsConditional(mutations, scopeBlock)) {
+              } else if (
+                mutations.length > 0 &&
+                areAllMutationsConditional(mutations, scopeBlock)
+              ) {
                 findings.push({
                   rule: "conditional-mutation-clone",
                   severity: nextInLoop ? "high" : "medium",

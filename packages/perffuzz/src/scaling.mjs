@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 
 function median(values) {
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = [...values].toSorted((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
@@ -56,5 +56,5 @@ export function fuzzScaling(targets, options = {}) {
     });
   }
 
-  return results.sort((a, b) => b.alpha - a.alpha);
+  return results.toSorted((a, b) => b.alpha - a.alpha);
 }

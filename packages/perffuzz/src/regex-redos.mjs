@@ -11,7 +11,11 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "generated",
   "coverage",
   ".git",
-  "test", "tests", "bench", "evals", "vendor",
+  "test",
+  "tests",
+  "bench",
+  "evals",
+  "vendor",
 ]);
 
 function walkSourceFiles(dir, ignoreDirs, out = []) {
@@ -36,7 +40,7 @@ function extractRegexesFromFile(filePath, rootDir) {
   const lines = src.split("\n");
   const results = [];
   const seen = new Set();
-  const reLiteral = /(?:[=(,:[\!?&|;]\s*|return\s+)\/((?:[^/\\\r\n]|\\.)+)\/([dgimsuvy]*)/g;
+  const reLiteral = /(?:[=(,:[!?&|;]\s*|return\s+)\/((?:[^/\\\r\n]|\\.)+)\/([dgimsuvy]*)/g;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -78,7 +82,10 @@ function buildProbes(pattern, n) {
   if (prefix) {
     probes.push({ label: `prefix(${prefix})+spaces+!`, str: prefix + " ".repeat(n) + "!" });
     probes.push({ label: `prefix(${prefix})+a+!`, str: prefix + "a".repeat(n) + "!" });
-    probes.push({ label: `rep(${prefix})+!`, str: (prefix + " ").repeat(Math.ceil(n / (prefix.length + 1))) + "!" });
+    probes.push({
+      label: `rep(${prefix})+!`,
+      str: (prefix + " ").repeat(Math.ceil(n / (prefix.length + 1))) + "!",
+    });
   }
   return probes;
 }

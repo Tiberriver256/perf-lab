@@ -49,13 +49,7 @@ export function createByteWeightedIoModel({
     const oomRatio = config.oomThresholdBytes > 0 ? safePeak / config.oomThresholdBytes : 0;
     const oomRisk = safePeak >= config.oomThresholdBytes;
     const severity =
-      oomRatio >= 2.0
-        ? "critical"
-        : oomRisk
-          ? "high"
-          : oomRatio >= 0.5
-            ? "medium"
-            : "low";
+      oomRatio >= 2.0 ? "critical" : oomRisk ? "high" : oomRatio >= 0.5 ? "medium" : "low";
     return {
       peakLiveBytes: safePeak,
       oomThresholdBytes: config.oomThresholdBytes,
@@ -260,16 +254,16 @@ function measureResultBytes(ret) {
   if (ret instanceof ArrayBuffer) return ret.byteLength;
   if (typeof ret === "string") return Buffer.byteLength(ret, "utf8");
   if (typeof ret === "object") {
-    return Math.max(
-      0,
-      Number(ret.peakLiveBytes ?? ret.resultBytes ?? ret.byteLength ?? 0) || 0,
-    );
+    return Math.max(0, Number(ret.peakLiveBytes ?? ret.resultBytes ?? ret.byteLength ?? 0) || 0);
   }
   return 0;
 }
 
 function buildStepSample(bytes, elapsedMs, memBefore, memAfter, trackerSnap, ret, ioModel) {
-  const retObj = ret && typeof ret === "object" && !ArrayBuffer.isView(ret) && !(ret instanceof ArrayBuffer) ? ret : null;
+  const retObj =
+    ret && typeof ret === "object" && !ArrayBuffer.isView(ret) && !(ret instanceof ArrayBuffer)
+      ? ret
+      : null;
   const heapDeltaBytes = Math.max(0, memAfter.heapUsed - memBefore.heapUsed);
   const externalDeltaBytes = Math.max(0, memAfter.external - memBefore.external);
   const arrayBuffersDeltaBytes = Math.max(0, memAfter.arrayBuffers - memBefore.arrayBuffers);
@@ -290,9 +284,7 @@ function buildStepSample(bytes, elapsedMs, memBefore, memAfter, trackerSnap, ret
     measureResultBytes(ret),
   );
   const peakLiveBytes =
-    explicitPeakBytes > 0
-      ? explicitPeakBytes
-      : Math.max(arrayBuffersDeltaBytes, heapDeltaBytes);
+    explicitPeakBytes > 0 ? explicitPeakBytes : Math.max(arrayBuffersDeltaBytes, heapDeltaBytes);
 
   const modelCostMs =
     ioModel.estimateCopyMs(copiedBytes) +
@@ -334,9 +326,7 @@ function finalizePayloadPressure(samples, ioModel, targetBytes) {
   );
 
   const byteAlpha =
-    allocPoints.length >= 2
-      ? Math.max(allocScaling.alpha, timeScaling.alpha)
-      : timeScaling.alpha;
+    allocPoints.length >= 2 ? Math.max(allocScaling.alpha, timeScaling.alpha) : timeScaling.alpha;
   const isQuadraticCopy = allocScaling.alpha >= 1.7 || timeScaling.alpha >= 1.7;
   const maxPeakLiveBytes = samples.reduce((m, s) => Math.max(m, s.peakLiveBytes), 0);
   const maxSpawns = samples.reduce((m, s) => Math.max(m, s.spawns), 0);
@@ -345,8 +335,7 @@ function finalizePayloadPressure(samples, ioModel, targetBytes) {
   if (typeof targetBytes === "number" && targetBytes > 0 && samples.length > 0) {
     const last = samples[samples.length - 1];
     const ratio = targetBytes / Math.max(1, last.bytes);
-    const projectedDurationMs =
-      last.durationMs * Math.pow(ratio, Math.max(0, timeScaling.alpha));
+    const projectedDurationMs = last.durationMs * Math.pow(ratio, Math.max(0, timeScaling.alpha));
     const projectedPeakLiveBytes = Math.round(
       last.peakLiveBytes * Math.pow(ratio, Math.max(0, peakMemoryScaling.alpha)),
     );
@@ -441,7 +430,15 @@ export function trackPayloadPressure({
         const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
         const memAfter = process.memoryUsage();
         samples.push(
-          buildStepSample(bytes, elapsedMs, memBefore, memAfter, tracker.snapshot(), resolved, ioModel),
+          buildStepSample(
+            bytes,
+            elapsedMs,
+            memBefore,
+            memAfter,
+            tracker.snapshot(),
+            resolved,
+            ioModel,
+          ),
         );
 
         for (let j = i + 1; j < byteSizes.length; j++) {
@@ -452,9 +449,7 @@ export function trackPayloadPressure({
           const rj = await runAtBytes(bj, tj);
           const ems = Number(process.hrtime.bigint() - s0) / 1e6;
           const ma = process.memoryUsage();
-          samples.push(
-            buildStepSample(bj, ems, mb, ma, tj.snapshot(), rj, ioModel),
-          );
+          samples.push(buildStepSample(bj, ems, mb, ma, tj.snapshot(), rj, ioModel));
         }
 
         return finalizePayloadPressure(samples, ioModel, targetBytes);
@@ -480,43 +475,34 @@ const CARDINALITY_BUCKETS = [
     priorN: 10000,
     tier: "very-high",
     keywords: [
-      "events", "event",
-      "rows", "row",
-      "messages", "message",
-      "files", "file",
-      "logs", "log",
-      "segments", "segment",
+      "events",
+      "event",
+      "rows",
+      "row",
+      "messages",
+      "message",
+      "files",
+      "file",
+      "logs",
+      "log",
+      "segments",
+      "segment",
     ],
   },
   {
     priorN: 1000,
     tier: "high",
-    keywords: [
-      "users", "user",
-      "items", "item",
-      "records", "record",
-      "threads", "thread",
-    ],
+    keywords: ["users", "user", "items", "item", "records", "record", "threads", "thread"],
   },
   {
     priorN: 20,
     tier: "low",
-    keywords: [
-      "plugins", "plugin",
-      "tabs", "tab",
-      "hosts", "host",
-      "branches", "branch",
-    ],
+    keywords: ["plugins", "plugin", "tabs", "tab", "hosts", "host", "branches", "branch"],
   },
   {
     priorN: 4,
     tier: "tiny",
-    keywords: [
-      "platforms", "platform",
-      "themes", "theme",
-      "locales", "locale",
-      "modes", "mode",
-    ],
+    keywords: ["platforms", "platform", "themes", "theme", "locales", "locale", "modes", "mode"],
   },
 ];
 
@@ -581,12 +567,11 @@ export function inferCardinalityPrior(name, schema = null) {
       };
     }
 
-    const enumList =
-      Array.isArray(schema.enum)
-        ? schema.enum
-        : Array.isArray(schema.items?.enum)
-          ? schema.items.enum
-          : null;
+    const enumList = Array.isArray(schema.enum)
+      ? schema.enum
+      : Array.isArray(schema.items?.enum)
+        ? schema.items.enum
+        : null;
     if (enumList && enumList.length > 0) {
       return {
         priorN: enumList.length,
@@ -597,7 +582,11 @@ export function inferCardinalityPrior(name, schema = null) {
       };
     }
 
-    if (typeof schema.maxItems === "number" && Number.isFinite(schema.maxItems) && schema.maxItems > 0) {
+    if (
+      typeof schema.maxItems === "number" &&
+      Number.isFinite(schema.maxItems) &&
+      schema.maxItems > 0
+    ) {
       return {
         priorN: schema.maxItems,
         tier: tierForPriorN(schema.maxItems),

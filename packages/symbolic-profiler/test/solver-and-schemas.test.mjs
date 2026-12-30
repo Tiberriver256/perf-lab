@@ -34,8 +34,21 @@ test("synthesizeFromZodSchema handles live Zod v3 (_def) objects, unions, constr
         id: { _def: { typeName: "ZodString", checks: [{ kind: "uuid" }] } },
         email: { _def: { typeName: "ZodString", checks: [{ kind: "email" }] } },
         website: { _def: { typeName: "ZodString", checks: [{ kind: "url" }] } },
-        bio: { _def: { typeName: "ZodString", checks: [{ kind: "min", value: 12 }, { kind: "max", value: 20 }] } },
-        age: { _def: { typeName: "ZodNumber", checks: [{ kind: "min", value: 18 }, { kind: "max", value: 65 }, { kind: "int" }] } },
+        bio: {
+          _def: {
+            typeName: "ZodString",
+            checks: [
+              { kind: "min", value: 12 },
+              { kind: "max", value: 20 },
+            ],
+          },
+        },
+        age: {
+          _def: {
+            typeName: "ZodNumber",
+            checks: [{ kind: "min", value: 18 }, { kind: "max", value: 65 }, { kind: "int" }],
+          },
+        },
         role: { _def: { typeName: "ZodEnum", values: ["admin", "member", "guest"] } },
         tags: {
           _def: {
@@ -184,7 +197,10 @@ test("synthesizeFromZodAst synthesizes complex Zod schemas from TypeScript sourc
   assert.ok(v0.action.name.length >= 3);
   assert.equal(typeof v0.fallback, "string");
 
-  const v1 = synthesizeFromZodAst(src, "PayloadSchema", { variantIndex: 1, includeOptionals: false });
+  const v1 = synthesizeFromZodAst(src, "PayloadSchema", {
+    variantIndex: 1,
+    includeOptionals: false,
+  });
   assert.equal(v1.mode, "thorough");
   assert.equal(v1.action.type, "delete");
   assert.ok(Number.isInteger(v1.action.id) && v1.action.id >= 100);
@@ -252,7 +268,10 @@ test("synthesizeFormattedPayload generates spec-valid PNG with verified CRC32 an
     offset += 12 + length;
   }
 
-  assert.deepEqual(chunks.map((c) => c.type), ["IHDR", "IDAT", "IEND"]);
+  assert.deepEqual(
+    chunks.map((c) => c.type),
+    ["IHDR", "IDAT", "IEND"],
+  );
   assert.equal(chunks[0].data.readUInt32BE(0), 4);
   assert.equal(chunks[0].data.readUInt32BE(4), 3);
 
@@ -348,7 +367,10 @@ test("extractInterproceduralConstraints propagates callee branch constraints acr
 
   // Respect maxDepth = 1 (should NOT descend into isAdult at depth 2)
   const shallow = extractInterproceduralConstraints(src, "handleSignup", 1);
-  assert.equal(shallow.constraints.some((c) => c.callee === "isAdult"), false);
+  assert.equal(
+    shallow.constraints.some((c) => c.callee === "isAdult"),
+    false,
+  );
 });
 
 // ============================================================================
@@ -368,7 +390,9 @@ test("solveBitwiseConstraint solves mask tests, equalities, OR, conjunctions, an
   assert.equal(r3.sat, true);
   assert.equal(r3.value | 0x02, 0x06);
 
-  const r4 = solveBitwiseConstraint("(flags & 0x04) !== 0 && (flags & 0x01) === 0 && (flags & 0x08) === 0x08");
+  const r4 = solveBitwiseConstraint(
+    "(flags & 0x04) !== 0 && (flags & 0x01) === 0 && (flags & 0x08) === 0x08",
+  );
   assert.equal(r4.sat, true);
   assert.equal((r4.value & 0x04) !== 0, true);
   assert.equal(r4.value & 0x01, 0);
@@ -387,7 +411,10 @@ test("solveDateConstraint solves relative clock comparisons and intervals agains
   assert.equal(r1.variable, "expiresAt");
   assert.ok(r1.value < now);
 
-  const r2 = solveDateConstraint("createdAt > Date.now() - 3600000 && createdAt <= Date.now()", now);
+  const r2 = solveDateConstraint(
+    "createdAt > Date.now() - 3600000 && createdAt <= Date.now()",
+    now,
+  );
   assert.equal(r2.sat, true);
   assert.ok(r2.value > now - 3_600_000 && r2.value <= now);
 
@@ -408,7 +435,7 @@ test("solveFloatConvergence solves epsilon convergence and divergence constraint
 
   const r2 = solveFloatConvergence("Math.abs(x - 3.14159) <= 0.001");
   assert.equal(r2.sat, true);
-  assert.ok(Math.abs(r2.values.x - 3.14159) <= 0.001);
+  assert.ok(Math.abs(r2.values.x - Math.PI) <= 0.001);
 
   const r3 = solveFloatConvergence("Math.abs(prev - next) > 1e-3");
   assert.equal(r3.sat, true);
@@ -468,7 +495,10 @@ test("prioritizeBranches ranks by novelty + cost gradient and enforces budget", 
   assert.ok(ranked[0].score > ranked[1].score);
 
   const budgeted = prioritizeBranches(candidates, { budget: 4 });
-  assert.deepEqual(budgeted.map((c) => c.id), ["novel-heavy", "novel-light"]);
+  assert.deepEqual(
+    budgeted.map((c) => c.id),
+    ["novel-heavy", "novel-light"],
+  );
 });
 
 // ============================================================================
