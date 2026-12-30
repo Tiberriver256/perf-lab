@@ -1,5 +1,6 @@
 {
   "name": "@perf-lab/cli",
+  "private": true,
   "version": "0.5.0",
   "description": "Unified CLI runner for all perf-lab static analyzers with auto-detection, SARIF 2.1.0, Markdown, JSON, and baseline CI gating",
   "type": "module",

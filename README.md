@@ -1,8 +1,8 @@
-# perf-lab
+# @tiberriver256/perf-lab
 
 [![CI](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml)
 
-A monorepo of **29 packages** — a unified CLI runner (`@perf-lab/cli`) plus **28 experimental performance profiling, context-switch, dataflow, SQL, React, V8 bytecode/deopt, and symbolic `.cpuprofile` reconstruction tools** for TypeScript and JavaScript codebases.
+A single-package CLI (`@tiberriver256/perf-lab`) bundling **29 performance profiling, context-switch, dataflow, SQL, React, V8 bytecode/deopt, commit-mined, and symbolic `.cpuprofile` reconstruction analyzers** for TypeScript and JavaScript codebases.
 
 Each package targets a **disjoint class of performance bugs** — spanning core profiling, OS/network/process context-switch static analysis, dataflow & SQL schema auditing, deep React + `node_modules` analysis, and V8 Ignition bytecode + runtime IC/deopt mining.
 
@@ -60,28 +60,40 @@ Each package targets a **disjoint class of performance bugs** — spanning core 
 
 ---
 
-## Quick Start (One-Command Unified Scan)
+## Quick Start (Single-Package CLI)
+
+```bash
+# Run directly with npx (no install required)
+npx @tiberriver256/perf-lab /path/to/your-repo
+
+# Or install globally
+npm install -g @tiberriver256/perf-lab
+perf-lab /path/to/your-repo
+
+# Fast static + V8 bytecode scan (skip symbolic profiling)
+perf-lab /path/to/your-repo --fast
+
+# Generate a GitHub-ready Markdown audit report
+perf-lab /path/to/your-repo --format markdown --out perf-report.md
+
+# Export SARIF 2.1.0 for GitHub Code Scanning
+perf-lab /path/to/your-repo --format sarif --out perf-lab.sarif
+
+# CI gating with baselines (only fail on NEW high/critical findings)
+perf-lab /path/to/your-repo --write-baseline .perf-lab-baseline.json
+perf-lab /path/to/your-repo --baseline .perf-lab-baseline.json --fail-on high
+
+# Run only React or only context-switch analyzers
+perf-lab /path/to/your-repo --react-only
+perf-lab /path/to/your-repo --context-only
+```
+
+For local development in this repo:
 
 ```bash
 pnpm install
 pnpm test
-
-# Auto-detect stack (React, TanStack Query, apps/packages/src) and run all relevant analyzers
 pnpm scan -- /path/to/your-repo
-
-# Generate a GitHub-ready Markdown audit report
-pnpm scan -- /path/to/your-repo --format markdown --out perf-report.md
-
-# Export SARIF 2.1.0 for GitHub Code Scanning
-pnpm scan -- /path/to/your-repo --format sarif --out perf-lab.sarif
-
-# CI gating with baselines (only fail on NEW high/critical findings)
-pnpm scan -- /path/to/your-repo --write-baseline .perf-lab-baseline.json
-pnpm scan -- /path/to/your-repo --baseline .perf-lab-baseline.json --fail-on high
-
-# Run only React or only context-switch analyzers
-pnpm scan -- /path/to/your-repo --react-only
-pnpm scan -- /path/to/your-repo --context-only
 ```
 
 Or run any individual analyzer directly:

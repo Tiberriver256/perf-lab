@@ -1,12 +1,45 @@
 {
-  "name": "perf-lab",
-  "private": true,
+  "name": "@tiberriver256/perf-lab",
   "version": "0.8.0",
-  "description": "Experimental performance profiling, context-switch, React, SQL, and V8 bytecode/deopt analysis tools for TypeScript/JavaScript codebases",
+  "description": "Single-package CLI for static performance, React, SQL, V8 bytecode/deopt, commit-mined, and symbolic profiling of TypeScript/JavaScript codebases",
   "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "perf-lab": "./packages/cli/src/cli.mjs"
+  },
+  "exports": {
+    ".": "./packages/cli/src/index.mjs"
+  },
+  "files": [
+    "packages/*/src/**",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "performance",
+    "profiler",
+    "static-analysis",
+    "symbolic-profiling",
+    "react",
+    "v8",
+    "sqlite",
+    "typescript",
+    "cli"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Tiberriver256/perf-lab.git"
+  },
   "packageManager": "pnpm@9.15.0",
   "engines": {
     "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@swc/core": "^1.16.32",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0"
   },
   "scripts": {
     "test": "pnpm -r test",
