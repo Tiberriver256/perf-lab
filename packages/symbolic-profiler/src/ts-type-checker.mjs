@@ -220,7 +220,7 @@ function unwrapPromiseType(checker, type) {
  * `Static<typeof ...>`, `z.infer<typeof ...>`, and async/sync client interfaces natively.
  */
 export function tsTypeToSchema(checker, type, location, seen = new Set(), depth = 0) {
-  if (!type || depth > 12) return { kind: "unknown" };
+  if (!type || depth > 10 || seen.size >= 6) return { kind: "unknown" };
 
   const flags = type.flags;
   if (flags & ts.TypeFlags.TypeParameter) {
@@ -246,6 +246,9 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
   if (flags & ts.TypeFlags.BigInt || flags & ts.TypeFlags.BigIntLiteral) return { kind: "bigint" };
   if (flags & ts.TypeFlags.Null) return { kind: "null" };
   if (flags & ts.TypeFlags.Undefined || flags & ts.TypeFlags.Void) return { kind: "undefined" };
+  if (flags & ts.TypeFlags.NonPrimitive) {
+    return { kind: "object", props: {}, incomplete: true };
+  }
   if (flags & ts.TypeFlags.Any || flags & ts.TypeFlags.Unknown || flags & ts.TypeFlags.Never) {
     return { kind: "unknown" };
   }
@@ -521,10 +524,25 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
       };
     }
 
+    const hasUninstantiatedMember =
+      type.isIntersection() &&
+      type.types.some(
+        (m) =>
+          (m.flags &
+            (ts.TypeFlags.Conditional |
+              ts.TypeFlags.IndexedAccess |
+              ts.TypeFlags.TypeParameter |
+              ts.TypeFlags.Substitution |
+              ts.TypeFlags.Any |
+              ts.TypeFlags.Unknown)) !==
+          0,
+      );
+
     return {
       kind: "object",
       ...(symName && symName !== "__type" ? { name: symName } : {}),
       props,
+      ...(hasUninstantiatedMember ? { incomplete: true } : {}),
       ...(hasAsyncIterator ? { asyncIterable: true } : {}),
       ...(hasSyncIterator ? { iterable: true } : {}),
     };

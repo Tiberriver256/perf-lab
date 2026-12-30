@@ -186,21 +186,54 @@ test("Round 4 Fix 4: slice-bundler resolves tsconfig.json paths aliases (@/*) wi
   }
 });
 
+import { installMiniReactPackages } from "./_react-fixture-helper.mjs";
+
 test("Round 4 Fix 5: browser globals expose EventTarget and React SSR harness handles 2-arg useSyncExternalStore", async () => {
   const globals = createBrowserGlobals();
   assert.equal(typeof globals.EventTarget, "function");
   assert.equal(typeof globals.window.EventTarget, "function");
 
-  const bbToaster = "/home/tiberriver256/repos/bb/apps/app/src/components/AppToasterView.tsx";
-  if (fs.existsSync(bbToaster)) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-round4-toaster-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "package.json"),
+      JSON.stringify({ name: "toaster-fixture", private: true }),
+    );
+    installMiniReactPackages(tmpDir);
+    const toasterFile = path.join(tmpDir, "AppToasterView.tsx");
+    fs.writeFileSync(
+      toasterFile,
+      `
+import React, { useSyncExternalStore } from "react";
+
+let toasts = [{ id: "t1", message: "Saved" }];
+const subscribe = (_cb: () => void) => () => {};
+const getSnapshot = () => toasts;
+
+export function AppToasterView({ maxItems }: { maxItems: number }) {
+  const items = useSyncExternalStore(subscribe, getSnapshot);
+  const visible = items.slice(0, Math.max(1, maxItems));
+  return (
+    <div className="toaster">
+      {visible.map((t) => (
+        <p key={t.id}>{t.message}</p>
+      ))}
+    </div>
+  );
+}
+`,
+    );
     const res = await profileReactComponent({
-      file: bbToaster,
+      file: toasterFile,
       exportName: "AppToasterView",
+      repoRoot: tmpDir,
       smallNs: [2, 4, 8],
       largeN: 16,
       calibrationDurationMs: 25,
     });
     assert.ok(res.projection.predictedLargeMs >= 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

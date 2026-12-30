@@ -253,7 +253,7 @@ export function concolicSearch(
   const visitedPaths = new Set();
   const queue = [{ input: initialInput, depth: 0, parentCost: Number.MAX_SAFE_INTEGER }];
   for (const variant of seedVariants) {
-    queue.push({ input: variant, depth: 0, parentCost: 0 });
+    queue.push({ input: variant, depth: 0, parentCost: Number.MAX_SAFE_INTEGER - 1 });
   }
 
   let best = null;
@@ -426,7 +426,7 @@ export async function concolicSearchAsync(
   const visitedPaths = new Set();
   const queue = [{ input: initialInput, depth: 0, parentCost: Number.MAX_SAFE_INTEGER }];
   for (const variant of seedVariants) {
-    queue.push({ input: variant, depth: 0, parentCost: 0 });
+    queue.push({ input: variant, depth: 0, parentCost: Number.MAX_SAFE_INTEGER - 1 });
   }
 
   let best = null;

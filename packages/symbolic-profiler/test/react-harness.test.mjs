@@ -13,16 +13,7 @@ import {
   validateCpuProfile,
 } from "../src/index.mjs";
 
-const KINLOOM_NODE_MODULES = "/home/tiberriver256/repos/kinloom/node_modules";
-const KINLOOM_REVISION_DIFF =
-  "/home/tiberriver256/repos/kinloom/packages/ui/src/components/wiki/RevisionDiffView.tsx";
-const KINLOOM_TREE_EDGES =
-  "/home/tiberriver256/repos/kinloom/packages/ui/src/components/tree/TreeEdgesLayer.tsx";
-const BB_APP_BREADCRUMBS =
-  "/home/tiberriver256/repos/bb/apps/app/src/components/layout/AppBreadcrumbs.tsx";
-
-const HAS_KINLOOM = fs.existsSync(KINLOOM_REVISION_DIFF) && fs.existsSync(KINLOOM_NODE_MODULES);
-const HAS_BB = fs.existsSync(BB_APP_BREADCRUMBS);
+import { installMiniReactPackages } from "./_react-fixture-helper.mjs";
 
 function writeFixtureFiles(files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-react-test-"));
@@ -31,6 +22,7 @@ function writeFixtureFiles(files) {
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, content, "utf8");
   }
+  installMiniReactPackages(dir);
   return dir;
 }
 
@@ -184,15 +176,12 @@ test("shape-synthesizer recognizes React.FC<Props>, React.memo, ReactNode, callb
   assert.equal(new Set(scaled.rows.map((r) => r.id)).size, 25);
 });
 
-test(
-  "synthetic multi-component React tree with O(N^2) JSX .map() trap: concolic discovery + scaling + ground-truth V8 match",
-  { skip: !HAS_KINLOOM },
-  async () => {
-    const dir = writeFixtureFiles({
-      "package.json": JSON.stringify({ name: "react-o2-fixture", private: true }),
-      "Board.module.css": ".board { display: grid; }",
-      "badge.svg": "<svg/>",
-      "helpers.ts": `
+test("synthetic multi-component React tree with O(N^2) JSX .map() trap: concolic discovery + scaling + ground-truth V8 match", async () => {
+  const dir = writeFixtureFiles({
+    "package.json": JSON.stringify({ name: "react-o2-fixture", private: true }),
+    "Board.module.css": ".board { display: grid; }",
+    "badge.svg": "<svg/>",
+    "helpers.ts": `
         export interface CardItem {
           id: string;
           tag: string;
@@ -209,7 +198,7 @@ test(
           return matches;
         }
       `,
-      "CardRow.tsx": `
+    "CardRow.tsx": `
         import React from "react";
         import styles from "./Board.module.css";
         import badgeIcon from "./badge.svg";
@@ -231,7 +220,7 @@ test(
           );
         };
       `,
-      "Board.tsx": `
+    "Board.tsx": `
         import React, { useMemo, useState } from "react";
         import styles from "./Board.module.css";
         import { CardRow } from "./CardRow.js";
@@ -269,60 +258,97 @@ test(
           );
         };
       `,
+  });
+
+  try {
+    const boardFile = path.join(dir, "Board.tsx");
+    const res = await profileReactComponent({
+      file: boardFile,
+      exportName: "Board",
+      repoRoot: dir,
+      smallNs: [16, 32, 64],
+      largeN: 250,
+      calibrationDurationMs: 60,
     });
 
-    try {
-      const boardFile = path.join(dir, "Board.tsx");
-      const res = await profileReactComponent({
-        file: boardFile,
-        exportName: "Board",
-        repoRoot: dir,
-        nodePaths: [KINLOOM_NODE_MODULES],
-        smallNs: [16, 32, 64],
-        largeN: 250,
-        calibrationDurationMs: 60,
+    assert.equal(res.bundle.platform, "browser");
+    assert.ok(res.bundle.moduleCount >= 5);
+    assert.ok(res.bundle.skippedNodeModulesCount >= 1);
+    assert.ok(res.bundle.stubbedStylesCount >= 1);
+    assert.ok(res.bundle.stubbedAssetsCount >= 1);
+    assert.ok(res.react.sampleHtmlBytes > 50);
+    assert.ok(res.react.sampleHtmlPreview.includes("<section"));
+
+    // Concolic search should discover the slow `showCrossRefs: true` O(N^2) path
+    assert.equal(res.concolic.bestProps.showCrossRefs, true);
+    assert.ok(
+      res.scaling.globalAlpha >= 1.55 && res.scaling.globalAlpha <= 2.35,
+      `expected quadratic alpha ~2.0, got ${res.scaling.globalAlpha}`,
+    );
+    assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
+    assert.ok(res.projection.hotspots.length > 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("browser-bundled React component: RevisionDiffView (CSS Module + workspace helper + React.memo)", async () => {
+  const dir = writeFixtureFiles({
+    "package.json": JSON.stringify({ name: "rev-diff-fixture", private: true }),
+    "RevisionDiffView.module.css": ".wrap { font-family: monospace; } .line { padding: 2px; }",
+    "diffUtil.ts": `
+      export interface DiffLine { id: string; kind: "add" | "del" | "ctx"; text: string; }
+      export function formatLinePrefix(kind: DiffLine["kind"]): string {
+        return kind === "add" ? "+" : kind === "del" ? "-" : " ";
+      }
+    `,
+    "RevisionDiffView.tsx": `
+      import React from "react";
+      import styles from "./RevisionDiffView.module.css";
+      import { formatLinePrefix, type DiffLine } from "./diffUtil.js";
+
+      export interface RevisionDiffProps {
+        lines: readonly DiffLine[];
+        title: string;
+      }
+
+      export const RevisionDiffView = React.memo(function RevisionDiffView({
+        lines,
+        title,
+      }: RevisionDiffProps) {
+        return (
+          <div className="wiki-diff-wrap">
+            <h3>{title}</h3>
+            <div className={styles.wrap}>
+              {lines.map((line) => (
+                <div key={line.id} className={styles.line}>
+                  <span>{formatLinePrefix(line.kind)}</span>
+                  <code>{line.text}</code>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
       });
+    `,
+  });
 
-      assert.equal(res.bundle.platform, "browser");
-      assert.ok(res.bundle.moduleCount >= 5);
-      assert.ok(res.bundle.skippedNodeModulesCount >= 1);
-      assert.ok(res.bundle.stubbedStylesCount >= 1);
-      assert.ok(res.bundle.stubbedAssetsCount >= 1);
-      assert.ok(res.react.sampleHtmlBytes > 50);
-      assert.ok(res.react.sampleHtmlPreview.includes("<section"));
-
-      // Concolic search should discover the slow `showCrossRefs: true` O(N^2) path
-      assert.equal(res.concolic.bestProps.showCrossRefs, true);
-      assert.ok(
-        res.scaling.globalAlpha >= 1.55 && res.scaling.globalAlpha <= 2.35,
-        `expected quadratic alpha ~2.0, got ${res.scaling.globalAlpha}`,
-      );
-      assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
-      assert.ok(res.projection.hotspots.length > 0);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  },
-);
-
-test(
-  "real browser-bundled React component: Kinloom RevisionDiffView (CSS Module + @kinloom/core + React.memo)",
-  { skip: !HAS_KINLOOM },
-  async () => {
+  try {
     const res = await profileReactComponent({
-      file: KINLOOM_REVISION_DIFF,
+      file: path.join(dir, "RevisionDiffView.tsx"),
       exportName: "RevisionDiffView",
+      repoRoot: dir,
       smallNs: [16, 32, 64],
       largeN: 300,
       calibrationDurationMs: 60,
     });
 
     assert.equal(res.bundle.platform, "browser");
-    assert.ok(res.bundle.moduleCount >= 50, `expected >=50 modules, got ${res.bundle.moduleCount}`);
-    assert.ok(res.bundle.skippedNodeModulesCount >= 10);
+    assert.ok(res.bundle.moduleCount >= 4, `expected >=4 modules, got ${res.bundle.moduleCount}`);
+    assert.ok(res.bundle.skippedNodeModulesCount >= 1);
     assert.ok(res.bundle.stubbedStylesCount >= 1);
     assert.equal(res.react.isMemoOrExotic, true);
-    assert.ok(res.react.sampleHtmlBytes > 200);
+    assert.ok(res.react.sampleHtmlBytes > 100);
     assert.ok(res.react.sampleHtmlPreview.includes("wiki-diff-wrap"));
     assert.ok(res.scaling.globalAlpha >= 0.7 && res.scaling.globalAlpha <= 1.4);
     assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
@@ -330,38 +356,99 @@ test(
       res.projection.hotspots.some((h) => h.location?.includes("RevisionDiffView.tsx")),
       "expected source-mapped hotspot in RevisionDiffView.tsx",
     );
-  },
-);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-test(
-  "real browser-bundled React component: Kinloom GenBandsLayer (SVG React.memo component)",
-  { skip: !HAS_KINLOOM },
-  async () => {
+test("browser-bundled React component: GenBandsLayer (SVG React.memo component)", async () => {
+  const dir = writeFixtureFiles({
+    "package.json": JSON.stringify({ name: "gen-bands-fixture", private: true }),
+    "TreeEdgesLayer.tsx": `
+      import React from "react";
+
+      export interface BandItem {
+        id: string;
+        y: number;
+        height: number;
+        label: string;
+      }
+
+      export const GenBandsLayer = React.memo(function GenBandsLayer({
+        bands,
+        width,
+      }: {
+        bands: readonly BandItem[];
+        width: number;
+      }) {
+        return (
+          <g className="tree-gen-bands">
+            {bands.map((b) => (
+              <rect key={b.id} x={0} y={b.y} width={width} height={b.height} data-label={b.label} />
+            ))}
+          </g>
+        );
+      });
+    `,
+  });
+
+  try {
     const res = await profileReactComponent({
-      file: KINLOOM_TREE_EDGES,
+      file: path.join(dir, "TreeEdgesLayer.tsx"),
       exportName: "GenBandsLayer",
+      repoRoot: dir,
       smallNs: [16, 32, 64],
       largeN: 300,
       calibrationDurationMs: 60,
     });
 
     assert.equal(res.bundle.platform, "browser");
-    assert.ok(res.bundle.moduleCount >= 5);
+    assert.ok(res.bundle.moduleCount >= 3);
     assert.equal(res.react.isMemoOrExotic, true);
     assert.ok(res.react.sampleHtmlBytes > 100);
     assert.ok(res.react.sampleHtmlPreview.includes("tree-gen-bands"));
     assert.ok(res.scaling.globalAlpha >= 0.7 && res.scaling.globalAlpha <= 1.35);
     assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
-  },
-);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-test(
-  "real browser-bundled React component with Context wrapper: BB AppBreadcrumbs (<MemoryRouter>)",
-  { skip: !HAS_BB },
-  async () => {
+test("browser-bundled React component with Context wrapper: AppBreadcrumbs (<MemoryRouter>)", async () => {
+  const dir = writeFixtureFiles({
+    "package.json": JSON.stringify({ name: "breadcrumbs-fixture", private: true }),
+    "AppBreadcrumbs.tsx": `
+      import React from "react";
+      import { Link, useLocation } from "react-router-dom";
+
+      export interface CrumbItem {
+        id: string;
+        label: string;
+        href: string;
+      }
+
+      export function AppBreadcrumbs({ items }: { items: readonly CrumbItem[] }) {
+        const loc = useLocation();
+        return (
+          <nav aria-label="Breadcrumb" data-path={loc.pathname}>
+            <ol>
+              {items.map((item) => (
+                <li key={item.id}>
+                  <Link to={item.href}>{item.label}</Link>
+                </li>
+              ))}
+            </ol>
+          </nav>
+        );
+      }
+    `,
+  });
+
+  try {
     const res = await profileReactComponent({
-      file: BB_APP_BREADCRUMBS,
+      file: path.join(dir, "AppBreadcrumbs.tsx"),
       exportName: "AppBreadcrumbs",
+      repoRoot: dir,
       wrapperCode:
         'import { MemoryRouter } from "react-router-dom"; export const Wrapper = ({ children }) => <MemoryRouter>{children}</MemoryRouter>;',
       smallNs: [16, 32, 64],
@@ -370,14 +457,13 @@ test(
     });
 
     assert.equal(res.bundle.platform, "browser");
-    assert.ok(
-      res.bundle.moduleCount >= 100,
-      `expected >=100 modules, got ${res.bundle.moduleCount}`,
-    );
-    assert.ok(res.bundle.skippedNodeModulesCount >= 50);
+    assert.ok(res.bundle.moduleCount >= 4, `expected >=4 modules, got ${res.bundle.moduleCount}`);
+    assert.ok(res.bundle.skippedNodeModulesCount >= 1);
     assert.ok(res.react.sampleHtmlBytes > 100);
     assert.ok(res.react.sampleHtmlPreview.includes("<nav"));
     assert.ok(res.scaling.globalAlpha >= 0.7 && res.scaling.globalAlpha <= 1.35);
     assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
-  },
-);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

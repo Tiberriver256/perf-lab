@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -217,23 +219,46 @@ test("profileTarget works with ZERO initialInput, ZERO schemaHint, and ZERO scal
 });
 
 test("CLI runs in zero-hint mode without --seed on real TypeScript file", () => {
-  const out = execFileSync(
-    process.execPath,
-    [
-      cliPath,
-      "--file",
-      "/home/tiberriver256/repos/bb/packages/client-core/src/timeline/compute-muted-prefix-length.ts",
-      "--export",
-      "computeMutedPrefixLength",
-      "--small-ns",
-      "16,32,64",
-      "--large-n",
-      "500",
-    ],
-    { encoding: "utf8" },
-  );
-  assert.match(out, /Target: compute-muted-prefix-length\.ts#computeMutedPrefixLength/);
-  assert.match(out, /Global symbolic alpha:/);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-cli-ts-"));
+  try {
+    const tsFile = path.join(tmpDir, "compute-muted-prefix-length.ts");
+    fs.writeFileSync(
+      tsFile,
+      `
+export interface TimelineItem {
+  id: string;
+  muted: boolean;
+}
+export function computeMutedPrefixLength(items: TimelineItem[]): number {
+  let count = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (!items[i].muted) break;
+    count++;
+  }
+  return count;
+}
+`,
+    );
+    const out = execFileSync(
+      process.execPath,
+      [
+        cliPath,
+        "--file",
+        tsFile,
+        "--export",
+        "computeMutedPrefixLength",
+        "--small-ns",
+        "16,32,64",
+        "--large-n",
+        "500",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(out, /Target: compute-muted-prefix-length\.ts#computeMutedPrefixLength/);
+    assert.match(out, /Global symbolic alpha:/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("inferParameterSchemas synthesizes callable TypeScript interfaces (e.g. Event<T>) as functions", () => {

@@ -594,8 +594,8 @@ function collectRelevantTypeSourcesFast(file, resolvedSource, exportName, repoRo
 
     const allTypes = collectImportedTypeSources(file, {
       repoRoot,
-      maxDepth: 3,
-      maxFiles: 64,
+      maxDepth: 4,
+      maxFiles: 96,
     });
     if (allTypes.length <= 4) return allTypes;
 
@@ -610,7 +610,7 @@ function collectRelevantTypeSourcesFast(file, resolvedSource, exportName, repoRo
     const selected = [];
     const selectedSet = new Set();
     const frontier = new Set(wanted);
-    for (let hop = 0; hop < 3 && selected.length < 10; hop++) {
+    for (let hop = 0; hop < 4 && selected.length < 64; hop++) {
       const nextFrontier = new Set();
       for (const tsFile of allTypes) {
         if (selectedSet.has(tsFile.filename)) continue;
@@ -631,7 +631,7 @@ function collectRelevantTypeSourcesFast(file, resolvedSource, exportName, repoRo
               nextFrontier.add(r);
             }
           }
-          if (selected.length >= 10) break;
+          if (selected.length >= 64) break;
         }
       }
       if (nextFrontier.size === 0) break;
@@ -643,8 +643,8 @@ function collectRelevantTypeSourcesFast(file, resolvedSource, exportName, repoRo
 
   return collectImportedTypeSources(file, {
     repoRoot,
-    maxDepth: 3,
-    maxFiles: 16,
+    maxDepth: 4,
+    maxFiles: 32,
   });
 }
 
@@ -1126,7 +1126,7 @@ async function prepareAndSearchTarget({
             consecutiveNoGainEvals = 0;
           } else {
             consecutiveNoGainEvals++;
-            if (consecutiveNoGainEvals >= 4) {
+            if (hasSeenOkEval && consecutiveNoGainEvals >= 4) {
               earlyStopped = true;
             }
           }

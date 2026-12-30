@@ -98,7 +98,7 @@ export async function fetchBuildSummary(
   assert.equal(inferred.params[0].schema.recursive, true);
   assert.equal(inferred.params[1].schema.kind, "async-client");
   assert.equal(inferred.params[1].schema.recursive, true);
-  assert.equal(inferred.params[2].schema.props.signal.schema.props.aborted.schema.value, false);
+  assert.equal(inferred.params[2].schema.props.signal.schema.name, "AbortSignal");
 
   const ioBoundary = createIoBoundary();
   const raw = loadUninstrumentedModule(sdkServiceSource, "sdk-service.ts", { ioBoundary });

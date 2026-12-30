@@ -50,11 +50,10 @@ stateDiagram-v2
    ```
    Use `--fast` for an initial static + V8 bytecode baseline (<15s), then run the
    symbolic pass to expose synthesis, bundling, or TypeChecker blind spots.
-2. For any crash, hang, or unexplained skip:
+2. For any crash, hang, failure, or unexplained skip:
    - Run **5 Whys** to find the structural root cause (never add repo-specific hacks).
-   - Fix the root cause in `perf-lab` and add a self-contained regression test.
-   - Re-run until runtime crashes are **0** (domain guards that reject invalid
-     synthetic inputs are expected; uncaught crashes and hangs are not).
+   - Fix the root cause in `perf-lab` and add a **100% self-contained regression test** (never `{ skip: ... }` — use inline/temp fixtures so every test runs locally AND in CI with **0 skips**).
+   - **Hard exit gate:** Do NOT move on from Round 1 with known failures (e.g. `17/18` or `87/100`). Iterate until the target sweep hits **0 failures** with actual fixes.
 
 ### Stage 2: Git-History Performance Mining
 

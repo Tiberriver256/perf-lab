@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   concolicSearchAsync,
   createIoBoundary,
@@ -11,10 +13,91 @@ import {
   validateCpuProfile,
 } from "../src/index.mjs";
 
-const KINLOOM_PAYLOAD_POLICY =
-  "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts";
-const KINLOOM_MEDIA_SERVICE =
-  "/home/tiberriver256/repos/kinloom/packages/server/src/services/mediaService.ts";
+function createAsyncWorkspaceFixture() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-async-ws-"));
+  fs.writeFileSync(
+    path.join(dir, "package.json"),
+    JSON.stringify({ name: "async-ws-fixture", private: true }),
+  );
+  const helpersDir = path.join(dir, "helpers");
+  fs.mkdirSync(helpersDir, { recursive: true });
+  const imports = [];
+  const combines = [];
+  for (let i = 0; i < 20; i++) {
+    fs.writeFileSync(
+      path.join(helpersDir, `mod${i}.ts`),
+      `export function tag${i}(s: string): string { return s.length > 0 ? s : "v${i}"; }\n`,
+    );
+    imports.push(`import { tag${i} } from "./helpers/mod${i}.js";`);
+    combines.push(`tag${i}`);
+  }
+  const helperBlock = `${imports.join("\n")}\nconst TAGS = [${combines.join(", ")}];\nfunction applyTags(s: string): string { let out = s; for (let i = 0; i < TAGS.length; i++) out = TAGS[i](out); return out; }\n`;
+
+  const payloadPolicyFile = path.join(dir, "payloadPolicy.ts");
+  fs.writeFileSync(
+    payloadPolicyFile,
+    `${helperBlock}
+export interface EntityRef {
+  entityType: string;
+  entityId: string;
+}
+export interface EntityRepo {
+  getEntitiesBatch?(refs: EntityRef[]): Promise<Array<{ entity_type: string; entity_id: string; data: Record<string, unknown> }>>;
+  getEntity(entityType: string, entityId: string): Promise<{ entity_type: string; entity_id: string; data: Record<string, unknown> } | null>;
+}
+export async function prefetchEntitiesByKey(repo: EntityRepo, refs: EntityRef[]) {
+  const map = new Map<string, unknown>();
+  if (typeof repo.getEntitiesBatch === "function") {
+    const batch = await repo.getEntitiesBatch(refs);
+    for (const row of batch) {
+      map.set(applyTags(\`\${row.entity_type}:\${row.entity_id}\`), row);
+    }
+    return map;
+  }
+  const results = await Promise.all(
+    refs.map((ref) => repo.getEntity(ref.entityType, applyTags(ref.entityId))),
+  );
+  for (let i = 0; i < results.length; i++) {
+    const row = results[i];
+    if (row) map.set(\`\${refs[i].entityType}:\${refs[i].entityId}\`, row);
+  }
+  return map;
+}
+`,
+  );
+
+  const mediaServiceFile = path.join(dir, "mediaService.ts");
+  fs.writeFileSync(
+    mediaServiceFile,
+    `${helperBlock}
+export interface MediaRepo {
+  findMediaUrlsLinkedToLiving?(urls: string[]): Promise<string[]>;
+  isMediaUrlLinkedToLivingPerson?(url: string): Promise<boolean>;
+  isMediaUrlLinkedToLiving(url: string): Promise<boolean>;
+}
+export async function findMediaBlobsLinkedToLiving(repo: MediaRepo, urls: string[], concurrency = 4) {
+  if (typeof repo.findMediaUrlsLinkedToLiving === "function") {
+    return repo.findMediaUrlsLinkedToLiving(urls);
+  }
+  const linked: string[] = [];
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), urls.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < urls.length) {
+      const idx = cursor++;
+      const url = applyTags(urls[idx]);
+      const ok = await repo.isMediaUrlLinkedToLiving(url);
+      if (ok) linked.push(url);
+    }
+  });
+  await Promise.all(workers);
+  return linked;
+}
+`,
+  );
+
+  return { dir, payloadPolicyFile, mediaServiceFile };
+}
 
 test("instrumentSource & loadInstrumentedModule track async functions, arrows, methods, awaits, and try/catch", async () => {
   const src = `
@@ -334,10 +417,9 @@ test("concolicSearchAsync discovers hidden async I/O slow path over fast-return 
   assert.ok(search.best.cost > search.discovered[0].cost);
 });
 
-test(
-  "real multi-file async slice: Kinloom prefetchEntitiesByKey (200+ modules) with symbolic DB Proxy",
-  { skip: !fs.existsSync(KINLOOM_PAYLOAD_POLICY) },
-  async () => {
+test("real multi-file async slice: prefetchEntitiesByKey (20+ modules) with symbolic DB Proxy", async () => {
+  const fixture = createAsyncWorkspaceFixture();
+  try {
     const io = createIoBoundary({ defaultDbMs: 5 });
     const repo = io.createClientProxy("repository", {
       disabledMethods: ["getEntitiesBatch"],
@@ -351,8 +433,9 @@ test(
     });
 
     const res = await profileTarget({
-      file: KINLOOM_PAYLOAD_POLICY,
+      file: fixture.payloadPolicyFile,
       exportName: "prefetchEntitiesByKey",
+      repoRoot: fixture.dir,
       ioBoundary: io,
       initialInput: makeMultiArg([
         repo,
@@ -389,13 +472,14 @@ test(
       res.projection.hotspots.some((h) => h.location?.includes("payloadPolicy.ts")),
       "expected source-mapped hotspot in payloadPolicy.ts",
     );
-  },
-);
+  } finally {
+    fs.rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
 
-test(
-  "real multi-file async slice: Kinloom findMediaBlobsLinkedToLiving bounded-concurrency worker pool",
-  { skip: !fs.existsSync(KINLOOM_MEDIA_SERVICE) },
-  async () => {
+test("real multi-file async slice: findMediaBlobsLinkedToLiving bounded-concurrency worker pool", async () => {
+  const fixture = createAsyncWorkspaceFixture();
+  try {
     const io = createIoBoundary({ defaultDbMs: 5 });
     const repo = io.createClientProxy("repository", {
       disabledMethods: ["findMediaUrlsLinkedToLiving", "isMediaUrlLinkedToLivingPerson"],
@@ -405,8 +489,9 @@ test(
     });
 
     const res = await profileTarget({
-      file: KINLOOM_MEDIA_SERVICE,
+      file: fixture.mediaServiceFile,
       exportName: "findMediaBlobsLinkedToLiving",
+      repoRoot: fixture.dir,
       ioBoundary: io,
       initialInput: makeMultiArg([repo, ["/media/a.jpg", "/media/b.jpg"]]),
       scaleSymbolicInput: (_tmpl, n) =>
@@ -433,5 +518,7 @@ test(
       `bounded concurrency should reduce wall time below serial 160ms, got ${res.ioBreakdown.calIoWallMs}ms`,
     );
     assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
-  },
-);
+  } finally {
+    fs.rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});

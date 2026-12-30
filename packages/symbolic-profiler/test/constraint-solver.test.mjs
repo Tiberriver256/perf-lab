@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   IntervalDomain,
   LinearConstraintSystem,
@@ -213,16 +215,32 @@ test("concolicSearch with SMT-lite solver preserves conjunctive path constraints
   assert.ok(search.solverSolved > 0, "SMT-lite solver should have solved constraints");
 });
 
-test(
-  "def-use + regex + conjunctive solver reaches deep branches in real Kinloom formatPublicProvenance and formatPublicCitation",
-  {
-    skip: !fs.existsSync(
-      "/home/tiberriver256/repos/kinloom/packages/core/src/domain/publicDisplay.ts",
-    ),
-  },
-  async () => {
-    const file = "/home/tiberriver256/repos/kinloom/packages/core/src/domain/publicDisplay.ts";
-    const src = fs.readFileSync(file, "utf8");
+test("def-use + regex + conjunctive solver reaches deep branches in formatPublicProvenance and formatPublicCitation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-public-display-"));
+  try {
+    const file = path.join(tmpDir, "publicDisplay.ts");
+    const src = `
+export function formatPublicProvenance(provenance?: string): string {
+  const trimmed = provenance?.trim() ?? "";
+  if (!trimmed) return "Unknown Source";
+  if (trimmed.startsWith("sources/") && /\\bancestry\\b/i.test(trimmed)) {
+    return "Ancestry Family Archive";
+  }
+  if (trimmed.startsWith("sources/")) {
+    return "Archive Record";
+  }
+  return trimmed;
+}
+
+export function formatPublicCitation(citation: string): string {
+  let out = citation.replace(/,\\s*sources\\/[^\\s,)]+/g, "");
+  if (out.includes("(sources/")) {
+    out = out.replace(/\\(sources\\/[^)]+\\)/g, "(archive)");
+  }
+  return out.trim();
+}
+`;
+    fs.writeFileSync(file, src, "utf8");
 
     // 1. formatPublicProvenance: `const trimmed = provenance?.trim() ?? ''` + `trimmed.startsWith('sources/') && /\bancestry\b/i.test(trimmed)`
     const inst = loadInstrumentedModule(src, "publicDisplay.ts");
@@ -269,5 +287,7 @@ test(
       true,
       `formatPublicCitation bestInput should also preserve (sources/ parenthetical`,
     );
-  },
-);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

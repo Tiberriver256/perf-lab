@@ -12,24 +12,171 @@ import {
 import { clearVmScriptCache, loadUninstrumentedModule } from "../src/instrument.mjs";
 import { createIoBoundary } from "../src/io-boundary.mjs";
 
-const BB_ROOT = "/home/tiberriver256/repos/bb";
-const KINLOOM_ROOT = "/home/tiberriver256/repos/kinloom";
+function createMonorepoFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sym-batch-mono-"));
+  fs.writeFileSync(
+    path.join(root, "package.json"),
+    JSON.stringify({
+      name: "batch-mono-fixture",
+      private: true,
+      workspaces: ["packages/*", "apps/*"],
+    }),
+  );
 
-test(
-  "createWorkspaceModuleLoader loads relative .js->.ts and monorepo workspace packages without esbuild.build",
-  { skip: !fs.existsSync(BB_ROOT) },
-  () => {
-    const loader = createWorkspaceModuleLoader({ repoRoot: BB_ROOT });
+  // Workspace package @mono/text-utils
+  const textUtilsDir = path.join(root, "packages/text-utils");
+  fs.mkdirSync(path.join(textUtilsDir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(textUtilsDir, "package.json"),
+    JSON.stringify({
+      name: "@mono/text-utils",
+      main: "src/index.ts",
+      exports: { ".": "./src/index.ts" },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(textUtilsDir, "src/file-change-diff.ts"),
+    `export function getFileChangeAction(diff: string): "modify" | "create" {
+  return diff.includes("--- /dev/null") ? "create" : "modify";
+}
+export function normalizePatch(diff: string): string {
+  return diff.replace(/\\r\\n/g, "\\n").trim();
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(textUtilsDir, "src/index.ts"),
+    `export { getFileChangeAction, normalizePatch } from "./file-change-diff.js";\n`,
+  );
+
+  // Workspace package @mono/client-core
+  const clientCoreDir = path.join(root, "packages/client-core");
+  fs.mkdirSync(path.join(clientCoreDir, "src/timeline"), { recursive: true });
+  fs.mkdirSync(path.join(clientCoreDir, "src/diff"), { recursive: true });
+  fs.writeFileSync(
+    path.join(clientCoreDir, "package.json"),
+    JSON.stringify({ name: "@mono/client-core", main: "src/index.ts" }),
+  );
+  fs.writeFileSync(
+    path.join(clientCoreDir, "src/timeline/optimistic-timeline-row.ts"),
+    `export interface TimelineRow { id: string; seq: number; text: string; }
+export function isOptimisticRow(row: TimelineRow): boolean { return row.id.startsWith("opt_"); }
+`,
+  );
+  fs.writeFileSync(
+    path.join(clientCoreDir, "src/timeline/timeline-merge.ts"),
+    `import { isOptimisticRow, type TimelineRow } from "./optimistic-timeline-row.js";
+export function mergeLoadedTimelineWithLatest(loaded: TimelineRow[], latest: TimelineRow[]): TimelineRow[] {
+  const seen = new Set(loaded.map((r) => r.id));
+  const merged = loaded.filter((r) => !isOptimisticRow(r));
+  for (const row of latest) {
+    if (!seen.has(row.id)) merged.push(row);
+  }
+  return merged;
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(clientCoreDir, "src/diff/renderable-patch.ts"),
+    `import { getFileChangeAction, normalizePatch } from "@mono/text-utils";
+export interface FileChange { path: string; diff: string; }
+export function getRenderablePatchText(change: FileChange) {
+  const action = getFileChangeAction(change.diff);
+  const patch = normalizePatch(change.diff);
+  if (!patch) return { action, patch: "", lineCount: 0 };
+  return { action, patch, lineCount: patch.split("\\n").length };
+}
+`,
+  );
+
+  // Docs routes using fumadocs-mdx macro + virtual imports
+  const docsDir = path.join(root, "apps/docs/app");
+  fs.mkdirSync(path.join(docsDir, "lib"), { recursive: true });
+  fs.mkdirSync(path.join(docsDir, "routes"), { recursive: true });
+  fs.writeFileSync(
+    path.join(docsDir, "lib/source.ts"),
+    `import { defineDocs } from "fumadocs-mdx/macro";
+const docs = defineDocs({ dir: "content" });
+export const source = docs.toFumadocsSource();
+export function getDocPages() { return source.files; }
+`,
+  );
+  fs.writeFileSync(
+    path.join(docsDir, "routes/docs-page.tsx"),
+    `import { getDocPages } from "../lib/source.js";
+export function loader() { return { count: getDocPages().length }; }
+`,
+  );
+  fs.writeFileSync(
+    path.join(docsDir, "routes/home.tsx"),
+    `import serverBuild from "virtual:react-router/server-build";
+export function renderHome() { return Boolean(serverBuild); }
+`,
+  );
+  fs.writeFileSync(
+    path.join(docsDir, "routes/search.ts"),
+    `import { getDocPages } from "../lib/source.js";
+export function searchDocs(q: string) { return getDocPages().filter((f: any) => String(f).includes(q)); }
+`,
+  );
+
+  // 30 core modules + 10 server modules sharing a common utility for cache-hit testing
+  const coreSrc = path.join(root, "packages/core/src");
+  const serverSrc = path.join(root, "packages/server/src");
+  fs.mkdirSync(coreSrc, { recursive: true });
+  fs.mkdirSync(serverSrc, { recursive: true });
+  fs.writeFileSync(
+    path.join(coreSrc, "shared.ts"),
+    `export function clampScore(n: number): number { return n < 0 ? 0 : n > 100 ? 100 : n; }\n`,
+  );
+  const coreFiles = [];
+  for (let i = 0; i < 30; i++) {
+    const f = path.join(coreSrc, `mod_${i}.ts`);
+    fs.writeFileSync(
+      f,
+      `import { clampScore } from "./shared.js";
+export function compute_${i}(xs: number[]): number {
+  let s = 0;
+  for (const x of xs) s += clampScore(x + ${i});
+  return s;
+}
+`,
+    );
+    coreFiles.push(f);
+  }
+  const serverFiles = [];
+  for (let i = 0; i < 10; i++) {
+    const f = path.join(serverSrc, `svc_${i}.ts`);
+    fs.writeFileSync(
+      f,
+      `import { clampScore } from "../../core/src/shared.js";
+export async function fetchSvc_${i}(id: string): Promise<number> {
+  const res = await fetch("https://example.test/item/" + id);
+  const data = await res.json();
+  return clampScore(Number(data?.score ?? ${i}));
+}
+`,
+    );
+    serverFiles.push(f);
+  }
+
+  return { root, coreFiles, serverFiles };
+}
+
+test("createWorkspaceModuleLoader loads relative .js->.ts and monorepo workspace packages without esbuild.build", () => {
+  const { root } = createMonorepoFixture();
+  try {
+    const loader = createWorkspaceModuleLoader({ repoRoot: root });
 
     // 1. Relative .js -> .ts import
-    const timelineFile = path.join(BB_ROOT, "packages/client-core/src/timeline/timeline-merge.ts");
+    const timelineFile = path.join(root, "packages/client-core/src/timeline/timeline-merge.ts");
     const { inst: tlInst, raw: tlRaw } = loader.loadBoth(timelineFile);
     assert.equal(typeof tlRaw.mergeLoadedTimelineWithLatest, "function");
     assert.equal(typeof tlInst.exports.mergeLoadedTimelineWithLatest, "function");
     assert.ok(tlInst.branchMeta.size > 0, "Expected instrumented branch metadata");
 
-    // 2. Monorepo workspace package (@bb/text-utils)
-    const patchFile = path.join(BB_ROOT, "packages/client-core/src/diff/renderable-patch.ts");
+    // 2. Monorepo workspace package (@mono/text-utils)
+    const patchFile = path.join(root, "packages/client-core/src/diff/renderable-patch.ts");
     const { inst: patchInst, raw: patchRaw } = loader.loadBoth(patchFile);
     assert.equal(typeof patchRaw.getRenderablePatchText, "function");
     const rendered = patchRaw.getRenderablePatchText({
@@ -47,8 +194,10 @@ test(
     assert.equal(instRendered.patch, rendered.patch);
     assert.ok(patchInst.trace.totalCalls > 0, "Expected trace.totalCalls > 0");
     assert.ok(patchInst.trace.branches.length > 0, "Expected trace.branches.length > 0");
-  },
-);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("createWorkspaceModuleLoader isolates __SYM__ tracers across interleaved instrumented modules and handles circular deps", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-vm-loader-"));
@@ -184,11 +333,10 @@ test("Vite/MDX build-time macros (fumadocs-mdx/*, virtual:*, *.mdx) are cleanly 
   }
 });
 
-test(
-  "Real kinloom apps/docs routes load cleanly without fumadocs-mdx macro errors",
-  { skip: !fs.existsSync(KINLOOM_ROOT) },
-  async () => {
-    const loader = createWorkspaceModuleLoader({ repoRoot: KINLOOM_ROOT });
+test("docs routes load cleanly without fumadocs-mdx macro errors", async () => {
+  const { root } = createMonorepoFixture();
+  try {
+    const loader = createWorkspaceModuleLoader({ repoRoot: root });
     const docsRoutes = [
       "apps/docs/app/lib/source.ts",
       "apps/docs/app/routes/docs-page.tsx",
@@ -196,44 +344,25 @@ test(
       "apps/docs/app/routes/search.ts",
     ];
     for (const rel of docsRoutes) {
-      const absFile = path.join(KINLOOM_ROOT, rel);
+      const absFile = path.join(root, rel);
       const { inst, raw } = loader.loadBoth(absFile);
       assert.ok(raw && Object.keys(raw).length > 0, `Expected exports from ${rel}`);
       assert.ok(inst && inst.exports, `Expected instrumented exports from ${rel}`);
     }
-  },
-);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
-test(
-  "createWorkspaceModuleLoader handles ioBoundary and shared cache hits across 40 real kinloom files",
-  { skip: !fs.existsSync(KINLOOM_ROOT) },
-  () => {
-    function walk(dir, max, out = []) {
-      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (out.length >= max) break;
-        const p = path.join(dir, e.name);
-        if (e.isDirectory()) {
-          if (e.name === "node_modules" || e.name === "dist" || e.name === "__tests__") continue;
-          walk(p, max, out);
-        } else if (
-          e.name.endsWith(".ts") &&
-          !e.name.endsWith(".test.ts") &&
-          !e.name.endsWith(".d.ts")
-        ) {
-          out.push(p);
-        }
-      }
-      return out;
-    }
-
-    const coreFiles = walk(path.join(KINLOOM_ROOT, "packages/core/src"), 30);
-    const serverFiles = walk(path.join(KINLOOM_ROOT, "packages/server/src"), 10);
+test("createWorkspaceModuleLoader handles ioBoundary and shared cache hits across 40 workspace files", () => {
+  const { root, coreFiles, serverFiles } = createMonorepoFixture();
+  try {
     const files = [...coreFiles, ...serverFiles];
     assert.equal(files.length, 40);
 
     clearWorkspaceModuleLoaders();
     clearVmScriptCache();
-    const loader = getSharedWorkspaceLoader(KINLOOM_ROOT);
+    const loader = getSharedWorkspaceLoader(root);
     const t0 = performance.now();
     for (const f of coreFiles) {
       const { inst, raw } = loader.loadBoth(f);
@@ -266,5 +395,7 @@ test(
       `Expected warm VM load < 15ms/file, got ${(warmMs / files.length).toFixed(2)}ms/file (cold: ${(coldMs / files.length).toFixed(2)}ms/file)`,
     );
     clearWorkspaceModuleLoaders();
-  },
-);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

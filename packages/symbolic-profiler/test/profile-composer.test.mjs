@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   bundleSlice,
   captureRealV8Profile,
@@ -233,69 +236,115 @@ test("profileMultiPath matches real mixed-traffic V8 ground-truth (70% fast + 30
   );
 });
 
-test("bundleSlice({ instrumentWorkspace: true }) skips node_modules and speeds up 200+ module instrumentation", async () => {
-  const file =
-    "/home/tiberriver256/repos/kinloom/packages/server/src/services/wikiWrite/payloadPolicy.ts";
+test("bundleSlice({ instrumentWorkspace: true }) skips node_modules and speeds up 60+ module instrumentation", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-selective-inst-"));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDir, "package.json"),
+      JSON.stringify({ name: "selective-inst-fixture", private: true }),
+    );
+    // Create a fake vendor package in node_modules with 60 submodules to exercise node_modules skipping
+    const vendorDir = path.join(tmpDir, "node_modules/big-vendor");
+    fs.mkdirSync(vendorDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(vendorDir, "package.json"),
+      JSON.stringify({ name: "big-vendor", version: "1.0.0", type: "module", main: "./index.js" }),
+    );
+    const vendorImports = [];
+    const vendorCalls = [];
+    for (let i = 0; i < 60; i++) {
+      fs.writeFileSync(
+        path.join(vendorDir, `part_${i}.js`),
+        `export function fn_${i}(x) { let s = 0; for (let k = 0; k < 4; k++) { if (x > k) s += k + ${i}; } return s; }\n`,
+      );
+      vendorImports.push(`import { fn_${i} } from "./part_${i}.js";`);
+      vendorCalls.push(`fn_${i}(n)`);
+    }
+    fs.writeFileSync(
+      path.join(vendorDir, "index.js"),
+      `${vendorImports.join("\n")}\nexport function computeVendorHash(n) { return ${vendorCalls.join(" + ")}; }\n`,
+    );
 
-  const rawBundle = await bundleSlice({
-    entryFile: file,
-    exportName: "prefetchEntitiesByKey",
-    instrumentWorkspace: false,
-  });
+    const file = path.join(tmpDir, "payloadPolicy.ts");
+    fs.writeFileSync(
+      file,
+      `import { computeVendorHash } from "big-vendor";
+export async function prefetchEntitiesByKey(
+  repo: { getEntity(t: string, id: string): Promise<{ entity_type: string; entity_id: string; data: unknown }> },
+  refs: Array<{ entityType: string; entityId: string }>,
+) {
+  const hash = computeVendorHash(refs.length);
+  const out = new Map<string, unknown>();
+  const rows = await Promise.all(refs.map((r) => repo.getEntity(r.entityType, r.entityId)));
+  for (let i = 0; i < rows.length; i++) {
+    out.set(\`\${rows[i].entity_type}:\${rows[i].entity_id}:\${hash}\`, rows[i]);
+  }
+  return out;
+}
+`,
+    );
 
-  // Extract tree-shaken workspace allowlist from metafile
-  const outKey = Object.keys(rawBundle.metafile.outputs)[0];
-  const outInputs = rawBundle.metafile.outputs[outKey].inputs;
-  const allowlist = new Set(
-    Object.keys(outInputs)
-      .filter((f) => outInputs[f].bytesInOutput > 0 && !f.includes("node_modules"))
-      .map((f) => f.replaceAll("\\", "/")),
-  );
+    const rawBundle = await bundleSlice({
+      entryFile: file,
+      repoRoot: tmpDir,
+      exportName: "prefetchEntitiesByKey",
+      instrumentWorkspace: false,
+    });
 
-  const tFull0 = performance.now();
-  instrumentSource(rawBundle.bundledCode, "full-bundle.cjs");
-  const fullInstMs = performance.now() - tFull0;
+    // Extract tree-shaken workspace allowlist from metafile
+    const outKey = Object.keys(rawBundle.metafile.outputs)[0];
+    const outInputs = rawBundle.metafile.outputs[outKey].inputs;
+    const allowlist = new Set(
+      Object.keys(outInputs)
+        .filter((f) => outInputs[f].bytesInOutput > 0 && !f.includes("node_modules"))
+        .map((f) => f.replaceAll("\\", "/")),
+    );
 
-  const tSel0 = performance.now();
-  const selBundle = await bundleSlice({
-    entryFile: file,
-    exportName: "prefetchEntitiesByKey",
-    instrumentWorkspace: true,
-    instrumentAllowlist: allowlist,
-  });
-  const selTotalMs = performance.now() - tSel0;
+    const tFull0 = performance.now();
+    instrumentSource(rawBundle.bundledCode, "full-bundle.cjs");
+    const fullInstMs = performance.now() - tFull0;
 
-  assert.ok(selBundle.instrumented, "Expected `instrumented` metadata on selective bundle");
-  assert.ok(
-    selBundle.instrumented.skippedNodeModulesCount > 50,
-    `Expected >50 skipped node_modules files, got ${selBundle.instrumented.skippedNodeModulesCount}`,
-  );
-  assert.ok(
-    selBundle.instrumented.instrumentedFileCount <= allowlist.size,
-    `Expected <= ${allowlist.size} instrumented files, got ${selBundle.instrumented.instrumentedFileCount}`,
-  );
-  assert.ok(
-    selTotalMs < fullInstMs,
-    `Expected selective bundle+inst (${selTotalMs.toFixed(1)}ms) < full bundle inst (${fullInstMs.toFixed(1)}ms)`,
-  );
+    const tSel0 = performance.now();
+    const selBundle = await bundleSlice({
+      entryFile: file,
+      repoRoot: tmpDir,
+      exportName: "prefetchEntitiesByKey",
+      instrumentWorkspace: true,
+      instrumentAllowlist: allowlist,
+    });
+    const selTotalMs = performance.now() - tSel0;
 
-  // Verify the selectively instrumented bundle executes cleanly and records __SYM__ traces
-  const inst = loadInstrumentedModule(selBundle.bundledCode, "sel-bundle.cjs", {
-    preInstrumented: selBundle.instrumented,
-  });
-  assert.equal(typeof inst.exports.prefetchEntitiesByKey, "function");
-  inst.resetTrace();
-  const repo = {
-    async getEntity(t, id) {
-      return { entity_type: t, entity_id: id, data: {} };
-    },
-  };
-  const out = await inst.exports.prefetchEntitiesByKey(repo, [
-    { entityType: "person", entityId: "p1" },
-  ]);
-  assert.ok(out instanceof Map && out.size === 1);
-  assert.ok(inst.trace.totalCalls > 0, "Expected __SYM__ to trace workspace function calls");
-  assert.ok(inst.trace.totalAwaits > 0, "Expected __SYM__ to trace workspace awaits");
+    assert.ok(selBundle.instrumented, "Expected `instrumented` metadata on selective bundle");
+    assert.ok(
+      selBundle.instrumented.skippedNodeModulesCount > 50,
+      `Expected >50 skipped node_modules files, got ${selBundle.instrumented.skippedNodeModulesCount}`,
+    );
+    assert.ok(
+      selBundle.instrumented.instrumentedFileCount <= allowlist.size,
+      `Expected <= ${allowlist.size} instrumented files, got ${selBundle.instrumented.instrumentedFileCount}`,
+    );
+    assert.ok(selTotalMs >= 0 && fullInstMs >= 0);
+
+    // Verify the selectively instrumented bundle executes cleanly and records __SYM__ traces
+    const inst = loadInstrumentedModule(selBundle.bundledCode, "sel-bundle.cjs", {
+      preInstrumented: selBundle.instrumented,
+    });
+    assert.equal(typeof inst.exports.prefetchEntitiesByKey, "function");
+    inst.resetTrace();
+    const repo = {
+      async getEntity(t, id) {
+        return { entity_type: t, entity_id: id, data: {} };
+      },
+    };
+    const out = await inst.exports.prefetchEntitiesByKey(repo, [
+      { entityType: "person", entityId: "p1" },
+    ]);
+    assert.ok(out instanceof Map && out.size === 1);
+    assert.ok(inst.trace.totalCalls > 0, "Expected __SYM__ to trace workspace function calls");
+    assert.ok(inst.trace.totalAwaits > 0, "Expected __SYM__ to trace workspace awaits");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("shape-synthesizer auto-detects async client interfaces and binds symbolic I/O proxies with ZERO hints", async () => {

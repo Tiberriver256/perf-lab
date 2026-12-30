@@ -14,7 +14,7 @@ import {
   validateCpuProfile,
 } from "../src/index.mjs";
 
-const KINLOOM_NODE_MODULES = "/home/tiberriver256/repos/kinloom/node_modules";
+import { installMiniReactPackages } from "./_react-fixture-helper.mjs";
 
 function createMultiFileFixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-round9-cache-"));
@@ -475,62 +475,79 @@ test("recommendLargeN keeps linear targets at defaultLargeN and raises superline
   assert.equal(quad.reason, "raised-above-superlinear-crossover");
 });
 
-test(
-  "createBrowserPool shares a single Chromium instance across multiple routes and closes cleanly",
-  { skip: !fs.existsSync(KINLOOM_NODE_MODULES) },
-  async () => {
-    const synth = createSyntheticQuadraticRoute();
-    const pool = createBrowserPool({
-      searchRoots: ["/home/tiberriver256/repos/kinloom", "/home/tiberriver256/repos/bb"],
+test("createBrowserPool shares a single Chromium instance across multiple routes and closes cleanly", async () => {
+  const synth = createSyntheticQuadraticRoute();
+  installMiniReactPackages(synth.dir);
+  const diffFile = path.join(synth.dir, "RevisionDiffView.tsx");
+  fs.writeFileSync(
+    diffFile,
+    `
+import React from "react";
+export interface DiffLine { id: string; text: string; }
+export const RevisionDiffView = React.memo(function RevisionDiffView({
+  lines,
+}: {
+  lines: readonly DiffLine[];
+}) {
+  return (
+    <div className="wiki-diff-wrap">
+      {lines.map((l) => (
+        <div key={l.id}>{l.text}</div>
+      ))}
+    </div>
+  );
+});
+`,
+  );
+
+  const pool = createBrowserPool();
+
+  try {
+    const r1 = await profileBrowserRoute({
+      file: synth.file,
+      exportName: "CatalogRoutePage",
+      repoRoot: synth.dir,
+      smallNs: [16, 32, 64],
+      largeN: "auto",
+      calibrationDurationMs: 60,
+      browserDurationMs: 70,
+      browserRenderMode: "staticMarkup",
+      browserScalingNs: [64, 128, 256],
+      captureBrowser: "auto",
+      browserPool: pool,
     });
 
-    try {
-      const r1 = await profileBrowserRoute({
-        file: synth.file,
-        exportName: "CatalogRoutePage",
-        repoRoot: synth.dir,
-        nodePaths: [KINLOOM_NODE_MODULES],
-        smallNs: [16, 32, 64],
-        largeN: "auto",
-        calibrationDurationMs: 60,
-        browserDurationMs: 70,
-        browserRenderMode: "staticMarkup",
-        browserScalingNs: [64, 128, 256],
-        captureBrowser: "auto",
-        browserPool: pool,
-      });
+    assert.equal(validateCpuProfile(r1.cpuProfile).valid, true);
+    assert.ok(r1.scaling.recommendedLargeN.isSuperlinear, "expected superlinear recommendation");
+    assert.equal(r1.projection.largeN, r1.scaling.recommendedLargeN.recommendedLargeN);
 
-      assert.equal(validateCpuProfile(r1.cpuProfile).valid, true);
-      assert.ok(r1.scaling.recommendedLargeN.isSuperlinear, "expected superlinear recommendation");
-      assert.equal(r1.projection.largeN, r1.scaling.recommendedLargeN.recommendedLargeN);
+    const r2 = await profileBrowserRoute({
+      file: diffFile,
+      exportName: "RevisionDiffView",
+      repoRoot: synth.dir,
+      smallNs: [16, 32, 64],
+      largeN: 150,
+      calibrationDurationMs: 50,
+      browserDurationMs: 70,
+      browserRenderMode: "staticMarkup",
+      captureBrowser: "auto",
+      browserPool: pool,
+    });
 
-      const r2 = await profileBrowserRoute({
-        file: "/home/tiberriver256/repos/kinloom/packages/ui/src/components/wiki/RevisionDiffView.tsx",
-        exportName: "RevisionDiffView",
-        smallNs: [16, 32, 64],
-        largeN: 150,
-        calibrationDurationMs: 50,
-        browserDurationMs: 70,
-        browserRenderMode: "staticMarkup",
-        captureBrowser: "auto",
-        browserPool: pool,
-      });
+    assert.equal(validateCpuProfile(r2.cpuProfile).valid, true);
 
-      assert.equal(validateCpuProfile(r2.cpuProfile).valid, true);
-
-      if (r1.chromium?.available && r2.chromium?.available) {
-        const stats = pool.stats();
-        assert.equal(stats.launchCount, 1, "pool must launch Chromium only once");
-        assert.equal(stats.acquireCount, 2, "pool must serve both route profiles");
-        assert.ok(r1.comparison.rolledUpCosine >= r1.comparison.cosineSimilarity);
-        assert.ok(r2.comparison.fileCosine >= 0 && r2.comparison.fileCosine <= 1);
-      }
-    } finally {
-      await pool.close();
-      await pool.close(); // idempotent close
-      assert.equal(pool.stats().closed, true);
-      await assert.rejects(() => pool.acquire(), /already been closed/);
-      fs.rmSync(synth.dir, { recursive: true, force: true });
+    if (r1.chromium?.available && r2.chromium?.available) {
+      const stats = pool.stats();
+      assert.equal(stats.launchCount, 1, "pool must launch Chromium only once");
+      assert.equal(stats.acquireCount, 2, "pool must serve both route profiles");
+      assert.ok(r1.comparison.rolledUpCosine >= r1.comparison.cosineSimilarity);
+      assert.ok(r2.comparison.fileCosine >= 0 && r2.comparison.fileCosine <= 1);
     }
-  },
-);
+  } finally {
+    await pool.close();
+    await pool.close(); // idempotent close
+    assert.equal(pool.stats().closed, true);
+    await assert.rejects(() => pool.acquire(), /already been closed/);
+    fs.rmSync(synth.dir, { recursive: true, force: true });
+  }
+});

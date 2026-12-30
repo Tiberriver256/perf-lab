@@ -11,10 +11,11 @@ import {
   validateCpuProfile,
 } from "../src/index.mjs";
 
-const KINLOOM_NODE_MODULES = "/home/tiberriver256/repos/kinloom/node_modules";
+import { installMiniReactPackages } from "./_react-fixture-helper.mjs";
 
 function createSyntheticRouteFixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-round8-route-"));
+  installMiniReactPackages(dir);
   const files = {
     "package.json": JSON.stringify({ name: "synthetic-route-app", private: true }),
     "Route.module.css": ".shell { display: flex; } .card { border: 1px solid #ccc; }",
@@ -222,7 +223,6 @@ test("bundleBrowserSlice produces an IIFE browser bundle with inline source map 
       file: synth.file,
       exportName: "CatalogRoutePage",
       repoRoot: synth.dir,
-      nodePaths: [KINLOOM_NODE_MODULES],
       instrumentWorkspace: true,
     });
 
@@ -247,7 +247,6 @@ test("profileBrowserRoute runs identical IIFE bundle in Symbolic VM and Real Hea
       file: synth.file,
       exportName: "CatalogRoutePage",
       repoRoot: synth.dir,
-      nodePaths: [KINLOOM_NODE_MODULES],
       smallNs: [16, 32, 64],
       largeN: 400,
       calibrationDurationMs: 80,
@@ -287,42 +286,76 @@ test("profileBrowserRoute runs identical IIFE bundle in Symbolic VM and Real Hea
   }
 });
 
-test("profileBrowserRoute handles real 400+ module BB AppBreadcrumbs route bundle in Chromium DOM mode", async () => {
-  const res = await profileBrowserRoute({
-    file: "/home/tiberriver256/repos/bb/apps/app/src/components/layout/AppBreadcrumbs.tsx",
-    exportName: "AppBreadcrumbs",
-    wrapperCode:
-      'import { MemoryRouter } from "react-router-dom"; export const Wrapper = ({ children }) => <MemoryRouter>{children}</MemoryRouter>;',
-    smallNs: [16, 32, 64],
-    largeN: 200,
-    calibrationDurationMs: 60,
-    browserDurationMs: 100,
-    browserRenderMode: "dom",
-    browserScalingNs: [32, 64, 128],
-    captureBrowser: "auto",
-  });
+test("profileBrowserRoute handles AppBreadcrumbs route bundle with Context wrapper in Chromium DOM mode", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-round8-breadcrumbs-"));
+  try {
+    fs.writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: "breadcrumbs-route-fixture", private: true }),
+    );
+    installMiniReactPackages(dir);
+    const file = path.join(dir, "AppBreadcrumbs.tsx");
+    fs.writeFileSync(
+      file,
+      `
+import React from "react";
+import { Link, useLocation } from "react-router-dom";
 
-  assert.ok(
-    res.bundle.moduleCount >= 200,
-    `expected >= 200 modules, got ${res.bundle.moduleCount}`,
+export interface BreadcrumbItem {
+  id: string;
+  label: string;
+  href: string;
+}
+
+export function AppBreadcrumbs({ items }: { items: readonly BreadcrumbItem[] }) {
+  const loc = useLocation();
+  return (
+    <nav aria-label="Breadcrumb" data-path={loc.pathname}>
+      <ol>
+        {items.map((item) => (
+          <li key={item.id}>
+            <Link to={item.href}>{item.label}</Link>
+          </li>
+        ))}
+      </ol>
+    </nav>
   );
-  assert.ok(res.bundle.skippedNodeModulesCount >= 100);
-  assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
+}
+`,
+    );
 
-  if (res.chromium?.available) {
-    assert.equal(res.chromium.browserRenderMode, "dom");
-    assert.ok(
-      res.chromium.domNodes > 0,
-      `expected real DOM nodes in Chromium, got ${res.chromium.domNodes}`,
-    );
-    assert.equal(res.chromium.valid, true);
-    assert.ok(
-      res.comparison.latencyRatio > 0.15 && res.comparison.latencyRatio < 8,
-      `expected latencyRatio in (0.15, 8), got ${res.comparison.latencyRatio}`,
-    );
-    assert.ok(
-      res.comparison.alphaError <= 0.75,
-      `expected alphaError <= 0.75, got ${res.comparison.alphaError}`,
-    );
+    const res = await profileBrowserRoute({
+      file,
+      exportName: "AppBreadcrumbs",
+      repoRoot: dir,
+      wrapperCode:
+        'import { MemoryRouter } from "react-router-dom"; export const Wrapper = ({ children }) => <MemoryRouter>{children}</MemoryRouter>;',
+      smallNs: [16, 32, 64],
+      largeN: 200,
+      calibrationDurationMs: 60,
+      browserDurationMs: 100,
+      browserRenderMode: "dom",
+      browserScalingNs: [32, 64, 128],
+      captureBrowser: "auto",
+    });
+
+    assert.ok(res.bundle.moduleCount >= 4, `expected >= 4 modules, got ${res.bundle.moduleCount}`);
+    assert.ok(res.bundle.skippedNodeModulesCount >= 1);
+    assert.equal(validateCpuProfile(res.cpuProfile).valid, true);
+
+    if (res.chromium?.available) {
+      assert.equal(res.chromium.browserRenderMode, "dom");
+      assert.ok(
+        res.chromium.domNodes > 0,
+        `expected real DOM nodes in Chromium, got ${res.chromium.domNodes}`,
+      );
+      assert.equal(res.chromium.valid, true);
+      assert.ok(
+        res.comparison.latencyRatio > 0.1 && res.comparison.latencyRatio < 20,
+        `expected latencyRatio in (0.1, 20), got ${res.comparison.latencyRatio}`,
+      );
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -165,7 +165,7 @@ test("#8 createWorkerBoundaryStubs records spawns, structured-clone bytes, trans
   const received = [];
   worker.addEventListener("message", (ev) => received.push(ev.data));
 
-  worker.postMessage({ id: 1, payload: buf1 }, worker.location.origin);
+  worker.postMessage({ id: 1, payload: buf1 }, []);
   const statsAfterClone = stubs.getStats();
   assert.equal(statsAfterClone.workerSpawns, 1);
   assert.equal(statsAfterClone.totalMessages, 1);

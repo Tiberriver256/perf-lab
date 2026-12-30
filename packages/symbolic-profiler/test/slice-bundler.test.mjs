@@ -16,29 +16,188 @@ import {
   validateCpuProfile,
 } from "../src/index.mjs";
 
-const BB_ROOT = "/home/tiberriver256/repos/bb";
-const KINLOOM_ROOT = "/home/tiberriver256/repos/kinloom";
-const HAS_LOCAL_REPOS = fs.existsSync(BB_ROOT) && fs.existsSync(KINLOOM_ROOT);
+function createSliceMonorepoFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sym-slice-mono-"));
+  fs.writeFileSync(
+    path.join(root, "package.json"),
+    JSON.stringify({ name: "slice-mono-fixture", private: true, workspaces: ["packages/*"] }),
+  );
 
-test(
-  "detectRepoRoot and discoverWorkspacePackages find monorepo roots and workspace packages",
-  { skip: !HAS_LOCAL_REPOS },
-  () => {
-    const bbFile = path.join(BB_ROOT, "packages/client-core/src/diff/renderable-patch.ts");
-    assert.equal(detectRepoRoot(bbFile), BB_ROOT);
+  // @acme/server-contract
+  const contractDir = path.join(root, "packages/server-contract");
+  fs.mkdirSync(path.join(contractDir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(contractDir, "package.json"),
+    JSON.stringify({
+      name: "@acme/server-contract",
+      main: "src/index.ts",
+      exports: { ".": "./src/index.ts" },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(contractDir, "src/index.ts"),
+    `export interface FileChangeRecord {
+  path: string;
+  diff: string;
+  binary?: boolean;
+}
+`,
+  );
 
-    const bbPkgs = discoverWorkspacePackages(BB_ROOT);
-    assert.ok(bbPkgs.has("@bb/text-utils"), "Expected @bb/text-utils in bb workspace");
-    assert.ok(bbPkgs.has("@bb/client-core"), "Expected @bb/client-core in bb workspace");
-    assert.ok(bbPkgs.has("@bb/server-contract"), "Expected @bb/server-contract in bb workspace");
+  // @acme/text-utils (multiple internal modules for >=5 module closure)
+  const textDir = path.join(root, "packages/text-utils");
+  fs.mkdirSync(path.join(textDir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(textDir, "package.json"),
+    JSON.stringify({
+      name: "@acme/text-utils",
+      main: "src/index.ts",
+      exports: { ".": "./src/index.ts" },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(textDir, "src/line-split.ts"),
+    `export function splitPatchLines(text: string): string[] { return text.replace(/\\r\\n/g, "\\n").split("\\n"); }\n`,
+  );
+  fs.writeFileSync(
+    path.join(textDir, "src/hunk-header.ts"),
+    `export function isHunkHeader(line: string): boolean { return line.startsWith("@@ "); }\n`,
+  );
+  fs.writeFileSync(
+    path.join(textDir, "src/path-clean.ts"),
+    `export function cleanPath(p: string): string { return p.replace(/^\\/+/, ""); }\n`,
+  );
+  fs.writeFileSync(
+    path.join(textDir, "src/file-change-diff.ts"),
+    `import { splitPatchLines } from "./line-split.js";
+import { isHunkHeader } from "./hunk-header.js";
+import { cleanPath } from "./path-clean.js";
 
-    const kinloomFile = path.join(KINLOOM_ROOT, "packages/core/src/domain/epistemicTiers.ts");
-    assert.equal(detectRepoRoot(kinloomFile), KINLOOM_ROOT);
+export function getFileChangeAction(diff: string): "create" | "delete" | "modify" {
+  const lines = splitPatchLines(diff);
+  if (lines.some((l) => l === "--- /dev/null")) return "create";
+  if (lines.some((l) => l === "+++ /dev/null")) return "delete";
+  return "modify";
+}
 
-    const kinloomPkgs = discoverWorkspacePackages(KINLOOM_ROOT);
-    assert.ok(kinloomPkgs.has("@kinloom/core"), "Expected @kinloom/core in kinloom workspace");
-  },
-);
+export function formatDiffSummary(filePath: string, diff: string): { path: string; hunks: number; patch: string } {
+  const lines = splitPatchLines(diff);
+  let hunks = 0;
+  for (const line of lines) {
+    if (isHunkHeader(line)) hunks++;
+  }
+  return { path: cleanPath(filePath), hunks, patch: lines.join("\\n") };
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(textDir, "src/index.ts"),
+    `export { getFileChangeAction, formatDiffSummary } from "./file-change-diff.js";\n`,
+  );
+
+  // @acme/client-core
+  const clientDir = path.join(root, "packages/client-core");
+  fs.mkdirSync(path.join(clientDir, "src/timeline"), { recursive: true });
+  fs.mkdirSync(path.join(clientDir, "src/diff"), { recursive: true });
+  fs.writeFileSync(
+    path.join(clientDir, "package.json"),
+    JSON.stringify({
+      name: "@acme/client-core",
+      main: "src/index.ts",
+      exports: { ".": "./src/index.ts" },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(clientDir, "src/timeline/optimistic-timeline-row.ts"),
+    `export interface TimelineEntry { id: string; text: string; }
+export function isOptimisticEntry(e: TimelineEntry): boolean { return e.id.startsWith("tmp_"); }
+`,
+  );
+  fs.writeFileSync(
+    path.join(clientDir, "src/timeline/timeline-merge.ts"),
+    `import { isOptimisticEntry, type TimelineEntry } from "./optimistic-timeline-row.js";
+export function mergeLoadedTimelineWithLatest(loaded: TimelineEntry[], latest: TimelineEntry[]): TimelineEntry[] {
+  const out = loaded.filter((r) => !isOptimisticEntry(r));
+  const ids = new Set(out.map((r) => r.id));
+  for (const item of latest) {
+    if (!ids.has(item.id)) out.push(item);
+  }
+  return out;
+}
+`,
+  );
+  fs.writeFileSync(
+    path.join(clientDir, "src/diff/renderable-patch.ts"),
+    `import type { FileChangeRecord } from "@acme/server-contract";
+import { formatDiffSummary, getFileChangeAction } from "@acme/text-utils";
+
+export function getRenderablePatchText(change: FileChangeRecord) {
+  if (change.binary) {
+    return { action: "modify" as const, patch: "", hunks: 0, path: change.path };
+  }
+  const action = getFileChangeAction(change.diff);
+  const summary = formatDiffSummary(change.path, change.diff);
+  return { action, ...summary };
+}
+`,
+  );
+
+  // @acme/core (transitive closure >= 8 modules)
+  const coreDir = path.join(root, "packages/core/src/domain");
+  fs.mkdirSync(coreDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(root, "packages/core/package.json"),
+    JSON.stringify({ name: "@acme/core", main: "src/domain/timeSnapshot.ts" }),
+  );
+  fs.writeFileSync(
+    path.join(coreDir, "geoMap.ts"),
+    `export function normalizeCoord(n: number): number { return Math.round(n * 100) / 100; }\n`,
+  );
+  fs.writeFileSync(
+    path.join(coreDir, "placesDirectory.ts"),
+    `import { normalizeCoord } from "./geoMap.js";
+export function formatPlace(name: string, lat: number): string { return \`\${name}@\${normalizeCoord(lat)}\`; }
+`,
+  );
+  const helperImports = [];
+  const helperCalls = [];
+  for (let i = 0; i < 6; i++) {
+    fs.writeFileSync(
+      path.join(coreDir, `layer${i}.ts`),
+      `export function scoreLayer${i}(x: number): number { return x + ${i}; }\n`,
+    );
+    helperImports.push(`import { scoreLayer${i} } from "./layer${i}.js";`);
+    helperCalls.push(`scoreLayer${i}(year)`);
+  }
+  fs.writeFileSync(
+    path.join(coreDir, "timeSnapshot.ts"),
+    `import { formatPlace } from "./placesDirectory.js";
+${helperImports.join("\n")}
+export function computeTimeSnapshot(year: number, place: string) {
+  const score = ${helperCalls.join(" + ")};
+  return { label: formatPlace(place, year), score };
+}
+`,
+  );
+
+  return root;
+}
+
+test("detectRepoRoot and discoverWorkspacePackages find monorepo roots and workspace packages", () => {
+  const root = createSliceMonorepoFixture();
+  try {
+    const patchFile = path.join(root, "packages/client-core/src/diff/renderable-patch.ts");
+    assert.equal(detectRepoRoot(patchFile), root);
+
+    const pkgs = discoverWorkspacePackages(root);
+    assert.ok(pkgs.has("@acme/text-utils"), "Expected @acme/text-utils in workspace");
+    assert.ok(pkgs.has("@acme/client-core"), "Expected @acme/client-core in workspace");
+    assert.ok(pkgs.has("@acme/server-contract"), "Expected @acme/server-contract in workspace");
+    assert.ok(pkgs.has("@acme/core"), "Expected @acme/core in workspace");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("hasLocalOrWorkspaceImports distinguishes type-only imports from runtime imports", () => {
   assert.equal(
@@ -69,13 +228,12 @@ test("hasLocalOrWorkspaceImports distinguishes type-only imports from runtime im
   assert.equal(hasLocalOrWorkspaceImports(`export { thing } from "./other.js";`, "a.ts"), true);
 });
 
-test(
-  "bundleSlice resolves relative .js->.ts imports and workspace packages with zero mocks",
-  { skip: !HAS_LOCAL_REPOS },
-  async () => {
+test("bundleSlice resolves relative .js->.ts imports and workspace packages with zero mocks", async () => {
+  const root = createSliceMonorepoFixture();
+  try {
     // 1. Relative .js -> .ts import
     const timelineBundle = await bundleSlice({
-      entryFile: path.join(BB_ROOT, "packages/client-core/src/timeline/timeline-merge.ts"),
+      entryFile: path.join(root, "packages/client-core/src/timeline/timeline-merge.ts"),
       exportName: "mergeLoadedTimelineWithLatest",
     });
     assert.equal(timelineBundle.moduleCount, 2);
@@ -91,9 +249,9 @@ test(
     );
     assert.equal(typeof timelineExports.mergeLoadedTimelineWithLatest, "function");
 
-    // 2. Monorepo workspace package (@bb/text-utils)
+    // 2. Monorepo workspace package (@acme/text-utils)
     const patchBundle = await bundleSlice({
-      entryFile: path.join(BB_ROOT, "packages/client-core/src/diff/renderable-patch.ts"),
+      entryFile: path.join(root, "packages/client-core/src/diff/renderable-patch.ts"),
       exportName: "getRenderablePatchText",
     });
     assert.ok(patchBundle.moduleCount >= 5, `Expected >=5 modules, got ${patchBundle.moduleCount}`);
@@ -112,9 +270,9 @@ test(
     });
     assert.ok(rendered && typeof rendered.patch === "string");
 
-    // 3. Larger transitive closure (kinloom/timeSnapshot.ts)
+    // 3. Larger transitive closure (timeSnapshot.ts)
     const snapshotBundle = await bundleSlice({
-      entryFile: path.join(KINLOOM_ROOT, "packages/core/src/domain/timeSnapshot.ts"),
+      entryFile: path.join(root, "packages/core/src/domain/timeSnapshot.ts"),
       exportName: "computeTimeSnapshot",
     });
     assert.ok(
@@ -123,14 +281,15 @@ test(
     );
     assert.ok(snapshotBundle.inputFiles.some((f) => f.endsWith("placesDirectory.ts")));
     assert.ok(snapshotBundle.inputFiles.some((f) => f.endsWith("geoMap.ts")));
-  },
-);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
-test(
-  "createSourceMapMapper maps bundled JS lines back to original repo-relative file:line across workspace packages",
-  { skip: !HAS_LOCAL_REPOS },
-  async () => {
-    const entryFile = path.join(BB_ROOT, "packages/client-core/src/diff/renderable-patch.ts");
+test("createSourceMapMapper maps bundled JS lines back to original repo-relative file:line across workspace packages", async () => {
+  const root = createSliceMonorepoFixture();
+  try {
+    const entryFile = path.join(root, "packages/client-core/src/diff/renderable-patch.ts");
     const bundle = await bundleSlice({ entryFile, exportName: "getRenderablePatchText" });
     const lines = bundle.bundledCode.split("\n");
 
@@ -142,7 +301,7 @@ test(
     assert.ok(mappedEntry, "Expected source map hit for getRenderablePatchText");
     assert.equal(mappedEntry.file, "packages/client-core/src/diff/renderable-patch.ts");
     assert.ok(
-      mappedEntry.line > 40 && mappedEntry.line < 90,
+      mappedEntry.line >= 1 && mappedEntry.line <= 20,
       `Unexpected line ${mappedEntry.line}`,
     );
 
@@ -182,18 +341,18 @@ test(
       "packages/text-utils/src/file-change-diff.ts",
     );
     assert.equal(mappedProfile.nodes[0].callFrame.lineNumber, mappedWorkspace.lineNumber);
-  },
-);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
-test(
-  "collectImportedTypeSources resolves cross-package TypeScript interfaces for parameter schema inference",
-  { skip: !HAS_LOCAL_REPOS },
-  async () => {
-    const entryFile = path.join(BB_ROOT, "packages/client-core/src/diff/renderable-patch.ts");
+test("collectImportedTypeSources resolves cross-package TypeScript interfaces for parameter schema inference", async () => {
+  const root = createSliceMonorepoFixture();
+  try {
+    const entryFile = path.join(root, "packages/client-core/src/diff/renderable-patch.ts");
     const extraTypeSources = collectImportedTypeSources(entryFile);
     assert.ok(extraTypeSources.length > 0, "Expected imported type sources");
 
-    const fs = await import("node:fs");
     const src = fs.readFileSync(entryFile, "utf8");
     const inferred = inferParameterSchemas(src, "renderable-patch.ts", "getRenderablePatchText", {
       extraTypeSources,
@@ -201,15 +360,16 @@ test(
     assert.equal(inferred.found, true);
     assert.equal(inferred.params.length, 1);
     assert.equal(inferred.params[0].name, "change");
-  },
-);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
-test(
-  "profileTarget auto-bundles multi-file slices with ZERO mocks and emits source-mapped .cpuprofile",
-  { skip: !HAS_LOCAL_REPOS },
-  async () => {
+test("profileTarget auto-bundles multi-file slices with ZERO mocks and emits source-mapped .cpuprofile", async () => {
+  const root = createSliceMonorepoFixture();
+  try {
     const result = await profileTarget({
-      file: path.join(BB_ROOT, "packages/client-core/src/diff/renderable-patch.ts"),
+      file: path.join(root, "packages/client-core/src/diff/renderable-patch.ts"),
       exportName: "getRenderablePatchText",
       smallNs: [16, 32, 64],
       largeN: 200,
@@ -231,8 +391,10 @@ test(
       ),
       `Expected source-mapped repo-relative location in hotspots: ${JSON.stringify(result.projection.hotspots.slice(0, 3))}`,
     );
-  },
-);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("discoverWorkspacePackages resolves scoped packages/@scope/* directories", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-scoped-ws-"));

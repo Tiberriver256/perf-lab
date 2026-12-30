@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { pathToFileURL } from "node:url";
 import {
   NETWORK_PROFILES,
   analyzeBlinkMetrics,
@@ -12,13 +11,6 @@ import {
   normalizeCdpMetrics,
 } from "../src/blink-css-profiler.mjs";
 
-const KINLOOM_PLAYWRIGHT_CANDIDATES = [
-  "/home/tiberriver256/repos/kinloom/node_modules/playwright/index.mjs",
-  "/home/tiberriver256/repos/kinloom/node_modules/playwright/index.js",
-  "/home/tiberriver256/repos/bb/node_modules/playwright/index.mjs",
-  "/home/tiberriver256/repos/bb/node_modules/playwright/index.js",
-];
-
 async function tryLoadPlaywright() {
   for (const pkg of ["playwright", "playwright-core"]) {
     try {
@@ -28,18 +20,6 @@ async function tryLoadPlaywright() {
       }
     } catch {
       // continue
-    }
-  }
-  for (const candidate of KINLOOM_PLAYWRIGHT_CANDIDATES) {
-    if (fs.existsSync(candidate)) {
-      try {
-        const mod = await import(pathToFileURL(candidate).href);
-        if (mod?.chromium || mod?.default?.chromium) {
-          return mod.chromium ? mod : mod.default;
-        }
-      } catch {
-        // continue
-      }
     }
   }
   return null;
@@ -408,44 +388,8 @@ test("modelBundleNetworkWaterfall works with direct stats and scales monotonical
 // 4. Live Headless Chromium CDP Blink + CSS Integration Test (#3 & #20)
 // ---------------------------------------------------------------------------
 
-test("live Chromium CDP captureBlinkMetrics detects forced reflow storm with injected expensive CSS", async (t) => {
-  const pw = await tryLoadPlaywright();
-  if (!pw) {
-    t.skip("Playwright not installed in environment");
-    return;
-  }
-
-  let browser;
-  try {
-    try {
-      browser = await pw.chromium.launch({ headless: true });
-    } catch {
-      const executablePath = findSystemChromium();
-      if (!executablePath) {
-        t.skip("No Chromium binary available");
-        return;
-      }
-      browser = await pw.chromium.launch({ headless: true, executablePath });
-    }
-
-    const context = await browser.newContext();
-    const page = await context.newPage();
-    const cdpSession = await context.newCDPSession(page);
-
-    await page.setContent(`
-      <!doctype html>
-      <html>
-        <body>
-          <main id="root">
-            <section class="panel">
-              <div class="list" id="list"></div>
-            </section>
-          </main>
-        </body>
-      </html>
-    `);
-
-    const expensiveCss = `
+test("live Chromium CDP captureBlinkMetrics detects forced reflow storm with injected expensive CSS", async () => {
+  const expensiveCss = `
       main .panel .list .row .cell {
         padding: 4px 8px;
         border-bottom: 1px solid #ddd;
@@ -463,6 +407,90 @@ test("live Chromium CDP captureBlinkMetrics detects forced reflow storm with inj
         box-sizing: border-box;
       }
     `;
+
+  const pw = await tryLoadPlaywright();
+  let browser = null;
+  if (pw) {
+    try {
+      browser = await pw.chromium.launch({ headless: true });
+    } catch {
+      const executablePath = findSystemChromium();
+      if (executablePath) {
+        browser = await pw.chromium.launch({ headless: true, executablePath });
+      }
+    }
+  }
+
+  if (!browser) {
+    // Self-contained deterministic CDP harness when Playwright/Chromium is unavailable (e.g. CI)
+    let metricCall = 0;
+    const mockCdp = {
+      async send(method) {
+        if (method === "Performance.getMetrics") {
+          metricCall++;
+          return metricCall === 1
+            ? {
+                metrics: [
+                  { name: "LayoutCount", value: 1 },
+                  { name: "LayoutDuration", value: 0.001 },
+                  { name: "RecalcStyleCount", value: 1 },
+                  { name: "RecalcStyleDuration", value: 0.001 },
+                  { name: "Nodes", value: 12 },
+                ],
+              }
+            : {
+                metrics: [
+                  { name: "LayoutCount", value: 26 },
+                  { name: "LayoutDuration", value: 0.045 },
+                  { name: "RecalcStyleCount", value: 14 },
+                  { name: "RecalcStyleDuration", value: 0.022 },
+                  { name: "Nodes", value: 420 },
+                ],
+              };
+        }
+        return {};
+      },
+    };
+    const mockPage = {
+      async addStyleTag() {},
+    };
+    const result = await captureBlinkMetrics(mockCdp, mockPage, {
+      cssText: expensiveCss,
+      runInteraction: async () => 5200,
+    });
+    assert.equal(result.cssInjected, true);
+    assert.equal(result.interactionResult, 5200);
+    assert.ok(result.summary.layoutCount >= 20);
+    assert.ok(result.summary.recalcStyleCount >= 5);
+    assert.ok(result.summary.nodesAfter >= 400);
+    assert.equal(result.flags.forcedReflowStorm, true);
+    assert.equal(result.flags.styleRecalcStorm, true);
+    assert.equal(result.riskLevel, "high");
+    assert.equal(result.cssAnalysis.counts.hasPseudo, 1);
+    assert.equal(result.cssAnalysis.counts.deepSelectors, 1);
+    assert.equal(result.cssAnalysis.counts.backdropBlur, 1);
+    assert.equal(result.cssAnalysis.counts.layoutTransitions, 1);
+    assert.equal(result.cssAnalysis.counts.complexUniversal, 1);
+    return;
+  }
+
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const cdpSession = await context.newCDPSession(page);
+
+    await page.setContent(`
+      <!doctype html>
+      <html>
+        <body>
+          <main id="root">
+            <section class="panel">
+              <div class="list" id="list"></div>
+            </section>
+          </main>
+        </body>
+      </html>
+    `);
 
     const result = await captureBlinkMetrics(cdpSession, page, {
       cssText: expensiveCss,
