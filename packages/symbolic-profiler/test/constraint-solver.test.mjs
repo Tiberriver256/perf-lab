@@ -213,53 +213,61 @@ test("concolicSearch with SMT-lite solver preserves conjunctive path constraints
   assert.ok(search.solverSolved > 0, "SMT-lite solver should have solved constraints");
 });
 
-test("def-use + regex + conjunctive solver reaches deep branches in real Kinloom formatPublicProvenance and formatPublicCitation", async () => {
-  const file = "/home/tiberriver256/repos/kinloom/packages/core/src/domain/publicDisplay.ts";
-  const src = fs.readFileSync(file, "utf8");
+test(
+  "def-use + regex + conjunctive solver reaches deep branches in real Kinloom formatPublicProvenance and formatPublicCitation",
+  {
+    skip: !fs.existsSync(
+      "/home/tiberriver256/repos/kinloom/packages/core/src/domain/publicDisplay.ts",
+    ),
+  },
+  async () => {
+    const file = "/home/tiberriver256/repos/kinloom/packages/core/src/domain/publicDisplay.ts";
+    const src = fs.readFileSync(file, "utf8");
 
-  // 1. formatPublicProvenance: `const trimmed = provenance?.trim() ?? ''` + `trimmed.startsWith('sources/') && /\bancestry\b/i.test(trimmed)`
-  const inst = loadInstrumentedModule(src, "publicDisplay.ts");
-  const schemaHint = { paramNames: ["provenance"] };
-  const search = concolicSearch(
-    (inp) => {
-      inst.resetTrace();
-      inst.exports.formatPublicProvenance(inp);
-      return { trace: inst.trace, ok: true, error: null, durationMs: 0 };
-    },
-    {
-      initialInput: "",
-      mutateFromBranch: makeGenericMutator(inst.branchMeta, schemaHint),
-      branchMeta: inst.branchMeta,
-      schemaHint,
-      maxSteps: 20,
-    },
-  );
+    // 1. formatPublicProvenance: `const trimmed = provenance?.trim() ?? ''` + `trimmed.startsWith('sources/') && /\bancestry\b/i.test(trimmed)`
+    const inst = loadInstrumentedModule(src, "publicDisplay.ts");
+    const schemaHint = { paramNames: ["provenance"] };
+    const search = concolicSearch(
+      (inp) => {
+        inst.resetTrace();
+        inst.exports.formatPublicProvenance(inp);
+        return { trace: inst.trace, ok: true, error: null, durationMs: 0 };
+      },
+      {
+        initialInput: "",
+        mutateFromBranch: makeGenericMutator(inst.branchMeta, schemaHint),
+        branchMeta: inst.branchMeta,
+        schemaHint,
+        maxSteps: 20,
+      },
+    );
 
-  const hitAncestry = search.discovered.some(
-    (r) => inst.exports.formatPublicProvenance(r.input) === "Ancestry Family Archive",
-  );
-  assert.equal(
-    hitAncestry,
-    true,
-    "should synthesize input matching startsWith('sources/') && /\\bancestry\\b/i",
-  );
+    const hitAncestry = search.discovered.some(
+      (r) => inst.exports.formatPublicProvenance(r.input) === "Ancestry Family Archive",
+    );
+    assert.equal(
+      hitAncestry,
+      true,
+      "should synthesize input matching startsWith('sources/') && /\\bancestry\\b/i",
+    );
 
-  // 2. formatPublicCitation: body regex /,\s*sources\/[^\s,)]+/g should be matched by winning input!
-  const res = await profileTarget({
-    file,
-    exportName: "formatPublicCitation",
-    smallNs: [16, 32, 64],
-    largeN: 200,
-    calibrationDurationMs: 40,
-  });
-  assert.equal(
-    /,\s*sources\/[^\s,)]+/.test(res.concolic.bestInput),
-    true,
-    `formatPublicCitation bestInput ${JSON.stringify(res.concolic.bestInput)} should match /,\\s*sources\\/[^\\s,)]+/`,
-  );
-  assert.equal(
-    res.concolic.bestInput.includes("(sources/"),
-    true,
-    `formatPublicCitation bestInput should also preserve (sources/ parenthetical`,
-  );
-});
+    // 2. formatPublicCitation: body regex /,\s*sources\/[^\s,)]+/g should be matched by winning input!
+    const res = await profileTarget({
+      file,
+      exportName: "formatPublicCitation",
+      smallNs: [16, 32, 64],
+      largeN: 200,
+      calibrationDurationMs: 40,
+    });
+    assert.equal(
+      /,\s*sources\/[^\s,)]+/.test(res.concolic.bestInput),
+      true,
+      `formatPublicCitation bestInput ${JSON.stringify(res.concolic.bestInput)} should match /,\\s*sources\\/[^\\s,)]+/`,
+    );
+    assert.equal(
+      res.concolic.bestInput.includes("(sources/"),
+      true,
+      `formatPublicCitation bestInput should also preserve (sources/ parenthetical`,
+    );
+  },
+);

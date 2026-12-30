@@ -15,36 +15,40 @@ import { createIoBoundary } from "../src/io-boundary.mjs";
 const BB_ROOT = "/home/tiberriver256/repos/bb";
 const KINLOOM_ROOT = "/home/tiberriver256/repos/kinloom";
 
-test("createWorkspaceModuleLoader loads relative .js->.ts and monorepo workspace packages without esbuild.build", () => {
-  const loader = createWorkspaceModuleLoader({ repoRoot: BB_ROOT });
+test(
+  "createWorkspaceModuleLoader loads relative .js->.ts and monorepo workspace packages without esbuild.build",
+  { skip: !fs.existsSync(BB_ROOT) },
+  () => {
+    const loader = createWorkspaceModuleLoader({ repoRoot: BB_ROOT });
 
-  // 1. Relative .js -> .ts import
-  const timelineFile = path.join(BB_ROOT, "packages/client-core/src/timeline/timeline-merge.ts");
-  const { inst: tlInst, raw: tlRaw } = loader.loadBoth(timelineFile);
-  assert.equal(typeof tlRaw.mergeLoadedTimelineWithLatest, "function");
-  assert.equal(typeof tlInst.exports.mergeLoadedTimelineWithLatest, "function");
-  assert.ok(tlInst.branchMeta.size > 0, "Expected instrumented branch metadata");
+    // 1. Relative .js -> .ts import
+    const timelineFile = path.join(BB_ROOT, "packages/client-core/src/timeline/timeline-merge.ts");
+    const { inst: tlInst, raw: tlRaw } = loader.loadBoth(timelineFile);
+    assert.equal(typeof tlRaw.mergeLoadedTimelineWithLatest, "function");
+    assert.equal(typeof tlInst.exports.mergeLoadedTimelineWithLatest, "function");
+    assert.ok(tlInst.branchMeta.size > 0, "Expected instrumented branch metadata");
 
-  // 2. Monorepo workspace package (@bb/text-utils)
-  const patchFile = path.join(BB_ROOT, "packages/client-core/src/diff/renderable-patch.ts");
-  const { inst: patchInst, raw: patchRaw } = loader.loadBoth(patchFile);
-  assert.equal(typeof patchRaw.getRenderablePatchText, "function");
-  const rendered = patchRaw.getRenderablePatchText({
-    path: "src/app.ts",
-    diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n-old\n+new\n",
-  });
-  assert.ok(rendered && typeof rendered.patch === "string");
+    // 2. Monorepo workspace package (@bb/text-utils)
+    const patchFile = path.join(BB_ROOT, "packages/client-core/src/diff/renderable-patch.ts");
+    const { inst: patchInst, raw: patchRaw } = loader.loadBoth(patchFile);
+    assert.equal(typeof patchRaw.getRenderablePatchText, "function");
+    const rendered = patchRaw.getRenderablePatchText({
+      path: "src/app.ts",
+      diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+    });
+    assert.ok(rendered && typeof rendered.patch === "string");
 
-  // Calling instrumented export records branches and function calls
-  patchInst.resetTrace();
-  const instRendered = patchInst.exports.getRenderablePatchText({
-    path: "src/app.ts",
-    diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n-old\n+new\n",
-  });
-  assert.equal(instRendered.patch, rendered.patch);
-  assert.ok(patchInst.trace.totalCalls > 0, "Expected trace.totalCalls > 0");
-  assert.ok(patchInst.trace.branches.length > 0, "Expected trace.branches.length > 0");
-});
+    // Calling instrumented export records branches and function calls
+    patchInst.resetTrace();
+    const instRendered = patchInst.exports.getRenderablePatchText({
+      path: "src/app.ts",
+      diff: "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+    });
+    assert.equal(instRendered.patch, rendered.patch);
+    assert.ok(patchInst.trace.totalCalls > 0, "Expected trace.totalCalls > 0");
+    assert.ok(patchInst.trace.branches.length > 0, "Expected trace.branches.length > 0");
+  },
+);
 
 test("createWorkspaceModuleLoader isolates __SYM__ tracers across interleaved instrumented modules and handles circular deps", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-vm-loader-"));
@@ -180,79 +184,87 @@ test("Vite/MDX build-time macros (fumadocs-mdx/*, virtual:*, *.mdx) are cleanly 
   }
 });
 
-test("Real kinloom apps/docs routes load cleanly without fumadocs-mdx macro errors", async () => {
-  const loader = createWorkspaceModuleLoader({ repoRoot: KINLOOM_ROOT });
-  const docsRoutes = [
-    "apps/docs/app/lib/source.ts",
-    "apps/docs/app/routes/docs-page.tsx",
-    "apps/docs/app/routes/home.tsx",
-    "apps/docs/app/routes/search.ts",
-  ];
-  for (const rel of docsRoutes) {
-    const absFile = path.join(KINLOOM_ROOT, rel);
-    const { inst, raw } = loader.loadBoth(absFile);
-    assert.ok(raw && Object.keys(raw).length > 0, `Expected exports from ${rel}`);
-    assert.ok(inst && inst.exports, `Expected instrumented exports from ${rel}`);
-  }
-});
-
-test("createWorkspaceModuleLoader handles ioBoundary and shared cache hits across 40 real kinloom files", () => {
-  function walk(dir, max, out = []) {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (out.length >= max) break;
-      const p = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        if (e.name === "node_modules" || e.name === "dist" || e.name === "__tests__") continue;
-        walk(p, max, out);
-      } else if (
-        e.name.endsWith(".ts") &&
-        !e.name.endsWith(".test.ts") &&
-        !e.name.endsWith(".d.ts")
-      ) {
-        out.push(p);
-      }
+test(
+  "Real kinloom apps/docs routes load cleanly without fumadocs-mdx macro errors",
+  { skip: !fs.existsSync(KINLOOM_ROOT) },
+  async () => {
+    const loader = createWorkspaceModuleLoader({ repoRoot: KINLOOM_ROOT });
+    const docsRoutes = [
+      "apps/docs/app/lib/source.ts",
+      "apps/docs/app/routes/docs-page.tsx",
+      "apps/docs/app/routes/home.tsx",
+      "apps/docs/app/routes/search.ts",
+    ];
+    for (const rel of docsRoutes) {
+      const absFile = path.join(KINLOOM_ROOT, rel);
+      const { inst, raw } = loader.loadBoth(absFile);
+      assert.ok(raw && Object.keys(raw).length > 0, `Expected exports from ${rel}`);
+      assert.ok(inst && inst.exports, `Expected instrumented exports from ${rel}`);
     }
-    return out;
-  }
+  },
+);
 
-  const coreFiles = walk(path.join(KINLOOM_ROOT, "packages/core/src"), 30);
-  const serverFiles = walk(path.join(KINLOOM_ROOT, "packages/server/src"), 10);
-  const files = [...coreFiles, ...serverFiles];
-  assert.equal(files.length, 40);
+test(
+  "createWorkspaceModuleLoader handles ioBoundary and shared cache hits across 40 real kinloom files",
+  { skip: !fs.existsSync(KINLOOM_ROOT) },
+  () => {
+    function walk(dir, max, out = []) {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (out.length >= max) break;
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          if (e.name === "node_modules" || e.name === "dist" || e.name === "__tests__") continue;
+          walk(p, max, out);
+        } else if (
+          e.name.endsWith(".ts") &&
+          !e.name.endsWith(".test.ts") &&
+          !e.name.endsWith(".d.ts")
+        ) {
+          out.push(p);
+        }
+      }
+      return out;
+    }
 
-  clearWorkspaceModuleLoaders();
-  clearVmScriptCache();
-  const loader = getSharedWorkspaceLoader(KINLOOM_ROOT);
-  const t0 = performance.now();
-  for (const f of coreFiles) {
-    const { inst, raw } = loader.loadBoth(f);
-    assert.ok(raw && inst.exports);
-  }
-  for (const f of serverFiles) {
-    const { inst, raw } = loader.loadBoth(f, {
-      instIoBoundary: createIoBoundary(),
-      rawIoBoundary: createIoBoundary(),
-    });
-    assert.ok(raw && inst.exports);
-  }
-  const coldMs = performance.now() - t0;
+    const coreFiles = walk(path.join(KINLOOM_ROOT, "packages/core/src"), 30);
+    const serverFiles = walk(path.join(KINLOOM_ROOT, "packages/server/src"), 10);
+    const files = [...coreFiles, ...serverFiles];
+    assert.equal(files.length, 40);
 
-  const stats = loader.getStats();
-  assert.ok(
-    stats.sharedModuleHits > 0,
-    `Expected sharedModuleHits > 0, got ${stats.sharedModuleHits}`,
-  );
-  assert.ok(stats.resolveHits > 0, `Expected resolveHits > 0, got ${stats.resolveHits}`);
+    clearWorkspaceModuleLoaders();
+    clearVmScriptCache();
+    const loader = getSharedWorkspaceLoader(KINLOOM_ROOT);
+    const t0 = performance.now();
+    for (const f of coreFiles) {
+      const { inst, raw } = loader.loadBoth(f);
+      assert.ok(raw && inst.exports);
+    }
+    for (const f of serverFiles) {
+      const { inst, raw } = loader.loadBoth(f, {
+        instIoBoundary: createIoBoundary(),
+        rawIoBoundary: createIoBoundary(),
+      });
+      assert.ok(raw && inst.exports);
+    }
+    const coldMs = performance.now() - t0;
 
-  // Second pass (warm in-memory cache, e.g. multi-export files) must be blazingly fast
-  const tWarm0 = performance.now();
-  for (const f of files) {
-    loader.loadBoth(f);
-  }
-  const warmMs = performance.now() - tWarm0;
-  assert.ok(
-    warmMs / files.length < 15,
-    `Expected warm VM load < 15ms/file, got ${(warmMs / files.length).toFixed(2)}ms/file (cold: ${(coldMs / files.length).toFixed(2)}ms/file)`,
-  );
-  clearWorkspaceModuleLoaders();
-});
+    const stats = loader.getStats();
+    assert.ok(
+      stats.sharedModuleHits > 0,
+      `Expected sharedModuleHits > 0, got ${stats.sharedModuleHits}`,
+    );
+    assert.ok(stats.resolveHits > 0, `Expected resolveHits > 0, got ${stats.resolveHits}`);
+
+    // Second pass (warm in-memory cache, e.g. multi-export files) must be blazingly fast
+    const tWarm0 = performance.now();
+    for (const f of files) {
+      loader.loadBoth(f);
+    }
+    const warmMs = performance.now() - tWarm0;
+    assert.ok(
+      warmMs / files.length < 15,
+      `Expected warm VM load < 15ms/file, got ${(warmMs / files.length).toFixed(2)}ms/file (cold: ${(coldMs / files.length).toFixed(2)}ms/file)`,
+    );
+    clearWorkspaceModuleLoaders();
+  },
+);
