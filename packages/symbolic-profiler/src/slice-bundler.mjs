@@ -2182,6 +2182,20 @@ export function createWorkspaceModuleLoader({
         },
         cancelAnimationFrame: (h) => clearTimeout(h),
         getComputedStyle: () => ({ getPropertyValue: () => "" }),
+        WebSocket:
+          typeof globalThis.WebSocket === "function"
+            ? globalThis.WebSocket
+            : class MockWebSocket {
+                static CONNECTING = 0;
+                static OPEN = 1;
+                static CLOSING = 2;
+                static CLOSED = 3;
+                readyState = 1;
+                addEventListener() {}
+                removeEventListener() {}
+                send() {}
+                close() {}
+              },
         innerWidth: 1280,
         innerHeight: 800,
         devicePixelRatio: 1,
@@ -2282,6 +2296,7 @@ export function createWorkspaceModuleLoader({
         }
       };
       reqFn.cache = Object.create(null);
+      reqFn.extensions = { ".js": () => {}, ".json": () => {}, ".node": () => {} };
       return reqFn;
     };
 
@@ -2296,6 +2311,14 @@ export function createWorkspaceModuleLoader({
       const resolved = resolveCached(spec, dir, root);
       if (resolved) {
         return loadSharedRawModule(resolved, root, activeStubs);
+      }
+
+      // Ambient/build-generated relative modules that only ship a `.d.ts` in source tree.
+      if (spec.startsWith(".")) {
+        const base = path.resolve(dir, spec);
+        if (fs.existsSync(`${base}.d.ts`) || fs.existsSync(path.join(base, "index.d.ts"))) {
+          return {};
+        }
       }
 
       const globMod = tryResolveGlobImport(spec, dir);
@@ -2509,6 +2532,14 @@ export function createWorkspaceModuleLoader({
           return loadFileInSandbox(resolved);
         }
 
+        // Ambient/build-generated relative modules that only ship a `.d.ts` in source tree.
+        if (spec.startsWith(".")) {
+          const base = path.resolve(dir, spec);
+          if (fs.existsSync(`${base}.d.ts`) || fs.existsSync(path.join(base, "index.d.ts"))) {
+            return {};
+          }
+        }
+
         const globMod = tryResolveGlobImport(spec, dir);
         if (globMod) return globMod;
 
@@ -2561,6 +2592,7 @@ export function createWorkspaceModuleLoader({
         }
       };
       childRequire.cache = Object.create(null);
+      childRequire.extensions = { ".js": () => {}, ".json": () => {}, ".node": () => {} };
 
       const useHostRealm = Object.keys(extraGlobals).length === 0;
       if (useHostRealm) {

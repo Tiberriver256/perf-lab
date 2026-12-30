@@ -103,3 +103,105 @@ test("createWorkspaceModuleLoader provides require.resolve and consistent browse
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("createWorkspaceModuleLoader supports require.extensions, .d.ts-only relative imports, and window.WebSocket", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-dts-ws-"));
+  try {
+    fs.writeFileSync(path.join(tmpRoot, "ambient-polyfill.d.ts"), `export {};\n`);
+    const clientDir = path.join(tmpRoot, "client");
+    fs.mkdirSync(clientDir, { recursive: true });
+    const entry = path.join(clientDir, "boot.ts");
+    fs.writeFileSync(
+      entry,
+      `
+      import "../ambient-polyfill";
+      export function checkRuntime() {
+        const hasExt = typeof require.extensions?.[".js"] === "function";
+        const hasWs = typeof window !== "undefined" && typeof window.WebSocket === "function";
+        return { hasExt, hasWs };
+      }
+      `,
+    );
+    const loader = createWorkspaceModuleLoader({ repoRoot: tmpRoot });
+    const loaded = loader.loadInstrumented(entry);
+    const out = loaded.exports.checkRuntime();
+    assert.equal(out.hasExt, true);
+    assert.equal(out.hasWs, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("profileTarget handles Promise<T>, recursive tuple trees, in-operator, explicit this param, branded strings, and fs.readlink", async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-synth-hardening-"));
+  try {
+    const entry = path.join(tmpRoot, "targets.ts");
+    fs.writeFileSync(
+      entry,
+      `
+      import fsp from "node:fs/promises";
+
+      type Tree = [segment: string, children: Array<[string, Tree]>, meta: { ok: boolean }];
+      type BrandedKey = string & { __brand: "BrandedKey" };
+
+      export async function walkTree(tree: Tree): Promise<number> {
+        let count = tree[2].ok ? 1 : 0;
+        for (const [, child] of tree[1]) {
+          count += await walkTree(child);
+        }
+        return count;
+      }
+
+      export async function drainPromises(entries: Array<[string, Promise<{ v: number }>]>): Promise<number> {
+        let sum = 0;
+        for (const [, p] of entries) {
+          const item = await p;
+          sum += item.v;
+        }
+        return sum;
+      }
+
+      export function hoistProp(mod: any, name: string) {
+        if (name in mod) return mod[name];
+        return null;
+      }
+
+      export function loaderWithThis(this: { async(): () => void; getOptions(): Record<string, unknown> }, src: string) {
+        const cb = this.async();
+        const opts = this.getOptions();
+        cb();
+        return src.length + Object.keys(opts).length;
+      }
+
+      export function checkBranded(key: BrandedKey): boolean {
+        return key.endsWith(".js");
+      }
+
+      export async function inspectLink(p: string): Promise<string> {
+        return await fsp.readlink(p);
+      }
+      `,
+    );
+
+    for (const exportName of [
+      "walkTree",
+      "drainPromises",
+      "hoistProp",
+      "loaderWithThis",
+      "checkBranded",
+      "inspectLink",
+    ]) {
+      const res = await profileTarget({
+        file: entry,
+        exportName,
+        repoRoot: tmpRoot,
+        smallNs: [4, 8, 16],
+        largeN: 64,
+        fastSweep: true,
+      });
+      assert.ok(res && res.scaling, `expected ${exportName} to profile cleanly`);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

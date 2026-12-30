@@ -382,6 +382,14 @@ export function createIoBoundary(options = {}) {
       const entry = recordOp("fs", "fs.realpath", filePath, config.defaultDiskMs);
       return makeTrackedIoPromise(entry, String(filePath));
     },
+    readlink(filePath) {
+      const entry = recordOp("fs", "fs.readlink", filePath, config.defaultDiskMs);
+      return makeTrackedIoPromise(entry, String(filePath));
+    },
+    utimes(filePath) {
+      const entry = recordOp("fs", "fs.utimes", filePath, config.defaultDiskMs);
+      return makeTrackedIoPromise(entry, undefined);
+    },
     writeFile(filePath) {
       const entry = recordOp("fs", "fs.writeFile", filePath, config.defaultDiskMs);
       return makeTrackedIoPromise(entry, undefined);
@@ -522,6 +530,15 @@ export function createIoBoundary(options = {}) {
     realpathSync(filePath) {
       recordOp("fs", "fs.realpathSync", filePath, config.defaultDiskMs);
       return String(filePath);
+    },
+    readlinkSync(filePath) {
+      recordOp("fs", "fs.readlinkSync", filePath, config.defaultDiskMs);
+      return String(filePath);
+    },
+    readlink(filePath, ...rest) {
+      const cb = typeof rest[rest.length - 1] === "function" ? rest[rest.length - 1] : null;
+      recordOp("fs", "fs.readlink", filePath, config.defaultDiskMs);
+      if (cb) queueMicrotask(() => cb(null, String(filePath)));
     },
     realpath(filePath, ...rest) {
       invokeFsCallback(rest, () => {
