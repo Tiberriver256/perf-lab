@@ -1,0 +1,70 @@
+import { computeBottleneckRiskScore } from "./directory-scanner.mjs";
+import { profileTarget } from "./index.mjs";
+
+const swallowAsyncError = () => {
+  // Isolate fire-and-forget async rejections or timer errors spawned by target code.
+};
+process.on("unhandledRejection", swallowAsyncError);
+process.on("uncaughtException", swallowAsyncError);
+
+process.on("message", async (msg) => {
+  if (!msg || msg.type !== "profile") return;
+  const { id, target, options } = msg;
+  const t0 = performance.now();
+  try {
+    const result = await profileTarget({
+      file: target.file,
+      exportName: target.exportName,
+      repoRoot: options.repoRoot,
+      platform: options.platform,
+      bundle: options.bundle,
+      external: options.external,
+      smallNs: options.smallNs,
+      largeN: options.largeN,
+      maxSteps: options.maxSteps,
+      calibrationDurationMs: options.calibrationDurationMs,
+    });
+
+    const risk = computeBottleneckRiskScore(result);
+    const hotspots = (result.projection?.hotspots ?? []).slice(0, 5);
+    const entry = {
+      rank: 0,
+      file: target.file,
+      relPath: target.relPath,
+      exportName: target.exportName,
+      line: target.line,
+      isAsync: target.isAsync,
+      complexityScore: target.complexityScore ?? 0,
+      riskScore: risk.riskScore,
+      riskTier: risk.riskTier,
+      isSuperlinear: risk.isSuperlinear,
+      isSerialWaterfall: risk.isSerialWaterfall,
+      reasons: risk.reasons,
+      globalAlpha: Number(result.scaling?.globalAlpha ?? 0),
+      globalR2: Number(result.scaling?.globalR2 ?? 0),
+      ioPattern: result.ioBreakdown?.ioPattern ?? "none",
+      ioAlpha: Number(result.ioBreakdown?.ioAlpha ?? 0),
+      serialAwaitDepth: Number(result.ioBreakdown?.serialAwaitDepth ?? 0),
+      totalIoOps: Number(result.ioBreakdown?.totalIoOps ?? 0),
+      predictedCpuMs: +risk.predictedCpuMs.toFixed(4),
+      predictedIoWallMs: +risk.predictedIoWallMs.toFixed(4),
+      predictedTotalWallMs: +risk.predictedTotalWallMs.toFixed(4),
+      wallAlpha: Number(result.projection?.wallAlpha ?? result.ioBreakdown?.wallAlpha ?? 0),
+      calN: result.calibration?.calN ?? options.smallNs[options.smallNs.length - 1],
+      largeN: result.projection?.largeN ?? options.largeN,
+      topHotspot: hotspots[0] ?? null,
+      hotspots,
+      pathsExplored: result.concolic?.pathsExplored ?? 0,
+      slowPathGain: result.concolic?.slowPathGain ?? 0,
+      durationMs: +(performance.now() - t0).toFixed(1),
+    };
+    process.send?.({ id, ok: true, entry });
+  } catch (err) {
+    process.send?.({
+      id,
+      ok: false,
+      error: String(err?.message ?? err),
+      durationMs: +(performance.now() - t0).toFixed(1),
+    });
+  }
+});

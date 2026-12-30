@@ -35,6 +35,8 @@ const opts = {
   symbolicMaxTargets: 40,
   symbolicTimeoutMs: 8000,
   symbolicLargeN: 200,
+  symbolicConcurrency: undefined,
+  skipTrivial: true,
   quiet: false,
   listTools: false,
   help: false,
@@ -57,7 +59,11 @@ for (let i = 0; i < argv.length; i++) {
     opts.symbolic = true;
     opts.symbolicOnly = true;
   } else if (a === "--symbolic-max" && argv[i + 1]) opts.symbolicMaxTargets = Number(argv[++i]);
-  else if (a === "--symbolic-timeout" && argv[i + 1]) opts.symbolicTimeoutMs = Number(argv[++i]);
+  else if (a === "--symbolic-all") opts.symbolicMaxTargets = 0;
+  else if (a === "--include-trivial") opts.skipTrivial = false;
+  else if ((a === "--concurrency" || a === "--symbolic-concurrency") && argv[i + 1]) {
+    opts.symbolicConcurrency = Math.max(1, Number(argv[++i]));
+  } else if (a === "--symbolic-timeout" && argv[i + 1]) opts.symbolicTimeoutMs = Number(argv[++i]);
   else if (a === "--symbolic-large-n" && argv[i + 1]) opts.symbolicLargeN = Number(argv[++i]);
   else if (a === "-q" || a === "--quiet") opts.quiet = true;
   else if (a === "--format" && argv[i + 1]) opts.format = argv[++i].toLowerCase();
@@ -88,7 +94,10 @@ Options:
   --context-only            Run only context-switch / backend analyzers
   --no-symbolic, --fast     Skip symbolic profiling (static + V8 bytecode only)
   --symbolic-only           Run only symbolic profiling (skip static analyzers)
-  --symbolic-max <n>        Max exports to symbolically profile (default: 40)
+  --symbolic-max <n>        Max candidate exports to symbolically profile (default: 40; 0 = all)
+  --symbolic-all            Profile all non-trivial candidate exports (same as --symbolic-max 0)
+  --include-trivial         Include trivial exports (no loops/HOFs/recursion/awaits) in symbolic pass
+  --concurrency <n>         Worker threads for symbolic profiling (default: min(4, cpus - 1))
   --symbolic-timeout <ms>   Per-target symbolic timeout in ms (default: 8000)
   --symbolic-large-n <n>    Target N for symbolic latency projection (default: 200)
   --include-tests           Include test/spec files in results (excluded by default)
@@ -170,6 +179,8 @@ try {
     symbolicMaxTargets: opts.symbolicMaxTargets,
     symbolicTimeoutMs: opts.symbolicTimeoutMs,
     symbolicLargeN: opts.symbolicLargeN,
+    symbolicConcurrency: opts.symbolicConcurrency,
+    skipTrivial: opts.skipTrivial,
     signal: controller.signal,
     onStaticProgress: (ev) => progress.onStaticProgress(ev),
     onStaticDone: (r) => progress.endStatic(r),

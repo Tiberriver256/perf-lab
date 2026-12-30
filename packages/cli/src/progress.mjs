@@ -128,9 +128,23 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
       const phaseNum = totalPhases;
       if (ev.phase === "discover") {
         symbolicStartMs = performance.now();
-        const prioNote = ev.prioritizedCount > 0 ? `, ${ev.prioritizedCount} hotspot-prioritized` : "";
+        const parts = [];
+        if (ev.targetsFilteredTrivial > 0) {
+          parts.push(`${ev.targetsFilteredTrivial} trivial skipped`);
+        }
+        if (ev.prioritizedCount > 0) {
+          parts.push(`${ev.prioritizedCount} hotspot-prioritized`);
+        }
+        if (ev.concurrency > 1) {
+          parts.push(`${ev.concurrency} workers`);
+        }
+        const detail = parts.length > 0 ? ` · ${parts.join(", ")}` : "";
+        const poolLabel =
+          ev.targetsFilteredTrivial > 0
+            ? `${ev.total} of ${ev.targetsCandidates} candidates (${ev.targetsDiscovered} exports)`
+            : `${ev.total} of ${ev.targetsDiscovered} exports`;
         writeLine(
-          `${c.bold(`Phase ${phaseNum}/${totalPhases}`)} · Symbolic Profiling (${ev.total} of ${ev.targetsDiscovered} exports across ${ev.filesScanned} files${prioNote})`,
+          `${c.bold(`Phase ${phaseNum}/${totalPhases}`)} · Symbolic Profiling (${poolLabel} across ${ev.filesScanned} files${detail})`,
         );
         return;
       }

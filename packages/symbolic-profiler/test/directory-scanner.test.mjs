@@ -324,4 +324,40 @@ export async function fetchWithEnvAndUrl(
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("filters trivial exports when skipTrivial=true, supports maxTargets=0 (uncapped), and runs in parallel worker pool", async () => {
+    const dir = createFixtureDir();
+    try {
+      fs.writeFileSync(
+        path.join(dir, "trivial.ts"),
+        `
+export function trivialAdd(a: number, b: number) { return a + b; }
+export const trivialFormat = (s: string) => s.trim();
+export function recursiveSum(n: number): number { return n <= 0 ? 0 : n + recursiveSum(n - 1); }
+`,
+      );
+
+      const report = await scanDirectory({
+        dir,
+        skipTrivial: true,
+        maxTargets: 0,
+        concurrency: 2,
+        largeN: 200,
+        perTargetTimeoutMs: 10000,
+        smallNs: [8, 16, 32],
+        calibrationDurationMs: 30,
+      });
+
+      // trivialAdd, trivialFormat, and neverLoads (`return 1`) have complexityScore === 0 and are skipped.
+      assert.equal(report.targetsFilteredTrivial, 3);
+      assert.equal(report.targetsCandidates, 4); // quadraticMatch, linearCount, serialFetchWaterfall, recursiveSum
+      assert.equal(report.concurrency, 2);
+      assert.equal(report.targetsProfiled, 4);
+      assert.equal(report.targetsFailed, 0);
+      assert.equal(report.ranked[0].exportName, "quadraticMatch");
+      assert.equal(report.ranked[0].isSuperlinear, true);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

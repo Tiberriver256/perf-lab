@@ -1,8 +1,26 @@
+import { fork } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { profileTarget } from "./index.mjs";
 import { detectRepoRoot } from "./slice-bundler.mjs";
+
+const WORKER_PATH = fileURLToPath(new URL("./profile-worker.mjs", import.meta.url));
+const ITERATION_HOFS = new Set([
+  "map",
+  "filter",
+  "reduce",
+  "reduceRight",
+  "forEach",
+  "find",
+  "findIndex",
+  "some",
+  "every",
+  "flatMap",
+  "sort",
+  "toSorted",
+]);
 
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -162,6 +180,114 @@ function collectPublicClassMethods(classNode, className, sf) {
   return methods;
 }
 
+function getFunctionBody(node) {
+  if (!node) return null;
+  if (ts.isVariableDeclaration(node) && node.initializer) {
+    const init = unwrapInitializer(node.initializer);
+    if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+      return init.body ?? null;
+    }
+  }
+  return node.body ?? null;
+}
+
+/**
+ * Cheap pure-AST complexity heuristic for an exported function/method.
+ * Returns `score === 0` for trivial exports (no loops, no array HOFs, no recursion, <= 1 await)
+ * that cannot be superlinear CPU hotspots or serial I/O waterfalls.
+ */
+export function scoreExportComplexity(node, exportName) {
+  const body = getFunctionBody(node);
+  if (!body) {
+    return {
+      score: 0,
+      loopCount: 0,
+      maxLoopDepth: 0,
+      hofCount: 0,
+      awaitCount: 0,
+      awaitInLoop: false,
+      hasRecursion: false,
+    };
+  }
+  const simpleName = String(exportName ?? "").includes(".")
+    ? String(exportName).split(".").pop()
+    : String(exportName ?? "");
+
+  let loopCount = 0;
+  let maxLoopDepth = 0;
+  let hofCount = 0;
+  let awaitCount = 0;
+  let awaitInLoop = false;
+  let hasRecursion = false;
+
+  function visit(n, depth) {
+    if (!n) return;
+    if (
+      ts.isForStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n)
+    ) {
+      loopCount++;
+      const nextDepth = depth + 1;
+      if (nextDepth > maxLoopDepth) maxLoopDepth = nextDepth;
+      ts.forEachChild(n, (child) => visit(child, nextDepth));
+      return;
+    }
+    if (ts.isAwaitExpression(n)) {
+      awaitCount++;
+      if (depth > 0) awaitInLoop = true;
+    }
+    if (ts.isCallExpression(n)) {
+      if (
+        ts.isPropertyAccessExpression(n.expression) &&
+        ITERATION_HOFS.has(n.expression.name.text)
+      ) {
+        hofCount++;
+        const nextDepth = depth + 1;
+        if (nextDepth > maxLoopDepth) maxLoopDepth = nextDepth;
+        visit(n.expression.expression, depth);
+        for (const arg of n.arguments) visit(arg, nextDepth);
+        return;
+      }
+      if (simpleName) {
+        if (ts.isIdentifier(n.expression) && n.expression.text === simpleName) {
+          hasRecursion = true;
+        } else if (
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.expression.kind === ts.SyntaxKind.ThisKeyword &&
+          n.expression.name.text === simpleName
+        ) {
+          hasRecursion = true;
+        }
+      }
+    }
+    ts.forEachChild(n, (child) => visit(child, depth));
+  }
+
+  visit(body, 0);
+
+  let score = 0;
+  if (maxLoopDepth >= 2) score += 50 + (maxLoopDepth - 2) * 20;
+  else if (loopCount > 0) score += 20;
+  if (awaitInLoop) score += 45;
+  if (hasRecursion) score += 35;
+  if (hofCount >= 2) score += 25 + Math.min(20, (hofCount - 2) * 5);
+  else if (hofCount === 1) score += 12;
+  if (awaitCount >= 2) score += 15 + Math.min(25, (awaitCount - 2) * 6);
+
+  return {
+    score,
+    loopCount,
+    maxLoopDepth,
+    hofCount,
+    awaitCount,
+    awaitInLoop,
+    hasRecursion,
+  };
+}
+
 /**
  * Parse a TS/TSX/JS/MJS file and return all exported function declarations,
  * async function declarations, `export const fn = (...) =>` / `function(...)` bindings,
@@ -187,10 +313,13 @@ export function discoverExportedFunctions(file, sourceText) {
     if (!name || seenNames.has(name)) return;
     seenNames.add(name);
     const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+    const complexity = scoreExportComplexity(node, name);
     exportsFound.push({
       exportName: name,
       line: line + 1,
       isAsync: Boolean(isAsync),
+      complexityScore: complexity.score,
+      complexity,
     });
   }
 
@@ -346,8 +475,10 @@ export function computeBottleneckRiskScore(profileResult) {
 }
 
 function selectTargetsBalanced(targets, maxTargets, priorityFiles = []) {
+  const byComplexity = (a, b) => (b.complexityScore ?? 0) - (a.complexityScore ?? 0);
+
   if (!Number.isFinite(maxTargets) || maxTargets <= 0 || targets.length <= maxTargets) {
-    return targets;
+    return [...targets].sort(byComplexity);
   }
 
   const prioritySet = new Set(
@@ -363,6 +494,7 @@ function selectTargetsBalanced(targets, maxTargets, priorityFiles = []) {
       remaining.push(t);
     }
   }
+  prioritized.sort(byComplexity);
 
   // Keep up to 60% of budget for hotspot-prioritized targets so the rest of the repo is still sampled.
   const priorityCap = Math.min(prioritized.length, Math.max(1, Math.ceil(maxTargets * 0.6)));
@@ -377,8 +509,9 @@ function selectTargetsBalanced(targets, maxTargets, priorityFiles = []) {
     if (!buckets.has(topDir)) buckets.set(topDir, []);
     buckets.get(topDir).push(t);
   }
+  for (const q of buckets.values()) q.sort(byComplexity);
   if (buckets.size <= 1) {
-    return [...selected, ...pool.slice(0, leftoverBudget)];
+    return [...selected, ...pool.sort(byComplexity).slice(0, leftoverBudget)];
   }
   const queues = [...buckets.values()];
   let idx = 0;
@@ -428,6 +561,226 @@ function runWithTimeout(promiseFactory, timeoutMs) {
   });
 }
 
+async function runTargetsInWorkerPool({
+  targetsToRun,
+  concurrency,
+  resolvedRepoRoot,
+  bundle,
+  external,
+  smallNs,
+  largeN,
+  maxSteps,
+  calibrationDurationMs,
+  perTargetTimeoutMs,
+  startAll,
+  onProgress,
+  signal,
+  ranked,
+  failures,
+}) {
+  const poolSize = Math.max(1, Math.min(concurrency, targetsToRun.length));
+  let nextIdx = 0;
+  let completed = 0;
+  let aborted = false;
+  const activeWorkers = new Set();
+
+  const killWorker = (w) => {
+    try {
+      w.kill("SIGKILL");
+    } catch {
+      // already exited
+    }
+  };
+
+  const onAbort = () => {
+    if (aborted) return;
+    aborted = true;
+    for (const w of activeWorkers) {
+      killWorker(w);
+    }
+    activeWorkers.clear();
+  };
+  if (signal?.aborted) {
+    aborted = true;
+    onProgress?.({
+      phase: "aborted",
+      completed: 0,
+      total: targetsToRun.length,
+      elapsedMs: +(performance.now() - startAll).toFixed(1),
+    });
+    return true;
+  }
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const spawnWorker = () => {
+    const w = fork(WORKER_PATH, [], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    activeWorkers.add(w);
+    return w;
+  };
+
+  const runOneOnWorker = (worker, target, reqId) =>
+    new Promise((resolve) => {
+      const t0 = performance.now();
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        worker.off("message", onMessage);
+        worker.off("error", onError);
+        worker.off("exit", onExit);
+      };
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(outcome);
+      };
+      const onMessage = (msg) => {
+        if (!msg || msg.id !== reqId) return;
+        finish({ ...msg, needsRespawn: false });
+      };
+      const onError = (err) => {
+        finish({
+          ok: false,
+          timedOut: false,
+          error: String(err?.message ?? err),
+          durationMs: +(performance.now() - t0).toFixed(1),
+          needsRespawn: true,
+        });
+      };
+      const onExit = (code) => {
+        finish({
+          ok: false,
+          timedOut: false,
+          abortedBySignal: aborted,
+          error: `Worker exited with code ${code}`,
+          durationMs: +(performance.now() - t0).toFixed(1),
+          needsRespawn: true,
+        });
+      };
+      const timer = setTimeout(() => {
+        activeWorkers.delete(worker);
+        killWorker(worker);
+        finish({
+          ok: false,
+          timedOut: true,
+          error: `Target profiling timed out after ${perTargetTimeoutMs}ms`,
+          durationMs: +(performance.now() - t0).toFixed(1),
+          needsRespawn: true,
+        });
+      }, perTargetTimeoutMs);
+
+      worker.on("message", onMessage);
+      worker.on("error", onError);
+      worker.on("exit", onExit);
+
+      const targetPlatform = /\.(?:tsx|jsx)$/i.test(target.file) ? "browser" : "node";
+      worker.send({
+        type: "profile",
+        id: reqId,
+        target,
+        options: {
+          repoRoot: resolvedRepoRoot,
+          platform: targetPlatform,
+          bundle,
+          external,
+          smallNs,
+          largeN,
+          maxSteps,
+          calibrationDurationMs,
+        },
+      });
+    });
+
+  const runSlot = async (slotId) => {
+    let worker = spawnWorker();
+    try {
+      while (!aborted && !signal?.aborted) {
+        const idx = nextIdx++;
+        if (idx >= targetsToRun.length) break;
+        const target = targetsToRun[idx];
+        onProgress?.({
+          phase: "target:start",
+          index: completed + 1,
+          total: targetsToRun.length,
+          relPath: target.relPath,
+          exportName: target.exportName,
+          elapsedMs: +(performance.now() - startAll).toFixed(1),
+        });
+
+        const res = await runOneOnWorker(worker, target, `${slotId}:${idx}`);
+        if (res.abortedBySignal || aborted) break;
+
+        completed++;
+        if (res.ok) {
+          ranked.push(res.entry);
+          onProgress?.({
+            phase: "target:done",
+            index: completed,
+            total: targetsToRun.length,
+            relPath: target.relPath,
+            exportName: target.exportName,
+            entry: res.entry,
+            durationMs: res.entry.durationMs,
+            elapsedMs: +(performance.now() - startAll).toFixed(1),
+          });
+        } else {
+          const failure = {
+            file: target.file,
+            relPath: target.relPath,
+            exportName: target.exportName,
+            line: target.line,
+            timedOut: Boolean(res.timedOut),
+            error: res.error,
+            durationMs: res.durationMs,
+          };
+          failures.push(failure);
+          onProgress?.({
+            phase: "target:error",
+            index: completed,
+            total: targetsToRun.length,
+            relPath: target.relPath,
+            exportName: target.exportName,
+            timedOut: failure.timedOut,
+            error: failure.error,
+            durationMs: failure.durationMs,
+            elapsedMs: +(performance.now() - startAll).toFixed(1),
+          });
+        }
+
+        if (res.needsRespawn && !aborted && nextIdx < targetsToRun.length) {
+          activeWorkers.delete(worker);
+          worker = spawnWorker();
+        }
+      }
+    } finally {
+      activeWorkers.delete(worker);
+      killWorker(worker);
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: poolSize }, (_, s) => runSlot(s)));
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    for (const w of activeWorkers) {
+      killWorker(w);
+    }
+    activeWorkers.clear();
+  }
+
+  if (aborted) {
+    onProgress?.({
+      phase: "aborted",
+      completed,
+      total: targetsToRun.length,
+      elapsedMs: +(performance.now() - startAll).toFixed(1),
+    });
+  }
+  return aborted;
+}
+
 /**
  * Sweep a directory of JS/TS files, discover exported functions, profile each with
  * per-target error/timeout isolation, and rank results by Bottleneck Risk Score.
@@ -442,6 +795,8 @@ export async function scanDirectory({
   exclude,
   includeTests = false,
   testsOnly = false,
+  skipTrivial = false,
+  concurrency = 1,
   priorityFiles = [],
   onProgress = null,
   signal = null,
@@ -457,7 +812,7 @@ export async function scanDirectory({
   const resolvedRepoRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absDir);
   const sourceFiles = discoverSourceFiles(absDir, { include, exclude, includeTests, testsOnly });
 
-  const discoveredTargets = [];
+  const allDiscovered = [];
   for (const { file, relPath } of sourceFiles) {
     let exportsInFile = [];
     try {
@@ -466,146 +821,183 @@ export async function scanDirectory({
       continue;
     }
     for (const exp of exportsInFile) {
-      discoveredTargets.push({
+      allDiscovered.push({
         file,
         relPath,
         exportName: exp.exportName,
         line: exp.line,
         isAsync: exp.isAsync,
+        complexityScore: exp.complexityScore ?? 0,
       });
     }
   }
 
-  const targetsToRun = selectTargetsBalanced(discoveredTargets, maxTargets, priorityFiles);
+  const candidateTargets = skipTrivial
+    ? allDiscovered.filter((t) => t.complexityScore > 0)
+    : allDiscovered;
+  const targetsFilteredTrivial = allDiscovered.length - candidateTargets.length;
+  const targetsToRun = selectTargetsBalanced(candidateTargets, maxTargets, priorityFiles);
+  const effectiveConcurrency =
+    profileFn === profileTarget && concurrency > 1 && targetsToRun.length > 1
+      ? Math.min(concurrency, targetsToRun.length)
+      : 1;
+
   onProgress?.({
     phase: "discover",
     filesScanned: sourceFiles.length,
-    targetsDiscovered: discoveredTargets.length,
+    targetsDiscovered: allDiscovered.length,
+    targetsCandidates: candidateTargets.length,
+    targetsFilteredTrivial,
     total: targetsToRun.length,
-    prioritizedCount: priorityFiles.length > 0 ? targetsToRun.filter((t) => priorityFiles.includes(t.relPath)).length : 0,
+    concurrency: effectiveConcurrency,
+    prioritizedCount:
+      priorityFiles.length > 0
+        ? targetsToRun.filter((t) => priorityFiles.includes(t.relPath)).length
+        : 0,
   });
 
   const ranked = [];
   const failures = [];
   let aborted = false;
 
-  const swallowSweepAsyncError = () => {
-    // Isolate fire-and-forget async rejections or timer errors spawned by target code.
-  };
-  process.on("unhandledRejection", swallowSweepAsyncError);
-  process.on("uncaughtException", swallowSweepAsyncError);
+  if (effectiveConcurrency > 1) {
+    aborted = await runTargetsInWorkerPool({
+      targetsToRun,
+      concurrency: effectiveConcurrency,
+      resolvedRepoRoot,
+      bundle,
+      external,
+      smallNs,
+      largeN,
+      maxSteps,
+      calibrationDurationMs,
+      perTargetTimeoutMs,
+      startAll,
+      onProgress,
+      signal,
+      ranked,
+      failures,
+    });
+  } else {
+    const swallowSweepAsyncError = () => {
+      // Isolate fire-and-forget async rejections or timer errors spawned by target code.
+    };
+    process.on("unhandledRejection", swallowSweepAsyncError);
+    process.on("uncaughtException", swallowSweepAsyncError);
 
-  try {
-    for (let i = 0; i < targetsToRun.length; i++) {
-      if (signal?.aborted) {
-        aborted = true;
+    try {
+      for (let i = 0; i < targetsToRun.length; i++) {
+        if (signal?.aborted) {
+          aborted = true;
+          onProgress?.({
+            phase: "aborted",
+            completed: i,
+            total: targetsToRun.length,
+            elapsedMs: +(performance.now() - startAll).toFixed(1),
+          });
+          break;
+        }
+        const target = targetsToRun[i];
+        const t0 = performance.now();
+        const targetPlatform = /\.(?:tsx|jsx)$/i.test(target.file) ? "browser" : "node";
         onProgress?.({
-          phase: "aborted",
-          completed: i,
-          total: targetsToRun.length,
-          elapsedMs: +(performance.now() - startAll).toFixed(1),
-        });
-        break;
-      }
-      const target = targetsToRun[i];
-      const t0 = performance.now();
-      const targetPlatform = /\.(?:tsx|jsx)$/i.test(target.file) ? "browser" : "node";
-      onProgress?.({
-        phase: "target:start",
-        index: i + 1,
-        total: targetsToRun.length,
-        relPath: target.relPath,
-        exportName: target.exportName,
-        elapsedMs: +(performance.now() - startAll).toFixed(1),
-      });
-      try {
-        const result = await runWithTimeout(
-          () =>
-            profileFn({
-              file: target.file,
-              exportName: target.exportName,
-              repoRoot: resolvedRepoRoot,
-              platform: targetPlatform,
-              bundle,
-              external,
-              smallNs,
-              largeN,
-              maxSteps,
-              calibrationDurationMs,
-            }),
-          perTargetTimeoutMs,
-        );
-
-        const risk = computeBottleneckRiskScore(result);
-        const hotspots = (result.projection?.hotspots ?? []).slice(0, 5);
-        const entry = {
-          rank: 0,
-          file: target.file,
-          relPath: target.relPath,
-          exportName: target.exportName,
-          line: target.line,
-          isAsync: target.isAsync,
-          riskScore: risk.riskScore,
-          riskTier: risk.riskTier,
-          isSuperlinear: risk.isSuperlinear,
-          isSerialWaterfall: risk.isSerialWaterfall,
-          reasons: risk.reasons,
-          globalAlpha: Number(result.scaling?.globalAlpha ?? 0),
-          globalR2: Number(result.scaling?.globalR2 ?? 0),
-          ioPattern: result.ioBreakdown?.ioPattern ?? "none",
-          ioAlpha: Number(result.ioBreakdown?.ioAlpha ?? 0),
-          serialAwaitDepth: Number(result.ioBreakdown?.serialAwaitDepth ?? 0),
-          totalIoOps: Number(result.ioBreakdown?.totalIoOps ?? 0),
-          predictedCpuMs: +risk.predictedCpuMs.toFixed(4),
-          predictedIoWallMs: +risk.predictedIoWallMs.toFixed(4),
-          predictedTotalWallMs: +risk.predictedTotalWallMs.toFixed(4),
-          wallAlpha: Number(result.projection?.wallAlpha ?? result.ioBreakdown?.wallAlpha ?? 0),
-          calN: result.calibration?.calN ?? smallNs[smallNs.length - 1],
-          largeN: result.projection?.largeN ?? largeN,
-          topHotspot: hotspots[0] ?? null,
-          hotspots,
-          pathsExplored: result.concolic?.pathsExplored ?? 0,
-          slowPathGain: result.concolic?.slowPathGain ?? 0,
-          durationMs: +(performance.now() - t0).toFixed(1),
-        };
-        ranked.push(entry);
-        onProgress?.({
-          phase: "target:done",
+          phase: "target:start",
           index: i + 1,
           total: targetsToRun.length,
           relPath: target.relPath,
           exportName: target.exportName,
-          entry,
-          durationMs: entry.durationMs,
           elapsedMs: +(performance.now() - startAll).toFixed(1),
         });
-      } catch (err) {
-        const failure = {
-          file: target.file,
-          relPath: target.relPath,
-          exportName: target.exportName,
-          line: target.line,
-          timedOut: err?.code === "ETIMEDOUT",
-          error: String(err?.message ?? err),
-          durationMs: +(performance.now() - t0).toFixed(1),
-        };
-        failures.push(failure);
-        onProgress?.({
-          phase: "target:error",
-          index: i + 1,
-          total: targetsToRun.length,
-          relPath: target.relPath,
-          exportName: target.exportName,
-          timedOut: failure.timedOut,
-          error: failure.error,
-          durationMs: failure.durationMs,
-          elapsedMs: +(performance.now() - startAll).toFixed(1),
-        });
+        try {
+          const result = await runWithTimeout(
+            () =>
+              profileFn({
+                file: target.file,
+                exportName: target.exportName,
+                repoRoot: resolvedRepoRoot,
+                platform: targetPlatform,
+                bundle,
+                external,
+                smallNs,
+                largeN,
+                maxSteps,
+                calibrationDurationMs,
+              }),
+            perTargetTimeoutMs,
+          );
+
+          const risk = computeBottleneckRiskScore(result);
+          const hotspots = (result.projection?.hotspots ?? []).slice(0, 5);
+          const entry = {
+            rank: 0,
+            file: target.file,
+            relPath: target.relPath,
+            exportName: target.exportName,
+            line: target.line,
+            isAsync: target.isAsync,
+            complexityScore: target.complexityScore ?? 0,
+            riskScore: risk.riskScore,
+            riskTier: risk.riskTier,
+            isSuperlinear: risk.isSuperlinear,
+            isSerialWaterfall: risk.isSerialWaterfall,
+            reasons: risk.reasons,
+            globalAlpha: Number(result.scaling?.globalAlpha ?? 0),
+            globalR2: Number(result.scaling?.globalR2 ?? 0),
+            ioPattern: result.ioBreakdown?.ioPattern ?? "none",
+            ioAlpha: Number(result.ioBreakdown?.ioAlpha ?? 0),
+            serialAwaitDepth: Number(result.ioBreakdown?.serialAwaitDepth ?? 0),
+            totalIoOps: Number(result.ioBreakdown?.totalIoOps ?? 0),
+            predictedCpuMs: +risk.predictedCpuMs.toFixed(4),
+            predictedIoWallMs: +risk.predictedIoWallMs.toFixed(4),
+            predictedTotalWallMs: +risk.predictedTotalWallMs.toFixed(4),
+            wallAlpha: Number(result.projection?.wallAlpha ?? result.ioBreakdown?.wallAlpha ?? 0),
+            calN: result.calibration?.calN ?? smallNs[smallNs.length - 1],
+            largeN: result.projection?.largeN ?? largeN,
+            topHotspot: hotspots[0] ?? null,
+            hotspots,
+            pathsExplored: result.concolic?.pathsExplored ?? 0,
+            slowPathGain: result.concolic?.slowPathGain ?? 0,
+            durationMs: +(performance.now() - t0).toFixed(1),
+          };
+          ranked.push(entry);
+          onProgress?.({
+            phase: "target:done",
+            index: i + 1,
+            total: targetsToRun.length,
+            relPath: target.relPath,
+            exportName: target.exportName,
+            entry,
+            durationMs: entry.durationMs,
+            elapsedMs: +(performance.now() - startAll).toFixed(1),
+          });
+        } catch (err) {
+          const failure = {
+            file: target.file,
+            relPath: target.relPath,
+            exportName: target.exportName,
+            line: target.line,
+            timedOut: err?.code === "ETIMEDOUT",
+            error: String(err?.message ?? err),
+            durationMs: +(performance.now() - t0).toFixed(1),
+          };
+          failures.push(failure);
+          onProgress?.({
+            phase: "target:error",
+            index: i + 1,
+            total: targetsToRun.length,
+            relPath: target.relPath,
+            exportName: target.exportName,
+            timedOut: failure.timedOut,
+            error: failure.error,
+            durationMs: failure.durationMs,
+            elapsedMs: +(performance.now() - startAll).toFixed(1),
+          });
+        }
       }
+    } finally {
+      process.off("unhandledRejection", swallowSweepAsyncError);
+      process.off("uncaughtException", swallowSweepAsyncError);
     }
-  } finally {
-    process.off("unhandledRejection", swallowSweepAsyncError);
-    process.off("uncaughtException", swallowSweepAsyncError);
   }
 
   ranked.sort((a, b) => {
@@ -631,15 +1023,20 @@ export async function scanDirectory({
   return {
     dir: absDir,
     filesScanned: sourceFiles.length,
-    targetsDiscovered: discoveredTargets.length,
+    targetsDiscovered: allDiscovered.length,
+    targetsCandidates: candidateTargets.length,
+    targetsFilteredTrivial,
     targetsProfiled: ranked.length,
     targetsFailed: failures.length,
+    concurrency: effectiveConcurrency,
     aborted,
     ranked,
     summary: {
       largeN,
       maxTargets,
-      truncatedByMaxTargets: discoveredTargets.length > targetsToRun.length,
+      concurrency: effectiveConcurrency,
+      targetsFilteredTrivial,
+      truncatedByMaxTargets: candidateTargets.length > targetsToRun.length,
       aborted,
       superlinearCount,
       serialWaterfallCount,

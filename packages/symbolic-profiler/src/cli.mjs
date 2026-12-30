@@ -24,6 +24,8 @@ export function parseArgs(argv) {
     largeN: null,
     maxTargets: 40,
     perTargetTimeoutMs: 15000,
+    concurrency: 1,
+    skipTrivial: false,
     include: [],
     exclude: [],
     includeTests: false,
@@ -56,6 +58,12 @@ export function parseArgs(argv) {
       opts.largeN = raw === "auto" ? "auto" : Number(raw);
     } else if (arg === "--max-targets" && argv[i + 1]) {
       opts.maxTargets = Number(argv[++i]);
+    } else if (arg === "--concurrency" && argv[i + 1]) {
+      opts.concurrency = Math.max(1, Number(argv[++i]));
+    } else if (arg === "--skip-trivial") {
+      opts.skipTrivial = true;
+    } else if (arg === "--include-trivial") {
+      opts.skipTrivial = false;
     } else if (arg === "--timeout-ms" && argv[i + 1]) {
       opts.perTargetTimeoutMs = Number(argv[++i]);
     } else if (arg === "--include" && argv[i + 1]) {
@@ -344,8 +352,8 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
 
   if (opts.dir) {
-    if (!Number.isFinite(opts.maxTargets) || opts.maxTargets <= 0) {
-      console.error(`Invalid --max-targets "${opts.maxTargets}". Expected a positive number.`);
+    if (!Number.isFinite(opts.maxTargets) || opts.maxTargets < 0) {
+      console.error(`Invalid --max-targets "${opts.maxTargets}". Expected a non-negative number (0 = all).`);
       return 1;
     }
     const report = await scanDirectory({
@@ -353,6 +361,8 @@ export async function runCli(argv = process.argv.slice(2)) {
       ...(opts.repoRoot ? { repoRoot: path.resolve(opts.repoRoot) } : {}),
       largeN: typeof opts.largeN === "number" ? opts.largeN : 200,
       maxTargets: opts.maxTargets,
+      concurrency: opts.concurrency,
+      skipTrivial: opts.skipTrivial,
       perTargetTimeoutMs: opts.perTargetTimeoutMs,
       include: opts.include.length > 0 ? opts.include : undefined,
       exclude: opts.exclude.length > 0 ? opts.exclude : undefined,

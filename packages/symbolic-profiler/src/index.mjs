@@ -84,6 +84,7 @@ import {
   discoverExportedFunctions,
   discoverSourceFiles,
   scanDirectory,
+  scoreExportComplexity,
 } from "./directory-scanner.mjs";
 import {
   createElement,
@@ -231,6 +232,7 @@ export {
   discoverExportedFunctions,
   discoverSourceFiles,
   scanDirectory,
+  scoreExportComplexity,
   // Blind Spots #1 & #19: Post-mount UI interactions, stateful sequences & store synthesis
   createElement,
   createHookRuntime,

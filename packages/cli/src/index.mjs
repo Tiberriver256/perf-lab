@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { analyzeAbortDrops } from "@perf-lab/abort-drop-graph";
 import { analyzeRepo } from "@perf-lab/ast-path-profiler";
@@ -714,6 +715,7 @@ export async function runFullPerfLabScan(options) {
       : undefined;
   const priorityFiles = report.hotspots.map((h) => h.file);
 
+  const defaultConcurrency = Math.max(1, Math.min(4, (os.cpus()?.length || 2) - 1));
   const t0 = performance.now();
   const symResult = await scanDirectory({
     dir: rootDir,
@@ -721,6 +723,8 @@ export async function runFullPerfLabScan(options) {
     include: symInclude,
     includeTests: Boolean(options.includeTests),
     testsOnly: Boolean(options.testsOnly),
+    skipTrivial: options.skipTrivial !== false,
+    concurrency: options.symbolicConcurrency ?? defaultConcurrency,
     maxTargets: options.symbolicMaxTargets ?? 40,
     perTargetTimeoutMs: options.symbolicTimeoutMs ?? 8000,
     largeN: options.symbolicLargeN ?? 200,
@@ -798,8 +802,11 @@ export async function runFullPerfLabScan(options) {
   report.symbolic = {
     filesScanned: symResult.filesScanned,
     targetsDiscovered: symResult.targetsDiscovered,
+    targetsCandidates: symResult.targetsCandidates,
+    targetsFilteredTrivial: symResult.targetsFilteredTrivial,
     targetsProfiled: symResult.targetsProfiled,
     targetsFailed: symResult.targetsFailed,
+    concurrency: symResult.concurrency,
     aborted: symResult.aborted,
     largeN: symResult.summary.largeN,
     maxTargets: symResult.summary.maxTargets,
@@ -893,10 +900,15 @@ export function formatMarkdown(report, limit = 30) {
 
   if (report.symbolic) {
     const s = report.symbolic;
+    const trivialNote =
+      s.targetsFilteredTrivial > 0
+        ? `, ${s.targetsFilteredTrivial} trivial skipped`
+        : "";
+    const workersNote = s.concurrency > 1 ? `, ${s.concurrency} workers` : "";
     lines.push(
       `## Symbolic Profiling Summary`,
       ``,
-      `- **Coverage:** ${s.targetsProfiled} profiled, ${s.targetsFailed} skipped/failed (${s.targetsDiscovered} discovered across ${s.filesScanned} files${s.aborted ? ", partial/interrupted" : ""}) in \`${s.totalDurationMs} ms\``,
+      `- **Coverage:** ${s.targetsProfiled} profiled, ${s.targetsFailed} skipped/failed (${s.targetsCandidates ?? s.targetsDiscovered} candidates from ${s.targetsDiscovered} exports${trivialNote}${workersNote} across ${s.filesScanned} files${s.aborted ? ", partial/interrupted" : ""}) in \`${s.totalDurationMs} ms\``,
       `- **Signals:** \`${s.superlinearCount}\` superlinear CPU · \`${s.serialWaterfallCount}\` serial I/O waterfalls · max α=\`${s.maxGlobalAlpha}\` · max projected wall=\`${s.maxPredictedWallMs} ms\` (N=${s.largeN})`,
       ``,
     );
@@ -949,9 +961,12 @@ export function formatText(report, limit = 25) {
 
   if (report.symbolic) {
     const s = report.symbolic;
+    const trivialNote =
+      s.targetsFilteredTrivial > 0 ? `, ${s.targetsFilteredTrivial} trivial skipped` : "";
+    const workersNote = s.concurrency > 1 ? `, ${s.concurrency} workers` : "";
     lines.push(
       "",
-      `Symbolic Profiling (${s.targetsProfiled}/${s.targetsDiscovered} exports profiled, ${s.targetsFailed} skipped/failed${s.aborted ? ", partial" : ""}, ${s.totalDurationMs}ms):`,
+      `Symbolic Profiling (${s.targetsProfiled}/${s.targetsCandidates ?? s.targetsDiscovered} candidates profiled${trivialNote}, ${s.targetsFailed} skipped/failed${workersNote}${s.aborted ? ", partial" : ""}, ${s.totalDurationMs}ms):`,
       `  superlinear=${s.superlinearCount} | serialWaterfalls=${s.serialWaterfallCount} | maxAlpha=${s.maxGlobalAlpha} | maxWall=${s.maxPredictedWallMs}ms (N=${s.largeN})`,
     );
     for (const r of (s.topRanked ?? []).slice(0, 5)) {
