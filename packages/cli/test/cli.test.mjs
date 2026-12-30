@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { formatMarkdown, formatSarif, runPerfLabScan } from "../src/index.mjs";
+import { fileURLToPath } from "node:url";
+import {
+  formatMarkdown,
+  formatSarif,
+  formatText,
+  runFullPerfLabScan,
+  runPerfLabScan,
+} from "../src/index.mjs";
+
+const CLI_PATH = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 
 test("unified perf-lab scan auto-detects React + context bugs, exports valid SARIF 2.1.0 & Markdown, and supports baselines", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-cli-"));
@@ -51,6 +61,84 @@ test("unified perf-lab scan auto-detects React + context bugs, exports valid SAR
     });
     assert.equal(baselined.findings.length, 0);
     assert.equal(baselined.summary.baselinedCount, report.findings.length);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runFullPerfLabScan combines static + symbolic profiling, surfaces superlinear CPU bugs, and supports --no-symbolic & abort", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-full-"));
+  try {
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "fixture" }));
+    fs.writeFileSync(
+      path.join(dir, "src/pairs.ts"),
+      `export function countMatchingPairs(items: { id: string; tag: string }[]): number {
+        let count = 0;
+        for (let i = 0; i < items.length; i++) {
+          for (let j = i + 1; j < items.length; j++) {
+            if (items[i].tag === items[j].tag) count++;
+          }
+        }
+        return count;
+      }\n`,
+    );
+
+    const staticEvents = [];
+    const symEvents = [];
+    const report = await runFullPerfLabScan({
+      rootDir: dir,
+      symbolic: true,
+      symbolicMaxTargets: 5,
+      symbolicLargeN: 150,
+      onStaticProgress: (ev) => staticEvents.push(ev.phase),
+      onSymbolicProgress: (ev) => symEvents.push(ev.phase),
+    });
+
+    assert.ok(staticEvents.includes("start"));
+    assert.ok(symEvents.includes("discover"));
+    assert.ok(symEvents.includes("target:done"));
+    assert.ok(report.symbolic);
+    assert.equal(report.symbolic.targetsProfiled, 1);
+    assert.ok(report.symbolic.superlinearCount >= 1);
+
+    const symFinding = report.findings.find(
+      (f) => f.tool === "symbolic-profiler" && f.rule === "symbolic-superlinear-cpu",
+    );
+    assert.ok(symFinding, "expected symbolic-superlinear-cpu finding");
+    assert.equal(symFinding.severity, "critical");
+
+    const text = formatText(report, 10);
+    assert.match(text, /Symbolic Profiling/);
+    assert.match(text, /symbolic-superlinear-cpu/);
+
+    const md = formatMarkdown(report, 10);
+    assert.match(md, /## Symbolic Profiling Summary/);
+
+    // --no-symbolic skips Phase 2 completely
+    const fastReport = await runFullPerfLabScan({ rootDir: dir, symbolic: false });
+    assert.equal(fastReport.symbolic, undefined);
+
+    // Pre-aborted signal returns cleanly with aborted=true
+    const ac = new AbortController();
+    ac.abort();
+    const abortedReport = await runFullPerfLabScan({
+      rootDir: dir,
+      symbolicOnly: true,
+      signal: ac.signal,
+    });
+    assert.equal(abortedReport.symbolic.aborted, true);
+    assert.equal(abortedReport.symbolic.targetsProfiled, 0);
+
+    // CLI binary keeps stdout pure JSON while progress goes to stderr
+    const jsonOut = execFileSync(
+      process.execPath,
+      [CLI_PATH, dir, "--symbolic-only", "--symbolic-max", "5", "--format", "json"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const parsed = JSON.parse(jsonOut);
+    assert.ok(parsed.symbolic);
+    assert.equal(parsed.symbolic.targetsProfiled, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

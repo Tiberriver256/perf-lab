@@ -345,21 +345,42 @@ export function computeBottleneckRiskScore(profileResult) {
   };
 }
 
-function selectTargetsBalanced(targets, maxTargets) {
+function selectTargetsBalanced(targets, maxTargets, priorityFiles = []) {
   if (!Number.isFinite(maxTargets) || maxTargets <= 0 || targets.length <= maxTargets) {
     return targets;
   }
-  const buckets = new Map();
+
+  const prioritySet = new Set(
+    (priorityFiles ?? []).map((p) => String(p).replaceAll("\\", "/").replace(/^\.\//, "")),
+  );
+  const prioritized = [];
+  const remaining = [];
   for (const t of targets) {
+    const normRel = t.relPath.replaceAll("\\", "/");
+    if (prioritySet.size > 0 && (prioritySet.has(normRel) || prioritySet.has(t.file))) {
+      prioritized.push(t);
+    } else {
+      remaining.push(t);
+    }
+  }
+
+  // Keep up to 60% of budget for hotspot-prioritized targets so the rest of the repo is still sampled.
+  const priorityCap = Math.min(prioritized.length, Math.max(1, Math.ceil(maxTargets * 0.6)));
+  const selected = prioritized.slice(0, priorityCap);
+  const leftoverBudget = maxTargets - selected.length;
+  if (leftoverBudget <= 0) return selected;
+
+  const pool = [...remaining, ...prioritized.slice(priorityCap)];
+  const buckets = new Map();
+  for (const t of pool) {
     const topDir = t.relPath.includes("/") ? t.relPath.split("/")[0] : ".";
     if (!buckets.has(topDir)) buckets.set(topDir, []);
     buckets.get(topDir).push(t);
   }
   if (buckets.size <= 1) {
-    return targets.slice(0, maxTargets);
+    return [...selected, ...pool.slice(0, leftoverBudget)];
   }
   const queues = [...buckets.values()];
-  const selected = [];
   let idx = 0;
   while (selected.length < maxTargets) {
     let addedInRound = false;
@@ -421,6 +442,9 @@ export async function scanDirectory({
   exclude,
   includeTests = false,
   testsOnly = false,
+  priorityFiles = [],
+  onProgress = null,
+  signal = null,
   smallNs = [8, 16, 32],
   maxSteps = 20,
   calibrationDurationMs = 40,
@@ -452,10 +476,18 @@ export async function scanDirectory({
     }
   }
 
-  const targetsToRun = selectTargetsBalanced(discoveredTargets, maxTargets);
+  const targetsToRun = selectTargetsBalanced(discoveredTargets, maxTargets, priorityFiles);
+  onProgress?.({
+    phase: "discover",
+    filesScanned: sourceFiles.length,
+    targetsDiscovered: discoveredTargets.length,
+    total: targetsToRun.length,
+    prioritizedCount: priorityFiles.length > 0 ? targetsToRun.filter((t) => priorityFiles.includes(t.relPath)).length : 0,
+  });
 
   const ranked = [];
   const failures = [];
+  let aborted = false;
 
   const swallowSweepAsyncError = () => {
     // Isolate fire-and-forget async rejections or timer errors spawned by target code.
@@ -464,9 +496,28 @@ export async function scanDirectory({
   process.on("uncaughtException", swallowSweepAsyncError);
 
   try {
-    for (const target of targetsToRun) {
+    for (let i = 0; i < targetsToRun.length; i++) {
+      if (signal?.aborted) {
+        aborted = true;
+        onProgress?.({
+          phase: "aborted",
+          completed: i,
+          total: targetsToRun.length,
+          elapsedMs: +(performance.now() - startAll).toFixed(1),
+        });
+        break;
+      }
+      const target = targetsToRun[i];
       const t0 = performance.now();
       const targetPlatform = /\.(?:tsx|jsx)$/i.test(target.file) ? "browser" : "node";
+      onProgress?.({
+        phase: "target:start",
+        index: i + 1,
+        total: targetsToRun.length,
+        relPath: target.relPath,
+        exportName: target.exportName,
+        elapsedMs: +(performance.now() - startAll).toFixed(1),
+      });
       try {
         const result = await runWithTimeout(
           () =>
@@ -487,7 +538,7 @@ export async function scanDirectory({
 
         const risk = computeBottleneckRiskScore(result);
         const hotspots = (result.projection?.hotspots ?? []).slice(0, 5);
-        ranked.push({
+        const entry = {
           rank: 0,
           file: target.file,
           relPath: target.relPath,
@@ -516,9 +567,20 @@ export async function scanDirectory({
           pathsExplored: result.concolic?.pathsExplored ?? 0,
           slowPathGain: result.concolic?.slowPathGain ?? 0,
           durationMs: +(performance.now() - t0).toFixed(1),
+        };
+        ranked.push(entry);
+        onProgress?.({
+          phase: "target:done",
+          index: i + 1,
+          total: targetsToRun.length,
+          relPath: target.relPath,
+          exportName: target.exportName,
+          entry,
+          durationMs: entry.durationMs,
+          elapsedMs: +(performance.now() - startAll).toFixed(1),
         });
       } catch (err) {
-        failures.push({
+        const failure = {
           file: target.file,
           relPath: target.relPath,
           exportName: target.exportName,
@@ -526,6 +588,18 @@ export async function scanDirectory({
           timedOut: err?.code === "ETIMEDOUT",
           error: String(err?.message ?? err),
           durationMs: +(performance.now() - t0).toFixed(1),
+        };
+        failures.push(failure);
+        onProgress?.({
+          phase: "target:error",
+          index: i + 1,
+          total: targetsToRun.length,
+          relPath: target.relPath,
+          exportName: target.exportName,
+          timedOut: failure.timedOut,
+          error: failure.error,
+          durationMs: failure.durationMs,
+          elapsedMs: +(performance.now() - startAll).toFixed(1),
         });
       }
     }
@@ -560,11 +634,13 @@ export async function scanDirectory({
     targetsDiscovered: discoveredTargets.length,
     targetsProfiled: ranked.length,
     targetsFailed: failures.length,
+    aborted,
     ranked,
     summary: {
       largeN,
       maxTargets,
       truncatedByMaxTargets: discoveredTargets.length > targetsToRun.length,
+      aborted,
       superlinearCount,
       serialWaterfallCount,
       highRiskCount,

@@ -102,6 +102,9 @@ importers:
       '@perf-lab/subprocess-redundancy':
         specifier: workspace:*
         version: link:../subprocess-redundancy
+      '@perf-lab/symbolic-profiler':
+        specifier: workspace:*
+        version: link:../symbolic-profiler
       '@perf-lab/tanstack-query-auditor':
         specifier: workspace:*
         version: link:../tanstack-query-auditor

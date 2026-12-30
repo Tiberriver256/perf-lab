@@ -35,6 +35,7 @@
     "@perf-lab/sql-schema-auditor": "workspace:*",
     "@perf-lab/stream-lifecycle": "workspace:*",
     "@perf-lab/subprocess-redundancy": "workspace:*",
+    "@perf-lab/symbolic-profiler": "workspace:*",
     "@perf-lab/tanstack-query-auditor": "workspace:*",
     "@perf-lab/ui-mount-and-motion": "workspace:*",
     "@perf-lab/v8-bytecode-scanner": "workspace:*"

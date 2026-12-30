@@ -22,6 +22,7 @@ import { analyzeRedundantClones } from "@perf-lab/redundant-clone";
 import { analyzeSqlSchema } from "@perf-lab/sql-schema-auditor";
 import { analyzeStreamLifecycle } from "@perf-lab/stream-lifecycle";
 import { analyzeSubprocessRedundancy } from "@perf-lab/subprocess-redundancy";
+import { scanDirectory } from "@perf-lab/symbolic-profiler";
 import { analyzeTanstackQueries } from "@perf-lab/tanstack-query-auditor";
 import { analyzeUiMountAndMotion } from "@perf-lab/ui-mount-and-motion";
 import { analyzeV8Bytecode } from "@perf-lab/v8-bytecode-scanner";
@@ -113,6 +114,9 @@ const RULE_FIX_HINTS = {
   "bytecode-loop-runtime-call": "Eliminate slow V8 `CallRuntime` transitions (e.g. `delete`, spread, `eval`) inside hot loops.",
   "bytecode-loop-eval-or-with": "Remove `eval`/`with` — V8's Ignition emits dynamic scope lookups that block TurboFan optimization.",
   "bytecode-loop-heavy-alloc": "Reduce per-iteration object/array/closure allocations inside tight loops or reuse pre-allocated buffers.",
+  "symbolic-superlinear-cpu": "Replace O(N^2) nested scans, repeated sorts, or quadratic string/array rebuilds with indexed Map/Set lookups or single-pass algorithms.",
+  "symbolic-serial-waterfall": "Batch independent awaited I/O calls with `Promise.all` or bounded concurrency instead of serializing them one by one.",
+  "symbolic-high-latency": "Profile the dominant frame and hoist allocations, memoize repeated work, or reduce per-item work on this hot path.",
 };
 
 function getFixHint(tool, rule) {
@@ -223,6 +227,7 @@ export const ANALYZER_REGISTRY = [
   { id: "react-render", group: "react", description: "JSX .map() work amplifiers & Compiler-aware React.memo defeats" },
   { id: "ui-mount-motion", group: "react", description: "Eager closed <details>, static gated modals & scroll history writes" },
   { id: "tanstack-query", group: "react", description: "TanStack Query inverted overrides & inline combine" },
+  { id: "symbolic-profiler", group: "symbolic", description: "Concolic + V8-calibrated scaling exponent (α) & serial I/O waterfall profiler" },
 ];
 
 /**
@@ -250,6 +255,12 @@ export function runPerfLabScan(options) {
     return true;
   };
 
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
+  const staticRegistry = ANALYZER_REGISTRY.filter((t) => t.group !== "symbolic");
+  const plannedCount = staticRegistry.filter((t) => shouldRun(t.id, t.group)).length;
+  let completedCount = 0;
+  onProgress?.({ phase: "start", total: plannedCount });
+
   const runs = [];
   const rawFindings = [];
 
@@ -258,15 +269,20 @@ export function runPerfLabScan(options) {
       runs.push({ id, group, status: "skipped", ms: 0, count: 0 });
       return;
     }
+    onProgress?.({ phase: "tool:start", id, group, completed: completedCount, total: plannedCount });
     const t0 = performance.now();
     try {
       const items = fn();
       const ms = +(performance.now() - t0).toFixed(0);
+      completedCount++;
       runs.push({ id, group, status: "ok", ms, count: items.length });
       rawFindings.push(...items);
+      onProgress?.({ phase: "tool:done", id, group, completed: completedCount, total: plannedCount, count: items.length, ms });
     } catch (err) {
       const ms = +(performance.now() - t0).toFixed(0);
+      completedCount++;
       runs.push({ id, group, status: "error", ms, count: 0, error: String(err?.message ?? err) });
+      onProgress?.({ phase: "tool:done", id, group, completed: completedCount, total: plannedCount, count: 0, ms, error: String(err?.message ?? err) });
     }
   };
 
@@ -603,6 +619,202 @@ export function runPerfLabScan(options) {
   };
 }
 
+function symbolicEntryToFinding(rootDir, entry) {
+  let rule = "symbolic-high-latency";
+  let severity = entry.riskTier === "critical" ? "critical" : "high";
+  let score = Math.min(99, Math.max(70, Math.round(entry.riskScore)));
+  const hotspotNote = entry.topHotspot?.functionName
+    ? ` (top frame: ${entry.topHotspot.functionName} ${entry.topHotspot.selfPct ?? ""}%)`
+    : "";
+  let message;
+
+  if (entry.isSuperlinear) {
+    rule = "symbolic-superlinear-cpu";
+    severity = "critical";
+    score = Math.min(100, Math.max(95, Math.round(entry.riskScore)));
+    message = `Superlinear CPU scaling α=${entry.globalAlpha.toFixed(2)} (R²=${entry.globalR2.toFixed(2)}) — projected ${entry.predictedCpuMs.toFixed(2)}ms CPU at N=${entry.largeN}${hotspotNote}`;
+  } else if (entry.isSerialWaterfall) {
+    rule = "symbolic-serial-waterfall";
+    severity = entry.predictedTotalWallMs >= 100 ? "critical" : "high";
+    message = `Serial I/O waterfall (ioAlpha=${entry.ioAlpha.toFixed(2)}, depth=${entry.serialAwaitDepth}, ops=${entry.totalIoOps}) — projected ${entry.predictedTotalWallMs.toFixed(2)}ms wall at N=${entry.largeN}`;
+  } else {
+    message = `High projected latency ${entry.predictedTotalWallMs.toFixed(2)}ms at N=${entry.largeN} (α=${entry.globalAlpha.toFixed(2)})${hotspotNote}`;
+  }
+
+  const finding = {
+    tool: "symbolic-profiler",
+    rule,
+    severity,
+    score,
+    file: entry.relPath,
+    line: entry.line,
+    fn: entry.exportName,
+    message,
+  };
+  return {
+    ...finding,
+    fingerprint: fingerprint(finding),
+    codeLine: readSourceLine(rootDir, entry.relPath, entry.line),
+    fix: getFixHint("symbolic-profiler", rule),
+  };
+}
+
+/**
+ * Run both static + V8 bytecode analyzers AND (by default) the hotspot-prioritized
+ * symbolic profiler in one unified async scan, with live progress and AbortSignal support.
+ */
+export async function runFullPerfLabScan(options) {
+  const rootDir = path.resolve(options.rootDir);
+  const profile = detectRepoProfile(rootDir);
+  const include = options.include && options.include.length > 0 ? options.include : profile.include;
+  const entry = options.entry ?? profile.detectedEntry;
+  const only = options.only && options.only.length > 0 ? new Set(options.only) : null;
+  const skip = new Set(options.skip ?? []);
+  const groupFilter = options.group ?? null;
+
+  const symbolicOnly = Boolean(options.symbolicOnly);
+  const runStatic = !symbolicOnly && !(only && only.size === 1 && only.has("symbolic-profiler"));
+  const runSymbolic =
+    options.symbolic !== false &&
+    !skip.has("symbolic-profiler") &&
+    (!groupFilter || groupFilter === "symbolic") &&
+    (!only || only.has("symbolic-profiler"));
+
+  let report;
+  if (runStatic) {
+    report = runPerfLabScan({
+      ...options,
+      onProgress: options.onStaticProgress,
+    });
+    options.onStaticDone?.(report);
+  } else {
+    report = {
+      rootDir,
+      profile: { ...profile, include, entry },
+      runs: [],
+      hotspots: [],
+      summary: {
+        totalFindings: 0,
+        baselinedCount: 0,
+        bySeverity: { critical: 0, high: 0, medium: 0, low: 0 },
+        totalMs: 0,
+      },
+      findings: [],
+    };
+  }
+
+  if (!runSymbolic) {
+    return report;
+  }
+
+  // Convert top-level include dirs (e.g. ["apps", "packages"]) into path-prefix matchers for scanDirectory.
+  const symInclude =
+    include.length > 0 && !(include.length === 1 && include[0] === ".")
+      ? include.map((d) => `${d.replace(/\/+$/, "")}/`)
+      : undefined;
+  const priorityFiles = report.hotspots.map((h) => h.file);
+
+  const t0 = performance.now();
+  const symResult = await scanDirectory({
+    dir: rootDir,
+    repoRoot: rootDir,
+    include: symInclude,
+    includeTests: Boolean(options.includeTests),
+    testsOnly: Boolean(options.testsOnly),
+    maxTargets: options.symbolicMaxTargets ?? 40,
+    perTargetTimeoutMs: options.symbolicTimeoutMs ?? 8000,
+    largeN: options.symbolicLargeN ?? 200,
+    priorityFiles,
+    onProgress: options.onSymbolicProgress,
+    signal: options.signal,
+  });
+  const symMs = +(performance.now() - t0).toFixed(0);
+  options.onSymbolicDone?.(symResult);
+
+  const minSevRank = SEVERITY_RANK[options.minSeverity ?? "low"] ?? 0;
+  const baselineSet = new Set(options.baselineFingerprints ?? []);
+  const actionableSymbolic = symResult.ranked.filter(
+    (r) => r.isSuperlinear || r.isSerialWaterfall || r.riskTier === "critical" || r.riskTier === "high",
+  );
+
+  let symAdded = 0;
+  let symBaselined = 0;
+  for (const r of actionableSymbolic) {
+    const f = symbolicEntryToFinding(rootDir, r);
+    if (SEVERITY_RANK[f.severity] < minSevRank) continue;
+    if (baselineSet.has(f.fingerprint)) {
+      symBaselined++;
+      continue;
+    }
+    report.findings.push(f);
+    symAdded++;
+  }
+
+  report.runs.push({
+    id: "symbolic-profiler",
+    group: "symbolic",
+    status: "ok",
+    ms: symMs,
+    count: symAdded,
+  });
+
+  report.findings.sort(
+    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || b.score - a.score,
+  );
+
+  // Recompute hotspots + summary with symbolic findings merged in.
+  const fileScores = new Map();
+  const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
+  for (const f of report.findings) {
+    bySeverity[f.severity]++;
+    const cur = fileScores.get(f.file) ?? {
+      file: f.file,
+      count: 0,
+      maxSeverity: "low",
+      weight: 0,
+      tools: new Set(),
+    };
+    cur.count++;
+    const sevWeight =
+      f.severity === "critical" ? 60 : f.severity === "high" ? 25 : f.severity === "medium" ? 8 : 2;
+    cur.weight += sevWeight;
+    if (SEVERITY_RANK[f.severity] > SEVERITY_RANK[cur.maxSeverity]) cur.maxSeverity = f.severity;
+    cur.tools.add(f.tool);
+    fileScores.set(f.file, cur);
+  }
+  report.hotspots = [...fileScores.values()]
+    .map((h) => ({ ...h, weight: h.weight + (h.tools.size - 1) * 30 }))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 10)
+    .map((h) => ({ file: h.file, count: h.count, maxSeverity: h.maxSeverity, tools: [...h.tools] }));
+
+  report.summary = {
+    totalFindings: report.findings.length,
+    baselinedCount: report.summary.baselinedCount + symBaselined,
+    bySeverity,
+    totalMs: report.runs.reduce((s, r) => s + r.ms, 0),
+  };
+
+  report.symbolic = {
+    filesScanned: symResult.filesScanned,
+    targetsDiscovered: symResult.targetsDiscovered,
+    targetsProfiled: symResult.targetsProfiled,
+    targetsFailed: symResult.targetsFailed,
+    aborted: symResult.aborted,
+    largeN: symResult.summary.largeN,
+    maxTargets: symResult.summary.maxTargets,
+    superlinearCount: symResult.summary.superlinearCount,
+    serialWaterfallCount: symResult.summary.serialWaterfallCount,
+    highRiskCount: symResult.summary.highRiskCount,
+    maxGlobalAlpha: symResult.summary.maxGlobalAlpha,
+    maxPredictedWallMs: symResult.summary.maxPredictedWallMs,
+    totalDurationMs: symResult.summary.totalDurationMs,
+    topRanked: symResult.ranked.slice(0, 10),
+  };
+
+  return report;
+}
+
 export function formatSarif(report) {
   const levelMap = { critical: "error", high: "error", medium: "warning", low: "note" };
   const rulesMap = new Map();
@@ -679,8 +891,28 @@ export function formatMarkdown(report, limit = 30) {
     lines.push(``);
   }
 
+  if (report.symbolic) {
+    const s = report.symbolic;
+    lines.push(
+      `## Symbolic Profiling Summary`,
+      ``,
+      `- **Coverage:** ${s.targetsProfiled} profiled, ${s.targetsFailed} skipped/failed (${s.targetsDiscovered} discovered across ${s.filesScanned} files${s.aborted ? ", partial/interrupted" : ""}) in \`${s.totalDurationMs} ms\``,
+      `- **Signals:** \`${s.superlinearCount}\` superlinear CPU · \`${s.serialWaterfallCount}\` serial I/O waterfalls · max α=\`${s.maxGlobalAlpha}\` · max projected wall=\`${s.maxPredictedWallMs} ms\` (N=${s.largeN})`,
+      ``,
+    );
+    if (s.topRanked?.length > 0) {
+      lines.push(`| # | Target | Tier | α | I/O | Wall @ N=${s.largeN} |`, `| ---: | --- | --- | ---: | --- | ---: |`);
+      for (const r of s.topRanked.slice(0, 5)) {
+        lines.push(`| ${r.rank} | \`${r.relPath}:${r.line}#${r.exportName}\` | **${r.riskTier.toUpperCase()}** | ${r.globalAlpha.toFixed(2)} | ${r.ioPattern} | ${r.predictedTotalWallMs.toFixed(2)} ms |`);
+      }
+      lines.push(``);
+    }
+  }
+
+  const shownCount = Math.min(limit, report.findings.length);
+  const truncNote = report.findings.length > shownCount ? ` (showing top ${shownCount} of ${report.findings.length})` : "";
   lines.push(
-    `## Top Findings`,
+    `## Top Findings${truncNote}`,
     ``,
     `| # | Severity | Tool | Location | Issue & Recommended Fix |`,
     `| ---: | --- | --- | --- | --- |`,
@@ -715,7 +947,26 @@ export function formatText(report, limit = 25) {
     }
   }
 
-  lines.push("", `Top ${Math.min(limit, report.findings.length)} Findings:`);
+  if (report.symbolic) {
+    const s = report.symbolic;
+    lines.push(
+      "",
+      `Symbolic Profiling (${s.targetsProfiled}/${s.targetsDiscovered} exports profiled, ${s.targetsFailed} skipped/failed${s.aborted ? ", partial" : ""}, ${s.totalDurationMs}ms):`,
+      `  superlinear=${s.superlinearCount} | serialWaterfalls=${s.serialWaterfallCount} | maxAlpha=${s.maxGlobalAlpha} | maxWall=${s.maxPredictedWallMs}ms (N=${s.largeN})`,
+    );
+    for (const r of (s.topRanked ?? []).slice(0, 5)) {
+      lines.push(
+        `  - [${r.riskTier.toUpperCase()}] ${r.relPath}:${r.line} (${r.exportName}) — α=${r.globalAlpha.toFixed(2)}, io=${r.ioPattern}, wall=${r.predictedTotalWallMs.toFixed(2)}ms`,
+      );
+    }
+  }
+
+  const shownCount = Math.min(limit, report.findings.length);
+  const truncNote =
+    report.findings.length > shownCount
+      ? ` of ${report.findings.length} (use --limit <n> or --format json for all)`
+      : "";
+  lines.push("", `Top ${shownCount}${truncNote} Findings:`);
   for (const [i, f] of report.findings.slice(0, limit).entries()) {
     lines.push(`[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line} (${f.fn})`);
     lines.push(`    Issue: ${f.message}`);

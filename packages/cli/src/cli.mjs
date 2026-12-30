@@ -3,11 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   ANALYZER_REGISTRY,
+  detectRepoProfile,
   formatMarkdown,
   formatSarif,
   formatText,
-  runPerfLabScan,
+  runFullPerfLabScan,
 } from "./index.mjs";
+import { createProgressReporter } from "./progress.mjs";
 
 const SEVERITY_RANK = { critical: 3, high: 2, medium: 1, low: 0 };
 
@@ -28,6 +30,12 @@ const opts = {
   writeBaseline: null,
   includeTests: false,
   testsOnly: false,
+  symbolic: true,
+  symbolicOnly: false,
+  symbolicMaxTargets: 40,
+  symbolicTimeoutMs: 8000,
+  symbolicLargeN: 200,
+  quiet: false,
   listTools: false,
   help: false,
 };
@@ -43,6 +51,15 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--skip" && argv[i + 1]) opts.skip.push(...argv[++i].split(",").filter(Boolean));
   else if (a === "--react-only") opts.group = "react";
   else if (a === "--context-only") opts.group = "context";
+  else if (a === "--no-symbolic" || a === "--fast") opts.symbolic = false;
+  else if (a === "--symbolic") opts.symbolic = true;
+  else if (a === "--symbolic-only") {
+    opts.symbolic = true;
+    opts.symbolicOnly = true;
+  } else if (a === "--symbolic-max" && argv[i + 1]) opts.symbolicMaxTargets = Number(argv[++i]);
+  else if (a === "--symbolic-timeout" && argv[i + 1]) opts.symbolicTimeoutMs = Number(argv[++i]);
+  else if (a === "--symbolic-large-n" && argv[i + 1]) opts.symbolicLargeN = Number(argv[++i]);
+  else if (a === "-q" || a === "--quiet") opts.quiet = true;
   else if (a === "--format" && argv[i + 1]) opts.format = argv[++i].toLowerCase();
   else if (a === "--out" && argv[i + 1]) opts.outFile = argv[++i];
   else if (a === "--limit" && argv[i + 1]) opts.limit = Number(argv[++i]);
@@ -58,6 +75,9 @@ for (let i = 0; i < argv.length; i++) {
 if (opts.help) {
   console.log(`Usage: perf-lab [rootDir] [options]
 
+Runs all static + V8-bytecode analyzers and hotspot-prioritized symbolic profiling
+in one command, with live progress on stderr and clean report output on stdout.
+
 Options:
   --root <dir>              Repository root to scan (default: cwd)
   --include <a,b,c>         Subdirectories to scan (auto-detected if omitted)
@@ -66,22 +86,28 @@ Options:
   --skip <id1,id2>          Skip specific analyzers
   --react-only              Run only React analyzers
   --context-only            Run only context-switch / backend analyzers
+  --no-symbolic, --fast     Skip symbolic profiling (static + V8 bytecode only)
+  --symbolic-only           Run only symbolic profiling (skip static analyzers)
+  --symbolic-max <n>        Max exports to symbolically profile (default: 40)
+  --symbolic-timeout <ms>   Per-target symbolic timeout in ms (default: 8000)
+  --symbolic-large-n <n>    Target N for symbolic latency projection (default: 200)
+  --include-tests           Include test/spec files in results (excluded by default)
+  --tests-only              Scan only test/spec files (for hunting slow test suites)
   --format <fmt>            Output format: text | markdown | json | sarif (default: text)
   --out <file>              Write formatted output to a file
-  --limit <n>               Max findings printed in text/markdown (default: 25)
+  --limit <n>               Max findings printed in text/markdown (default: 25; scan is unaffected)
   --min-severity <sev>      Filter findings >= severity (critical|high|medium|low)
   --fail-on <sev>           Exit 1 if any finding >= severity (critical|high|medium|low)
   --baseline <file>         Ignore findings present in a saved baseline JSON file
   --write-baseline <file>   Save current finding fingerprints as a baseline JSON file
-  --include-tests           Include test/spec files in results (excluded by default)
-  --tests-only              Scan only test/spec files (for hunting slow test suites)
+  -q, --quiet               Suppress live progress output on stderr
   --list                    List all available analyzers`);
   process.exit(0);
 }
 
 if (opts.listTools) {
   for (const t of ANALYZER_REGISTRY) {
-    console.log(`${t.id.padEnd(22)} [${t.group.padEnd(7)}] ${t.description}`);
+    console.log(`${t.id.padEnd(22)} [${t.group.padEnd(8)}] ${t.description}`);
   }
   process.exit(0);
 }
@@ -91,18 +117,69 @@ if (opts.baseline && fs.existsSync(path.resolve(opts.baseline))) {
   baselineFingerprints = JSON.parse(fs.readFileSync(path.resolve(opts.baseline), "utf8"));
 }
 
-const report = runPerfLabScan({
-  rootDir: opts.rootDir,
-  include: opts.include,
-  entry: opts.entry,
-  only: opts.only,
-  skip: opts.skip,
-  group: opts.group,
-  minSeverity: opts.minSeverity,
-  baselineFingerprints,
-  includeTests: opts.includeTests,
-  testsOnly: opts.testsOnly,
+const resolvedRoot = path.resolve(opts.rootDir);
+const profile = detectRepoProfile(resolvedRoot);
+const resolvedInclude = opts.include.length > 0 ? opts.include : profile.include;
+const onlySet = opts.only.length > 0 ? new Set(opts.only) : null;
+const skipSet = new Set(opts.skip);
+const willRunStatic = !opts.symbolicOnly && !(onlySet && onlySet.size === 1 && onlySet.has("symbolic-profiler"));
+const willRunSymbolic =
+  opts.symbolic !== false &&
+  !skipSet.has("symbolic-profiler") &&
+  (!opts.group || opts.group === "symbolic") &&
+  (!onlySet || onlySet.has("symbolic-profiler"));
+
+const progress = createProgressReporter({ quiet: opts.quiet });
+const controller = new AbortController();
+
+let sigintCount = 0;
+const onSigint = () => {
+  sigintCount++;
+  if (sigintCount === 1 && willRunSymbolic) {
+    controller.abort();
+  } else {
+    progress.clearLine();
+    process.exit(130);
+  }
+};
+process.on("SIGINT", onSigint);
+
+progress.startScan({
+  rootDir: resolvedRoot,
+  include: resolvedInclude,
+  hasReact: profile.hasReact,
+  runStatic: willRunStatic,
+  runSymbolic: willRunSymbolic,
 });
+
+let report;
+try {
+  report = await runFullPerfLabScan({
+    rootDir: resolvedRoot,
+    include: opts.include,
+    entry: opts.entry,
+    only: opts.only,
+    skip: opts.skip,
+    group: opts.group,
+    minSeverity: opts.minSeverity,
+    baselineFingerprints,
+    includeTests: opts.includeTests,
+    testsOnly: opts.testsOnly,
+    symbolic: opts.symbolic,
+    symbolicOnly: opts.symbolicOnly,
+    symbolicMaxTargets: opts.symbolicMaxTargets,
+    symbolicTimeoutMs: opts.symbolicTimeoutMs,
+    symbolicLargeN: opts.symbolicLargeN,
+    signal: controller.signal,
+    onStaticProgress: (ev) => progress.onStaticProgress(ev),
+    onStaticDone: (r) => progress.endStatic(r),
+    onSymbolicProgress: (ev) => progress.onSymbolicProgress(ev),
+    onSymbolicDone: (s) => progress.endSymbolic(s),
+  });
+} finally {
+  process.off("SIGINT", onSigint);
+  progress.clearLine();
+}
 
 if (opts.writeBaseline) {
   const fps = report.findings.map((f) => f.fingerprint);
@@ -117,7 +194,7 @@ else output = formatText(report, opts.limit);
 
 if (opts.outFile) {
   fs.writeFileSync(path.resolve(opts.outFile), output);
-  console.log(`Wrote ${opts.format} report (${report.summary.totalFindings} findings) to ${opts.outFile}`);
+  progress.notice(`Wrote ${opts.format} report (${report.summary.totalFindings} findings) to ${opts.outFile}`);
 } else {
   console.log(output);
 }
