@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   autoSynthesizeForFunction,
+  computeBottleneckRiskScore,
   createIoBoundary,
   inferParameterSchemas,
   profileTarget,
@@ -311,4 +312,44 @@ test("Synthesized URL strings use https://example.com/... and stay valid URLs wh
   assert.equal(parsed.protocol, "https:");
   assert.equal(parsed.hostname, "example.com");
   assert.doesNotMatch(scaledUrl, /\s/);
+});
+
+test("Precision refinements: O(N log N) sort is not superlinear at small N, headers stay fixed vs rows, and concurrency/batchSize use realistic defaults", () => {
+  // 1. O(N log N) alpha ~1.47 on smallNs=[6, 12, 24] must not be flagged as superlinear
+  const nLogNRisk = computeBottleneckRiskScore({
+    scaling: { globalAlpha: 1.48, globalR2: 1.0, smallNs: [6, 12, 24] },
+    ioBreakdown: { ioPattern: "none", ioAlpha: 0, serialAwaitDepth: 0 },
+    projection: { predictedCpuMs: 2, predictedTotalWallMs: 2 },
+  });
+  assert.equal(nLogNRisk.isSuperlinear, false);
+
+  // 2. Realistic concurrency & batchSize defaults prevent bounded-concurrency helpers from looking serial
+  const batchSource = `
+    export function runBatched(items: number[], options: { concurrency: number; batchSize: number }) {
+      return options.concurrency * options.batchSize + items.length;
+    }
+  `;
+  const batchSynth = autoSynthesizeForFunction({
+    sourceText: batchSource,
+    filename: "batch.ts",
+    exportName: "runBatched",
+  });
+  const activeOpts = batchSynth.seedVariants[0].args[1];
+  assert.equal(activeOpts.concurrency, 4);
+  assert.equal(activeOpts.batchSize, 10);
+
+  // 3. Column/header metadata arrays stay fixed when sibling rows array scales to N
+  const tableSource = `
+    export function renderTable(table: { headers: string[]; rows: Array<{ id: string; a: string }> }) {
+      return table.rows.length * table.headers.length;
+    }
+  `;
+  const tableSynth = autoSynthesizeForFunction({
+    sourceText: tableSource,
+    filename: "table.ts",
+    exportName: "renderTable",
+  });
+  const scaledTable = tableSynth.scaleInput(tableSynth.seedVariants[0], 24);
+  assert.equal(scaledTable.rows.length, 24);
+  assert.ok(scaledTable.headers.length <= 4, `Expected headers to stay fixed, got ${scaledTable.headers.length}`);
 });

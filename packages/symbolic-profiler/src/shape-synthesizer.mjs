@@ -2124,8 +2124,12 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
         return "";
       }
       return makeSampleString(propName, index);
-    case "number":
-      return mode === "minimal" ? 0 : index + 1;
+    case "number": {
+      if (mode === "minimal") return 0;
+      if (propName && /(?:concurren|parallel|worker|pool)/i.test(propName)) return 4;
+      if (propName && /(?:batchSize|chunkSize|pageSize|perPage)/i.test(propName)) return 10;
+      return index + 1;
+    }
     case "boolean":
       return mode === "minimal" ? false : true;
     case "date":
@@ -2926,9 +2930,23 @@ function scaleObjectWithCollections(
     setEntries.some(([, v]) => v.size > 0);
   const schemaProps = objSchema?.kind === "object" ? (objSchema.props ?? {}) : null;
 
+  const hasDataArraySibling = arrayEntries.some(([k]) =>
+    /(?:^|_)(?:rows|items|records|entries|results|people|events|nodes|files|targets)$/i.test(k),
+  );
+
   for (const [arrKey, arrVal] of arrayEntries) {
     if (arrVal.length === 0 && hasAnyNonEmptyArray) {
       result[arrKey] = [];
+      continue;
+    }
+    // Keep column/header metadata arrays at fixed small size when a sibling data array is scaled
+    // so table formatting (rows x headers) doesn't falsely scale as O(N^2).
+    if (
+      hasDataArraySibling &&
+      /(?:^|_)(?:headers|columns|fields)$/i.test(arrKey) &&
+      arrVal.length > 0
+    ) {
+      result[arrKey] = arrVal.slice();
       continue;
     }
     const arrPropSchema = schemaProps?.[arrKey]?.schema;

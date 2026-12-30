@@ -424,7 +424,14 @@ export function computeBottleneckRiskScore(profileResult) {
       predictedCpuMs,
   );
 
-  const isSuperlinear = Number.isFinite(globalAlpha) && globalAlpha >= 1.35;
+  // At small N (e.g. [6, 12, 24]), O(N log N) sorting has a power-law slope of ~1.47.
+  // Require alpha >= 1.55 when max(smallNs) <= 32 (or >= 1.45 at larger N) so standard
+  // .sort()/.toSorted() calls are not misclassified as quadratic superlinear bottlenecks.
+  const smallNs = profileResult?.scaling?.smallNs;
+  const maxSmallN =
+    Array.isArray(smallNs) && smallNs.length > 0 ? Math.max(...smallNs) : 32;
+  const superlinearThreshold = maxSmallN <= 32 ? 1.55 : 1.45;
+  const isSuperlinear = Number.isFinite(globalAlpha) && globalAlpha >= superlinearThreshold;
   const isSerialWaterfall =
     ioPattern === "serial-waterfall" &&
     Number.isFinite(ioAlpha) &&
@@ -435,8 +442,8 @@ export function computeBottleneckRiskScore(profileResult) {
   const reasons = [];
 
   if (isSuperlinear) {
-    const excess = Math.min(2.0, globalAlpha - 1.35);
-    const superlinearPts = 120 + excess * 80;
+    const excess = Math.min(2.0, globalAlpha - superlinearThreshold);
+    const superlinearPts = 140 + excess * 80;
     const cpuTieBreak = Math.min(35, Math.log10(1 + Math.max(0, predictedCpuMs)) * 14);
     riskScore += superlinearPts + cpuTieBreak;
     reasons.push(`superlinear-cpu (alpha=${globalAlpha.toFixed(2)})`);
