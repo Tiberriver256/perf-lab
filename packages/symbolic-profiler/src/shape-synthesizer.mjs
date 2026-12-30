@@ -1169,28 +1169,7 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
       return { kind: "object", props: {} };
     }
     if (shortTypeName === "AbortSignal") {
-      return {
-        kind: "object",
-        name: "AbortSignal",
-        props: {
-          aborted: {
-            schema: { kind: "literal", value: false, valueType: "boolean" },
-            optional: false,
-          },
-          throwIfAborted: {
-            schema: { kind: "function", returnSchema: { kind: "undefined" } },
-            optional: false,
-          },
-          addEventListener: {
-            schema: { kind: "function", returnSchema: { kind: "undefined" } },
-            optional: false,
-          },
-          removeEventListener: {
-            schema: { kind: "function", returnSchema: { kind: "undefined" } },
-            optional: false,
-          },
-        },
-      };
+      return { kind: "external", name: "AbortSignal" };
     }
     if (
       shortTypeName === "Ref" ||
@@ -2336,6 +2315,16 @@ function makeBuiltinExternalValue(typeName, index = 0) {
       return new Blob(["sample"], { type: "application/octet-stream" });
     case "AbortController":
       return new AbortController();
+    case "AbortSignal":
+      if (typeof AbortController === "function") {
+        return new AbortController().signal;
+      }
+      return {
+        aborted: false,
+        throwIfAborted() {},
+        addEventListener() {},
+        removeEventListener() {},
+      };
     case "Error":
     case "TypeError":
     case "RangeError":
@@ -4023,17 +4012,68 @@ export function createGenericScaler({ inst = null, instFn = null, paramSchemas =
   const stringStrategyCache = new WeakMap();
   let cachedTopStringStrategy = null;
 
+  function makeScaledReadableStream(chunkCount) {
+    const count = Math.max(1, Math.min(chunkCount, 2048));
+    const chunk = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    return new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < count; i++) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+  }
+
+  function refreshConsumableValue(val, n = 1) {
+    if (typeof ReadableStream === "function" && val instanceof ReadableStream) {
+      return makeScaledReadableStream(n);
+    }
+    if (typeof Response === "function" && val instanceof Response) {
+      return new Response('{"ok":true,"data":{}}', {
+        status: val.status || 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (typeof Request === "function" && val instanceof Request) {
+      return new Request(val.url || "https://example.com/item/0");
+    }
+    return val;
+  }
+
+  function isConsumableStreamValue(val) {
+    return (
+      (typeof ReadableStream === "function" && val instanceof ReadableStream) ||
+      (typeof Response === "function" && val instanceof Response) ||
+      (typeof Request === "function" && val instanceof Request)
+    );
+  }
+
   function scaleValue(tmpl, n, valueSchema = null) {
     // Multi-parameter tuple
     if (isMultiArg(tmpl)) {
       const args = tmpl.args;
+      // 0. If any argument is a ReadableStream, scale its chunk count with n and refresh other consumables.
+      const streamIdx = args.findIndex(
+        (a) => typeof ReadableStream === "function" && a instanceof ReadableStream,
+      );
+      if (streamIdx !== -1) {
+        const nextArgs = args.map((a, idx) =>
+          idx === streamIdx ? makeScaledReadableStream(n) : refreshConsumableValue(a, 1),
+        );
+        return makeMultiArg(nextArgs);
+      }
+
       // 1. Look for a collection or object-with-collection arg
       const colIdx = args.findIndex(
         (a) => Array.isArray(a) || a instanceof Map || a instanceof Set || objectHasCollection(a),
       );
       if (colIdx !== -1) {
-        const nextArgs = args.slice();
-        nextArgs[colIdx] = scaleValue(args[colIdx], n, paramSchemas?.[colIdx] ?? null);
+        const nextArgs = args.map((a, idx) =>
+          idx === colIdx
+            ? scaleValue(a, n, paramSchemas?.[idx] ?? null)
+            : refreshConsumableValue(a, 1),
+        );
         return makeMultiArg(nextArgs);
       }
 
@@ -4051,19 +4091,36 @@ export function createGenericScaler({ inst = null, instFn = null, paramSchemas =
         let strat = stringStrategyCache.get(tmpl);
         if (!strat) {
           strat = chooseBestStringStrategy(args[strIdx], inst, instFn, (s) => {
-            const copy = args.slice();
+            const copy = args.map((a) => refreshConsumableValue(a, 1));
             copy[strIdx] = s;
             return makeMultiArg(copy);
           });
           stringStrategyCache.set(tmpl, strat);
         }
-        const nextArgs = args.slice();
+        const nextArgs = args.map((a) => refreshConsumableValue(a, 1));
         nextArgs[strIdx] = makeStringScaler(strat)(args[strIdx], n);
         return makeMultiArg(nextArgs);
       }
 
-      // 3. Fallback: batch multi-arg calls
+      // 3. Fallback: batch multi-arg calls (refreshing consumable streams/Request/Response per item)
+      if (args.some(isConsumableStreamValue)) {
+        return makeBatch(
+          Array.from({ length: n }, () =>
+            makeMultiArg(args.map((a) => refreshConsumableValue(a, 1))),
+          ),
+        );
+      }
       return makeBatch(Array.from({ length: n }, () => tmpl));
+    }
+
+    // ReadableStream -> scale number of enqueued chunks with n
+    if (typeof ReadableStream === "function" && tmpl instanceof ReadableStream) {
+      return makeScaledReadableStream(n);
+    }
+
+    // Response / Request -> batch fresh instances so body streams are never locked across calls
+    if (isConsumableStreamValue(tmpl)) {
+      return makeBatch(Array.from({ length: n }, () => refreshConsumableValue(tmpl, 1)));
     }
 
     // String

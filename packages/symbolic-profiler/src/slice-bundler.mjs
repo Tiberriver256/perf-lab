@@ -2035,6 +2035,211 @@ export function createWorkspaceModuleLoader({
     return null;
   }
 
+  function createLightweightDocumentStub() {
+    const makeEl = (tag = "div") => {
+      const attrs = new Map();
+      const children = [];
+      const el = {
+        nodeType: 1,
+        tagName: String(tag).toUpperCase(),
+        nodeName: String(tag).toUpperCase(),
+        style: {},
+        dataset: {},
+        classList: {
+          add() {},
+          remove() {},
+          toggle() {
+            return false;
+          },
+          contains() {
+            return false;
+          },
+        },
+        children,
+        childNodes: children,
+        parentNode: null,
+        setAttribute(k, v) {
+          attrs.set(k, String(v));
+        },
+        getAttribute(k) {
+          return attrs.get(k) ?? null;
+        },
+        removeAttribute(k) {
+          attrs.delete(k);
+        },
+        hasAttribute(k) {
+          return attrs.has(k);
+        },
+        appendChild(c) {
+          if (c && typeof c === "object") c.parentNode = el;
+          children.push(c);
+          return c;
+        },
+        removeChild(c) {
+          const i = children.indexOf(c);
+          if (i >= 0) children.splice(i, 1);
+          return c;
+        },
+        remove() {},
+        contains() {
+          return false;
+        },
+        querySelector() {
+          return null;
+        },
+        querySelectorAll() {
+          return [];
+        },
+        getElementsByTagName() {
+          return [];
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() {
+          return true;
+        },
+        getBoundingClientRect: () => ({
+          top: 0,
+          left: 0,
+          bottom: 0,
+          right: 0,
+          width: 0,
+          height: 0,
+          x: 0,
+          y: 0,
+        }),
+      };
+      return el;
+    };
+    const head = makeEl("head");
+    const body = makeEl("body");
+    const documentElement = makeEl("html");
+    return {
+      nodeType: 9,
+      nodeName: "#document",
+      readyState: "complete",
+      visibilityState: "visible",
+      hidden: false,
+      cookie: "",
+      title: "",
+      head,
+      body,
+      documentElement,
+      createElement: makeEl,
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (text = "") => ({ nodeType: 3, textContent: String(text) }),
+      createDocumentFragment: () => makeEl("#document-fragment"),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementsByTagName: () => [],
+      getElementsByClassName: () => [],
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {
+        return true;
+      },
+    };
+  }
+
+  function ensureHostBrowserGlobals(absFile) {
+    const isWorker = /[/\\]worker[/\\]|worker\.[cm]?[jt]sx?$/i.test(absFile);
+    const isBrowserLike =
+      /\.[jt]sx$/i.test(absFile) || /[/\\](?:web|browser|ui|client|in-page)[/\\]/i.test(absFile);
+
+    if (typeof globalThis.window === "undefined" && isBrowserLike) {
+      const doc =
+        typeof globalThis.document !== "undefined"
+          ? globalThis.document
+          : createLightweightDocumentStub();
+      globalThis.window = {
+        location: {
+          href: "http://localhost/",
+          origin: "http://localhost",
+          pathname: "/",
+          search: "",
+          hash: "",
+        },
+        navigator: { userAgent: "symbolic-profiler", language: "en-US", languages: ["en-US"] },
+        document: doc,
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() {
+          return true;
+        },
+        matchMedia: () => ({
+          matches: false,
+          media: "",
+          addEventListener() {},
+          removeEventListener() {},
+          addListener() {},
+          removeListener() {},
+        }),
+        requestAnimationFrame: (cb) => {
+          const h = setTimeout(() => cb(Date.now()), 0);
+          if (h?.unref) h.unref();
+          return h;
+        },
+        cancelAnimationFrame: (h) => clearTimeout(h),
+        getComputedStyle: () => ({ getPropertyValue: () => "" }),
+        innerWidth: 1280,
+        innerHeight: 800,
+        devicePixelRatio: 1,
+      };
+    }
+
+    // Whenever `window` exists (including from a previously loaded browser/TSX module in the
+    // same process), ensure `document`, `self`, and observer constructors also exist so
+    // `typeof window !== "undefined"` guards never crash on missing DOM globals.
+    if (typeof globalThis.window !== "undefined") {
+      if (typeof globalThis.document === "undefined") {
+        const doc = globalThis.window.document ?? createLightweightDocumentStub();
+        globalThis.document = doc;
+        if (!globalThis.window.document) globalThis.window.document = doc;
+      }
+      if (typeof globalThis.self === "undefined") {
+        globalThis.self = globalThis.window;
+      }
+      if (typeof globalThis.MutationObserver === "undefined") {
+        globalThis.MutationObserver = class MutationObserver {
+          observe() {}
+          disconnect() {}
+          takeRecords() {
+            return [];
+          }
+        };
+      }
+      if (typeof globalThis.ResizeObserver === "undefined") {
+        globalThis.ResizeObserver = class ResizeObserver {
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        };
+      }
+      if (typeof globalThis.IntersectionObserver === "undefined") {
+        globalThis.IntersectionObserver = class IntersectionObserver {
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+          takeRecords() {
+            return [];
+          }
+        };
+      }
+    } else if (typeof globalThis.self === "undefined" && isWorker) {
+      globalThis.self = {
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() {
+          return true;
+        },
+        postMessage() {},
+        close() {},
+        location: { href: "http://localhost/", origin: "http://localhost", pathname: "/" },
+      };
+    }
+  }
+
   function loadSharedRawModule(absFile, root, activeStubs) {
     const cached = sharedRawModules.get(absFile);
     if (cached) {
@@ -2058,7 +2263,29 @@ export function createWorkspaceModuleLoader({
 
     const entry = getRawScriptEntry(absFile, root);
     const dir = path.dirname(absFile);
-    const sharedRequire = (spec) => {
+    const attachRequireHelpers = (reqFn) => {
+      reqFn.resolve = (spec, options) => {
+        const resolved = resolveCached(spec, dir, root);
+        if (resolved) return resolved;
+        const targetReq = getDirRequire(absFile);
+        if (targetReq && typeof targetReq.resolve === "function") {
+          try {
+            return targetReq.resolve(spec, options);
+          } catch {
+            // Fall through to hostRequire.resolve
+          }
+        }
+        try {
+          return hostRequire.resolve(spec, options);
+        } catch {
+          return spec;
+        }
+      };
+      reqFn.cache = Object.create(null);
+      return reqFn;
+    };
+
+    const sharedRequire = attachRequireHelpers((spec) => {
       const stubRes = resolveStubOrAsset(spec, activeStubs);
       if (stubRes.hit) return stubRes.value;
 
@@ -2103,65 +2330,10 @@ export function createWorkspaceModuleLoader({
         if (uninstalledFallback) return uninstalledFallback;
         throw err;
       }
-    };
+    });
 
     try {
-      // Ensure lightweight Web Worker `self` global exists for host-realm worker modules.
-      if (
-        typeof globalThis.self === "undefined" &&
-        /[/\\]worker[/\\]|worker\.[cm]?[jt]sx?$/i.test(absFile)
-      ) {
-        globalThis.self = {
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
-          postMessage() {},
-          close() {},
-          location: { href: "http://localhost/", origin: "http://localhost", pathname: "/" },
-        };
-      }
-      // Ensure lightweight browser `window` global exists for host-realm TSX/web modules.
-      if (
-        typeof globalThis.window === "undefined" &&
-        (/\.[jt]sx$/i.test(absFile) || /[/\\](?:web|browser|ui|client|in-page)[/\\]/i.test(absFile))
-      ) {
-        globalThis.window = {
-          location: {
-            href: "http://localhost/",
-            origin: "http://localhost",
-            pathname: "/",
-            search: "",
-            hash: "",
-          },
-          navigator: { userAgent: "symbolic-profiler", language: "en-US", languages: ["en-US"] },
-          document: undefined,
-          addEventListener() {},
-          removeEventListener() {},
-          dispatchEvent() {
-            return true;
-          },
-          matchMedia: () => ({
-            matches: false,
-            media: "",
-            addEventListener() {},
-            removeEventListener() {},
-            addListener() {},
-            removeListener() {},
-          }),
-          requestAnimationFrame: (cb) => {
-            const h = setTimeout(() => cb(Date.now()), 0);
-            if (h?.unref) h.unref();
-            return h;
-          },
-          cancelAnimationFrame: (h) => clearTimeout(h),
-          getComputedStyle: () => ({ getPropertyValue: () => "" }),
-          innerWidth: 1280,
-          innerHeight: 800,
-          devicePixelRatio: 1,
-        };
-      }
+      ensureHostBrowserGlobals(absFile);
       // Run shared uninstrumented workspace modules in the host realm so Object.prototype,
       // Array.prototype, Map, Set, and instanceof match node_modules 1:1 (avoiding cross-realm
       // isPlainObject / Schema failures) while keeping require/exports/module isolated.
@@ -2371,9 +2543,28 @@ export function createWorkspaceModuleLoader({
           throw err;
         }
       };
+      childRequire.resolve = (spec, options) => {
+        const resolved = resolveCached(spec, dir, root);
+        if (resolved) return resolved;
+        const targetReq = getDirRequire(absFile);
+        if (targetReq && typeof targetReq.resolve === "function") {
+          try {
+            return targetReq.resolve(spec, options);
+          } catch {
+            // Fall through to hostRequire.resolve
+          }
+        }
+        try {
+          return hostRequire.resolve(spec, options);
+        } catch {
+          return spec;
+        }
+      };
+      childRequire.cache = Object.create(null);
 
       const useHostRealm = Object.keys(extraGlobals).length === 0;
       if (useHostRealm) {
+        ensureHostBrowserGlobals(absFile);
         const sandboxPromise =
           instrumented && tracer.__SYM__
             ? new Proxy(Promise, {

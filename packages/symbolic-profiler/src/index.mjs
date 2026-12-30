@@ -1288,17 +1288,41 @@ async function projectSinglePath({
     smallNs,
   });
 
+  const hasConsumableStream = (val, depth = 0) => {
+    if (!val || typeof val !== "object" || depth > 4) return false;
+    if (
+      (typeof ReadableStream === "function" && val instanceof ReadableStream) ||
+      (typeof Response === "function" && val instanceof Response) ||
+      (typeof Request === "function" && val instanceof Request)
+    ) {
+      return true;
+    }
+    if (Array.isArray(val)) {
+      return val.some((item) => hasConsumableStream(item, depth + 1));
+    }
+    if (Array.isArray(val.args)) {
+      return val.args.some((item) => hasConsumableStream(item, depth + 1));
+    }
+    if (Array.isArray(val.items)) {
+      return val.items.some((item) => hasConsumableStream(item, depth + 1));
+    }
+    return false;
+  };
+
   // 3. Calibration at calN on the uninstrumented target
   if (instIoBoundary) {
     instIoBoundary.attachClockBridge(null);
   }
   const calN = smallNs[smallNs.length - 1];
   const calInput = resolvedScale(templateInput, calN);
+  const invokeCal = hasConsumableStream(calInput)
+    ? () => resolvedInvoke(rawFn, resolvedScale(templateInput, calN))
+    : () => resolvedInvoke(rawFn, calInput);
 
   if (fastSweep) {
     // Stage 1: cheap ~3ms wall-clock probe without node:inspector overhead.
     // Only escalate to full V8 CPU profiling if the target is superlinear, a serial waterfall, or slow.
-    const quick = await quickMeasurePerCallMs(() => resolvedInvoke(rawFn, calInput), 3);
+    const quick = await quickMeasurePerCallMs(invokeCal, 3);
     const defaultLargeN = typeof largeN === "number" ? largeN : 500;
     const scaleFactor =
       calN > 0 ? Math.pow(defaultLargeN / calN, Math.max(0, scaling.globalAlpha)) : 1;
@@ -1344,7 +1368,7 @@ async function projectSinglePath({
     }
   }
 
-  const calProfile = await captureRealV8Profile(() => resolvedInvoke(rawFn, calInput), {
+  const calProfile = await captureRealV8Profile(invokeCal, {
     minDurationMs: fastSweep ? Math.min(calibrationDurationMs, 25) : calibrationDurationMs,
     samplingIntervalUs,
   });
