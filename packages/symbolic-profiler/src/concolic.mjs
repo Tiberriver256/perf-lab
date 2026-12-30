@@ -1,3 +1,4 @@
+import { types as utilTypes } from "node:util";
 import { isMultiArg, makeMultiArg } from "./shape-synthesizer.mjs";
 import {
   countBodyRegexMatches,
@@ -119,7 +120,7 @@ export function makeGenericMutator(branchMeta, schemaHint) {
             nextArgs[i] = n;
             out.push(makeMultiArg(nextArgs));
           }
-        } else if (argVal && typeof argVal === "object" && !Array.isArray(argVal)) {
+        } else if (argVal && typeof argVal === "object" && !Array.isArray(argVal) && !utilTypes.isProxy(argVal)) {
           const subCandidates = mutateFromBranch(argVal, branchId, _wantTaken);
           for (const sub of subCandidates) {
             const nextArgs = args.slice();
@@ -448,10 +449,39 @@ export async function concolicSearchAsync(
     };
   }
 
+  async function runTraceWithCap(input, capMs = 600) {
+    let timer;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(
+        () =>
+          resolve({
+            ok: false,
+            error: "SYM_UNSETTLED_PROMISE: target awaits external event",
+            trace: {
+              branches: [],
+              totalLoops: 0,
+              totalCalls: 0,
+              fnSelfUnits: new Map(),
+              fnCalls: new Map(),
+            },
+            durationMs: capMs,
+          }),
+        capMs,
+      );
+      if (typeof timer.unref === "function") timer.unref();
+    });
+    return Promise.race([Promise.resolve(runTrace(input)), timeoutPromise]).finally(() =>
+      clearTimeout(timer),
+    );
+  }
+
   async function evaluateRecord(input, step) {
-    const first = await runTrace(input);
+    const first = await runTraceWithCap(input);
     const firstSnap = snapshotTraceSummary(first);
-    const second = await runTrace(input);
+    const second =
+      firstSnap.error && String(firstSnap.error).includes("SYM_UNSETTLED_PROMISE")
+        ? first
+        : await runTraceWithCap(input);
     const secondSnap = snapshotTraceSummary(second);
 
     const pathSig =
@@ -502,6 +532,11 @@ export async function concolicSearchAsync(
     const item = queue.shift();
 
     const { firstBranches, pathSig, record } = await evaluateRecord(item.input, discovered.length);
+    if (record.error && String(record.error).includes("SYM_UNSETTLED_PROMISE")) {
+      discovered.push(record);
+      if (isBetter(record, best)) best = record;
+      break;
+    }
     if (visitedPaths.has(pathSig)) {
       if (isBetter(record, best)) best = record;
       continue;

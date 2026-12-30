@@ -1680,10 +1680,28 @@ export function createWorkspaceModuleLoader({
     try {
       return new vm.Script(wrapped, { filename: absFile });
     } catch (err) {
-      // Handle ESM files containing top-level `await` (e.g. CLI entry scripts) cleanly in CJS wrapper.
+      // Handle ESM files containing top-level `await` (e.g. `if (import.meta.main) await main()`)
+      // cleanly in CJS wrapper without stripping `await` inside `async function` bodies.
       if (err instanceof SyntaxError && /\bawait\b/.test(cjsCode)) {
-        const noTopAwait = cjsCode.replace(/\bawait\s+/g, "/*top-await*/ ");
-        const retryWrapped = `(function(exports, require, module, __filename, __dirname, __SYM_IMPORT_META_ENV__, __SYM__, process, console, fetch, setTimeout, setInterval, setImmediate, queueMicrotask, Promise) {\n${noTopAwait}\n})`;
+        const lines = cjsCode.split("\n");
+        // Strip `await ` only on lines outside async functions (top-level / main guard lines)
+        let braceDepth = 0;
+        let asyncFnDepth = -1;
+        const fixed = lines.map((line) => {
+          if (asyncFnDepth === -1 && /\basync\s+(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*\()/.test(line)) {
+            asyncFnDepth = braceDepth;
+          }
+          const outLine = asyncFnDepth === -1 ? line.replace(/\bawait\s+/g, "/*top-await*/ ") : line;
+          for (const ch of line) {
+            if (ch === "{") braceDepth++;
+            else if (ch === "}") {
+              braceDepth = Math.max(0, braceDepth - 1);
+              if (asyncFnDepth !== -1 && braceDepth <= asyncFnDepth) asyncFnDepth = -1;
+            }
+          }
+          return outLine;
+        });
+        const retryWrapped = `(function(exports, require, module, __filename, __dirname, __SYM_IMPORT_META_ENV__, __SYM__, process, console, fetch, setTimeout, setInterval, setImmediate, queueMicrotask, Promise) {\n${fixed.join("\n")}\n})`;
         return new vm.Script(retryWrapped, { filename: absFile });
       }
       throw err;
@@ -1767,6 +1785,50 @@ export function createWorkspaceModuleLoader({
     return { hit: false, value: undefined };
   }
 
+  function tryResolveEsmPackageSubpath(spec, fromFile) {
+    if (!spec || spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("node:")) return null;
+    const parts = spec.split("/");
+    const pkgName = spec.startsWith("@") && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+    const subPath = spec.startsWith("@") ? parts.slice(2).join("/") : parts.slice(1).join("/");
+    if (!subPath) return null;
+    let cur = path.dirname(fromFile);
+    for (let i = 0; i < 10; i++) {
+      const pkgJsonPath = path.join(cur, "node_modules", pkgName, "package.json");
+      if (fs.existsSync(pkgJsonPath)) {
+        try {
+          const pkgDir = path.dirname(pkgJsonPath);
+          const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+          const expKey = `./${subPath}`;
+          const entry = pkg.exports?.[expKey];
+          const target =
+            typeof entry === "string"
+              ? entry
+              : entry?.import ?? entry?.default ?? entry?.source ?? entry?.node;
+          const resolvedRel = typeof target === "string" ? target : target?.default ?? target?.import;
+          if (typeof resolvedRel === "string") {
+            const full = path.resolve(pkgDir, resolvedRel);
+            if (fs.existsSync(full)) return full;
+          }
+          // Fallback: direct file in pkgDir (e.g. dist/<subPath>.js or src/<subPath>.ts)
+          for (const cand of [
+            path.join(pkgDir, `${subPath}.js`),
+            path.join(pkgDir, "dist", `${subPath}.js`),
+            path.join(pkgDir, "src", `${subPath}.ts`),
+          ]) {
+            if (fs.existsSync(cand)) return cand;
+          }
+        } catch {
+          return null;
+        }
+        return null;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return null;
+  }
+
   function loadSharedRawModule(absFile, root, activeStubs) {
     const cached = sharedRawModules.get(absFile);
     if (cached) {
@@ -1808,6 +1870,10 @@ export function createWorkspaceModuleLoader({
         try {
           return targetReq(spec);
         } catch (err) {
+          if (err?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+            const esmSub = tryResolveEsmPackageSubpath(spec, absFile);
+            if (esmSub) return loadSharedRawModule(esmSub, root, activeStubs);
+          }
           try {
             return hostRequire(spec);
           } catch {
@@ -2017,6 +2083,10 @@ export function createWorkspaceModuleLoader({
           try {
             return targetReq(spec);
           } catch (err) {
+            if (err?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+              const esmSub = tryResolveEsmPackageSubpath(spec, absFile);
+              if (esmSub) return loadSharedRawModule(esmSub, root, activeStubs);
+            }
             // Fall through to hostRequire for built-ins / profiler-installed deps
             try {
               return hostRequire(spec);

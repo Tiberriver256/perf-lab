@@ -34,6 +34,25 @@ if (specPath && outPath && fs.existsSync(specPath)) {
       const ys = [];
       let isAsync = false;
 
+      // Quick JIT warmup on the first scaled size so cold Ignition doesn't skew N[0] vs TurboFan N[3]
+      try {
+        const warmScaled = scaler(baseInput, smallNs[0]);
+        const warmArgs =
+          warmScaled && typeof warmScaled === "object" && Array.isArray(warmScaled.args)
+            ? warmScaled.args
+            : [warmScaled];
+        const w0 = performance.now();
+        for (let w = 0; w < 200 && performance.now() - w0 < 12; w++) {
+          const wr = fn.apply(thisArg, warmArgs);
+          if (wr && typeof wr.then === "function") {
+            wr.catch(() => {});
+            break;
+          }
+        }
+      } catch {
+        // ignore warmup error
+      }
+
       for (const n of smallNs) {
         let scaled;
         try {

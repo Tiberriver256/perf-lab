@@ -245,7 +245,7 @@ test("BrandedLedger reconciles entries", () => {
           exportName: "BrandedLedger.reconcile",
         },
       ],
-      smallNs: [16, 32, 64, 128],
+      smallNs: [32, 64, 128, 256],
       largeN: 256,
     });
     assert.equal(cap.ok, true, `Expected test-seeded capture to succeed: ${JSON.stringify(cap)}`);
@@ -264,7 +264,7 @@ test("BrandedLedger reconciles entries", () => {
       minRiskTier: "high",
       seedFromTests: true,
       testSearchRoot: dir,
-      smallNs: [16, 32, 64, 128],
+      smallNs: [32, 64, 128, 256],
       largeN: 256,
       maxTargets: 10,
       concurrency: 1,

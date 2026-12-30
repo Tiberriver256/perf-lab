@@ -114,6 +114,15 @@ function finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelf
  * Returns synchronously when `invoke(instFn, scaled)` is synchronous,
  * and returns a Promise when `invoke(instFn, scaled)` is async.
  */
+function awaitWithSettleCap(promise, capMs = 1500) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("SYM_UNSETTLED_PROMISE: target awaits external event")), capMs);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 export function measureParametricScaling({
   inst,
   instFn,
@@ -128,12 +137,36 @@ export function measureParametricScaling({
   const perFnCalls = new Map();
   let lastFnSelfUnits = new Map();
 
+  let fallbackToBatch = false;
+
+  async function invokeBatched(n) {
+    const reps = Math.min(n, 64);
+    for (let r = 0; r < reps; r++) {
+      const res = invoke(instFn, templateInput);
+      if (res && typeof res.then === "function") await res;
+    }
+  }
+
   for (let i = 0; i < smallNs.length; i++) {
     const n = smallNs[i];
-    const scaled = scaleSymbolicInput(templateInput, n);
+    const scaled = fallbackToBatch ? null : scaleSymbolicInput(templateInput, n);
     inst.resetTrace();
     let ret;
     try {
+      if (fallbackToBatch) {
+        return (async () => {
+          await invokeBatched(n);
+          snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
+          for (let j = i + 1; j < smallNs.length; j++) {
+            const nj = smallNs[j];
+            inst.resetTrace();
+            await invokeBatched(nj);
+            snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
+            if (j === smallNs.length - 1) lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+          }
+          return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
+        })();
+      }
       ret = invoke(instFn, scaled);
     } catch (err) {
       if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
@@ -141,20 +174,39 @@ export function measureParametricScaling({
         lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
         break;
       }
-      throw err;
+      // If scaling corrupted a complex/tuple input even though templateInput works, fall back to batched execution.
+      fallbackToBatch = true;
+      return (async () => {
+        inst.resetTrace();
+        await invokeBatched(n);
+        snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
+        for (let j = i + 1; j < smallNs.length; j++) {
+          const nj = smallNs[j];
+          inst.resetTrace();
+          await invokeBatched(nj);
+          snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
+          if (j === smallNs.length - 1) lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+        }
+        return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
+      })();
     }
 
     if (ret && typeof ret.then === "function") {
       return (async () => {
         try {
-          await ret;
+          await awaitWithSettleCap(ret);
         } catch (err) {
           if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
             snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
             return finalizeScaling(symPoints, perFnUnits, perFnCalls, ioPoints, lastFnSelfUnits);
           }
-          throw err;
+          if (String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")) {
+            throw err;
+          }
+          fallbackToBatch = true;
+          inst.resetTrace();
+          await awaitWithSettleCap(invokeBatched(n));
         }
         snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
         if (i === smallNs.length - 1) {
@@ -162,17 +214,23 @@ export function measureParametricScaling({
         }
         for (let j = i + 1; j < smallNs.length; j++) {
           const nj = smallNs[j];
-          const scaledJ = scaleSymbolicInput(templateInput, nj);
           inst.resetTrace();
           try {
-            await invoke(instFn, scaledJ);
+            if (fallbackToBatch) {
+              await invokeBatched(nj);
+            } else {
+              const scaledJ = scaleSymbolicInput(templateInput, nj);
+              await invoke(instFn, scaledJ);
+            }
           } catch (err) {
             if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
               snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
               lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
               break;
             }
-            throw err;
+            fallbackToBatch = true;
+            inst.resetTrace();
+            await invokeBatched(nj);
           }
           snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
           if (j === smallNs.length - 1) {

@@ -220,6 +220,11 @@ export function createIoBoundary(options = {}) {
   }
 
   function recordOp(kind, op, target, latencyMs) {
+    // Enforce circuit breaker only during instrumented symbolic execution (where reset() runs per invocation),
+    // never during uninstrumented multi-iteration V8 calibration loops.
+    if (clockBridge && ops.length >= 2500) {
+      throw new Error("SYM_LOOP_LIMIT: exceeded 2500 symbolic I/O operations");
+    }
     const id = nextOpId++;
     const current = clockBridge?.getCurrentClock?.() ?? { clockMs: 0, serialDepth: 0 };
     const startMs = current.clockMs;
@@ -569,6 +574,15 @@ export function createIoBoundary(options = {}) {
     symlinkSync(target, linkPath) {
       recordOp("fs", "fs.symlinkSync", linkPath ?? target, config.defaultDiskMs);
     },
+    chmodSync() {},
+    fchmodSync() {},
+    chownSync() {},
+    fchownSync() {},
+    fsyncSync() {},
+    fdatasyncSync() {},
+    truncateSync() {},
+    ftruncateSync() {},
+    utimesSync() {},
     watch() {
       return {
         close() {},
@@ -888,6 +902,8 @@ export function createIoBoundary(options = {}) {
     const recursive = Boolean(proxyOpts.recursive);
     const depth = proxyOpts._depth ?? 0;
     const maxDepth = proxyOpts.maxDepth ?? 4;
+    let syncIterCalls = 0;
+    let syncIterLastTs = 0;
 
     return new Proxy(
       {},
@@ -961,6 +977,10 @@ export function createIoBoundary(options = {}) {
               }
             };
             promise[Symbol.iterator] = function* () {
+              const now = Date.now();
+              if (now - syncIterLastTs > 2) syncIterCalls = 0;
+              syncIterLastTs = now;
+              if (++syncIterCalls > 12) return;
               if (COLLECTION_METHOD_RE.test(method) || method === "values" || method === "keys" || method === "entries") {
                 yield makeSyntheticRow(0);
                 yield makeSyntheticRow(1);

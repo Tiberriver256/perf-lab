@@ -207,9 +207,16 @@ function unwrapPromiseType(checker, type) {
  * `Static<typeof ...>`, `z.infer<typeof ...>`, and async/sync client interfaces natively.
  */
 export function tsTypeToSchema(checker, type, location, seen = new Set(), depth = 0) {
-  if (!type || depth > 7) return { kind: "unknown" };
+  if (!type || depth > 12) return { kind: "unknown" };
 
   const flags = type.flags;
+  if (flags & ts.TypeFlags.TypeParameter) {
+    const constraint = checker.getBaseConstraintOfType(type);
+    if (constraint && constraint !== type) {
+      return tsTypeToSchema(checker, constraint, location, seen, depth + 1);
+    }
+    return { kind: "unknown" };
+  }
   if (flags & ts.TypeFlags.StringLiteral) {
     return { kind: "literal", value: type.value, valueType: "string" };
   }
@@ -297,6 +304,13 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
 
   if (symName === "Date") return { kind: "date" };
   if (symName === "RegExp") return { kind: "regexp" };
+  if (symName === "Promise" || symName === "PromiseLike") {
+    const prom = unwrapPromiseType(checker, type);
+    return {
+      kind: "promise",
+      inner: prom.inner ? tsTypeToSchema(checker, prom.inner, location, seen, depth + 1) : { kind: "undefined" },
+    };
+  }
   if (symName === "ReactNode" || symName === "ReactElement" || symName === "Element") {
     return { kind: "react-node" };
   }
@@ -325,7 +339,8 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
     };
   }
   if (checker.isArrayType(type) || symName === "ReadonlyArray") {
-    const elemType = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+    const typeArgs = checker.getTypeArguments?.(type) ?? [];
+    const elemType = typeArgs[0] ?? checker.getIndexTypeOfType(type, ts.IndexKind.Number);
     return {
       kind: "array",
       element: elemType
@@ -348,7 +363,14 @@ export function tsTypeToSchema(checker, type, location, seen = new Set(), depth 
       element: tsTypeToSchema(checker, typeArgs[0], location, seen, depth + 1),
     };
   }
-  if (symName === "Iterable" || symName === "IterableIterator" || symName === "Generator") {
+  if (
+    symName === "Iterable" ||
+    symName === "IterableIterator" ||
+    symName === "Generator" ||
+    symName === "MapIterator" ||
+    symName === "SetIterator" ||
+    symName === "ArrayIterator"
+  ) {
     const typeArgs = checker.getTypeArguments?.(type) ?? [];
     return {
       kind: "array",

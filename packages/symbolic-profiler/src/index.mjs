@@ -1211,15 +1211,37 @@ async function prepareAndSearchTarget({
 }
 
 async function quickMeasurePerCallMs(fn, minDurationMs = 5) {
-  // Single warmup call
+  // Single warmup call (with settle cap so stateful targets awaiting external events don't hang)
   const warm = fn();
-  if (warm && typeof warm.then === "function") await warm;
+  if (warm && typeof warm.then === "function") {
+    let warmTimer;
+    const warmCap = new Promise((_, reject) => {
+      warmTimer = setTimeout(() => reject(new Error("SYM_UNSETTLED_PROMISE: warmup call awaited external event")), 800);
+      if (typeof warmTimer.unref === "function") warmTimer.unref();
+    });
+    try {
+      await Promise.race([warm, warmCap]);
+    } finally {
+      clearTimeout(warmTimer);
+    }
+  }
   let iters = 0;
   const start = performance.now();
   let elapsed = 0;
   while (elapsed < minDurationMs && iters < 2000) {
     const ret = fn();
-    if (ret && typeof ret.then === "function") await ret;
+    if (ret && typeof ret.then === "function") {
+      let stepTimer;
+      const stepCap = new Promise((_, reject) => {
+        stepTimer = setTimeout(() => reject(new Error("SYM_UNSETTLED_PROMISE: calibration call awaited external event")), 800);
+        if (typeof stepTimer.unref === "function") stepTimer.unref();
+      });
+      try {
+        await Promise.race([ret, stepCap]);
+      } finally {
+        clearTimeout(stepTimer);
+      }
+    }
     iters++;
     elapsed = performance.now() - start;
   }

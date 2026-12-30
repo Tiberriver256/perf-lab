@@ -1,3 +1,4 @@
+import { types as utilTypes } from "node:util";
 import ts from "typescript";
 import {
   createFluentDbProxy,
@@ -2224,30 +2225,47 @@ function schemaNeedsDiscovery(schema) {
   return false;
 }
 
-function buildAsyncClientProxyFromSchema(schema, { propName = null, ioBoundary = null, mode = "active" } = {}) {
+function buildAsyncClientProxyFromSchema(schema, { propName = null, ioBoundary = null, mode = "active", depth = 0 } = {}) {
   const clientName = schema.name ?? propName ?? "client";
   const methods = {};
   const syncMethodHandlers = {};
 
-  for (const m of schema.asyncMethods ?? []) {
-    const retSchema = m.returnSchema;
-    methods[m.name] = () => {
-      if (!retSchema || retSchema.kind === "unknown" || retSchema.kind === "external") {
-        return { ok: true, id: "sym_0" };
+  if (depth <= 8) {
+    for (const m of schema.asyncMethods ?? []) {
+      const retSchema = m.returnSchema;
+      methods[m.name] = () => {
+        if (!retSchema || retSchema.kind === "unknown" || retSchema.kind === "external") {
+          return new Proxy(
+            { ok: true, id: "sym_0", key: "sym_0", name: "sym_0" },
+            {
+              get(target, prop) {
+                if (prop in target) return target[prop];
+                if (typeof prop === "symbol" || prop === "then") return undefined;
+                return "sym_0";
+              },
+            },
+          );
+        }
+        return generateValueFromSchema(retSchema, { mode, propName: m.name, ioBoundary, depth: depth + 1 });
+      };
+    }
+
+    for (const m of schema.syncMethods ?? []) {
+      const retSchema = m.returnSchema;
+      syncMethodHandlers[m.name] = () =>
+        generateValueFromSchema(retSchema, { mode, propName: m.name, ioBoundary, depth: depth + 1 });
+    }
+
+    for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+      if (k in syncMethodHandlers || k in methods) continue;
+      // Leave unknown/external props to the recursive Proxy so method calls like `source.watch()` never collide with `"sample"`.
+      if (propInfo.schema?.kind === "unknown" || propInfo.schema?.kind === "external") continue;
+      if (propInfo.schema?.kind === "function" && !propInfo.schema.isAsync) {
+        syncMethodHandlers[k] = generateValueFromSchema(propInfo.schema, { mode, propName: k, ioBoundary, depth: depth + 1 });
+      } else {
+        methods[k] = generateValueFromSchema(propInfo.schema, { mode, propName: k, ioBoundary, depth: depth + 1 });
       }
-      return generateValueFromSchema(retSchema, { mode, propName: m.name, ioBoundary });
-    };
-  }
-
-  for (const m of schema.syncMethods ?? []) {
-    const retSchema = m.returnSchema;
-    syncMethodHandlers[m.name] = () =>
-      generateValueFromSchema(retSchema, { mode, propName: m.name, ioBoundary });
-  }
-
-  for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
-    if (k in syncMethodHandlers || k in methods) continue;
-    methods[k] = generateValueFromSchema(propInfo.schema, { mode, propName: k, ioBoundary });
+    }
   }
 
   const proxyOpts = {
@@ -2435,11 +2453,14 @@ function makeSampleString(propName, index = 0) {
   return index === 0 ? "sample" : `sample_${index}`;
 }
 
-function generateValueFromSchema(schema, { mode = "minimal", propName = null, index = 0, hint = null, ioBoundary = null } = {}) {
+const sharedSynthCallBudget = new Map();
+
+function generateValueFromSchema(schema, { mode = "minimal", propName = null, index = 0, hint = null, ioBoundary = null, depth = 0 } = {}) {
   if (!schema) return mode === "minimal" ? "" : "sample";
+  if (depth > 12) return mode === "minimal" ? null : {};
 
   if (schema.kind === "async-client") {
-    return buildAsyncClientProxyFromSchema(schema, { propName, ioBoundary, mode: "active" });
+    return buildAsyncClientProxyFromSchema(schema, { propName, ioBoundary, mode: "active", depth: depth + 1 });
   }
   if (schema.kind === "fluent-db") {
     return buildFluentDbProxyFromSchema(schema, { propName, ioBoundary });
@@ -2476,6 +2497,10 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
       return mode === "minimal" ? false : true;
     case "date":
       return new Date(1700000000000 + index * 1000);
+    case "promise":
+      return Promise.resolve(
+        generateValueFromSchema(schema.inner, { mode, propName, index, ioBoundary, depth: depth + 1 }),
+      );
     case "bigint":
       return mode === "minimal" ? 0n : BigInt(index + 1);
     case "undefined":
@@ -2515,19 +2540,41 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
         return async () => generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary });
       }
       // Guard against infinite tree/parent-walk loops (`while (node.parent) node = store.get(node.parent)`)
-      // when a lookup method returns an optional/nullable object with a non-empty parent pointer.
-      if (propName && /^(?:get|find|lookup|parent|resolve)$/i.test(propName) && (retSchema.optional || retSchema.nullable)) {
-        let calls = 0;
-        let lastTs = 0;
+      // and infinite recursive tree traversals (`visit(child)` over `values()`/`children()`), using a
+      // shared per-method budget so freshly-minted chained closures (`index().get().values()`) are bounded too.
+      if (
+        (propName && /^(?:get|find|lookup|parent|resolve)$/i.test(propName) && (retSchema.optional || retSchema.nullable)) ||
+        retSchema.kind === "array" ||
+        retSchema.kind === "map" ||
+        retSchema.kind === "set" ||
+        retSchema.iterable
+      ) {
+        const budgetKey = `${propName ?? "fn"}:${retSchema.kind}`;
         return () => {
           const now = Date.now();
-          if (now - lastTs > 2) calls = 0;
-          lastTs = now;
-          if (++calls > 16) return undefined;
-          return generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary });
+          let entry = sharedSynthCallBudget.get(budgetKey);
+          if (!entry || now - entry.ts > 50) {
+            entry = { count: 0, ts: now };
+            sharedSynthCallBudget.set(budgetKey, entry);
+          }
+          entry.ts = now;
+          const isCollection =
+            retSchema.kind === "array" ||
+            retSchema.kind === "map" ||
+            retSchema.kind === "set" ||
+            retSchema.iterable;
+          const limit = isCollection ? 8 : 128;
+          if (++entry.count > limit) {
+            if (retSchema.kind === "array") return [];
+            if (retSchema.kind === "map") return new Map();
+            if (retSchema.kind === "set") return new Set();
+            if (retSchema.iterable) return { *[Symbol.iterator]() {} };
+            return undefined;
+          }
+          return generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary, depth: depth + 1 });
         };
       }
-      return () => generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary });
+      return () => generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary, depth: depth + 1 });
     }
     case "react-node":
       return mode === "minimal" ? null : `node_${index}`;
@@ -2535,7 +2582,7 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
       return schema.value;
     case "union": {
       if (schema.members?.length > 0) {
-        return generateValueFromSchema(schema.members[0], { mode, propName, index, hint, ioBoundary });
+        return generateValueFromSchema(schema.members[0], { mode, propName, index, hint, ioBoundary, depth: depth + 1 });
       }
       return mode === "minimal" ? "" : "sample";
     }
@@ -2544,17 +2591,25 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
     case "array": {
       if (mode === "minimal") return [];
       if (schema.element?.kind === "recursive-ref") return [];
-      const el0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary });
-      const el1 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 1, ioBoundary });
+      const el0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary, depth: depth + 1 });
+      const el1 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 1, ioBoundary, depth: depth + 1 });
+      if (el0 === undefined && el1 === undefined) return [];
       return [el0, el1];
     }
     case "async-iterable": {
+      const el = schema.element;
+      const isEmptyOrUnknownEl =
+        !el ||
+        el.kind === "unknown" ||
+        el.kind === "external" ||
+        el.kind === "recursive-ref" ||
+        (el.kind === "object" && Object.keys(el.props ?? {}).length === 0);
       const items =
-        mode === "minimal" || schema.element?.kind === "recursive-ref"
+        mode === "minimal" || isEmptyOrUnknownEl
           ? []
           : [
-              generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary }),
-              generateValueFromSchema(schema.element, { mode: "active", propName, index: 1, ioBoundary }),
+              generateValueFromSchema(el, { mode: "active", propName, index: 0, ioBoundary, depth: depth + 1 }),
+              generateValueFromSchema(el, { mode: "active", propName, index: 1, ioBoundary, depth: depth + 1 }),
             ];
       return {
         async *[Symbol.asyncIterator]() {
@@ -2568,32 +2623,32 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
     case "map": {
       if (mode === "minimal") return new Map();
       const k0 = schema.key?.kind === "number" ? 0 : makeSampleString("id", 0);
-      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0, ioBoundary });
+      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0, ioBoundary, depth: depth + 1 });
       return new Map([[k0, v0]]);
     }
     case "set": {
       if (mode === "minimal") return new Set();
-      const e0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary });
-      return new Set([e0]);
+      const e0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0, ioBoundary, depth: depth + 1 });
+      return e0 === undefined ? new Set() : new Set([e0]);
     }
     case "record": {
       if (mode === "minimal") return {};
-      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0, ioBoundary });
+      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0, ioBoundary, depth: depth + 1 });
       return { k0: v0 };
     }
     case "tuple": {
       return (schema.elements ?? []).map((el, i) =>
-        generateValueFromSchema(el, { mode, propName, index: i, ioBoundary }),
+        generateValueFromSchema(el, { mode, propName, index: i, ioBoundary, depth: depth + 1 }),
       );
     }
     case "object": {
       const obj = {};
       for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
         const subSchema = propInfo.optional ? { ...propInfo.schema, optional: true } : propInfo.schema;
-        obj[k] = generateValueFromSchema(subSchema, { mode, propName: k, index, ioBoundary });
+        obj[k] = generateValueFromSchema(subSchema, { mode, propName: k, index, ioBoundary, depth: depth + 1 });
       }
-      if (mode === "active") {
-        correlateObjectGraph(obj, schema, ioBoundary);
+      if (mode === "active" && depth <= 2) {
+        correlateObjectGraph(obj, schema, ioBoundary, depth);
       }
       if (schema.iterable) {
         obj[Symbol.iterator] = function* () {
@@ -2653,10 +2708,19 @@ function normalizePoolStem(name) {
   return s;
 }
 
-function correlateObjectGraph(obj, objSchema = null, ioBoundary = null) {
-  if (!isPlainScalableObject(obj)) return;
+function correlateObjectGraph(obj, objSchema = null, ioBoundary = null, depth = 0) {
+  if (depth > 2 || !isPlainScalableObject(obj)) return;
 
-  const schemaProps = objSchema?.kind === "object" ? (objSchema.props ?? {}) : null;
+  let resolvedObjSchema = objSchema;
+  if (resolvedObjSchema?.kind === "union" && Array.isArray(resolvedObjSchema.members)) {
+    const objMembers = resolvedObjSchema.members.filter((m) => m?.kind === "object" && m.props);
+    const discKey = ["kind", "type", "format", "tag", "mode"].find((k) => typeof tmpl[k] === "string");
+    resolvedObjSchema =
+      (discKey
+        ? objMembers.find((m) => m.props[discKey]?.schema?.kind === "literal" && m.props[discKey].schema.value === tmpl[discKey])
+        : null) ?? objMembers[0] ?? resolvedObjSchema;
+  }
+  const schemaProps = resolvedObjSchema?.kind === "object" ? (resolvedObjSchema.props ?? {}) : null;
 
   // 1. Collect entity pools from arrays of objects with string `id`/`key` fields
   const pools = [];
@@ -2790,7 +2854,7 @@ function correlateObjectGraph(obj, objSchema = null, ioBoundary = null) {
           if (mapVal.has(entityId) && isPlainScalableObject(mapVal.get(entityId))) {
             valCopy = { ...mapVal.get(entityId), [wrappedProp]: entity };
           } else if (mapValSchema) {
-            valCopy = generateValueFromSchema(mapValSchema, { mode: "active", propName: mapKey, index: i, ioBoundary });
+            valCopy = generateValueFromSchema(mapValSchema, { mode: "active", propName: mapKey, index: i, ioBoundary, depth: depth + 1 });
             if (isPlainScalableObject(valCopy)) valCopy[wrappedProp] = entity;
           } else {
             valCopy = cloneElementWithIndex(sampleVal, i, null);
@@ -3175,14 +3239,20 @@ function cloneElementWithIndex(
   if (!sample || typeof sample !== "object") {
     return typeof sample === "string" ? `${sample}_${index}` : sample;
   }
+  if (utilTypes.isProxy(sample)) {
+    return sample;
+  }
   if (Array.isArray(sample)) {
-    return sample.map((el) =>
+    // Preserve index 0 of tuples (often a numeric or string discriminant tag like `[0, ...]`)
+    return sample.map((el, elIdx) =>
       typeof el === "string"
-        ? index === 0
+        ? index === 0 || elIdx === 0
           ? el
           : `r_${index}`
         : typeof el === "number"
-          ? el + index
+          ? elIdx === 0
+            ? el
+            : el + index
           : el,
     );
   }
@@ -3256,6 +3326,7 @@ function isPlainScalableObject(v) {
   return (
     Boolean(v) &&
     typeof v === "object" &&
+    !utilTypes.isProxy(v) &&
     !Array.isArray(v) &&
     !(v instanceof Map) &&
     !(v instanceof Set) &&
@@ -3315,7 +3386,16 @@ function scaleObjectWithCollections(
     hasAnyNonEmptyArray ||
     mapEntries.some(([, v]) => v.size > 0) ||
     setEntries.some(([, v]) => v.size > 0);
-  const schemaProps = objSchema?.kind === "object" ? (objSchema.props ?? {}) : null;
+  let resolvedObjSchema = objSchema;
+  if (resolvedObjSchema?.kind === "union" && Array.isArray(resolvedObjSchema.members)) {
+    const objMembers = resolvedObjSchema.members.filter((m) => m?.kind === "object" && m.props);
+    const discKey = ["kind", "type", "format", "tag", "mode"].find((k) => typeof tmpl[k] === "string");
+    resolvedObjSchema =
+      (discKey
+        ? objMembers.find((m) => m.props[discKey]?.schema?.kind === "literal" && m.props[discKey].schema.value === tmpl[discKey])
+        : null) ?? objMembers[0] ?? resolvedObjSchema;
+  }
+  const schemaProps = resolvedObjSchema?.kind === "object" ? (resolvedObjSchema.props ?? {}) : null;
 
   const hasDataArraySibling = arrayEntries.some(([k]) =>
     /(?:^|_)(?:rows|items|records|entries|results|people|events|nodes|files|targets)$/i.test(k),

@@ -657,7 +657,8 @@ function makeSandboxGlobals(
     };
   };
   const safeSetTimeout = (fn, delay, ...args) => {
-    const handle = setTimeout(wrapSafeCallback(fn, args), delay);
+    const cappedDelay = Math.min(Math.max(0, Number(delay) || 0), 5);
+    const handle = setTimeout(wrapSafeCallback(fn, args), cappedDelay);
     if (handle && typeof handle.unref === "function") handle.unref();
     return handle;
   };
@@ -686,6 +687,9 @@ function makeSandboxGlobals(
     version: process.version,
     versions: process.versions,
     pid: process.pid,
+    exit: (code = 0) => {
+      throw new Error(`SYM_PROCESS_EXIT(${code})`);
+    },
     getuid: () => (typeof process.getuid === "function" ? process.getuid() : 1000),
     getgid: () => (typeof process.getgid === "function" ? process.getgid() : 1000),
     geteuid: () => (typeof process.geteuid === "function" ? process.geteuid() : 1000),
@@ -693,6 +697,28 @@ function makeSandboxGlobals(
     execArgv: [],
     nextTick: (fn, ...args) => process.nextTick(wrapSafeCallback(fn, args)),
     hrtime: process.hrtime,
+    stdin: {
+      isTTY: false,
+      isRaw: false,
+      setRawMode: () => {},
+      resume: () => {},
+      pause: () => {},
+      read: () => null,
+      on(ev, fn) {
+        if (ev === "end" || ev === "close") queueMicrotask(wrapSafeCallback(fn, []));
+        return this;
+      },
+      once(ev, fn) {
+        return this.on(ev, fn);
+      },
+      off() {
+        return this;
+      },
+      removeListener() {
+        return this;
+      },
+      async *[Symbol.asyncIterator]() {},
+    },
     stdout: SILENT_STREAM,
     stderr: SILENT_STREAM,
     emitWarning: () => {},

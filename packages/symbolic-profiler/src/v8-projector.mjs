@@ -106,7 +106,16 @@ export async function captureRealV8Profile(
   while (performance.now() - t0 < minDurationMs || iters < minIters) {
     const ret = workloadFn();
     if (ret && typeof ret.then === "function") {
-      await ret;
+      let timer;
+      const cap = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("SYM_UNSETTLED_PROMISE: calibration call awaited external event")), 800);
+        if (typeof timer.unref === "function") timer.unref();
+      });
+      try {
+        await Promise.race([ret, cap]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
     iters++;
   }
