@@ -2055,6 +2055,432 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 40: unregistered-emitter-in-disposable (VS Code #352016 / #354024)
+  // Flags classes extending `Disposable` (or using `this._register(...)`) that
+  // initialize a field with `new Emitter()`, `new DisposableStore()`,
+  // `new MutableDisposable()`, `new DisposableMap()`, `new PauseableEmitter()`,
+  // or `new Relay()` without registering or disposing it.
+  // -------------------------------------------------------------------------
+  const DISPOSABLE_FIELD_CTORS = new Set([
+    "Emitter",
+    "PauseableEmitter",
+    "AsyncEmitter",
+    "Relay",
+    "DisposableStore",
+    "MutableDisposable",
+    "DisposableMap",
+  ]);
+  if (
+    /(?:extends\s+\w*Disposable\b|_register\s*\()/.test(sourceText) &&
+    /\bnew\s+(?:Emitter|PauseableEmitter|AsyncEmitter|Relay|DisposableStore|MutableDisposable|DisposableMap)\b/.test(
+      sourceText,
+    )
+  ) {
+    const scanDisposableClasses = (n) => {
+      if (!n) return;
+      if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
+        const extendsDisposable = Boolean(
+          n.heritageClauses?.some(
+            (hc) =>
+              hc.token === ts.SyntaxKind.ExtendsKeyword &&
+              hc.types.some((t) => t.expression.getText(sf).endsWith("Disposable")),
+          ),
+        );
+        const classText = n.getText(sf);
+        if (extendsDisposable || /\bthis\._register\s*\(/.test(classText)) {
+          for (const member of n.members) {
+            if (!ts.isPropertyDeclaration(member) || !member.initializer) continue;
+            if (member.modifiers?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) continue;
+            if (!ts.isNewExpression(member.initializer)) continue;
+            const ctorName = ts.isIdentifier(member.initializer.expression)
+              ? member.initializer.expression.text
+              : null;
+            if (!ctorName || !DISPOSABLE_FIELD_CTORS.has(ctorName)) continue;
+            const propName = ts.isIdentifier(member.name)
+              ? member.name.text
+              : ts.isPrivateIdentifier(member.name)
+                ? member.name.text
+                : null;
+            if (!propName) continue;
+            const escProp = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const isManaged =
+              new RegExp(`this\\._register\\s*\\(\\s*this\\.${escProp}\\b`).test(classText) ||
+              new RegExp(`this\\._store\\.add\\s*\\(\\s*this\\.${escProp}\\b`).test(classText) ||
+              new RegExp(`this\\.${escProp}\\??\\.dispose\\s*\\(`).test(classText) ||
+              new RegExp(`\\bdispose\\s*\\([^)]*this\\.${escProp}\\b`).test(classText) ||
+              new RegExp(`\\bthis\\._store\\s*=\\s*this\\.${escProp}\\b`).test(classText);
+            if (!isManaged) {
+              push(
+                "unregistered-emitter-in-disposable",
+                "high",
+                member,
+                `Field \`${propName}\` is initialized with \`new ${ctorName}()\` inside a \`Disposable\` class without \`this._register(...)\` or \`dispose()\`, leaking listeners and retained closures.`,
+                `Wrap the initializer in \`this._register(new ${ctorName}())\` or dispose \`this.${propName}\` in \`dispose()\`.`,
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, scanDisposableClasses);
+    };
+    scanDisposableClasses(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 41: uncleaned-map-entry-on-throw (VS Code #353803 / #354025)
+  // Flags `async` blocks that `.set(key, ...)` or `.add(key)` on a Map/Set,
+  // `await` an operation, and call `.delete(key)` afterward in the same block
+  // without a `try { ... } finally { ... }` cleanup guard.
+  // -------------------------------------------------------------------------
+  if (/\basync\b/.test(sourceText) && /\.delete\s*\(/.test(sourceText)) {
+    const containsAwaitInNode = (node) => {
+      let found = false;
+      const walk = (c) => {
+        if (!c || found) return;
+        if (ts.isAwaitExpression(c)) {
+          found = true;
+          return;
+        }
+        if (
+          ts.isFunctionDeclaration(c) ||
+          ts.isFunctionExpression(c) ||
+          ts.isArrowFunction(c) ||
+          ts.isMethodDeclaration(c)
+        ) {
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return found;
+    };
+
+    const matchCollectionOp = (stmt, opNames) => {
+      if (!ts.isExpressionStatement(stmt)) return null;
+      const expr = stmt.expression;
+      if (!ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression)) {
+        return null;
+      }
+      const meth = expr.expression.name.text;
+      if (!opNames.has(meth) || expr.arguments.length === 0) return null;
+      const recv = expr.expression.expression.getText(sf);
+      const keyText = expr.arguments[0].getText(sf);
+      if (!recv || !keyText) return null;
+      return { recv, keyText, meth, node: expr };
+    };
+
+    const INSERT_OPS = new Set(["set", "add"]);
+    const DELETE_OPS = new Set(["delete"]);
+
+    const scanAsyncBlocks = (n, inAsync) => {
+      if (!n) return;
+      let nextAsync = inAsync;
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+      ) {
+        nextAsync = Boolean(n.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+      }
+      if (nextAsync && ts.isBlock(n) && n.statements.length >= 3) {
+        const stmts = n.statements;
+        for (let i = 0; i < stmts.length; i++) {
+          const ins = matchCollectionOp(stmts[i], INSERT_OPS);
+          if (!ins) continue;
+          let sawUnguardedAwait = false;
+          for (let j = i + 1; j < stmts.length; j++) {
+            const st = stmts[j];
+            const del = matchCollectionOp(st, DELETE_OPS);
+            if (del && del.recv === ins.recv && del.keyText === ins.keyText) {
+              if (sawUnguardedAwait) {
+                push(
+                  "uncleaned-map-entry-on-throw",
+                  "high",
+                  del.node,
+                  `\`${ins.recv}.${ins.meth}(${ins.keyText}, ...)\` is cleaned up via \`${del.recv}.delete(${del.keyText})\` after an \`await\` without a \`try / finally\` block, so rejections permanently leak the entry.`,
+                  `Wrap the \`await\` section in \`try { ... } finally { ${del.recv}.delete(${del.keyText}); }\`.`,
+                );
+              }
+              break;
+            }
+            if (containsAwaitInNode(st)) {
+              // If the await is inside a try-statement whose catch/finally cleans up the key,
+              // OR whose catch swallows errors without throwing/returning, execution still reaches `.delete()`.
+              if (ts.isTryStatement(st)) {
+                const cleanupText =
+                  (st.finallyBlock?.getText(sf) ?? "") + (st.catchClause?.getText(sf) ?? "");
+                const escRecv = ins.recv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                if (new RegExp(`${escRecv}\\.(?:delete|clear)\\s*\\(`).test(cleanupText)) {
+                  continue;
+                }
+                if (st.catchClause) {
+                  let escapes = false;
+                  const checkEscape = (c) => {
+                    if (!c || escapes) return;
+                    if (ts.isThrowStatement(c) || ts.isReturnStatement(c)) {
+                      escapes = true;
+                      return;
+                    }
+                    if (
+                      ts.isFunctionDeclaration(c) ||
+                      ts.isFunctionExpression(c) ||
+                      ts.isArrowFunction(c) ||
+                      ts.isMethodDeclaration(c)
+                    ) {
+                      return;
+                    }
+                    ts.forEachChild(c, checkEscape);
+                  };
+                  checkEscape(st.catchClause.block);
+                  if (!escapes) {
+                    continue;
+                  }
+                }
+              }
+              sawUnguardedAwait = true;
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanAsyncBlocks(c, nextAsync));
+    };
+    scanAsyncBlocks(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 42: typed-array-subarray-retention (VS Code #354023)
+  // Flags storing a non-zero-offset `.subarray(offset)` view directly into a
+  // persistent property or Map (`this.pending = buf.subarray(idx)`), which pins
+  // the entire parent `ArrayBuffer` in memory.
+  // -------------------------------------------------------------------------
+  if (/\.subarray\s*\(/.test(sourceText)) {
+    const scanSubarray = (n) => {
+      if (!n) return;
+      let subarrayCall = null;
+      let targetLabel = null;
+      if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(n.left) &&
+        ts.isCallExpression(n.right) &&
+        ts.isPropertyAccessExpression(n.right.expression) &&
+        n.right.expression.name.text === "subarray"
+      ) {
+        const leftObj = n.left.expression.getText(sf);
+        if (leftObj === "this" || /(?:cache|state|entry|pending|buf|stream)/i.test(leftObj)) {
+          subarrayCall = n.right;
+          targetLabel = n.left.getText(sf);
+        }
+      } else if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "set" &&
+        n.arguments.length >= 2 &&
+        ts.isCallExpression(n.arguments[1]) &&
+        ts.isPropertyAccessExpression(n.arguments[1].expression) &&
+        n.arguments[1].expression.name.text === "subarray"
+      ) {
+        subarrayCall = n.arguments[1];
+        targetLabel = `${n.expression.expression.getText(sf)}.set(...)`;
+      }
+      if (subarrayCall && subarrayCall.arguments.length >= 1) {
+        const arg0 = subarrayCall.arguments[0];
+        const isZeroLiteral = ts.isNumericLiteral(arg0) && Number(arg0.text) === 0;
+        const hasEndArg = subarrayCall.arguments.length >= 2;
+        if (!isZeroLiteral || hasEndArg) {
+          // Skip streaming chunk readers that immediately clear `target = null` before awaiting next chunk
+          let enclosingFn = n.parent;
+          while (
+            enclosingFn &&
+            !ts.isMethodDeclaration(enclosingFn) &&
+            !ts.isFunctionDeclaration(enclosingFn) &&
+            !ts.isArrowFunction(enclosingFn) &&
+            !ts.isFunctionExpression(enclosingFn)
+          ) {
+            enclosingFn = enclosingFn.parent;
+          }
+          const escTarget = targetLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const clearsTargetInMethod =
+            enclosingFn &&
+            new RegExp(`${escTarget}\\s*=\\s*(?:null|undefined)\\b`).test(enclosingFn.getText(sf));
+          if (!clearsTargetInMethod) {
+            push(
+              "typed-array-subarray-retention",
+              "medium",
+              subarrayCall,
+              `Storing \`.subarray(...)\` directly into \`${targetLabel}\` retains a view over the entire parent \`ArrayBuffer\`, leaking memory when small tails outlive large reads.`,
+              `Copy the retained slice with \`.slice(...)\` or \`new Uint8Array(buf.subarray(...))\` so the parent \`ArrayBuffer\` can be garbage-collected.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(n, scanSubarray);
+    };
+    scanSubarray(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 43: post-await-settimeout-zero (VS Code #354653)
+  // Flags fire-and-forget `setTimeout(cb)` / `setTimeout(cb, 0)` immediately
+  // following an `await` statement in an `async` function.
+  // -------------------------------------------------------------------------
+  if (/\basync\b/.test(sourceText) && /\bsetTimeout\s*\(/.test(sourceText)) {
+    const hasTopLevelAwait = (stmt) => {
+      let found = false;
+      const walk = (c) => {
+        if (!c || found) return;
+        if (ts.isAwaitExpression(c)) {
+          found = true;
+          return;
+        }
+        if (
+          ts.isFunctionDeclaration(c) ||
+          ts.isFunctionExpression(c) ||
+          ts.isArrowFunction(c) ||
+          ts.isMethodDeclaration(c)
+        ) {
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(stmt);
+      return found;
+    };
+
+    const DOM_DEFER_RE =
+      /\b(?:focus|blur|select|scroll|scrollIntoView|scrollTo|measure|layout|requestAnimationFrame|getBoundingClientRect)\b/;
+
+    const scanPostAwaitTimers = (n, inAsync, inLoop) => {
+      if (!n) return;
+      let nextAsync = inAsync;
+      let nextLoop = inLoop;
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+      ) {
+        nextAsync = Boolean(n.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+        nextLoop = false;
+      } else if (isLoopStatement(n)) {
+        nextLoop = true;
+      }
+      if (nextAsync && !nextLoop && ts.isBlock(n) && n.statements.length >= 2) {
+        for (let i = 1; i < n.statements.length; i++) {
+          const st = n.statements[i];
+          if (!ts.isExpressionStatement(st)) continue;
+          const expr = st.expression;
+          if (
+            !ts.isCallExpression(expr) ||
+            !ts.isIdentifier(expr.expression) ||
+            expr.expression.text !== "setTimeout"
+          ) {
+            continue;
+          }
+          if (expr.arguments.length === 0 || expr.arguments.length > 2) continue;
+          const isZeroDelay =
+            expr.arguments.length === 1 ||
+            (ts.isNumericLiteral(expr.arguments[1]) && Number(expr.arguments[1].text) === 0);
+          if (!isZeroDelay) continue;
+          if (!hasTopLevelAwait(n.statements[i - 1])) continue;
+          const cbText = expr.arguments[0].getText(sf);
+          if (DOM_DEFER_RE.test(cbText)) continue;
+          push(
+            "post-await-settimeout-zero",
+            "medium",
+            expr,
+            "`setTimeout(..., 0)` immediately after `await` unnecessarily defers work into the macrotask queue behind unrelated timers and rendering.",
+            "Run the continuation directly after `await` (which already unwound the synchronous call stack).",
+          );
+        }
+      }
+      ts.forEachChild(n, (c) => scanPostAwaitTimers(c, nextAsync, nextLoop));
+    };
+    scanPostAwaitTimers(sf, false, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 44: eager-stringify-in-trace-log (VS Code chatServiceImpl / languageModelToolsService)
+  // Flags unguarded `logger.trace(...JSON.stringify(...))` / `logger.debug(...JSON.stringify(...))`
+  // where `JSON.stringify` executes eagerly on hot paths even when trace/debug logging is disabled.
+  // -------------------------------------------------------------------------
+  if (/\bJSON\.stringify\s*\(/.test(sourceText) && /\.(?:trace|debug)\s*\(/.test(sourceText)) {
+    const LOG_RECV_RE = /(?:^|[._])(?:log|logger|logService|console)$/i;
+    const LEVEL_GUARD_RE =
+      /\b(?:getLevel|logLevel|LogLevel|isTrace|isDebug|isLevelEnabled|traceEnabled|debugEnabled|verbose|DEBUG)\b/;
+
+    const isInsideLevelGuard = (node) => {
+      let cur = node.parent;
+      while (cur) {
+        if (ts.isIfStatement(cur) && LEVEL_GUARD_RE.test(cur.expression.getText(sf))) {
+          return true;
+        }
+        if (
+          ts.isFunctionDeclaration(cur) ||
+          ts.isFunctionExpression(cur) ||
+          ts.isArrowFunction(cur) ||
+          ts.isMethodDeclaration(cur)
+        ) {
+          break;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const containsJsonStringify = (node) => {
+      let found = false;
+      const walk = (c) => {
+        if (!c || found) return;
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          ts.isIdentifier(c.expression.expression) &&
+          c.expression.expression.text === "JSON" &&
+          c.expression.name.text === "stringify"
+        ) {
+          found = true;
+          return;
+        }
+        // Don't cross into lazy callback arguments like `logger.trace(() => JSON.stringify(x))`
+        if (ts.isArrowFunction(c) || ts.isFunctionExpression(c)) return;
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return found;
+    };
+
+    const scanTraceStringify = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        (n.expression.name.text === "trace" || n.expression.name.text === "debug") &&
+        n.arguments.length > 0
+      ) {
+        const recvText = n.expression.expression.getText(sf);
+        if (
+          (LOG_RECV_RE.test(recvText) ||
+            (recvText === "this" && n.expression.name.text === "trace")) &&
+          n.arguments.some((arg) => containsJsonStringify(arg)) &&
+          !isInsideLevelGuard(n)
+        ) {
+          push(
+            "eager-stringify-in-trace-log",
+            "medium",
+            n,
+            `\`${recvText}.${n.expression.name.text}(...)\` eagerly calls \`JSON.stringify(...)\` before checking log level, serializing payloads on every call even when trace/debug logging is disabled.`,
+            "Guard the call with a log-level check (e.g. `if (logger.getLevel() <= LogLevel.Trace)`) or pass a lazy thunk.",
+          );
+        }
+      }
+      ts.forEachChild(n, scanTraceStringify);
+    };
+    scanTraceStringify(sf);
+  }
+
   return findings;
 }
 

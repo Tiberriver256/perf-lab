@@ -712,3 +712,111 @@ export function useClosedObserverGood(el: HTMLElement | null) {
     },
   );
 });
+
+test("VS Code-mined rules detect unregistered emitters, uncleaned async maps, subarray retention, and post-await setTimeout(0) with zero FPs on fixed code", () => {
+  withTempRepo(
+    {
+      "vscode-bad.ts": `
+class Disposable {
+  _register<T>(d: T): T { return d; }
+  dispose(): void {}
+}
+class Emitter<T> { dispose(): void {} }
+class MutableDisposable<T> { dispose(): void {} }
+
+export class LeakingWidget extends Disposable {
+  private readonly _onDidChange = new Emitter<void>();
+  private readonly _queryCts = new MutableDisposable<unknown>();
+  private readonly _inFlight = new Map<string, Promise<void>>();
+  private _buffer = new Uint8Array(0);
+
+  async fetchItem(key: string, work: () => Promise<void>) {
+    const p = work();
+    this._inFlight.set(key, p);
+    await p;
+    this._inFlight.delete(key);
+  }
+
+  onChunk(chunk: Uint8Array, newline: number) {
+    this._buffer = chunk.subarray(newline + 1);
+  }
+
+  async resumeAfterDecoder(createDecoder: () => Promise<void>, resume: () => void) {
+    await createDecoder();
+    setTimeout(() => resume());
+  }
+
+  logPayload(logService: { trace(msg: string): void }, payload: unknown) {
+    logService.trace(\`Received: \${JSON.stringify(payload)}\`);
+  }
+}
+`,
+      "vscode-good.ts": `
+class Disposable {
+  _register<T>(d: T): T { return d; }
+  dispose(): void {}
+}
+class Emitter<T> { dispose(): void {} }
+class MutableDisposable<T> { dispose(): void {} }
+
+export class CleanWidget extends Disposable {
+  private readonly _onDidChange = this._register(new Emitter<void>());
+  private readonly _queryCts = this._register(new MutableDisposable<unknown>());
+  private readonly _inFlight = new Map<string, Promise<void>>();
+  private _buffer = new Uint8Array(0);
+
+  async fetchItem(key: string, work: () => Promise<void>) {
+    const p = work();
+    this._inFlight.set(key, p);
+    try {
+      await p;
+    } finally {
+      this._inFlight.delete(key);
+    }
+  }
+
+  async fetchItemSwallowed(key: string, work: () => Promise<void>) {
+    this._inFlight.set(key, Promise.resolve());
+    try {
+      await work();
+    } catch {
+      // swallowed without throw/return
+    }
+    this._inFlight.delete(key);
+  }
+
+  onChunk(chunk: Uint8Array, newline: number) {
+    this._buffer = chunk.slice(newline + 1);
+  }
+
+  async resumeAfterDecoder(createDecoder: () => Promise<void>, resume: () => void) {
+    await createDecoder();
+    resume();
+  }
+
+  logPayloadGuarded(logService: { getLevel(): number; trace(msg: string): void }, payload: unknown) {
+    if (logService.getLevel() <= 1) {
+      logService.trace(\`Received: \${JSON.stringify(payload)}\`);
+    }
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("vscode-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("vscode-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("unregistered-emitter-in-disposable"), true);
+      assert.equal(rules.has("uncleaned-map-entry-on-throw"), true);
+      assert.equal(rules.has("typed-array-subarray-retention"), true);
+      assert.equal(rules.has("post-await-settimeout-zero"), true);
+      assert.equal(rules.has("eager-stringify-in-trace-log"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
