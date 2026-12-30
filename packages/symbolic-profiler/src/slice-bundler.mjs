@@ -18,7 +18,7 @@ import {
 const hostRequire = createRequire(import.meta.url);
 
 const DISK_AST_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-ast-cache-v2");
-const DISK_CJS_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-cjs-swc-v1");
+const DISK_CJS_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-cjs-swc-v2");
 let diskAstCacheReady = false;
 let diskCjsCacheReady = false;
 let diskAstCacheHits = 0;
@@ -1658,6 +1658,7 @@ export function createWorkspaceModuleLoader({
         },
         module: {
           type: "commonjs",
+          lazy: true,
           ignoreDynamic: true,
         },
       });
