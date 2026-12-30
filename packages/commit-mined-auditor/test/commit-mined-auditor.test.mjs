@@ -1346,3 +1346,172 @@ export function buildTileCache(tiles: number[]) {
     },
   );
 });
+
+test("tldraw-mined rules (Rules 62-66): positive detections and zero false positives on fixed code", () => {
+  withTempRepo(
+    {
+      "tldraw-bad.tsx": `
+import React, { memo, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+
+// Rule 62: dangerously-set-inner-html-inline-object
+export function RichLabelBad({ html }: { html: string }) {
+  return <div dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+// Rule 63: math-sqrt-in-distance-compare
+export function findNearbyBad(points: Array<{ x: number; y: number }>, cx: number, cy: number, r: number) {
+  const hits = [];
+  for (const p of points) {
+    if (Math.hypot(p.x - cx, p.y - cy) < r) {
+      hits.push(p);
+    }
+  }
+  return hits;
+}
+
+export function findNearestBad(points: Array<{ x: number; y: number }>, cx: number, cy: number) {
+  let best = Infinity;
+  for (const p of points) {
+    const dx = p.x - cx;
+    const dy = p.y - cy;
+    if (Math.sqrt(dx * dx + dy * dy) < best) {
+      best = Math.sqrt(dx * dx + dy * dy);
+    }
+  }
+  return best;
+}
+
+// Rule 64: inline-callback-prop-in-memo-map
+const PaletteRow = memo(function PaletteRow({ label, onHover }: { label: string; onHover: () => void }) {
+  return <div onPointerMove={onHover}>{label}</div>;
+});
+
+export function PaletteListBad({ items, onHover }: { items: string[]; onHover: (i: number) => void }) {
+  return (
+    <div>
+      {items.map((label, i) => (
+        <PaletteRow key={label} label={label} onHover={() => onHover(i)} />
+      ))}
+    </div>
+  );
+}
+
+// Rule 65: effect-only-resets-ref
+export function ToolbarBad({ camera }: { camera: { x: number; y: number } }) {
+  const boundsCacheRef = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    boundsCacheRef.current = undefined;
+  }, [camera]);
+  return <div>{boundsCacheRef.current ?? 0}</div>;
+}
+
+// Rule 66: use-sync-external-store-unstable-snapshot
+export function useBadStore(store: { subscribe: (cb: () => void) => () => void; items: string[] }) {
+  return useSyncExternalStore(
+    store.subscribe,
+    () => ({ count: store.items.length }),
+  );
+}
+`,
+      "tldraw-good.tsx": `
+import React, { memo, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+
+// Rule 62 fixed: memoized { __html } wrapper, static literal, script tag, or SVG foreignObject export
+export function RichLabelGood({ html }: { html: string }) {
+  const markup = useMemo(() => ({ __html: html }), [html]);
+  return (
+    <div>
+      <div dangerouslySetInnerHTML={markup} />
+      <div dangerouslySetInnerHTML={{ __html: "<b>static</b>" }} />
+      <script dangerouslySetInnerHTML={{ __html: html }} />
+      <svg>
+        <foreignObject>
+          <div dangerouslySetInnerHTML={{ __html: html }} />
+        </foreignObject>
+      </svg>
+    </div>
+  );
+}
+
+// Rule 63 fixed: compare squared distances in loop, or non-sum Math.sqrt(n) prime bound
+export function findNearbyGood(points: Array<{ x: number; y: number }>, cx: number, cy: number, r: number) {
+  const r2 = r * r;
+  const hits = [];
+  for (const p of points) {
+    const dx = p.x - cx;
+    const dy = p.y - cy;
+    if (dx * dx + dy * dy < r2) {
+      hits.push(p);
+    }
+  }
+  return hits;
+}
+
+export function isPrime(n: number) {
+  for (let i = 2; i <= Math.sqrt(n); i++) {
+    if (n % i === 0) return false;
+  }
+  return true;
+}
+
+// Rule 64 fixed: pass primitive index + stable handler to memoized row
+const PaletteRowGood = memo(function PaletteRowGood({
+  label,
+  index,
+  onHover,
+}: {
+  label: string;
+  index: number;
+  onHover: (i: number) => void;
+}) {
+  return <div onPointerMove={() => onHover(index)}>{label}</div>;
+});
+
+export function PaletteListGood({ items, onHover }: { items: string[]; onHover: (i: number) => void }) {
+  return (
+    <div>
+      {items.map((label, i) => (
+        <PaletteRowGood key={label} label={label} index={i} onHover={onHover} />
+      ))}
+    </div>
+  );
+}
+
+// Rule 65 fixed: latest-callback ref sync (assigns dep, not reset literal)
+export function LatestCallbackGood({ onEvent }: { onEvent: () => void }) {
+  const latestRef = useRef(onEvent);
+  useEffect(() => {
+    latestRef.current = onEvent;
+  }, [onEvent]);
+  return <div />;
+}
+
+// Rule 66 fixed: stable cached snapshot reference
+export function useGoodStore(store: { subscribe: (cb: () => void) => () => void; getSnapshot: () => unknown }) {
+  return useSyncExternalStore(store.subscribe, () => store.getSnapshot());
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("tldraw-bad.tsx"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("tldraw-good.tsx"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("dangerously-set-inner-html-inline-object"), true);
+      assert.equal(rules.has("math-sqrt-in-distance-compare"), true);
+      assert.equal(rules.has("inline-callback-prop-in-memo-map"), true);
+      assert.equal(rules.has("effect-only-resets-ref"), true);
+      assert.equal(rules.has("use-sync-external-store-unstable-snapshot"), true);
+      assert.equal(
+        badFindings.filter((f) => f.rule === "math-sqrt-in-distance-compare").length,
+        2,
+        "should detect both Math.hypot and Math.sqrt(dx*dx + dy*dy) comparisons in loops",
+      );
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

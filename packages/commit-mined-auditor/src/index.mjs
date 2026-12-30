@@ -4311,6 +4311,407 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanCanvasInLoop(sf, []);
   }
 
+  // Rule 62: dangerously-set-inner-html-inline-object (tldraw #11791 739bbac6)
+  // Passing a fresh `{ __html: expr }` object literal to `dangerouslySetInnerHTML` on every render
+  // can cause React to tear down and replace the element's DOM nodes even when the HTML string
+  // is unchanged (and breaks React.memo if forwarded).
+  if (sourceText.includes("dangerouslySetInnerHTML")) {
+    const SKIP_HTML_TAGS = new Set(["script", "style", "noscript"]);
+    const isInsideForeignObject = (node) => {
+      let cur = node.parent;
+      while (cur) {
+        if (
+          ts.isJsxElement(cur) &&
+          ts.isIdentifier(cur.openingElement.tagName) &&
+          cur.openingElement.tagName.text === "foreignObject"
+        ) {
+          return true;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+    const scanDangerousHtml = (n, inFn) => {
+      if (!n) return;
+      const nextInFn =
+        inFn ||
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n);
+      if (
+        inFn &&
+        ts.isJsxAttribute(n) &&
+        ts.isIdentifier(n.name) &&
+        n.name.text === "dangerouslySetInnerHTML" &&
+        n.initializer &&
+        ts.isJsxExpression(n.initializer) &&
+        n.initializer.expression &&
+        !isInsideForeignObject(n)
+      ) {
+        let expr = n.initializer.expression;
+        while (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr)) {
+          expr = expr.expression;
+        }
+        if (ts.isObjectLiteralExpression(expr)) {
+          // Check enclosing JSX tag name so SSR `<script>` / `<style>` tags are skipped
+          const attrs = n.parent;
+          const opening = attrs?.parent;
+          const tagName =
+            opening &&
+            (ts.isJsxOpeningElement(opening) || ts.isJsxSelfClosingElement(opening)) &&
+            ts.isIdentifier(opening.tagName)
+              ? opening.tagName.text.toLowerCase()
+              : "";
+          if (!SKIP_HTML_TAGS.has(tagName)) {
+            const htmlProp = expr.properties.find(
+              (p) =>
+                ts.isPropertyAssignment(p) &&
+                ((ts.isIdentifier(p.name) && p.name.text === "__html") ||
+                  (ts.isStringLiteral(p.name) && p.name.text === "__html")),
+            );
+            if (htmlProp && ts.isPropertyAssignment(htmlProp)) {
+              const init = htmlProp.initializer;
+              const isStaticLiteral =
+                ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init);
+              if (!isStaticLiteral) {
+                push(
+                  "dangerously-set-inner-html-inline-object",
+                  "medium",
+                  n,
+                  "Inline `dangerouslySetInnerHTML={{ __html: ... }}` allocates a fresh wrapper object on every render, causing React to re-apply/replace inner DOM nodes even when the HTML string did not change.",
+                  "Memoize the `{ __html }` object with `useMemo(() => ({ __html: ... }), [dep])` so React keeps the existing DOM nodes across unrelated re-renders.",
+                );
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanDangerousHtml(c, nextInFn));
+    };
+    scanDangerousHtml(sf, false);
+  }
+
+  // Rule 63: math-sqrt-in-distance-compare (tldraw #11884 62803c4f, #11829 3f504f35)
+  // Comparing `Math.hypot(dx, dy)` or `Math.sqrt(dx * dx + dy * dy)` against a threshold/min
+  // with `<`, `<=`, `>`, `>=` inside a loop pays a square root per element when squared distance
+  // comparison (`dx * dx + dy * dy < r * r`) is algebraically identical.
+  if (sourceText.includes("Math.sqrt") || sourceText.includes("Math.hypot")) {
+    const COMPARE_OPS = new Set([
+      ts.SyntaxKind.LessThanToken,
+      ts.SyntaxKind.LessThanEqualsToken,
+      ts.SyntaxKind.GreaterThanToken,
+      ts.SyntaxKind.GreaterThanEqualsToken,
+    ]);
+    const DIST_LOOP_HOFS = new Set([
+      "forEach",
+      "map",
+      "filter",
+      "find",
+      "findIndex",
+      "some",
+      "every",
+      "reduce",
+      "sort",
+    ]);
+    const isDistanceSqrtCall = (expr) => {
+      if (!expr) return null;
+      let cur = expr;
+      while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      if (!ts.isCallExpression(cur) || !ts.isPropertyAccessExpression(cur.expression)) return null;
+      if (
+        !ts.isIdentifier(cur.expression.expression) ||
+        cur.expression.expression.text !== "Math"
+      ) {
+        return null;
+      }
+      const fn = cur.expression.name.text;
+      if (fn === "hypot" && cur.arguments.length >= 2) return "Math.hypot";
+      if (fn === "sqrt" && cur.arguments.length === 1) {
+        let arg = cur.arguments[0];
+        while (ts.isParenthesizedExpression(arg)) arg = arg.expression;
+        // Require a sum expression (e.g. `dx * dx + dy * dy`) so prime-sieve `i <= Math.sqrt(n)` is never flagged.
+        if (ts.isBinaryExpression(arg) && arg.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+          return "Math.sqrt";
+        }
+      }
+      return null;
+    };
+    const scanMathSqrtCompare = (n, inLoop) => {
+      if (!n) return;
+      if (
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n)
+      ) {
+        ts.forEachChild(n, (c) => scanMathSqrtCompare(c, true));
+        return;
+      }
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        DIST_LOOP_HOFS.has(n.expression.name.text) &&
+        n.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+      ) {
+        scanMathSqrtCompare(n.expression, inLoop);
+        scanMathSqrtCompare(n.arguments[0], true);
+        for (let i = 1; i < n.arguments.length; i++) {
+          scanMathSqrtCompare(n.arguments[i], inLoop);
+        }
+        return;
+      }
+      if (inLoop && ts.isBinaryExpression(n) && COMPARE_OPS.has(n.operatorToken.kind)) {
+        const hit = isDistanceSqrtCall(n.left) ?? isDistanceSqrtCall(n.right);
+        if (hit) {
+          push(
+            "math-sqrt-in-distance-compare",
+            "medium",
+            n,
+            `Calling \`${hit}(...)\` inside a loop solely for a relational comparison computes a square root on every iteration.`,
+            "Compare squared distances (`dx * dx + dy * dy < threshold * threshold`) inside the loop and only take `Math.sqrt` once on the winning result if needed.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(n, (c) => scanMathSqrtCompare(c, inLoop));
+    };
+    scanMathSqrtCompare(sf, false);
+  }
+
+  // Rule 64: inline-callback-prop-in-memo-map (tldraw #11785 616f6c78)
+  // Passing an inline arrow/function callback prop (`onClick={() => ...}`) to a same-file
+  // `React.memo`/`memo` component inside `.map(...)` defeats memoization on every list re-render.
+  if (
+    sourceText.includes(".map(") &&
+    (sourceText.includes("memo(") || sourceText.includes(".memo("))
+  ) {
+    const memoComponents = new Set();
+    const collectMemoComponents = (n) => {
+      if (!n) return;
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        /^[A-Z]/.test(n.name.text) &&
+        n.initializer
+      ) {
+        let init = n.initializer;
+        while (ts.isParenthesizedExpression(init) || ts.isAsExpression(init)) {
+          init = init.expression;
+        }
+        if (ts.isCallExpression(init)) {
+          const callee = init.expression;
+          const isMemoCall =
+            (ts.isIdentifier(callee) && callee.text === "memo") ||
+            (ts.isPropertyAccessExpression(callee) && callee.name.text === "memo");
+          if (isMemoCall) {
+            memoComponents.add(n.name.text);
+          }
+        }
+      }
+      ts.forEachChild(n, collectMemoComponents);
+    };
+    collectMemoComponents(sf);
+
+    if (memoComponents.size > 0) {
+      const scanMemoMap = (n, inMap) => {
+        if (!n) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "map" &&
+          n.arguments.length >= 1 &&
+          (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+        ) {
+          scanMemoMap(n.expression, inMap);
+          scanMemoMap(n.arguments[0], true);
+          return;
+        }
+        if (
+          inMap &&
+          (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) &&
+          ts.isIdentifier(n.tagName) &&
+          memoComponents.has(n.tagName.text)
+        ) {
+          for (const attr of n.attributes.properties) {
+            if (
+              ts.isJsxAttribute(attr) &&
+              ts.isIdentifier(attr.name) &&
+              /^on[A-Z]/.test(attr.name.text) &&
+              attr.initializer &&
+              ts.isJsxExpression(attr.initializer) &&
+              attr.initializer.expression &&
+              (ts.isArrowFunction(attr.initializer.expression) ||
+                ts.isFunctionExpression(attr.initializer.expression))
+            ) {
+              push(
+                "inline-callback-prop-in-memo-map",
+                "high",
+                attr,
+                `Inline \`${attr.name.text}\` closure passed to memoized \`<${n.tagName.text}>\` inside \`.map()\` creates a new function identity on every render, defeating \`React.memo\`.`,
+                `Pass the item/index as a primitive prop and forward a stable \`useCallback\` handler to \`<${n.tagName.text}>\` so unchanged rows skip re-rendering.`,
+              );
+              break;
+            }
+          }
+        }
+        ts.forEachChild(n, (c) => scanMemoMap(c, inMap));
+      };
+      scanMemoMap(sf, false);
+    }
+  }
+
+  // Rule 65: effect-only-resets-ref (tldraw #11787 4d7dc7e3)
+  // A `useEffect(() => { cacheRef.current = undefined }, [dep])` that only clears/resets a ref
+  // runs after paint and often forces the component to subscribe to hot state (camera/scroll/cursor)
+  // solely to invalidate a cached ref.
+  if (
+    (sourceText.includes("useEffect(") || sourceText.includes("useLayoutEffect(")) &&
+    sourceText.includes(".current")
+  ) {
+    const isResetLiteral = (expr) => {
+      if (!expr) return false;
+      if (expr.kind === ts.SyntaxKind.NullKeyword || expr.kind === ts.SyntaxKind.FalseKeyword) {
+        return true;
+      }
+      if (ts.isIdentifier(expr) && expr.text === "undefined") return true;
+      if (ts.isNumericLiteral(expr) && expr.text === "0") return true;
+      if (ts.isStringLiteral(expr) && expr.text === "") return true;
+      if (ts.isArrayLiteralExpression(expr) && expr.elements.length === 0) return true;
+      if (ts.isObjectLiteralExpression(expr) && expr.properties.length === 0) return true;
+      if (
+        ts.isNewExpression(expr) &&
+        ts.isIdentifier(expr.expression) &&
+        (expr.expression.text === "Map" || expr.expression.text === "Set") &&
+        (!expr.arguments || expr.arguments.length === 0)
+      ) {
+        return true;
+      }
+      return false;
+    };
+    const isRefCurrentAccess = (expr) =>
+      ts.isPropertyAccessExpression(expr) &&
+      expr.name.text === "current" &&
+      ts.isIdentifier(expr.expression);
+
+    const scanEffectResetRef = (n) => {
+      if (!n) return;
+      if (ts.isCallExpression(n) && n.arguments.length >= 2) {
+        const callee = n.expression;
+        const hookName = ts.isIdentifier(callee)
+          ? callee.text
+          : ts.isPropertyAccessExpression(callee)
+            ? callee.name.text
+            : "";
+        if (hookName === "useEffect" || hookName === "useLayoutEffect") {
+          const cb = n.arguments[0];
+          const deps = n.arguments[1];
+          if (
+            (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) &&
+            ts.isArrayLiteralExpression(deps) &&
+            deps.elements.length > 0 &&
+            ts.isBlock(cb.body) &&
+            cb.body.statements.length === 1 &&
+            ts.isExpressionStatement(cb.body.statements[0])
+          ) {
+            const expr = cb.body.statements[0].expression;
+            const isResetAssign =
+              ts.isBinaryExpression(expr) &&
+              expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              isRefCurrentAccess(expr.left) &&
+              isResetLiteral(expr.right);
+            const isRefClear =
+              ts.isCallExpression(expr) &&
+              ts.isPropertyAccessExpression(expr.expression) &&
+              expr.expression.name.text === "clear" &&
+              expr.arguments.length === 0 &&
+              isRefCurrentAccess(expr.expression.expression);
+            if (isResetAssign || isRefClear) {
+              push(
+                "effect-only-resets-ref",
+                "medium",
+                n,
+                `\`${hookName}\` only resets a ref (\`${expr.getText(sf)}\`) when dependencies change, which runs a render late (after paint) and can force unnecessary subscriptions/re-renders.`,
+                "Store `{ key, value }` in the ref and invalidate lazily when reading it (comparing the current key), eliminating the effect and any subscription added solely to trigger it.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, scanEffectResetRef);
+    };
+    scanEffectResetRef(sf);
+  }
+
+  // Rule 66: use-sync-external-store-unstable-snapshot (tldraw #11777 f23d4044)
+  // Returning a fresh object/array literal or `.map`/`.filter`/`.slice`/`Object.keys` allocation
+  // directly from `useSyncExternalStore`'s `getSnapshot` callback breaks `Object.is` snapshot
+  // caching and causes React infinite re-render loops.
+  if (sourceText.includes("useSyncExternalStore")) {
+    const ALLOC_ARRAY_METHODS = new Set(["map", "filter", "slice", "concat", "flat", "flatMap"]);
+    const ALLOC_OBJ_METHODS = new Set(["keys", "values", "entries", "fromEntries"]);
+    const isFreshAllocExpr = (expr) => {
+      if (!expr) return false;
+      let cur = expr;
+      while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur)) {
+        cur = cur.expression;
+      }
+      if (ts.isObjectLiteralExpression(cur) || ts.isArrayLiteralExpression(cur)) {
+        return true;
+      }
+      if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+        const method = cur.expression.name.text;
+        if (ALLOC_ARRAY_METHODS.has(method)) return true;
+        if (
+          ts.isIdentifier(cur.expression.expression) &&
+          cur.expression.expression.text === "Object" &&
+          ALLOC_OBJ_METHODS.has(method)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const scanSyncExternalStore = (n) => {
+      if (!n) return;
+      if (ts.isCallExpression(n) && n.arguments.length >= 2) {
+        const callee = n.expression;
+        const fnName = ts.isIdentifier(callee)
+          ? callee.text
+          : ts.isPropertyAccessExpression(callee)
+            ? callee.name.text
+            : "";
+        if (fnName === "useSyncExternalStore") {
+          const getSnapshot = n.arguments[1];
+          if (ts.isArrowFunction(getSnapshot) || ts.isFunctionExpression(getSnapshot)) {
+            let retExpr = null;
+            if (!ts.isBlock(getSnapshot.body)) {
+              retExpr = getSnapshot.body;
+            } else if (
+              getSnapshot.body.statements.length === 1 &&
+              ts.isReturnStatement(getSnapshot.body.statements[0])
+            ) {
+              retExpr = getSnapshot.body.statements[0].expression ?? null;
+            }
+            if (isFreshAllocExpr(retExpr)) {
+              push(
+                "use-sync-external-store-unstable-snapshot",
+                "high",
+                getSnapshot,
+                "`useSyncExternalStore` `getSnapshot` returns a freshly allocated object/array on every call, breaking `Object.is` snapshot stability and triggering React infinite re-render loops.",
+                "Return a cached snapshot reference from the store (or memoize the last snapshot by version/epoch) so `getSnapshot` returns the same object reference when state is unchanged.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, scanSyncExternalStore);
+    };
+    scanSyncExternalStore(sf);
+  }
+
   return findings;
 }
 
