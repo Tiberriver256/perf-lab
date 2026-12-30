@@ -993,11 +993,109 @@ export function createIoBoundary(options = {}) {
     };
   }
 
+  function makeMockChildProcess(cmd) {
+    const listeners = new Map();
+    const makeStream = () => ({
+      on(ev, fn) {
+        if (ev === "end" || ev === "close") queueMicrotask(() => fn());
+        return this;
+      },
+      once(ev, fn) {
+        if (ev === "end" || ev === "close") queueMicrotask(() => fn());
+        return this;
+      },
+      off() {
+        return this;
+      },
+      setEncoding() {
+        return this;
+      },
+      pipe(dest) {
+        return dest;
+      },
+    });
+    const child = {
+      pid: 99999,
+      killed: false,
+      exitCode: 0,
+      stdin: { write: () => true, end: () => {}, on: () => {} },
+      stdout: makeStream(),
+      stderr: makeStream(),
+      on(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+        if (ev === "close" || ev === "exit") queueMicrotask(() => fn(0, null));
+        return child;
+      },
+      once(ev, fn) {
+        return child.on(ev, fn);
+      },
+      off() {
+        return child;
+      },
+      kill() {
+        child.killed = true;
+        return true;
+      },
+      unref() {
+        return child;
+      },
+      ref() {
+        return child;
+      },
+    };
+    recordOp("subprocess", "child_process.spawn", String(cmd ?? ""), config.defaultDiskMs);
+    return child;
+  }
+
+  const childProcessMock = {
+    spawn(cmd) {
+      return makeMockChildProcess(cmd);
+    },
+    fork(modulePath) {
+      return makeMockChildProcess(modulePath);
+    },
+    spawnSync(cmd) {
+      recordOp("subprocess", "child_process.spawnSync", String(cmd ?? ""), config.defaultDiskMs);
+      return {
+        pid: 99999,
+        output: [null, Buffer.alloc(0), Buffer.alloc(0)],
+        stdout: "",
+        stderr: "",
+        status: 0,
+        signal: null,
+        error: undefined,
+      };
+    },
+    execSync(cmd) {
+      recordOp("subprocess", "child_process.execSync", String(cmd ?? ""), config.defaultDiskMs);
+      return Buffer.alloc(0);
+    },
+    execFileSync(file) {
+      recordOp("subprocess", "child_process.execFileSync", String(file ?? ""), config.defaultDiskMs);
+      return "";
+    },
+    exec(cmd, ...rest) {
+      const cb = typeof rest[rest.length - 1] === "function" ? rest[rest.length - 1] : null;
+      const child = makeMockChildProcess(cmd);
+      if (cb) queueMicrotask(() => cb(null, "", ""));
+      return child;
+    },
+    execFile(file, ...rest) {
+      const cb = typeof rest[rest.length - 1] === "function" ? rest[rest.length - 1] : null;
+      const child = makeMockChildProcess(file);
+      if (cb) queueMicrotask(() => cb(null, "", ""));
+      return child;
+    },
+  };
+
   const mocks = {
     "node:fs/promises": fsPromises,
     "fs/promises": fsPromises,
     "node:fs": fsSync,
     fs: fsSync,
+    "node:child_process": childProcessMock,
+    child_process: childProcessMock,
   };
 
   return {

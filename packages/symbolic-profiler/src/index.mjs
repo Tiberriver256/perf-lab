@@ -691,7 +691,7 @@ async function prepareAndSearchTarget({
     const cfg = typeof ioBoundary === "object" ? ioBoundary : {};
     instIoBoundary = createIoBoundary(cfg);
     rawIoBoundary = createIoBoundary(cfg);
-  } else if (ioBoundary === "auto" && detectAsyncOrIoSource(resolvedSource)) {
+  } else if (ioBoundary === "auto" && (fastSweep || detectAsyncOrIoSource(resolvedSource))) {
     instIoBoundary = createIoBoundary();
     rawIoBoundary = createIoBoundary();
   }

@@ -1,5 +1,23 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { computeBottleneckRiskScore } from "./directory-scanner.mjs";
 import { profileTarget } from "./index.mjs";
+
+// Isolate each worker's cwd inside an empty temp dir so no target can ever mutate the host repo.
+try {
+  const workerSandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-worker-cwd-"));
+  process.chdir(workerSandboxDir);
+  process.once("exit", () => {
+    try {
+      fs.rmSync(workerSandboxDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  });
+} catch {
+  // ignore chdir errors
+}
 
 const swallowAsyncError = () => {
   // Isolate fire-and-forget async rejections or timer errors spawned by target code.
