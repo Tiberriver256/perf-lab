@@ -1,6 +1,6 @@
 {
   "name": "@tiberriver256/perf-lab",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Single-package CLI for static performance, React, SQL, V8 bytecode/deopt, commit-mined, and symbolic profiling of TypeScript/JavaScript codebases",
   "type": "module",
   "publishConfig": {
