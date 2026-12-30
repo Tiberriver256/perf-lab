@@ -3235,6 +3235,495 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanTextEncoder(sf, false, false);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 54: object-values-find-in-loop (Vite #24478 9ec2b96)
+  // Flags `Object.values(obj).find(...)` / `Object.entries(obj).find(...)` /
+  // `Object.keys(obj).find(...)` (or `.findIndex`/`.some`/`.filter`) inside a
+  // loop when `obj` is loop-invariant, causing O(N*M) scans + allocations.
+  // -------------------------------------------------------------------------
+  if (
+    /\bObject\.(?:values|entries|keys)\s*\(/.test(sourceText) &&
+    /\.(?:find|findIndex|some|filter)\s*\(/.test(sourceText)
+  ) {
+    const OBJ_ARRAY_METHODS = new Set(["values", "entries", "keys"]);
+    const LINEAR_SCAN_METHODS = new Set(["find", "findIndex", "some", "filter"]);
+
+    const isLoopStmt = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const collectBindingNames = (nameNode, out) => {
+      if (!nameNode) return;
+      if (ts.isIdentifier(nameNode)) {
+        out.add(nameNode.text);
+      } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+        for (const el of nameNode.elements) {
+          if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
+        }
+      }
+    };
+
+    const collectLocalVars = (node, out) => {
+      if (!node) return;
+      if (ts.isVariableDeclaration(node)) {
+        collectBindingNames(node.name, out);
+      }
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node)
+      ) {
+        return;
+      }
+      ts.forEachChild(node, (c) => collectLocalVars(c, out));
+    };
+
+    const getRootIdentifier = (expr) => {
+      let cur = expr;
+      while (cur) {
+        if (
+          ts.isParenthesizedExpression(cur) ||
+          ts.isAsExpression(cur) ||
+          ts.isNonNullExpression(cur)
+        ) {
+          cur = cur.expression;
+        } else if (ts.isPropertyAccessExpression(cur)) {
+          cur = cur.expression;
+        } else if (ts.isElementAccessExpression(cur)) {
+          cur = cur.expression;
+        } else {
+          break;
+        }
+      }
+      return cur && ts.isIdentifier(cur) ? cur.text : null;
+    };
+
+    const scanObjValuesInLoop = (n, loopLocals) => {
+      if (!n) return;
+
+      if (isLoopStmt(n)) {
+        const nextLocals = new Set(loopLocals ?? []);
+        if (ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+          if (ts.isVariableDeclarationList(n.initializer)) {
+            for (const d of n.initializer.declarations) collectBindingNames(d.name, nextLocals);
+          } else if (ts.isIdentifier(n.initializer)) {
+            nextLocals.add(n.initializer.text);
+          }
+        } else if (
+          ts.isForStatement(n) &&
+          n.initializer &&
+          ts.isVariableDeclarationList(n.initializer)
+        ) {
+          for (const d of n.initializer.declarations) collectBindingNames(d.name, nextLocals);
+        }
+        collectLocalVars(n.statement, nextLocals);
+        ts.forEachChild(n.statement, (c) => scanObjValuesInLoop(c, nextLocals));
+        return;
+      }
+
+      if (
+        loopLocals &&
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        LINEAR_SCAN_METHODS.has(n.expression.name.text) &&
+        ts.isCallExpression(n.expression.expression) &&
+        ts.isPropertyAccessExpression(n.expression.expression.expression) &&
+        ts.isIdentifier(n.expression.expression.expression.expression) &&
+        n.expression.expression.expression.expression.text === "Object" &&
+        OBJ_ARRAY_METHODS.has(n.expression.expression.expression.name.text) &&
+        n.expression.expression.arguments.length === 1
+      ) {
+        const objArg = n.expression.expression.arguments[0];
+        const rootId = getRootIdentifier(objArg);
+        if (rootId && !loopLocals.has(rootId)) {
+          const objMethod = n.expression.expression.expression.name.text;
+          const scanMethod = n.expression.name.text;
+          push(
+            "object-values-find-in-loop",
+            "high",
+            n,
+            `\`Object.${objMethod}(${objArg.getText(sf)}).${scanMethod}(...)\` inside a loop allocates a full array and linearly scans \`${objArg.getText(sf)}\` on every iteration (O(N*M)).`,
+            "Build a `Map` index once before the loop and look up entries in O(1).",
+          );
+        }
+      }
+
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        LOOP_HOFS.has(n.expression.name.text) &&
+        n.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+      ) {
+        // First scan the receiver in the current loop context
+        scanObjValuesInLoop(n.expression.expression, loopLocals);
+        const cb = n.arguments[0];
+        const nextLocals = new Set(loopLocals ?? []);
+        for (const p of cb.parameters) collectBindingNames(p.name, nextLocals);
+        collectLocalVars(cb.body, nextLocals);
+        scanObjValuesInLoop(cb.body, nextLocals);
+        return;
+      }
+
+      // Reset loop context on nested non-loop function boundaries
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+      ) {
+        ts.forEachChild(n, (c) => scanObjValuesInLoop(c, null));
+        return;
+      }
+
+      ts.forEachChild(n, (c) => scanObjValuesInLoop(c, loopLocals));
+    };
+    scanObjValuesInLoop(sf, null);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 55: promise-listener-leak-on-settle (Vite #23922 8109efd)
+  // Flags `new Promise((res, rej) => { target.addEventListener('a', ...); target.addEventListener('b', ...); })`
+  // when competing listeners are registered on the same target without `removeEventListener`
+  // or `{ signal }`, leaking the losing listener and closure on settle.
+  // -------------------------------------------------------------------------
+  if (/\bnew\s+Promise\b/.test(sourceText) && /\.addEventListener\s*\(/.test(sourceText)) {
+    const ONE_SHOT_SETTLE_EVENTS = new Set([
+      "load",
+      "error",
+      "abort",
+      "success",
+      "complete",
+      "finish",
+      "end",
+      "open",
+      "close",
+      "cancel",
+      "timeout",
+      "ended",
+      "canplay",
+      "loadedmetadata",
+      "loadeddata",
+    ]);
+
+    const hasSignalOption = (arg) => {
+      if (!arg || !ts.isObjectLiteralExpression(arg)) return false;
+      return arg.properties.some(
+        (p) =>
+          (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
+          p.name &&
+          p.name.getText(sf) === "signal",
+      );
+    };
+
+    const hasOnceTrueOption = (arg) => {
+      if (!arg || !ts.isObjectLiteralExpression(arg)) return false;
+      return arg.properties.some(
+        (p) =>
+          ts.isPropertyAssignment(p) &&
+          p.name &&
+          p.name.getText(sf) === "once" &&
+          p.initializer.kind === ts.SyntaxKind.TrueKeyword,
+      );
+    };
+
+    const scanPromiseListeners = (n) => {
+      if (!n) return;
+      if (
+        ts.isNewExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        n.expression.text === "Promise" &&
+        n.arguments &&
+        n.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+      ) {
+        const execBody = n.arguments[0].body;
+        const addedByTarget = new Map(); // recv -> Map<eventName, { node, once }>
+        const removedTargets = new Set();
+
+        const inspectExec = (c) => {
+          if (!c) return;
+          if (ts.isCallExpression(c) && ts.isPropertyAccessExpression(c.expression)) {
+            const method = c.expression.name.text;
+            const recv = c.expression.expression.getText(sf);
+            if (method === "addEventListener" && c.arguments.length >= 2) {
+              const evArg = c.arguments[0];
+              const optsArg = c.arguments[2];
+              if (
+                (ts.isStringLiteral(evArg) || ts.isNoSubstitutionTemplateLiteral(evArg)) &&
+                ONE_SHOT_SETTLE_EVENTS.has(evArg.text) &&
+                !hasSignalOption(optsArg)
+              ) {
+                let map = addedByTarget.get(recv);
+                if (!map) {
+                  map = new Map();
+                  addedByTarget.set(recv, map);
+                }
+                if (!map.has(evArg.text)) {
+                  map.set(evArg.text, { node: c, once: hasOnceTrueOption(optsArg) });
+                }
+              }
+            } else if (method === "removeEventListener") {
+              removedTargets.add(recv);
+            }
+          }
+          ts.forEachChild(c, inspectExec);
+        };
+        inspectExec(execBody);
+
+        for (const [recv, events] of addedByTarget.entries()) {
+          if (events.size < 2 || removedTargets.has(recv)) continue;
+          // Skip intentional persistent 'close' handler paired with `{ once: true }` 'open'
+          if (
+            events.size === 2 &&
+            events.has("open") &&
+            events.has("close") &&
+            events.get("open").once &&
+            !events.get("close").once
+          ) {
+            continue;
+          }
+          const evList = [...events.keys()].map((e) => `'${e}'`).join(", ");
+          const firstNode = events.values().next().value.node;
+          push(
+            "promise-listener-leak-on-settle",
+            "high",
+            firstNode,
+            `\`new Promise\` registers competing listeners (${evList}) on \`${recv}\` without \`removeEventListener\` or an \`AbortSignal\`; once one event settles the Promise, the other listener and its closure leak.`,
+            "Remove both listeners in a shared `onSettle` handler (or pass `{ signal: controller.signal }` and abort on settle).",
+          );
+        }
+      }
+      ts.forEachChild(n, scanPromiseListeners);
+    };
+    scanPromiseListeners(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 56: live-html-collection-scan-in-loop (Vite #23510 cf5c028)
+  // Flags scanning a `getElementsByTagName` / `getElementsByClassName` /
+  // `getElementsByName` / `querySelectorAll` result inside an enclosing loop,
+  // or calling `getElementsByTagName` / `getElementsByClassName` inside a loop.
+  // -------------------------------------------------------------------------
+  if (
+    /\.(?:getElementsByTagName|getElementsByClassName|getElementsByName|querySelectorAll)\s*\(/.test(
+      sourceText,
+    )
+  ) {
+    const LIVE_COLLECTION_METHODS = new Set([
+      "getElementsByTagName",
+      "getElementsByClassName",
+      "getElementsByName",
+    ]);
+    const ALL_DOM_COLLECTION_METHODS = new Set([...LIVE_COLLECTION_METHODS, "querySelectorAll"]);
+
+    const domCollectionVars = new Map(); // varName -> loopDepth where declared
+    const isLoopStmt = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const collectDomVars = (n, depth) => {
+      if (!n) return;
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        ts.isCallExpression(n.initializer) &&
+        ts.isPropertyAccessExpression(n.initializer.expression) &&
+        ALL_DOM_COLLECTION_METHODS.has(n.initializer.expression.name.text)
+      ) {
+        domCollectionVars.set(n.name.text, depth);
+      }
+      if (isLoopStmt(n)) {
+        ts.forEachChild(n, (c) => collectDomVars(c, depth + 1));
+        return;
+      }
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        LOOP_HOFS.has(n.expression.name.text) &&
+        n.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+      ) {
+        collectDomVars(n.expression.expression, depth);
+        collectDomVars(n.arguments[0].body, depth + 1);
+        return;
+      }
+      ts.forEachChild(n, (c) => collectDomVars(c, depth));
+    };
+    collectDomVars(sf, 0);
+
+    const referencesOuterDomVarLength = (node, currentDepth) => {
+      if (!node) return null;
+      let hit = null;
+      const walk = (c) => {
+        if (!c || hit) return;
+        if (
+          ts.isPropertyAccessExpression(c) &&
+          c.name.text === "length" &&
+          ts.isIdentifier(c.expression) &&
+          domCollectionVars.has(c.expression.text) &&
+          domCollectionVars.get(c.expression.text) < currentDepth
+        ) {
+          hit = c.expression.text;
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return hit;
+    };
+
+    const scanDomCollections = (n, loopDepth) => {
+      if (!n) return;
+
+      if (loopDepth >= 1) {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          LIVE_COLLECTION_METHODS.has(n.expression.name.text)
+        ) {
+          push(
+            "live-html-collection-scan-in-loop",
+            "high",
+            n,
+            `\`${n.expression.name.text}(...)\` inside a loop repeatedly queries a live HTMLCollection on every iteration.`,
+            "Query the DOM once outside the loop and index the needed attribute (e.g. `href`, `id`) into a `Set` or `Map`.",
+          );
+        } else if (
+          ts.isForOfStatement(n) &&
+          ts.isIdentifier(n.expression) &&
+          domCollectionVars.has(n.expression.text) &&
+          domCollectionVars.get(n.expression.text) < loopDepth
+        ) {
+          push(
+            "live-html-collection-scan-in-loop",
+            "high",
+            n,
+            `Iterating DOM collection \`${n.expression.text}\` inside an enclosing loop causes O(N*M) DOM traversals.`,
+            "Index the DOM collection once into a `Set` or `Map` before the outer loop.",
+          );
+          return;
+        } else if (ts.isForStatement(n)) {
+          const domVar =
+            referencesOuterDomVarLength(n.initializer, loopDepth) ??
+            referencesOuterDomVarLength(n.condition, loopDepth);
+          if (domVar) {
+            push(
+              "live-html-collection-scan-in-loop",
+              "high",
+              n,
+              `Scanning DOM collection \`${domVar}\` inside an enclosing loop causes O(N*M) DOM traversals (and re-walks live HTMLCollections after mutations).`,
+              "Index the DOM collection once into a `Set` or `Map` before the outer loop.",
+            );
+            return;
+          }
+        }
+      }
+
+      if (isLoopStmt(n)) {
+        ts.forEachChild(n, (c) => scanDomCollections(c, loopDepth + 1));
+        return;
+      }
+
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        LOOP_HOFS.has(n.expression.name.text) &&
+        n.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+      ) {
+        scanDomCollections(n.expression.expression, loopDepth);
+        scanDomCollections(n.arguments[0].body, loopDepth + 1);
+        return;
+      }
+
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+      ) {
+        ts.forEachChild(n, (c) => scanDomCollections(c, 0));
+        return;
+      }
+
+      ts.forEachChild(n, (c) => scanDomCollections(c, loopDepth));
+    };
+    scanDomCollections(sf, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 57: descriptor-roundtrip-clone (Vite #24239 181a3a7)
+  // Flags `Object.defineProperties(..., Object.getOwnPropertyDescriptors(...))`
+  // or `Object.create(..., Object.getOwnPropertyDescriptors(...))` (including
+  // spread `{ ...Object.getOwnPropertyDescriptors(...) }`), which allocates a
+  // descriptor object per property and round-trips through `defineProperties`.
+  // -------------------------------------------------------------------------
+  if (/\bObject\.getOwnPropertyDescriptors\s*\(/.test(sourceText)) {
+    const isGetOwnPropDescsCall = (expr) => {
+      let cur = expr;
+      while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur))) {
+        cur = cur.expression;
+      }
+      return (
+        cur &&
+        ts.isCallExpression(cur) &&
+        ts.isPropertyAccessExpression(cur.expression) &&
+        ts.isIdentifier(cur.expression.expression) &&
+        cur.expression.expression.text === "Object" &&
+        cur.expression.name.text === "getOwnPropertyDescriptors"
+      );
+    };
+
+    const containsGetOwnPropDescs = (expr) => {
+      if (!expr) return false;
+      let cur = expr;
+      while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur))) {
+        cur = cur.expression;
+      }
+      if (isGetOwnPropDescsCall(cur)) return true;
+      if (ts.isConditionalExpression(cur)) {
+        return containsGetOwnPropDescs(cur.whenTrue) || containsGetOwnPropDescs(cur.whenFalse);
+      }
+      if (ts.isObjectLiteralExpression(cur)) {
+        return cur.properties.some(
+          (p) => ts.isSpreadAssignment(p) && containsGetOwnPropDescs(p.expression),
+        );
+      }
+      return false;
+    };
+
+    const scanDescriptorRoundtrip = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Object" &&
+        (n.expression.name.text === "defineProperties" || n.expression.name.text === "create") &&
+        n.arguments.length >= 2 &&
+        containsGetOwnPropDescs(n.arguments[1])
+      ) {
+        push(
+          "descriptor-roundtrip-clone",
+          "medium",
+          n,
+          `\`Object.${n.expression.name.text}(..., Object.getOwnPropertyDescriptors(...))\` allocates a descriptor object for every own key before re-defining it.`,
+          "Iterate `Reflect.ownKeys(src)` and assign standard data properties directly (falling back to `Object.defineProperty` only for accessors or non-enumerable/non-writable keys), or use `{ ...src }` when descriptors are not required.",
+        );
+      }
+      ts.forEachChild(n, scanDescriptorRoundtrip);
+    };
+    scanDescriptorRoundtrip(sf);
+  }
+
   return findings;
 }
 

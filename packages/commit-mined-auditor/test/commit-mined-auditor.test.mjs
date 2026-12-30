@@ -1033,3 +1033,146 @@ export function findCookie(cookies: string[], name: string) {
     },
   );
 });
+
+test("Vite-mined rules (54-57): Object.values.find in loop, Promise listener leak, live HTMLCollection scan, descriptor roundtrip", () => {
+  withTempRepo(
+    {
+      "vite-bad.ts": `
+export function findEntryChunks(htmlIds: string[], bundle: Record<string, { type: string; facadeModuleId?: string }>) {
+  const out = [];
+  for (const id of htmlIds) {
+    const chunk = Object.values(bundle).find((c) => c.type === "chunk" && c.facadeModuleId === id);
+    if (chunk) out.push(chunk);
+  }
+  return out;
+}
+
+export function preloadCss(link: HTMLLinkElement, dep: string) {
+  return new Promise((res, rej) => {
+    link.addEventListener("load", res);
+    link.addEventListener("error", () => rej(new Error("failed " + dep)));
+  });
+}
+
+export function preloadDeps(deps: Array<{ href: string }>) {
+  const links = document.getElementsByTagName("link");
+  return deps.map((dep) => {
+    for (let i = links.length - 1; i >= 0; i--) {
+      if (links[i].href === dep.href) return true;
+    }
+    return false;
+  });
+}
+
+export function injectSsrFlag(options: Record<string, any> | undefined, ssr: boolean) {
+  return Object.defineProperties(
+    {},
+    {
+      ...(options ? Object.getOwnPropertyDescriptors(options) : {}),
+      ssr: { value: ssr, writable: true, enumerable: true, configurable: true },
+    },
+  );
+}
+`,
+      "vite-good.ts": `
+export function findEntryChunksFast(htmlIds: string[], bundle: Record<string, { type: string; facadeModuleId?: string }>) {
+  const index = new Map<string, { type: string; facadeModuleId?: string }>();
+  for (const c of Object.values(bundle)) {
+    if (c.type === "chunk" && c.facadeModuleId) index.set(c.facadeModuleId, c);
+  }
+  const out = [];
+  for (const id of htmlIds) {
+    const chunk = index.get(id);
+    if (chunk) out.push(chunk);
+  }
+  return out;
+}
+
+export function findPerItemLocal(records: Array<Record<string, number>>) {
+  return records.map((rec) => Object.values(rec).find((v) => v > 0));
+}
+
+export function preloadCssClean(link: HTMLLinkElement, dep: string) {
+  return new Promise((res, rej) => {
+    const onSettle = (e: Event) => {
+      link.removeEventListener("load", onSettle);
+      link.removeEventListener("error", onSettle);
+      if (e.type === "error") rej(new Error("failed " + dep));
+      else res(e);
+    };
+    link.addEventListener("load", onSettle);
+    link.addEventListener("error", onSettle);
+  });
+}
+
+export function preloadCssWithSignal(link: HTMLLinkElement, dep: string) {
+  return new Promise((res, rej) => {
+    const ac = new AbortController();
+    link.addEventListener("load", (e) => { ac.abort(); res(e); }, { signal: ac.signal });
+    link.addEventListener("error", () => { ac.abort(); rej(new Error(dep)); }, { signal: ac.signal });
+  });
+}
+
+export function preloadDepsFast(deps: Array<{ href: string }>) {
+  const links = document.getElementsByTagName("link");
+  const seen = new Set<string>();
+  for (let i = links.length - 1; i >= 0; i--) {
+    seen.add(links[i].href);
+  }
+  return deps.map((dep) => seen.has(dep.href));
+}
+
+export function clearShadowRoots(roots: ParentNode[]) {
+  for (const root of roots) {
+    const lines = root.querySelectorAll("[data-line]");
+    for (const line of lines) {
+      line.removeAttribute("data-selected");
+    }
+  }
+}
+
+export function connectSocketPersistentClose(socket: WebSocket, onDisconnect: () => void) {
+  let opened = false;
+  return new Promise<void>((resolve, reject) => {
+    socket.addEventListener("open", () => { opened = true; resolve(); }, { once: true });
+    socket.addEventListener("close", () => {
+      if (!opened) reject(new Error("closed"));
+      else onDisconnect();
+    });
+  });
+}
+
+export function injectSsrFlagFast(options: Record<string, any> | undefined, ssr: boolean) {
+  const out: Record<string, any> = {};
+  if (options) {
+    for (const key of Reflect.ownKeys(options)) {
+      const desc = Reflect.getOwnPropertyDescriptor(options, key)!;
+      if (desc.writable && desc.enumerable && desc.configurable && key !== "__proto__") {
+        out[key as any] = desc.value;
+      } else {
+        Object.defineProperty(out, key, desc);
+      }
+    }
+  }
+  out.ssr = ssr;
+  return out;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("vite-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("vite-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("object-values-find-in-loop"), true);
+      assert.equal(rules.has("promise-listener-leak-on-settle"), true);
+      assert.equal(rules.has("live-html-collection-scan-in-loop"), true);
+      assert.equal(rules.has("descriptor-roundtrip-clone"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
