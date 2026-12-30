@@ -1193,6 +1193,382 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // Rule 30: filter-with-invariant-flag (MUI #49884 useAutocomplete.js)
+    // Flags `arr.filter((x) => { if (flag && cond(x)) return false; return true; })`,
+    // `arr.filter((x) => !flag || cond(x))`, or `arr.filter((x) => (flag ? cond(x) : true))`
+    // where `flag` is an outer invariant boolean that causes a wasted full-array
+    // scan and allocation when falsy.
+    // -----------------------------------------------------------------------
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "filter" &&
+      node.arguments.length >= 1 &&
+      (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+    ) {
+      const cb = node.arguments[0];
+      const paramNames = new Set();
+      const collectParamIds = (p) => {
+        if (!p) return;
+        if (ts.isIdentifier(p)) {
+          paramNames.add(p.text);
+          return;
+        }
+        ts.forEachChild(p, collectParamIds);
+      };
+      for (const param of cb.parameters) collectParamIds(param.name);
+
+      const unwrap = (e) => {
+        let cur = e;
+        while (
+          cur &&
+          (ts.isParenthesizedExpression(cur) ||
+            ts.isAsExpression(cur) ||
+            ts.isSatisfiesExpression(cur))
+        ) {
+          cur = cur.expression;
+        }
+        return cur;
+      };
+      let invariantFlag = null;
+      if (!ts.isBlock(cb.body)) {
+        const expr = unwrap(cb.body);
+        if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+          const left = unwrap(expr.left);
+          if (
+            ts.isPrefixUnaryExpression(left) &&
+            left.operator === ts.SyntaxKind.ExclamationToken &&
+            ts.isIdentifier(left.operand) &&
+            !paramNames.has(left.operand.text)
+          ) {
+            invariantFlag = left.operand.text;
+          }
+        } else if (ts.isConditionalExpression(expr)) {
+          const cond = unwrap(expr.condition);
+          const wf = unwrap(expr.whenFalse);
+          if (
+            ts.isIdentifier(cond) &&
+            !paramNames.has(cond.text) &&
+            wf.kind === ts.SyntaxKind.TrueKeyword
+          ) {
+            invariantFlag = cond.text;
+          }
+        }
+      } else {
+        const stmts = cb.body.statements;
+        if (
+          stmts.length === 2 &&
+          ts.isIfStatement(stmts[0]) &&
+          !stmts[0].elseStatement &&
+          ts.isReturnStatement(stmts[1]) &&
+          stmts[1].expression &&
+          unwrap(stmts[1].expression).kind === ts.SyntaxKind.TrueKeyword
+        ) {
+          const cond = unwrap(stmts[0].expression);
+          const thenStmt = stmts[0].thenStatement;
+          const singleReturn = ts.isReturnStatement(thenStmt)
+            ? thenStmt
+            : ts.isBlock(thenStmt) &&
+                thenStmt.statements.length === 1 &&
+                ts.isReturnStatement(thenStmt.statements[0])
+              ? thenStmt.statements[0]
+              : null;
+          if (
+            singleReturn?.expression &&
+            unwrap(singleReturn.expression).kind === ts.SyntaxKind.FalseKeyword &&
+            ts.isBinaryExpression(cond) &&
+            cond.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+          ) {
+            const lhs = unwrap(cond.left);
+            if (ts.isIdentifier(lhs) && !paramNames.has(lhs.text)) {
+              invariantFlag = lhs.text;
+            }
+          }
+        }
+      }
+      if (invariantFlag) {
+        push(
+          "filter-with-invariant-flag",
+          "medium",
+          node,
+          `\`.filter()\` checks outer invariant flag \`${invariantFlag}\` on every item and still scans/allocates the full array when \`${invariantFlag}\` is falsy.`,
+          `Gate the filter outside the loop: \`${invariantFlag} ? items.filter(...) : items\` (or \`items.slice()\` if a copy is required).`,
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 31: dom-read-write-in-loop (MUI #43903 Masonry.js layout thrash)
+    // Flags loops (for/while/.forEach/.map) whose direct body both reads a
+    // synchronous DOM layout property (`getComputedStyle`, `getBoundingClientRect`,
+    // `offsetWidth`/`clientHeight`/`scrollHeight`, etc.) and mutates DOM styles/
+    // classes/attributes, forcing N consecutive synchronous reflows.
+    // -----------------------------------------------------------------------
+    const isDomLoop =
+      isLoopStatement(node) ||
+      (isLoopHofCall(node) &&
+        (node.expression.name.text === "forEach" || node.expression.name.text === "map"));
+    if (isDomLoop) {
+      const loopBody = isLoopStatement(node) ? node.statement : node.arguments[0].body;
+      if (loopBody) {
+        const LAYOUT_READS = new Set([
+          "offsetWidth",
+          "offsetHeight",
+          "offsetTop",
+          "offsetLeft",
+          "clientWidth",
+          "clientHeight",
+          "scrollWidth",
+          "scrollHeight",
+        ]);
+        let layoutRead = null;
+        let domWrite = null;
+        const scanLoopDom = (n) => {
+          if (!n || (layoutRead && domWrite)) return;
+          if (
+            n !== loopBody &&
+            (ts.isFunctionDeclaration(n) ||
+              ts.isFunctionExpression(n) ||
+              ts.isArrowFunction(n) ||
+              ts.isMethodDeclaration(n))
+          ) {
+            return;
+          }
+          if (!layoutRead) {
+            if (ts.isCallExpression(n)) {
+              const callee = ts.isPropertyAccessExpression(n.expression)
+                ? n.expression.name.text
+                : ts.isIdentifier(n.expression)
+                  ? n.expression.text
+                  : "";
+              if (callee === "getComputedStyle" || callee === "getBoundingClientRect") {
+                layoutRead = callee;
+              }
+            } else if (
+              ts.isPropertyAccessExpression(n) &&
+              LAYOUT_READS.has(n.name.text) &&
+              !(ts.isBinaryExpression(n.parent) && n.parent.left === n) &&
+              !ts.isVoidExpression(n.parent)
+            ) {
+              layoutRead = n.name.text;
+            }
+          }
+          if (!domWrite) {
+            if (
+              ts.isBinaryExpression(n) &&
+              n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isPropertyAccessExpression(n.left) &&
+              ts.isPropertyAccessExpression(n.left.expression) &&
+              n.left.expression.name.text === "style" &&
+              /^(?:order|display|position|width|height|minWidth|maxWidth|minHeight|maxHeight|top|left|right|bottom|inset|margin|marginTop|marginRight|marginBottom|marginLeft|padding|paddingTop|paddingRight|paddingBottom|paddingLeft|flex|flexBasis|flexGrow|flexShrink|flexDirection|grid|gridTemplate|gridTemplateRows|gridTemplateColumns|gridRow|gridColumn|gap|rowGap|columnGap|fontSize|lineHeight|float|clear|overflow|overflowX|overflowY|transform|cssText)$/.test(
+                n.left.name.text,
+              )
+            ) {
+              domWrite = `style.${n.left.name.text}`;
+            } else if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+              const m = n.expression.name.text;
+              const r = n.expression.expression;
+              if (
+                m === "setProperty" &&
+                ts.isPropertyAccessExpression(r) &&
+                r.name.text === "style"
+              ) {
+                domWrite = "style.setProperty";
+              } else if (
+                (m === "add" || m === "remove" || m === "toggle") &&
+                ts.isPropertyAccessExpression(r) &&
+                r.name.text === "classList"
+              ) {
+                domWrite = `classList.${m}`;
+              }
+            }
+          }
+          ts.forEachChild(n, scanLoopDom);
+        };
+        scanLoopDom(loopBody);
+        if (layoutRead && domWrite) {
+          push(
+            "dom-read-write-in-loop",
+            "high",
+            node,
+            `Loop interleaves DOM layout read \`${layoutRead}\` with DOM mutation \`${domWrite}\`, forcing a synchronous reflow on every iteration (O(N) forced layouts).`,
+            "Split into two passes: read all geometry/computed styles first, then apply all DOM style/class writes in a second pass.",
+          );
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 32: spread-in-reduce (O(N^2) accumulator cloning in .reduce())
+    // Flags `.reduce((acc, x) => ({ ...acc, ... }), {})` or
+    // `.reduce((acc, x) => [...acc, ...], [])` where the freshly initialized
+    // accumulator is spread into a new object/array on every iteration.
+    // -----------------------------------------------------------------------
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      (node.expression.name.text === "reduce" || node.expression.name.text === "reduceRight") &&
+      node.arguments.length >= 2 &&
+      (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+    ) {
+      const cb = node.arguments[0];
+      const initArg = node.arguments[1];
+      const unwrapInit = (e) => {
+        let cur = e;
+        while (
+          cur &&
+          (ts.isParenthesizedExpression(cur) ||
+            ts.isAsExpression(cur) ||
+            ts.isSatisfiesExpression(cur))
+        ) {
+          cur = cur.expression;
+        }
+        return cur;
+      };
+      const initVal = unwrapInit(initArg);
+      const isFreshEmptyInit =
+        (ts.isObjectLiteralExpression(initVal) && initVal.properties.length === 0) ||
+        (ts.isArrayLiteralExpression(initVal) && initVal.elements.length === 0);
+      if (isFreshEmptyInit && cb.parameters.length >= 1 && ts.isIdentifier(cb.parameters[0].name)) {
+        const accName = cb.parameters[0].name.text;
+        let spreadHit = null;
+        const scanAccSpread = (n) => {
+          if (!n || spreadHit) return;
+          if (
+            n !== cb.body &&
+            (ts.isFunctionDeclaration(n) ||
+              ts.isFunctionExpression(n) ||
+              ts.isArrowFunction(n) ||
+              ts.isMethodDeclaration(n))
+          ) {
+            return;
+          }
+          if (
+            (ts.isSpreadAssignment(n) || ts.isSpreadElement(n)) &&
+            ts.isIdentifier(n.expression) &&
+            n.expression.text === accName
+          ) {
+            spreadHit = n;
+            return;
+          }
+          ts.forEachChild(n, scanAccSpread);
+        };
+        scanAccSpread(cb.body);
+        if (spreadHit) {
+          push(
+            "spread-in-reduce",
+            "high",
+            spreadHit,
+            `Spreading accumulator \`...${accName}\` inside \`.${node.expression.name.text}()\` copies all previous entries on every iteration (O(N^2) time and allocations).`,
+            `Mutate the freshly created accumulator \`${accName}\` in place (\`${accName}[k] = v\` or \`${accName}.push(...)\`) and return \`${accName}\`.`,
+          );
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 33: object-keys-length-in-loop (MUI #44254 perf: sx isObjectEmpty)
+    // Flags `Object.keys(x).length === 0` (or `!== 0`, `> 0`, `!Object.keys(x).length`)
+    // inside loops, which allocates a full keys array just to test emptiness.
+    // -----------------------------------------------------------------------
+    if (ctx.inLoop) {
+      const isObjKeysLength = (e) => {
+        if (!e || !ts.isPropertyAccessExpression(e) || e.name.text !== "length") return null;
+        const call = e.expression;
+        if (
+          !ts.isCallExpression(call) ||
+          !ts.isPropertyAccessExpression(call.expression) ||
+          !ts.isIdentifier(call.expression.expression) ||
+          call.expression.expression.text !== "Object"
+        ) {
+          return null;
+        }
+        const m = call.expression.name.text;
+        return m === "keys" || m === "values" || m === "entries" ? m : null;
+      };
+      const isZero = (e) => ts.isNumericLiteral(e) && Number(e.text) === 0;
+      let objMethod = null;
+      if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.ExclamationToken) {
+        objMethod = isObjKeysLength(node.operand);
+      } else if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind;
+        if (
+          op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          op === ts.SyntaxKind.EqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsToken ||
+          op === ts.SyntaxKind.GreaterThanToken ||
+          op === ts.SyntaxKind.LessThanEqualsToken
+        ) {
+          if (isZero(node.right)) objMethod = isObjKeysLength(node.left);
+          else if (isZero(node.left)) objMethod = isObjKeysLength(node.right);
+        }
+      }
+      if (objMethod) {
+        push(
+          "object-keys-length-in-loop",
+          "medium",
+          node,
+          `\`Object.${objMethod}(...).length\` emptiness check inside a loop allocates an array of all keys on every iteration.`,
+          "Use a zero-allocation `for (const _ in obj) return false; return true;` (`isObjectEmpty`) helper instead.",
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 34: unremoved-style-tag-in-effect (MUI useLayerOrder.tsx & createCssVarsProvider.tsx)
+    // Flags `useEffect`/`useLayoutEffect`/`useEnhancedEffect` that creates a
+    // `<style>` element via `createElement('style')` and inserts it into `<head>`
+    // (`appendChild`/`prepend`/`append`) without removing it in the effect cleanup.
+    // -----------------------------------------------------------------------
+    if (
+      ts.isCallExpression(node) &&
+      node.arguments.length >= 1 &&
+      (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+    ) {
+      const calleeName = ts.isIdentifier(node.expression)
+        ? node.expression.text
+        : ts.isPropertyAccessExpression(node.expression)
+          ? node.expression.name.text
+          : "";
+      if (
+        calleeName === "useEffect" ||
+        calleeName === "useLayoutEffect" ||
+        calleeName === "useEnhancedEffect"
+      ) {
+        const effectBody = node.arguments[0].body;
+        if (ts.isBlock(effectBody)) {
+          const bodyText = effectBody.getText(sf);
+          if (
+            /\.createElement\s*\(\s*['"]style['"]\s*\)/.test(bodyText) &&
+            /\bhead\.(?:appendChild|prepend|append)\s*\(/.test(bodyText)
+          ) {
+            // Check whether any returned cleanup function removes the style element
+            let hasCleanupRemoval = false;
+            for (const st of effectBody.statements) {
+              if (ts.isReturnStatement(st) && st.expression) {
+                const retText = st.expression.getText(sf);
+                if (/\.(?:remove|removeChild)\s*\(/.test(retText)) {
+                  hasCleanupRemoval = true;
+                  break;
+                }
+              }
+            }
+            if (!hasCleanupRemoval) {
+              push(
+                "unremoved-style-tag-in-effect",
+                "high",
+                node,
+                `\`${calleeName}\` injects a \`<style>\` tag into \`head\` without removing it in the cleanup function — remounts or rapid re-runs leak \`<style>\` nodes permanently.`,
+                "Remove the injected `<style>` element in the effect cleanup (`style.remove()` or `head.removeChild(style)`).",
+              );
+            }
+          }
+        }
+      }
+    }
+
     // Recurse with updated loop / sort / function / React context
     const isTsx = /\.tsx$|\.jsx$/i.test(filePath);
     if (isLoopStatement(node)) {

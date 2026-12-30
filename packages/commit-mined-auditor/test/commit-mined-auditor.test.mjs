@@ -481,3 +481,132 @@ export function MoveLevelGood({ items, entries }: { items: string[]; entries: [s
     },
   );
 });
+
+test("detects MUI-mined perf anti-patterns (Rules 30–33) with zero false positives on fixed code", () => {
+  withTempRepo(
+    {
+      "src/mui-bad.ts": `
+export function filterOptionsBad(options: string[], filterSelected: boolean, isSelected: (o: string) => boolean) {
+  return options.filter((opt) => {
+    if (filterSelected && isSelected(opt)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function filterOptionsConciseBad(options: string[], category: string | null) {
+  return options.filter((opt) => !category || opt.startsWith(category));
+}
+
+export function layoutMasonryBad(children: HTMLElement[]) {
+  children.forEach((child, i) => {
+    const h = window.getComputedStyle(child).height;
+    if (h !== "0px") {
+      child.style.order = String(i + 1);
+    }
+  });
+}
+
+export function buildBreakpointMapBad(entries: Array<{ key: string; val: number }>) {
+  return entries.reduce<Record<string, number>>((acc, obj) => {
+    return { ...acc, [obj.key]: obj.val };
+  }, {});
+}
+
+export function pruneEmptyBucketsBad(buckets: Record<string, unknown>[]) {
+  const out = [];
+  for (const b of buckets) {
+    if (Object.keys(b).length === 0) continue;
+    out.push(b);
+  }
+  return out;
+}
+
+export function useInjectStyleBad(cssText: string) {
+  useEffect(() => {
+    const head = document.querySelector("head");
+    if (!head) return;
+    const style = document.createElement("style");
+    style.textContent = cssText;
+    head.prepend(style);
+  }, [cssText]);
+}
+declare function useEffect(fn: () => void | (() => void), deps?: unknown[]): void;
+`,
+      "src/mui-good.ts": `
+function isObjectEmpty(obj: Record<string, unknown>) {
+  for (const _ in obj) return false;
+  return true;
+}
+
+export function filterOptionsGood(options: string[], filterSelected: boolean, isSelected: (o: string) => boolean) {
+  return filterSelected ? options.filter((opt) => !isSelected(opt)) : options.slice();
+}
+
+export function layoutMasonryGood(children: HTMLElement[]) {
+  const heights = children.map((child) => window.getComputedStyle(child).height);
+  children.forEach((child, i) => {
+    if (heights[i] !== "0px") {
+      child.style.order = String(i + 1);
+    }
+  });
+}
+
+export function paintOpacityOnlyGood(children: HTMLElement[]) {
+  children.forEach((child) => {
+    const cs = window.getComputedStyle(child);
+    child.style.opacity = cs.opacity;
+  });
+}
+
+export function buildBreakpointMapGood(entries: Array<{ key: string; val: number }>) {
+  return entries.reduce<Record<string, number>>((acc, obj) => {
+    acc[obj.key] = obj.val;
+    return acc;
+  }, {});
+}
+
+export function pruneEmptyBucketsGood(buckets: Record<string, unknown>[]) {
+  const out = [];
+  for (const b of buckets) {
+    if (isObjectEmpty(b)) continue;
+    out.push(b);
+  }
+  return out;
+}
+
+export function useInjectStyleGood(cssText: string) {
+  useEffect(() => {
+    const head = document.querySelector("head");
+    if (!head) return;
+    const style = document.createElement("style");
+    style.textContent = cssText;
+    head.prepend(style);
+    return () => {
+      style.remove();
+    };
+  }, [cssText]);
+}
+declare function useEffect(fn: () => void | (() => void), deps?: unknown[]): void;
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("mui-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("mui-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("filter-with-invariant-flag"), true);
+      assert.equal(rules.has("dom-read-write-in-loop"), true);
+      assert.equal(rules.has("spread-in-reduce"), true);
+      assert.equal(rules.has("object-keys-length-in-loop"), true);
+      assert.equal(rules.has("unremoved-style-tag-in-effect"), true);
+      assert.equal(badFindings.filter((f) => f.rule === "filter-with-invariant-flag").length, 2);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
