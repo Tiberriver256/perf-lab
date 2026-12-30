@@ -1,0 +1,1049 @@
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { builtinModules } from "node:module";
+import esbuild from "esbuild";
+import ts from "typescript";
+import { instrumentSource } from "./instrument.mjs";
+
+const NODE_BUILTINS = new Set([
+  ...builtinModules,
+  ...builtinModules.map((m) => (m.startsWith("node:") ? m.slice(5) : `node:${m}`)),
+]);
+
+const workspaceCache = new Map();
+
+// ---------------------------------------------------------------------------
+// Content-Hashed AST Instrumentation Cache
+// ---------------------------------------------------------------------------
+
+const MAX_AST_CACHE_ENTRIES = 2048;
+const astInstrumentCache = new Map();
+let astCacheTotalHits = 0;
+let astCacheTotalMisses = 0;
+
+const SYM_ID_RE = /__SYM__\.(branch|loop|awaitEnter|awaitExit)\((\d+)/g;
+
+function hashSourceContent(relFile, raw) {
+  return crypto.createHash("sha256").update(relFile).update("\0").update(raw).digest("hex");
+}
+
+function rebaseInstrumentedEntry(entry, idState) {
+  const branchOffset = idState.nextBranchId - 1;
+  const loopOffset = idState.nextLoopId - 1;
+  const awaitOffset = idState.nextAwaitId - 1;
+
+  let code = entry.code;
+  if (branchOffset !== 0 || loopOffset !== 0 || awaitOffset !== 0) {
+    code = entry.code.replace(SYM_ID_RE, (_match, kind, numStr) => {
+      const id = Number(numStr);
+      if (kind === "branch") return `__SYM__.branch(${id + branchOffset}`;
+      if (kind === "loop") return `__SYM__.loop(${id + loopOffset}`;
+      return `__SYM__.${kind}(${id + awaitOffset}`;
+    });
+  }
+
+  const branchMeta = new Map();
+  for (const [k, v] of entry.branchMeta.entries()) {
+    branchMeta.set(k + branchOffset, v);
+  }
+
+  const awaitMeta = new Map();
+  for (const [k, v] of entry.awaitMeta.entries()) {
+    const newId = k + awaitOffset;
+    awaitMeta.set(newId, { ...v, id: newId });
+  }
+
+  idState.nextBranchId += entry.branchCount;
+  idState.nextLoopId += entry.loopCount;
+  idState.nextAwaitId += entry.awaitCount;
+
+  return {
+    code,
+    branchMeta,
+    awaitMeta,
+    fnMeta: entry.fnMeta,
+    bodyRegexes: entry.bodyRegexes,
+  };
+}
+
+function instrumentWithCache(raw, relFile, idState, useAstCache) {
+  if (!useAstCache) {
+    const res = instrumentSource(raw, relFile, { transpile: false, idState });
+    return { instRes: res, cacheHit: false };
+  }
+
+  const key = hashSourceContent(relFile, raw);
+  let entry = astInstrumentCache.get(key);
+  let cacheHit = false;
+
+  if (entry) {
+    cacheHit = true;
+    astCacheTotalHits++;
+  } else {
+    astCacheTotalMisses++;
+    const localIds = { nextBranchId: 1, nextLoopId: 1, nextAwaitId: 1 };
+    const fresh = instrumentSource(raw, relFile, { transpile: false, idState: localIds });
+    entry = {
+      code: fresh.code,
+      branchMeta: fresh.branchMeta,
+      awaitMeta: fresh.awaitMeta,
+      fnMeta: fresh.fnMeta,
+      bodyRegexes: fresh.bodyRegexes,
+      branchCount: localIds.nextBranchId - 1,
+      loopCount: localIds.nextLoopId - 1,
+      awaitCount: localIds.nextAwaitId - 1,
+    };
+    if (astInstrumentCache.size >= MAX_AST_CACHE_ENTRIES) {
+      const oldestKey = astInstrumentCache.keys().next().value;
+      if (oldestKey !== undefined) astInstrumentCache.delete(oldestKey);
+    }
+    astInstrumentCache.set(key, entry);
+  }
+
+  return {
+    instRes: rebaseInstrumentedEntry(entry, idState),
+    cacheHit,
+  };
+}
+
+/**
+ * Return global AST instrumentation cache statistics.
+ */
+export function getAstCacheStats() {
+  return {
+    size: astInstrumentCache.size,
+    hits: astCacheTotalHits,
+    misses: astCacheTotalMisses,
+  };
+}
+
+/**
+ * Clear the in-memory content-hashed AST instrumentation cache and reset counters.
+ */
+export function clearAstCache() {
+  astInstrumentCache.clear();
+  astCacheTotalHits = 0;
+  astCacheTotalMisses = 0;
+}
+
+function fileExists(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function dirExists(p) {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Auto-detect monorepo / repository root by walking up from `startPath`
+ * looking for `pnpm-workspace.yaml`, `.git`, or a `package.json` with `workspaces`.
+ */
+export function detectRepoRoot(startPath) {
+  let dir = path.resolve(startPath);
+  if (fileExists(dir)) dir = path.dirname(dir);
+
+  let fallbackGitRoot = null;
+  let current = dir;
+  while (true) {
+    if (fileExists(path.join(current, "pnpm-workspace.yaml"))) {
+      return current;
+    }
+    const pkgPath = path.join(current, "package.json");
+    if (fileExists(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        if (pkg && pkg.workspaces) return current;
+      } catch {
+        // ignore malformed package.json
+      }
+    }
+    if (!fallbackGitRoot && (dirExists(path.join(current, ".git")) || fileExists(path.join(current, ".git")))) {
+      fallbackGitRoot = current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return fallbackGitRoot ?? dir;
+}
+
+/**
+ * Scan monorepo workspace directories (`packages/*`, `apps/*`, `libs/*`, `tooling/*`)
+ * under `repoRoot` and index each workspace package's `package.json`.
+ */
+export function discoverWorkspacePackages(repoRoot) {
+  const absRoot = path.resolve(repoRoot);
+  if (workspaceCache.has(absRoot)) {
+    return workspaceCache.get(absRoot);
+  }
+
+  const packages = new Map();
+  const candidateRoots = ["packages", "apps", "libs", "tooling"];
+
+  // Also inspect pnpm-workspace.yaml if present for custom top-level globs like "plugins/*"
+  const wsYamlPath = path.join(absRoot, "pnpm-workspace.yaml");
+  if (fileExists(wsYamlPath)) {
+    try {
+      const yamlText = fs.readFileSync(wsYamlPath, "utf8");
+      const matches = yamlText.matchAll(/["']?([a-zA-Z0-9._/-]+)\/\*["']?/g);
+      for (const m of matches) {
+        const dirName = m[1].replace(/^\.\//, "");
+        if (!candidateRoots.includes(dirName)) candidateRoots.push(dirName);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  for (const relBase of candidateRoots) {
+    const baseDir = path.join(absRoot, relBase);
+    if (!dirExists(baseDir)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(baseDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const pkgDir = path.join(baseDir, entry.name);
+      const pkgJsonPath = path.join(pkgDir, "package.json");
+      if (!fileExists(pkgJsonPath)) continue;
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+        if (pkg?.name && typeof pkg.name === "string") {
+          packages.set(pkg.name, {
+            name: pkg.name,
+            dir: pkgDir,
+            pkg,
+          });
+        }
+      } catch {
+        // ignore invalid package.json
+      }
+    }
+  }
+
+  workspaceCache.set(absRoot, packages);
+  return packages;
+}
+
+const TS_EXT_CANDIDATES = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+
+/**
+ * Resolve a filesystem path (possibly with ESM-style `.js` extension pointing to `.ts`,
+ * or extensionless, or pointing to a directory with `index.ts`).
+ */
+export function resolveFileWithTsExtensions(absPath) {
+  // 1. If path has .js/.mjs/.cjs/.jsx, prefer corresponding .ts/.tsx/.mts/.cts if exact file missing
+  //    (or even if .ts exists alongside built artifacts, prefer .ts when resolving inside src/)
+  const ext = path.extname(absPath);
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".jsx") {
+    const stem = absPath.slice(0, -ext.length);
+    const tsCandidates =
+      ext === ".mjs"
+        ? [".mts", ".ts", ".mjs", ".js"]
+        : ext === ".cjs"
+          ? [".cts", ".ts", ".cjs", ".js"]
+          : ext === ".jsx"
+            ? [".tsx", ".ts", ".jsx", ".js"]
+            : [".ts", ".tsx", ".mts", ".js", ".mjs"];
+
+    for (const cand of tsCandidates) {
+      const full = stem + cand;
+      if (fileExists(full)) return full;
+    }
+  }
+
+  // 2. Exact file match
+  if (fileExists(absPath)) return absPath;
+
+  // 3. Extensionless file match
+  for (const cand of TS_EXT_CANDIDATES) {
+    const full = absPath + cand;
+    if (fileExists(full)) return full;
+  }
+
+  // 4. Directory index match
+  if (dirExists(absPath)) {
+    for (const cand of TS_EXT_CANDIDATES) {
+      const full = path.join(absPath, `index${cand}`);
+      if (fileExists(full)) return full;
+    }
+  }
+
+  return null;
+}
+
+function pickExportTarget(entry, platform = "node") {
+  if (!entry) return null;
+  if (typeof entry === "string") return entry;
+  if (typeof entry === "object") {
+    const order =
+      platform === "browser"
+        ? ["source", "browser", "import", "default", "require", "types"]
+        : ["source", "import", "default", "require", "types"];
+    for (const cond of order) {
+      if (cond in entry) {
+        const picked = pickExportTarget(entry[cond], platform);
+        if (picked) return picked;
+      }
+    }
+  }
+  return null;
+}
+
+function resolveDistToSrc(pkgDir, relTarget) {
+  const normalized = relTarget.replace(/^\.\//, "");
+  // Prefer TypeScript source in src/ when exports points to dist/
+  if (normalized.startsWith("dist/")) {
+    const srcRel = "src/" + normalized.slice("dist/".length);
+    const srcResolved = resolveFileWithTsExtensions(path.join(pkgDir, srcRel));
+    if (srcResolved) return srcResolved;
+  }
+  const direct = resolveFileWithTsExtensions(path.join(pkgDir, normalized));
+  if (direct) return direct;
+  return null;
+}
+
+function resolveWorkspacePackageEntry(pkgInfo, subpath, platform = "node") {
+  const { dir, pkg } = pkgInfo;
+  const exportKey = subpath ? `./${subpath}` : ".";
+
+  if (pkg.exports) {
+    if (typeof pkg.exports === "string") {
+      if (!subpath) {
+        const resolved = resolveDistToSrc(dir, pkg.exports);
+        if (resolved) return resolved;
+      }
+    } else if (typeof pkg.exports === "object") {
+      // Exact export key match
+      if (exportKey in pkg.exports) {
+        const target = pickExportTarget(pkg.exports[exportKey], platform);
+        if (target) {
+          const resolved = resolveDistToSrc(dir, target);
+          if (resolved) return resolved;
+        }
+      }
+      // Wildcard export key match (e.g. "./*": "./src/*.ts")
+      for (const [pattern, val] of Object.entries(pkg.exports)) {
+        if (!pattern.includes("*")) continue;
+        const [prefix, suffix] = pattern.split("*");
+        if (exportKey.startsWith(prefix) && exportKey.endsWith(suffix)) {
+          const matched = exportKey.slice(prefix.length, exportKey.length - suffix.length);
+          const target = pickExportTarget(val, platform);
+          if (target) {
+            const substituted = target.replace("*", matched);
+            const resolved = resolveDistToSrc(dir, substituted);
+            if (resolved) return resolved;
+          }
+        }
+      }
+    }
+  }
+
+  if (subpath) {
+    const fromSrc = resolveFileWithTsExtensions(path.join(dir, "src", subpath));
+    if (fromSrc) return fromSrc;
+    const fromDir = resolveFileWithTsExtensions(path.join(dir, subpath));
+    if (fromDir) return fromDir;
+    return null;
+  }
+
+  // Fallback for root package import
+  for (const field of [pkg.source, pkg.module, pkg.main, pkg.types]) {
+    if (typeof field === "string") {
+      const resolved = resolveDistToSrc(dir, field);
+      if (resolved) return resolved;
+    }
+  }
+
+  for (const fallback of ["src/index.ts", "src/index.tsx", "src/index.js", "index.ts", "index.js"]) {
+    const full = path.join(dir, fallback);
+    if (fileExists(full)) return full;
+  }
+  return null;
+}
+
+/**
+ * Resolve a module specifier (relative or monorepo workspace package) to an absolute file path.
+ * Returns `null` if the specifier is a Node builtin or external npm package.
+ */
+export function resolveWorkspaceSpecifier(
+  specifier,
+  resolveDir,
+  { repoRoot, workspacePackages, platform = "node" } = {},
+) {
+  if (!specifier || NODE_BUILTINS.has(specifier) || specifier.startsWith("node:")) {
+    return null;
+  }
+
+  // Relative import
+  if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+    return resolveFileWithTsExtensions(path.resolve(resolveDir, specifier));
+  }
+
+  // Workspace package import (@scope/pkg or @scope/pkg/subpath or pkg)
+  const pkgs = workspacePackages ?? (repoRoot ? discoverWorkspacePackages(repoRoot) : new Map());
+  if (pkgs.size > 0) {
+    if (pkgs.has(specifier)) {
+      return resolveWorkspacePackageEntry(pkgs.get(specifier), "", platform);
+    }
+    // Check scoped or unscoped subpath imports
+    const parts = specifier.split("/");
+    const pkgName = specifier.startsWith("@") && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+    const subpath = specifier.startsWith("@") ? parts.slice(2).join("/") : parts.slice(1).join("/");
+    if (pkgs.has(pkgName)) {
+      return resolveWorkspacePackageEntry(pkgs.get(pkgName), subpath, platform);
+    }
+  }
+
+  return null;
+}
+
+function scriptKindForFilename(filename) {
+  if (filename.endsWith(".tsx")) return ts.ScriptKind.TSX;
+  if (filename.endsWith(".ts") || filename.endsWith(".mts") || filename.endsWith(".cts")) {
+    return ts.ScriptKind.TS;
+  }
+  if (filename.endsWith(".jsx")) return ts.ScriptKind.JSX;
+  return ts.ScriptKind.JS;
+}
+
+/**
+ * Determine whether a JS/TS source file has any runtime (non-type-only) local or
+ * workspace/package imports that would fail in single-file isolated execution.
+ */
+export function hasLocalOrWorkspaceImports(sourceText, filename = "target.ts") {
+  const sf = ts.createSourceFile(
+    filename,
+    sourceText,
+    ts.ScriptTarget.ES2022,
+    false,
+    scriptKindForFilename(filename),
+  );
+
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const spec = stmt.moduleSpecifier.text;
+      if (NODE_BUILTINS.has(spec) || spec.startsWith("node:")) continue;
+      const clause = stmt.importClause;
+      if (!clause) return true; // side-effect import
+      if (clause.isTypeOnly) continue;
+      if (clause.name) return true; // default import
+      if (clause.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings)) return true;
+        if (ts.isNamedImports(clause.namedBindings)) {
+          const hasRuntimeElement = clause.namedBindings.elements.some((el) => !el.isTypeOnly);
+          if (hasRuntimeElement) return true;
+        }
+      }
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      stmt.moduleSpecifier &&
+      ts.isStringLiteral(stmt.moduleSpecifier) &&
+      !stmt.isTypeOnly
+    ) {
+      const spec = stmt.moduleSpecifier.text;
+      if (!NODE_BUILTINS.has(spec) && !spec.startsWith("node:")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Follow `import` / `import type` statements from `entryFile` up to `maxDepth` hops
+ * so TypeScript parameter schema inference can see imported interfaces, types, and enums.
+ */
+export function collectImportedTypeSources(
+  entryFile,
+  { repoRoot, maxDepth = 2, maxFiles = 24 } = {},
+) {
+  const absEntry = path.resolve(entryFile);
+  const root = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absEntry);
+  const workspacePackages = discoverWorkspacePackages(root);
+
+  const visited = new Set([absEntry]);
+  const queue = [{ file: absEntry, depth: 0 }];
+  const extraTypeSources = [];
+
+  while (queue.length > 0 && extraTypeSources.length < maxFiles) {
+    const { file, depth } = queue.shift();
+    if (depth >= maxDepth) continue;
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.ES2022,
+      false,
+      scriptKindForFilename(file),
+    );
+
+    const resolveDir = path.dirname(file);
+    for (const stmt of sf.statements) {
+      let spec = null;
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        spec = stmt.moduleSpecifier.text;
+      } else if (
+        ts.isExportDeclaration(stmt) &&
+        stmt.moduleSpecifier &&
+        ts.isStringLiteral(stmt.moduleSpecifier)
+      ) {
+        spec = stmt.moduleSpecifier.text;
+      }
+      if (!spec) continue;
+
+      const resolved = resolveWorkspaceSpecifier(spec, resolveDir, {
+        repoRoot: root,
+        workspacePackages,
+      });
+      if (!resolved || visited.has(resolved)) continue;
+      if (!/\.(ts|tsx|mts|cts|d\.ts)$/.test(resolved)) continue;
+
+      visited.add(resolved);
+      try {
+        const depText = fs.readFileSync(resolved, "utf8");
+        extraTypeSources.push({
+          filename: path.relative(root, resolved).replaceAll("\\", "/"),
+          sourceText: depText,
+        });
+        if (extraTypeSources.length >= maxFiles) break;
+        queue.push({ file: resolved, depth: depth + 1 });
+      } catch {
+        // ignore unreadable files
+      }
+    }
+  }
+
+  return extraTypeSources;
+}
+
+// ---------------------------------------------------------------------------
+// Source Map v3 VLQ Decoder & Frame Mapper
+// ---------------------------------------------------------------------------
+
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_LOOKUP = new Int8Array(128).fill(-1);
+for (let i = 0; i < B64_CHARS.length; i++) {
+  B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
+}
+
+function decodeMappings(mappingsStr) {
+  const lines = [];
+  let lineSegments = [];
+  let genCol = 0;
+  let sourceIdx = 0;
+  let origLine = 0;
+  let origCol = 0;
+  let nameIdx = 0;
+
+  let i = 0;
+  const len = mappingsStr.length;
+
+  function decodeVLQ() {
+    let result = 0;
+    let shift = 0;
+    while (i < len) {
+      const code = mappingsStr.charCodeAt(i++);
+      const digit = code < 128 ? B64_LOOKUP[code] : -1;
+      if (digit === -1) break;
+      result |= (digit & 31) << shift;
+      shift += 5;
+      if ((digit & 32) === 0) break;
+    }
+    const isNeg = (result & 1) === 1;
+    const mag = result >>> 1;
+    return isNeg ? -mag : mag;
+  }
+
+  while (i < len) {
+    const ch = mappingsStr.charCodeAt(i);
+    if (ch === 59) {
+      // ';'
+      lines.push(lineSegments);
+      lineSegments = [];
+      genCol = 0;
+      i++;
+      continue;
+    }
+    if (ch === 44) {
+      // ','
+      i++;
+      continue;
+    }
+
+    const fields = [];
+    while (i < len) {
+      const c = mappingsStr.charCodeAt(i);
+      if (c === 44 || c === 59) break;
+      fields.push(decodeVLQ());
+    }
+    if (fields.length === 0) continue;
+
+    genCol += fields[0];
+    if (fields.length >= 4) {
+      sourceIdx += fields[1];
+      origLine += fields[2];
+      origCol += fields[3];
+      if (fields.length >= 5) {
+        nameIdx += fields[4];
+        lineSegments.push([genCol, sourceIdx, origLine, origCol, nameIdx]);
+      } else {
+        lineSegments.push([genCol, sourceIdx, origLine, origCol, -1]);
+      }
+    }
+  }
+  lines.push(lineSegments);
+  return lines;
+}
+
+/**
+ * Create a Source Map v3 frame mapper that maps bundled JS 0-indexed `(lineNumber, columnNumber)`
+ * back to original repo-relative `file:line` coordinates.
+ */
+export function createSourceMapMapper(sourceMap, { repoRoot, entryFile } = {}) {
+  if (!sourceMap || typeof sourceMap.mappings !== "string") {
+    return {
+      mapPosition: () => null,
+      mapCpuProfile: (profile) => profile,
+    };
+  }
+
+  const decodedLines = decodeMappings(sourceMap.mappings);
+  const absRoot = repoRoot ? path.resolve(repoRoot) : null;
+  const entryDir = entryFile ? path.dirname(path.resolve(entryFile)) : process.cwd();
+  const names = Array.isArray(sourceMap.names) ? sourceMap.names : [];
+
+  const normalizedSources = (sourceMap.sources ?? []).map((src) => {
+    const abs = path.isAbsolute(src) ? src : path.resolve(absRoot ?? entryDir, src);
+    if (absRoot) {
+      const rel = path.relative(absRoot, abs).replaceAll("\\", "/");
+      if (!rel.startsWith("..")) return rel;
+    }
+    return src.replaceAll("\\", "/");
+  });
+
+  /**
+   * Map 0-indexed generated `(line0, col0)` to original source location.
+   */
+  function mapPosition(line0, col0 = 0) {
+    if (!Number.isInteger(line0) || line0 < 0 || line0 >= decodedLines.length) {
+      return null;
+    }
+    const segs = decodedLines[line0];
+    if (!segs || segs.length === 0) return null;
+
+    // Binary search for last segment with seg[0] <= col0
+    let lo = 0;
+    let hi = segs.length - 1;
+    let best = segs[0];
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (segs[mid][0] <= col0) {
+        best = segs[mid];
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    const file = normalizedSources[best[1]] ?? null;
+    if (!file) return null;
+    const origLine0 = best[2];
+    const origCol0 = best[3];
+    const origName = best[4] >= 0 ? names[best[4]] ?? null : null;
+
+    return {
+      file,
+      line: origLine0 + 1,
+      column: origCol0 + 1,
+      lineNumber: origLine0,
+      columnNumber: origCol0,
+      location: `${file}:${origLine0 + 1}`,
+      name: origName,
+    };
+  }
+
+  /**
+   * Rewrite matching bundle frames in a V8 `.cpuprofile` object to original
+   * repo-relative `file`, `lineNumber`, and `columnNumber`.
+   */
+  function mapCpuProfile(profile, bundleUrl) {
+    if (!profile || !Array.isArray(profile.nodes)) return profile;
+    const mappedNodes = profile.nodes.map((node) => {
+      const cf = node.callFrame;
+      if (!cf) return node;
+      const matchesBundle =
+        bundleUrl && (cf.url === bundleUrl || cf.url.endsWith(`/${bundleUrl}`) || cf.url.endsWith(`\\${bundleUrl}`));
+      if (!matchesBundle || !Number.isInteger(cf.lineNumber) || cf.lineNumber < 0) {
+        return node;
+      }
+      const mapped = mapPosition(cf.lineNumber, Math.max(0, cf.columnNumber ?? 0));
+      if (!mapped) return node;
+      return {
+        ...node,
+        callFrame: {
+          ...cf,
+          url: mapped.file,
+          lineNumber: mapped.lineNumber,
+          columnNumber: mapped.columnNumber,
+        },
+      };
+    });
+    return {
+      ...profile,
+      nodes: mappedNodes,
+    };
+  }
+
+  return { mapPosition, mapCpuProfile, sources: normalizedSources };
+}
+
+// ---------------------------------------------------------------------------
+// esbuild Multi-File Slice Bundler
+// ---------------------------------------------------------------------------
+
+const INLINE_SOURCEMAP_RE = /\n\/\/# sourceMappingURL=data:application\/json;base64,([A-Za-z0-9+/=]+)\s*$/;
+const STYLE_EXT_RE = /\.(?:css|scss|sass|less)$/i;
+const ASSET_EXT_RE = /\.(?:svg|png|jpe?g|webp|gif|ico|avif|woff2?|ttf|eot|otf)$/i;
+
+function loaderForExt(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".tsx") return "tsx";
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") return "ts";
+  if (ext === ".jsx") return "jsx";
+  return "js";
+}
+
+function isNodeModulesPath(filePath) {
+  return /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(filePath);
+}
+
+/**
+ * Bundle a multi-file JS/TS/TSX target slice (including relative `.js`->`.ts` imports and
+ * monorepo workspace packages) into a self-contained CommonJS bundle with an inline
+ * Source Map v3 and metafile.
+ *
+ * Supports `platform: "node"` and `platform: "browser"` (with automatic JSX transform,
+ * browser export conditions, `process.env.NODE_ENV = "production"`, and automatic
+ * CSS / CSS Modules / image / font asset stubbing).
+ *
+ * When `instrumentWorkspace: true`, an esbuild `onLoad` hook runs `instrumentSource`
+ * ONLY on workspace/user source files (skipping `node_modules`), leaving third-party
+ * dependencies uninstrumented at native V8 speed.
+ */
+export async function bundleSlice({
+  entryFile,
+  exportName,
+  sourceText,
+  repoRoot,
+  platform = "node",
+  format = "cjs",
+  globalName,
+  jsx,
+  define = {},
+  conditions,
+  nodePaths = [],
+  external = [],
+  stubs = {},
+  stubAssets = platform === "browser",
+  instrumentWorkspace = false,
+  instrumentAllowlist = null,
+  instrumentEntry = true,
+  useAstCache = true,
+}) {
+  if (!entryFile) {
+    throw new Error("bundleSlice requires `entryFile`");
+  }
+  const absEntry = path.resolve(entryFile);
+  const resolvedRoot = repoRoot ? path.resolve(repoRoot) : detectRepoRoot(absEntry);
+  const workspacePackages = discoverWorkspacePackages(resolvedRoot);
+  const externalSet = new Set(external);
+  const isBrowser = platform === "browser";
+
+  const idState = { nextBranchId: 1, nextLoopId: 1, nextAwaitId: 1 };
+  const mergedBranchMeta = new Map();
+  const mergedAwaitMeta = new Map();
+  const mergedFnMeta = new Map();
+  const mergedBodyRegexes = [];
+  const seenBodyRegex = new Set();
+  const instrumentedFiles = [];
+  let skippedNodeModulesCount = 0;
+  let stubbedStylesCount = 0;
+  let stubbedAssetsCount = 0;
+  let instrumentationMs = 0;
+  let astCacheHits = 0;
+  let astCacheMisses = 0;
+
+  function mergeInstResult(instRes, relFile) {
+    for (const [k, v] of instRes.branchMeta.entries()) {
+      mergedBranchMeta.set(k, v);
+    }
+    for (const [k, v] of instRes.awaitMeta.entries()) {
+      mergedAwaitMeta.set(k, v);
+    }
+    for (const [k, v] of instRes.fnMeta.entries()) {
+      if (!mergedFnMeta.has(k)) mergedFnMeta.set(k, v);
+    }
+    for (const r of instRes.bodyRegexes) {
+      const key = `${r.fnName ?? ""}::${r.regex}`;
+      if (!seenBodyRegex.has(key)) {
+        seenBodyRegex.add(key);
+        mergedBodyRegexes.push(r);
+      }
+    }
+    instrumentedFiles.push(relFile);
+  }
+
+  const resolverPlugin = {
+    name: "symbolic-profiler-workspace-resolver",
+    setup(build) {
+      // Stubbed modules (optional native/platform bindings)
+      const stubKeys = Object.keys(stubs);
+      if (stubKeys.length > 0) {
+        build.onResolve({ filter: /.*/ }, (args) => {
+          if (Object.prototype.hasOwnProperty.call(stubs, args.path)) {
+            return { path: args.path, namespace: "sym-stub" };
+          }
+          return null;
+        });
+        build.onLoad({ filter: /.*/, namespace: "sym-stub" }, (args) => {
+          const val = stubs[args.path];
+          const contents =
+            typeof val === "string" ? val : `module.exports = ${JSON.stringify(val ?? {})};`;
+          return { contents, loader: "js" };
+        });
+      }
+
+      // Automatic CSS / CSS Modules & static asset stubbing for browser bundles
+      if (stubAssets) {
+        build.onResolve({ filter: /.*/ }, (args) => {
+          if (args.kind === "entry-point") return null;
+          const cleanPath = args.path.split("?")[0];
+          if (STYLE_EXT_RE.test(cleanPath)) {
+            stubbedStylesCount++;
+            return { path: args.path, namespace: "sym-style-stub" };
+          }
+          if (ASSET_EXT_RE.test(cleanPath)) {
+            stubbedAssetsCount++;
+            return { path: args.path, namespace: "sym-asset-stub" };
+          }
+          return null;
+        });
+
+        build.onLoad({ filter: /.*/, namespace: "sym-style-stub" }, () => ({
+          contents:
+            'export default new Proxy({}, { get: (_, k) => (typeof k === "symbol" ? undefined : String(k)) });',
+          loader: "js",
+        }));
+
+        build.onLoad({ filter: /.*/, namespace: "sym-asset-stub" }, () => ({
+          contents: 'export default "asset-stub";',
+          loader: "js",
+        }));
+      }
+
+      // Node built-ins + explicit externals + relative .js->.ts + workspace packages
+      build.onResolve({ filter: /.*/ }, (args) => {
+        if (args.kind === "entry-point") return null;
+
+        // Node built-ins stay external
+        if (args.path.startsWith("node:") || NODE_BUILTINS.has(args.path)) {
+          return { path: args.path, external: true };
+        }
+
+        // Caller-specified externals
+        if (
+          externalSet.has(args.path) ||
+          external.some((ext) => args.path.startsWith(`${ext}/`))
+        ) {
+          return { path: args.path, external: true };
+        }
+
+        const resolved = resolveWorkspaceSpecifier(args.path, args.resolveDir, {
+          repoRoot: resolvedRoot,
+          workspacePackages,
+          platform,
+        });
+        if (resolved) {
+          return { path: resolved };
+        }
+
+        return null;
+      });
+
+      // Selective workspace-only instrumentation: instrument user/workspace files during
+      // onLoad while leaving node_modules (and optional tree-shaken dead files) uninstrumented
+      // at native V8 speed!
+      if (instrumentWorkspace) {
+        build.onLoad({ filter: /\.(?:[cm]?[jt]sx?)$/, namespace: "file" }, (args) => {
+          if (isNodeModulesPath(args.path)) {
+            skippedNodeModulesCount++;
+            return null;
+          }
+          const relFile = path.relative(resolvedRoot, args.path).replaceAll("\\", "/");
+          if (instrumentAllowlist && !instrumentAllowlist.has(relFile)) {
+            return null;
+          }
+          const raw = fs.readFileSync(args.path, "utf8");
+          const t0 = performance.now();
+          const { instRes, cacheHit } = instrumentWithCache(raw, relFile, idState, useAstCache);
+          instrumentationMs += performance.now() - t0;
+          if (cacheHit) astCacheHits++;
+          else astCacheMisses++;
+          mergeInstResult(instRes, relFile);
+          return {
+            contents: instRes.code,
+            loader: loaderForExt(args.path),
+          };
+        });
+      }
+    },
+  };
+
+  const loader = loaderForExt(absEntry);
+  const resolvedJsx =
+    jsx ?? (isBrowser || loader === "tsx" || loader === "jsx" ? "automatic" : undefined);
+  const resolvedConditions =
+    conditions ?? (isBrowser ? ["browser", "import", "module", "default"] : undefined);
+  const resolvedDefine = isBrowser
+    ? { "process.env.NODE_ENV": '"production"', ...define }
+    : { ...define };
+
+  const resolvedGlobalName = format === "iife" ? (globalName ?? "__PERF_LAB_SLICE__") : globalName;
+
+  const buildOptions = {
+    bundle: true,
+    write: false,
+    format,
+    ...(resolvedGlobalName ? { globalName: resolvedGlobalName } : {}),
+    sourcemap: instrumentWorkspace ? false : "inline",
+    metafile: true,
+    platform,
+    target: "es2022",
+    absWorkingDir: resolvedRoot,
+    treeShaking: true,
+    plugins: [resolverPlugin],
+    logLevel: "silent",
+    ...(resolvedJsx ? { jsx: resolvedJsx } : {}),
+    ...(resolvedConditions ? { conditions: resolvedConditions } : {}),
+    ...(Object.keys(resolvedDefine).length > 0 ? { define: resolvedDefine } : {}),
+    ...(nodePaths.length > 0 ? { nodePaths } : {}),
+  };
+
+  if (sourceText !== undefined) {
+    const relEntry = path.relative(resolvedRoot, absEntry).replaceAll("\\", "/");
+    let entryContents = sourceText;
+    if (instrumentWorkspace && instrumentEntry) {
+      const t0 = performance.now();
+      const { instRes, cacheHit } = instrumentWithCache(
+        sourceText,
+        relEntry,
+        idState,
+        useAstCache,
+      );
+      instrumentationMs += performance.now() - t0;
+      if (cacheHit) astCacheHits++;
+      else astCacheMisses++;
+      mergeInstResult(instRes, relEntry);
+      entryContents = instRes.code;
+    }
+    buildOptions.stdin = {
+      contents: entryContents,
+      resolveDir: path.dirname(absEntry),
+      sourcefile: relEntry,
+      loader,
+    };
+  } else {
+    buildOptions.entryPoints = [absEntry];
+  }
+
+  const buildT0 = performance.now();
+  const result = await esbuild.build(buildOptions);
+  const totalBuildMs = +(performance.now() - buildT0).toFixed(2);
+  const outFile = result.outputFiles?.[0];
+  if (!outFile) {
+    throw new Error(`esbuild produced no output for ${absEntry}`);
+  }
+
+  const rawCode = outFile.text;
+  let sourceMap = null;
+  let bundledCode = rawCode;
+
+  const smMatch = rawCode.match(INLINE_SOURCEMAP_RE);
+  if (smMatch) {
+    try {
+      sourceMap = JSON.parse(Buffer.from(smMatch[1], "base64").toString("utf8"));
+      bundledCode = rawCode.slice(0, smMatch.index) + "\n";
+    } catch {
+      sourceMap = null;
+    }
+  }
+
+  const inputFiles = Object.keys(result.metafile?.inputs ?? {}).map((f) =>
+    f.replaceAll("\\", "/"),
+  );
+  const moduleCount = inputFiles.length;
+  const bundledLoc = bundledCode.split("\n").length;
+  const bundledBytes = Buffer.byteLength(bundledCode, "utf8");
+  const bundledKb = +(bundledBytes / 1024).toFixed(1);
+  const mapper = createSourceMapMapper(sourceMap, {
+    repoRoot: resolvedRoot,
+    entryFile: absEntry,
+  });
+
+  return {
+    bundledCode,
+    rawCodeWithSourceMap: rawCode,
+    sourceMap,
+    mapper,
+    metafile: result.metafile,
+    moduleCount,
+    bundledLoc,
+    bundledBytes,
+    bundledKb,
+    stubbedStylesCount,
+    stubbedAssetsCount,
+    inputFiles,
+    entryFile: absEntry,
+    exportName,
+    repoRoot: resolvedRoot,
+    platform,
+    format,
+    ...(resolvedGlobalName ? { globalName: resolvedGlobalName } : {}),
+    buildMs: totalBuildMs,
+    ...(instrumentWorkspace
+      ? {
+          instrumented: {
+            branchMeta: mergedBranchMeta,
+            awaitMeta: mergedAwaitMeta,
+            fnMeta: mergedFnMeta,
+            bodyRegexes: mergedBodyRegexes,
+            instrumentedFiles,
+            instrumentedFileCount: instrumentedFiles.length,
+            skippedNodeModulesCount,
+            instrumentationMs: +instrumentationMs.toFixed(2),
+            astCacheHits,
+            astCacheMisses,
+          },
+        }
+      : {}),
+  };
+}

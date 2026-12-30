@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml)
 
-A monorepo of **28 packages** — a unified CLI runner (`@perf-lab/cli`) plus **27 experimental performance profiling, context-switch, dataflow, SQL, React, and V8 bytecode/deopt analysis tools** for TypeScript and JavaScript codebases.
+A monorepo of **29 packages** — a unified CLI runner (`@perf-lab/cli`) plus **28 experimental performance profiling, context-switch, dataflow, SQL, React, V8 bytecode/deopt, and symbolic `.cpuprofile` reconstruction tools** for TypeScript and JavaScript codebases.
 
 Each package targets a **disjoint class of performance bugs** — spanning core profiling, OS/network/process context-switch static analysis, dataflow & SQL schema auditing, deep React + `node_modules` analysis, and V8 Ignition bytecode + runtime IC/deopt mining.
 
@@ -10,12 +10,13 @@ Each package targets a **disjoint class of performance bugs** — spanning core 
 
 ## Packages
 
-### 1. Core Profiling Suite (3 packages)
+### 1. Core Profiling Suite (4 packages)
 | Package | Technique | What It Finds |
 | --- | --- | --- |
 | [`@perf-lab/ast-path-profiler`](./packages/ast-path-profiler) | Inter-procedural AST call-graph path enumeration | Multi-hop (0–4 hops) loops into SQLite/DB N+1 storms, serial `await` subprocess/fs waterfalls, sync I/O inside `.map()`, nested-loop CPU sinks |
 | [`@perf-lab/perffuzz`](./packages/perffuzz) | Complexity-guided scaling fuzzer, mutation hill-climber & ReDoS scanner | Superlinear algorithmic blowups ($O(N^2)$, $O(N^2 \log N)$), worst-case inputs, and catastrophic backtracking regexes |
 | [`@perf-lab/async-causal-profiler`](./packages/async-causal-profiler) | Coz-style async critical-path & causal elasticity profiler | Real-world latency bottlenecks with elasticity $E = \Delta T_{\text{total}} / \Delta T_{\text{span}}$, sync SQLite attribution, and counterfactual parallelization speedups |
+| [`@perf-lab/symbolic-profiler`](./packages/symbolic-profiler) | Concolic execution + hybrid V8/Chromium frame-level `.cpuprofile` projection (`pnpm symbolic-profile`) | Reconstructs large-`N` Chrome DevTools `.cpuprofile` hotspots with source-map attribution across TS functions, async I/O waterfalls, React `.tsx` components, and Chromium-validated browser routes |
 
 ### 2. Context-Switch Static Analyzers (8 packages)
 | Package | Boundary | CLI Script | What It Flushes Out |
@@ -93,6 +94,8 @@ pnpm react-reflow-scan  -- --root /path/to/repo --include src
 pnpm react-render-scan  -- --root /path/to/repo --include src
 # Run V8 IC & deopt miner against any repo's existing test suite
 pnpm v8-deopt-mine -- --root /path/to/repo -- node --test test/*.test.mjs
+# Reconstruct a projected Chrome DevTools .cpuprofile for a TS function or React route
+pnpm symbolic-profile -- --file /path/to/file.ts --export targetFn --large-n auto --format markdown --out /tmp/target.cpuprofile
 ```
 
 ## License

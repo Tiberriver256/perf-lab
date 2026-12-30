@@ -1,0 +1,20 @@
+{
+  "name": "@perf-lab/symbolic-profiler",
+  "version": "0.1.0",
+  "description": "Concolic execution and hybrid V8 frame-level symbolic profiler emitting projected .cpuprofile artifacts",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "bin": {
+    "symbolic-profiler": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT"
+}

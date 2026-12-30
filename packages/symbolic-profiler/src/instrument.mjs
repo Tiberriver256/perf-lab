@@ -1,0 +1,936 @@
+import vm from "node:vm";
+import { createRequire } from "node:module";
+import ts from "typescript";
+import { collectFunctionDefUse, extractSymbolicExpr } from "./constraint-solver.mjs";
+import { IO_PROMISE_META } from "./io-boundary.mjs";
+
+const defaultRequire = createRequire(import.meta.url);
+
+function hasAsyncModifier(node) {
+  return Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+}
+
+function stripAsyncModifier(modifiers) {
+  if (!modifiers) return undefined;
+  const filtered = modifiers.filter((m) => m.kind !== ts.SyntaxKind.AsyncKeyword);
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+function detectParallelCombinator(expr) {
+  if (
+    ts.isCallExpression(expr) &&
+    ts.isPropertyAccessExpression(expr.expression) &&
+    ts.isIdentifier(expr.expression.expression) &&
+    expr.expression.expression.text === "Promise"
+  ) {
+    const name = expr.expression.name.text;
+    if (name === "all" || name === "allSettled" || name === "race" || name === "any") {
+      return name;
+    }
+  }
+  return null;
+}
+
+/**
+ * Instrument a JS/TS source file so every branch (including decomposed && / ||),
+ * loop iteration, await suspension point, and function/method entry/exit emits
+ * trace records to a global `__SYM__` collector without altering program semantics.
+ */
+export function instrumentSource(sourceText, filename = "target.ts", options = {}) {
+  const { transpile = true, idState = null } = options;
+  const sf = ts.createSourceFile(
+    filename,
+    sourceText,
+    ts.ScriptTarget.ES2022,
+    true,
+    filename.endsWith(".tsx")
+      ? ts.ScriptKind.TSX
+      : filename.endsWith(".ts") || filename.endsWith(".mts") || filename.endsWith(".cts")
+        ? ts.ScriptKind.TS
+        : filename.endsWith(".jsx")
+          ? ts.ScriptKind.JSX
+          : ts.ScriptKind.JS,
+  );
+
+  const ids = idState ?? { nextBranchId: 1, nextLoopId: 1, nextAwaitId: 1 };
+  const branchMeta = new Map();
+  const awaitMeta = new Map();
+  const fnMeta = new Map();
+  const bodyRegexes = [];
+  const seenBodyRegex = new Set();
+
+  const fnStack = [];
+  const defUseStack = [new Map()];
+
+  function currentDefUse() {
+    return defUseStack[defUseStack.length - 1];
+  }
+
+  function resolveExprPath(expr) {
+    if (!expr) return null;
+    if (expr.kind === "var") return expr.name;
+    if (expr.kind === "prop") {
+      const base = resolveExprPath(expr.target);
+      return base ? `${base}.${expr.prop}` : null;
+    }
+    if (expr.kind === "methodCall" && expr.target) {
+      return resolveExprPath(expr.target);
+    }
+    return null;
+  }
+
+  function describeCond(node) {
+    const text = node.getText(sf).trim();
+    const fnName = fnStack[fnStack.length - 1] ?? null;
+    const expr = extractSymbolicExpr(node, sf, currentDefUse());
+    const meta = { text, kind: "truthy", literals: [], methods: [], props: [], fnName, expr };
+
+    function scan(n) {
+      if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+        meta.literals.push(n.text);
+      } else if (ts.isNumericLiteral(n)) {
+        meta.literals.push(Number(n.text));
+      } else if (ts.isRegularExpressionLiteral(n)) {
+        meta.literals.push({ regex: n.text });
+      } else if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+        meta.methods.push(n.expression.name.text);
+      } else if (ts.isPropertyAccessExpression(n)) {
+        meta.props.push(n.name.text);
+      }
+      if (ts.isBinaryExpression(n)) {
+        const op = n.operatorToken.kind;
+        if (
+          op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          op === ts.SyntaxKind.EqualsEqualsToken
+        ) {
+          meta.kind = "eq";
+        } else if (
+          op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsToken
+        ) {
+          meta.kind = "neq";
+        } else if (
+          op === ts.SyntaxKind.LessThanToken ||
+          op === ts.SyntaxKind.LessThanEqualsToken
+        ) {
+          meta.kind = "lt";
+        } else if (
+          op === ts.SyntaxKind.GreaterThanToken ||
+          op === ts.SyntaxKind.GreaterThanEqualsToken
+        ) {
+          meta.kind = "gt";
+        }
+      }
+      ts.forEachChild(n, scan);
+    }
+    scan(node);
+    return meta;
+  }
+
+  const f = ts.factory;
+  function makeBranchCall(condExpr, meta) {
+    const id = ids.nextBranchId++;
+    branchMeta.set(id, meta);
+    return f.createCallExpression(
+      f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "branch"),
+      undefined,
+      [f.createNumericLiteral(id), condExpr],
+    );
+  }
+
+  function makeLoopStmt(id) {
+    return f.createExpressionStatement(
+      f.createCallExpression(
+        f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "loop"),
+        undefined,
+        [f.createNumericLiteral(id)],
+      ),
+    );
+  }
+
+  function wrapFnBody(fnName, body, info = {}) {
+    const isAsync = Boolean(info.isAsync);
+    const isGenerator = Boolean(info.isGenerator);
+    if (!fnMeta.has(fnName)) {
+      fnMeta.set(fnName, {
+        name: fnName,
+        isCallback: fnName.startsWith("cb:") || fnName === "<anon>",
+        isAsync,
+        enclosingFn: info.enclosingFn ?? null,
+      });
+    }
+
+    const tryBlock = ts.isBlock(body)
+      ? body
+      : f.createBlock([f.createReturnStatement(body)], true);
+
+    // Async non-generator functions: wrap in an inner async IIFE so __SYM__.trackPromise
+    // binds the returned Promise to this invocation's exact logical clock frame.
+    if (isAsync && !isGenerator) {
+      const frameId = f.createUniqueName("__symFrame");
+      const enterDecl = f.createVariableStatement(
+        undefined,
+        f.createVariableDeclarationList(
+          [
+            f.createVariableDeclaration(
+              frameId,
+              undefined,
+              undefined,
+              f.createCallExpression(
+                f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "enterAsync"),
+                undefined,
+                [f.createStringLiteral(fnName)],
+              ),
+            ),
+          ],
+          ts.NodeFlags.Const,
+        ),
+      );
+      const exitStmt = f.createExpressionStatement(
+        f.createCallExpression(
+          f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "exitAsync"),
+          undefined,
+          [frameId],
+        ),
+      );
+      const innerAsyncArrow = f.createArrowFunction(
+        [f.createModifier(ts.SyntaxKind.AsyncKeyword)],
+        undefined,
+        [],
+        undefined,
+        f.createToken(ts.SyntaxKind.EqualsGreaterThanToken),
+        f.createBlock(
+          [f.createTryStatement(tryBlock, undefined, f.createBlock([exitStmt], true))],
+          true,
+        ),
+      );
+      const iifeCall = f.createCallExpression(
+        f.createParenthesizedExpression(innerAsyncArrow),
+        undefined,
+        [],
+      );
+      const returnTracked = f.createReturnStatement(
+        f.createCallExpression(
+          f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "trackPromise"),
+          undefined,
+          [frameId, iifeCall],
+        ),
+      );
+      return f.createBlock([enterDecl, returnTracked], true);
+    }
+
+    const enterStmt = f.createExpressionStatement(
+      f.createCallExpression(
+        f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "enter"),
+        undefined,
+        [f.createStringLiteral(fnName)],
+      ),
+    );
+    const exitStmt = f.createExpressionStatement(
+      f.createCallExpression(
+        f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "exit"),
+        undefined,
+        [f.createStringLiteral(fnName)],
+      ),
+    );
+    return f.createBlock(
+      [enterStmt, f.createTryStatement(tryBlock, undefined, f.createBlock([exitStmt], true))],
+      true,
+    );
+  }
+
+  const transformer = (context) => {
+    function visit(node) {
+      // Collect body-level regex operations (replace, replaceAll, match, matchAll, split, search)
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+        const method = node.expression.name.text;
+        if (
+          (method === "replace" ||
+            method === "replaceAll" ||
+            method === "match" ||
+            method === "matchAll" ||
+            method === "split" ||
+            method === "search") &&
+          node.arguments.length > 0 &&
+          ts.isRegularExpressionLiteral(node.arguments[0])
+        ) {
+          const regex = node.arguments[0].text;
+          const fnName = fnStack[fnStack.length - 1] ?? null;
+          const key = `${fnName ?? ""}::${regex}`;
+          if (!seenBodyRegex.has(key)) {
+            seenBodyRegex.add(key);
+            const targetExpr = extractSymbolicExpr(node.expression.expression, sf, currentDefUse());
+            bodyRegexes.push({
+              regex,
+              method,
+              fnName,
+              targetPath: resolveExprPath(targetExpr),
+            });
+          }
+        }
+      }
+
+      if (ts.isAwaitExpression(node)) {
+        const id = ids.nextAwaitId++;
+        const fnName = fnStack[fnStack.length - 1] ?? "<top>";
+        const combinatorName = detectParallelCombinator(node.expression);
+        awaitMeta.set(id, {
+          id,
+          fnName,
+          text: node.expression.getText(sf).trim().slice(0, 120),
+          isParallelCombinator: combinatorName !== null,
+          combinatorName,
+        });
+        const visitedExpr = ts.visitNode(node.expression, visit);
+        const awaitEnterCall = f.createCallExpression(
+          f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "awaitEnter"),
+          undefined,
+          [f.createNumericLiteral(id), f.createStringLiteral(fnName), visitedExpr],
+        );
+        const awaited = f.createAwaitExpression(awaitEnterCall);
+        return f.createCallExpression(
+          f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "awaitExit"),
+          undefined,
+          [f.createNumericLiteral(id), f.createStringLiteral(fnName), awaited],
+        );
+      }
+
+      if (
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+          node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+      ) {
+        const leftMeta = describeCond(node.left);
+        const rightMeta = describeCond(node.right);
+        const left = ts.visitNode(node.left, visit);
+        const right = ts.visitNode(node.right, visit);
+        return f.updateBinaryExpression(
+          node,
+          makeBranchCall(left, leftMeta),
+          node.operatorToken,
+          makeBranchCall(right, rightMeta),
+        );
+      }
+      if (ts.isIfStatement(node)) {
+        const meta = describeCond(node.expression);
+        const expr = ts.visitNode(node.expression, visit);
+        const thenStmt = ts.visitNode(node.thenStatement, visit);
+        const elseStmt = node.elseStatement ? ts.visitNode(node.elseStatement, visit) : undefined;
+        return f.updateIfStatement(node, makeBranchCall(expr, meta), thenStmt, elseStmt);
+      }
+      if (ts.isConditionalExpression(node)) {
+        const meta = describeCond(node.condition);
+        return f.updateConditionalExpression(
+          node,
+          makeBranchCall(ts.visitNode(node.condition, visit), meta),
+          node.questionToken,
+          ts.visitNode(node.whenTrue, visit),
+          node.colonToken,
+          ts.visitNode(node.whenFalse, visit),
+        );
+      }
+      if (ts.isWhileStatement(node)) {
+        const lid = ids.nextLoopId++;
+        const meta = describeCond(node.expression);
+        const expr = makeBranchCall(ts.visitNode(node.expression, visit), meta);
+        const body = ts.visitNode(node.statement, visit);
+        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        return f.updateWhileStatement(node, expr, f.createBlock(stmts, true));
+      }
+      if (ts.isDoStatement(node)) {
+        const lid = ids.nextLoopId++;
+        const meta = describeCond(node.expression);
+        const expr = makeBranchCall(ts.visitNode(node.expression, visit), meta);
+        const body = ts.visitNode(node.statement, visit);
+        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        return f.updateDoStatement(node, f.createBlock(stmts, true), expr);
+      }
+      if (ts.isForStatement(node)) {
+        const lid = ids.nextLoopId++;
+        const init = node.initializer ? ts.visitNode(node.initializer, visit) : undefined;
+        const cond = node.condition ? ts.visitNode(node.condition, visit) : undefined;
+        const inc = node.incrementor ? ts.visitNode(node.incrementor, visit) : undefined;
+        const body = ts.visitNode(node.statement, visit);
+        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        return f.updateForStatement(node, init, cond, inc, f.createBlock(stmts, true));
+      }
+      if (ts.isForOfStatement(node)) {
+        const lid = ids.nextLoopId++;
+        const body = ts.visitNode(node.statement, visit);
+        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        return f.updateForOfStatement(
+          node,
+          node.awaitModifier,
+          node.initializer,
+          ts.visitNode(node.expression, visit),
+          f.createBlock(stmts, true),
+        );
+      }
+      if (ts.isForInStatement(node)) {
+        const lid = ids.nextLoopId++;
+        const body = ts.visitNode(node.statement, visit);
+        const stmts = ts.isBlock(body) ? [makeLoopStmt(lid), ...body.statements] : [makeLoopStmt(lid), body];
+        return f.updateForInStatement(
+          node,
+          node.initializer,
+          ts.visitNode(node.expression, visit),
+          f.createBlock(stmts, true),
+        );
+      }
+      if (ts.isFunctionDeclaration(node) && node.body) {
+        const fnName = node.name ? node.name.text : "<anon>";
+        const enclosingFn = fnStack[fnStack.length - 1] ?? null;
+        const isAsync = hasAsyncModifier(node);
+        const isGenerator = Boolean(node.asteriskToken);
+        fnStack.push(fnName);
+        defUseStack.push(collectFunctionDefUse(node, sf));
+        const visitedBody = ts.visitNode(node.body, visit);
+        defUseStack.pop();
+        fnStack.pop();
+        return f.updateFunctionDeclaration(
+          node,
+          isAsync && !isGenerator ? stripAsyncModifier(node.modifiers) : node.modifiers,
+          node.asteriskToken,
+          node.name,
+          node.typeParameters,
+          node.parameters,
+          node.type,
+          wrapFnBody(fnName, visitedBody, { enclosingFn, isAsync, isGenerator }),
+        );
+      }
+      if (ts.isMethodDeclaration(node) && node.body) {
+        const fnName = ts.isIdentifier(node.name)
+          ? node.name.text
+          : ts.isStringLiteral(node.name)
+            ? node.name.text
+            : "<method>";
+        const enclosingFn = fnStack[fnStack.length - 1] ?? null;
+        const isAsync = hasAsyncModifier(node);
+        const isGenerator = Boolean(node.asteriskToken);
+        fnStack.push(fnName);
+        defUseStack.push(collectFunctionDefUse(node, sf));
+        const visitedBody = ts.visitNode(node.body, visit);
+        defUseStack.pop();
+        fnStack.pop();
+        return f.updateMethodDeclaration(
+          node,
+          isAsync && !isGenerator ? stripAsyncModifier(node.modifiers) : node.modifiers,
+          node.asteriskToken,
+          node.name,
+          node.questionToken,
+          node.typeParameters,
+          node.parameters,
+          node.type,
+          wrapFnBody(fnName, visitedBody, { enclosingFn, isAsync, isGenerator }),
+        );
+      }
+      if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.body) {
+        let fnName = "<anon>";
+        if (ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)) {
+          fnName = node.parent.name.text;
+        } else if (
+          ts.isCallExpression(node.parent) &&
+          ts.isVariableDeclaration(node.parent.parent) &&
+          ts.isIdentifier(node.parent.parent.name)
+        ) {
+          // e.g. `export const MyComp = React.memo((props) => ...)` or `forwardRef(...)`
+          fnName = node.parent.parent.name.text;
+        } else if (
+          ts.isPropertyAssignment(node.parent) &&
+          (ts.isIdentifier(node.parent.name) || ts.isStringLiteral(node.parent.name))
+        ) {
+          fnName = node.parent.name.text;
+        } else if (
+          ts.isCallExpression(node.parent) &&
+          ts.isPropertyAccessExpression(node.parent.expression)
+        ) {
+          fnName = `cb:${node.parent.expression.name.text}`;
+        } else if (ts.isFunctionExpression(node) && node.name) {
+          fnName = node.name.text;
+        }
+        const enclosingFn = fnStack[fnStack.length - 1] ?? null;
+        const isAsync = hasAsyncModifier(node);
+        const isGenerator = ts.isFunctionExpression(node) ? Boolean(node.asteriskToken) : false;
+        fnStack.push(fnName);
+        defUseStack.push(collectFunctionDefUse(node, sf));
+        const visitedBody = ts.visitNode(node.body, visit);
+        defUseStack.pop();
+        fnStack.pop();
+        if (ts.isArrowFunction(node)) {
+          return f.updateArrowFunction(
+            node,
+            isAsync ? stripAsyncModifier(node.modifiers) : node.modifiers,
+            node.typeParameters,
+            node.parameters,
+            node.type,
+            node.equalsGreaterThanToken,
+            wrapFnBody(fnName, visitedBody, { enclosingFn, isAsync, isGenerator: false }),
+          );
+        }
+        return f.updateFunctionExpression(
+          node,
+          isAsync && !isGenerator ? stripAsyncModifier(node.modifiers) : node.modifiers,
+          node.asteriskToken,
+          node.name,
+          node.typeParameters,
+          node.parameters,
+          node.type,
+          wrapFnBody(fnName, visitedBody, { enclosingFn, isAsync, isGenerator }),
+        );
+      }
+      return ts.visitEachChild(node, visit, context);
+    }
+    return (root) => ts.visitNode(root, visit);
+  };
+
+  const transformed = ts.transform(sf, [transformer]);
+  const printer = ts.createPrinter({ newLine: ts.NewLineKind.LineFeed });
+  const printedTs = printer.printFile(transformed.transformed[0]);
+  transformed.dispose();
+
+  if (!transpile) {
+    return { code: printedTs, branchMeta, awaitMeta, fnMeta, bodyRegexes };
+  }
+
+  const transpiled = ts.transpileModule(printedTs, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      esModuleInterop: true,
+    },
+    fileName: filename,
+  });
+
+  return { code: transpiled.outputText, branchMeta, awaitMeta, fnMeta, bodyRegexes };
+}
+
+const PROMISE_COMBINATOR_PATCH_CODE = `
+(function() {
+  if (typeof __SYM__ === "undefined" || !__SYM__.trackCombinator) return;
+  for (const name of ["all", "allSettled", "race", "any"]) {
+    const orig = Promise[name];
+    if (typeof orig !== "function") continue;
+    Promise[name] = function(iterable) {
+      const items = Array.from(iterable || []);
+      const result = orig.call(this, items);
+      return __SYM__.trackCombinator(name, items, result);
+    };
+  }
+})();
+`;
+
+function makeSandboxGlobals(mocks = {}, extraGlobals = {}, { isolatePromise = false } = {}) {
+  const exportsObj = {};
+  const moduleObj = { exports: exportsObj };
+  const resolvedMocks = extraGlobals.__mocks ?? mocks;
+  const sandbox = {
+    exports: exportsObj,
+    module: moduleObj,
+    require: (spec) => {
+      if (resolvedMocks && resolvedMocks[spec]) return resolvedMocks[spec];
+      return defaultRequire(spec);
+    },
+    URL,
+    URLSearchParams,
+    Set,
+    Map,
+    WeakMap,
+    WeakSet,
+    RegExp,
+    JSON,
+    Math,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Symbol,
+    BigInt,
+    Date,
+    Error,
+    TypeError,
+    RangeError,
+    Int8Array,
+    Uint8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float32Array,
+    Float64Array,
+    ArrayBuffer,
+    DataView,
+    Buffer,
+    Intl,
+    TextEncoder,
+    TextDecoder,
+    performance,
+    console,
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+    structuredClone,
+    ...extraGlobals,
+  };
+  if (!isolatePromise && !("Promise" in extraGlobals)) {
+    sandbox.Promise = Promise;
+  }
+  const ctx = vm.createContext(sandbox);
+  return { ctx, moduleObj };
+}
+
+/**
+ * Compile an instrumented CommonJS bundle into a sandboxed module with a live `__SYM__` tracer
+ * supporting synchronous AND async/await + Promise.all critical-path attribution.
+ */
+export function loadInstrumentedModule(sourceText, filename = "target.ts", options = {}) {
+  const {
+    mocks = {},
+    extraGlobals = {},
+    maxLoops = 200_000,
+    ioBoundary = null,
+    preInstrumented = null,
+  } = options;
+  const { code, branchMeta, awaitMeta, fnMeta, bodyRegexes } = preInstrumented
+    ? {
+        code: sourceText,
+        branchMeta: preInstrumented.branchMeta ?? new Map(),
+        awaitMeta: preInstrumented.awaitMeta ?? new Map(),
+        fnMeta: preInstrumented.fnMeta ?? new Map(),
+        bodyRegexes: preInstrumented.bodyRegexes ?? [],
+      }
+    : instrumentSource(sourceText, filename);
+
+  const promiseClockMap = new WeakMap();
+
+  const trace = {
+    branches: [],
+    loops: new Map(),
+    fnCalls: new Map(),
+    fnSelfUnits: new Map(),
+    stack: [],
+    frameStack: [],
+    totalLoops: 0,
+    totalCalls: 0,
+    totalAwaits: 0,
+    totalIoOps: 0,
+    maxClockMs: 0,
+    maxSerialDepth: 0,
+    parallelBatches: 0,
+    maxParallelBatchSize: 0,
+    awaitsById: new Map(),
+    maxLoops,
+  };
+
+  function resetTrace() {
+    trace.branches = [];
+    trace.loops.clear();
+    trace.fnCalls.clear();
+    trace.fnSelfUnits.clear();
+    trace.stack = [];
+    trace.frameStack = [];
+    trace.totalLoops = 0;
+    trace.totalCalls = 0;
+    trace.totalAwaits = 0;
+    trace.totalIoOps = 0;
+    trace.maxClockMs = 0;
+    trace.maxSerialDepth = 0;
+    trace.parallelBatches = 0;
+    trace.maxParallelBatchSize = 0;
+    trace.awaitsById.clear();
+    ioBoundary?.reset?.();
+  }
+
+  function currentFrame() {
+    return trace.frameStack.length > 0 ? trace.frameStack[trace.frameStack.length - 1] : null;
+  }
+
+  function currentFnName() {
+    return trace.stack.length > 0 ? trace.stack[trace.stack.length - 1] : null;
+  }
+
+  function getPromiseMeta(val) {
+    if (!val || (typeof val !== "object" && typeof val !== "function")) return null;
+    return promiseClockMap.get(val) ?? val[IO_PROMISE_META] ?? null;
+  }
+
+  function removeFrame(frame) {
+    const idx = trace.frameStack.lastIndexOf(frame);
+    if (idx !== -1) trace.frameStack.splice(idx, 1);
+    const sIdx = trace.stack.lastIndexOf(frame.fn);
+    if (sIdx !== -1) trace.stack.splice(sIdx, 1);
+  }
+
+  function pushFrame(frame) {
+    trace.frameStack.push(frame);
+    trace.stack.push(frame.fn);
+  }
+
+  function recordMaxClock(frame) {
+    if (!frame) return;
+    if (frame.clockMs > trace.maxClockMs) trace.maxClockMs = frame.clockMs;
+    if (frame.serialDepth > trace.maxSerialDepth) trace.maxSerialDepth = frame.serialDepth;
+  }
+
+  const clockBridge = {
+    getCurrentClock() {
+      const top = currentFrame();
+      return top
+        ? { clockMs: top.clockMs, serialDepth: top.serialDepth }
+        : { clockMs: 0, serialDepth: 0 };
+    },
+    tagPromise(p, meta) {
+      if (p && (typeof p === "object" || typeof p === "function")) {
+        promiseClockMap.set(p, meta);
+      }
+    },
+    onIoOp(entry) {
+      trace.totalIoOps++;
+      const top = currentFrame();
+      if (top) {
+        trace.fnSelfUnits.set(top.fn, (trace.fnSelfUnits.get(top.fn) ?? 0) + 2);
+      }
+      if (entry.finishMs > trace.maxClockMs) trace.maxClockMs = entry.finishMs;
+      if (entry.serialDepth > trace.maxSerialDepth) trace.maxSerialDepth = entry.serialDepth;
+    },
+  };
+
+  if (ioBoundary) {
+    ioBoundary.attachClockBridge(clockBridge);
+  }
+
+  const __SYM__ = {
+    branch(id, val) {
+      trace.branches.push({ id, taken: Boolean(val) });
+      const top = currentFnName();
+      if (top) trace.fnSelfUnits.set(top, (trace.fnSelfUnits.get(top) ?? 0) + 1);
+      return val;
+    },
+    loop(id) {
+      trace.totalLoops++;
+      trace.loops.set(id, (trace.loops.get(id) ?? 0) + 1);
+      const top = currentFnName();
+      if (top) trace.fnSelfUnits.set(top, (trace.fnSelfUnits.get(top) ?? 0) + 5);
+      if (trace.totalLoops > trace.maxLoops) throw new Error("SYM_LOOP_LIMIT");
+    },
+    enter(fn) {
+      trace.totalCalls++;
+      trace.fnCalls.set(fn, (trace.fnCalls.get(fn) ?? 0) + 1);
+      trace.fnSelfUnits.set(fn, (trace.fnSelfUnits.get(fn) ?? 0) + 2);
+      const parent = currentFrame();
+      pushFrame({
+        fn,
+        clockMs: parent?.clockMs ?? 0,
+        serialDepth: parent?.serialDepth ?? 0,
+        hasIo: false,
+      });
+    },
+    exit(fn) {
+      const top = currentFrame();
+      if (top && (!fn || top.fn === fn)) {
+        trace.frameStack.pop();
+        trace.stack.pop();
+        recordMaxClock(top);
+      } else if (fn) {
+        for (let i = trace.frameStack.length - 1; i >= 0; i--) {
+          if (trace.frameStack[i].fn === fn) {
+            const [removed] = trace.frameStack.splice(i, 1);
+            recordMaxClock(removed);
+            break;
+          }
+        }
+        const sIdx = trace.stack.lastIndexOf(fn);
+        if (sIdx !== -1) trace.stack.splice(sIdx, 1);
+      }
+    },
+    enterAsync(fn) {
+      trace.totalCalls++;
+      trace.fnCalls.set(fn, (trace.fnCalls.get(fn) ?? 0) + 1);
+      trace.fnSelfUnits.set(fn, (trace.fnSelfUnits.get(fn) ?? 0) + 2);
+      const parent = currentFrame();
+      const frame = {
+        fn,
+        clockMs: parent?.clockMs ?? 0,
+        serialDepth: parent?.serialDepth ?? 0,
+        hasIo: false,
+        suspended: false,
+      };
+      pushFrame(frame);
+      return frame;
+    },
+    exitAsync(frame) {
+      if (!frame) return;
+      removeFrame(frame);
+      recordMaxClock(frame);
+    },
+    trackPromise(frame, promise) {
+      if (promise && (typeof promise === "object" || typeof promise === "function")) {
+        promiseClockMap.set(promise, frame);
+      }
+      return promise;
+    },
+    trackCombinator(combinator, items, resultPromise) {
+      const base = clockBridge.getCurrentClock();
+      const finalize = () => {
+        let aggClockMs = base.clockMs;
+        let aggSerialDepth = base.serialDepth;
+        let hasIo = false;
+        let ioItemCount = 0;
+        let minRaceClock = Number.POSITIVE_INFINITY;
+        let minRaceDepth = Number.POSITIVE_INFINITY;
+
+        for (const item of items) {
+          const meta = getPromiseMeta(item);
+          if (!meta) continue;
+          if (meta.hasIo) {
+            hasIo = true;
+            ioItemCount++;
+          }
+          if (combinator === "race" || combinator === "any") {
+            if (meta.clockMs < minRaceClock) minRaceClock = meta.clockMs;
+            if (meta.serialDepth < minRaceDepth) minRaceDepth = meta.serialDepth;
+          } else {
+            if (meta.clockMs > aggClockMs) aggClockMs = meta.clockMs;
+            if (meta.serialDepth > aggSerialDepth) aggSerialDepth = meta.serialDepth;
+          }
+        }
+
+        if ((combinator === "race" || combinator === "any") && Number.isFinite(minRaceClock)) {
+          aggClockMs = Math.max(base.clockMs, minRaceClock);
+          aggSerialDepth = Math.max(base.serialDepth, minRaceDepth);
+        }
+
+        if ((combinator === "all" || combinator === "allSettled") && (ioItemCount >= 2 || (hasIo && items.length >= 2))) {
+          trace.parallelBatches++;
+          if (items.length > trace.maxParallelBatchSize) {
+            trace.maxParallelBatchSize = items.length;
+          }
+        }
+
+        const outMeta = {
+          clockMs: aggClockMs,
+          serialDepth: aggSerialDepth,
+          hasIo,
+          combinator,
+          batchSize: items.length,
+        };
+        promiseClockMap.set(tracked, outMeta);
+        if (aggClockMs > trace.maxClockMs) trace.maxClockMs = aggClockMs;
+        if (aggSerialDepth > trace.maxSerialDepth) trace.maxSerialDepth = aggSerialDepth;
+      };
+
+      const tracked = resultPromise.then(
+        (val) => {
+          finalize();
+          return val;
+        },
+        (err) => {
+          finalize();
+          throw err;
+        },
+      );
+      return tracked;
+    },
+    awaitEnter(id, fnName, value) {
+      trace.totalAwaits++;
+      trace.awaitsById.set(id, (trace.awaitsById.get(id) ?? 0) + 1);
+      const frame = currentFrame();
+      if (!frame) return value;
+
+      // Suspend this async frame while awaited promise settles
+      removeFrame(frame);
+      frame.suspended = true;
+
+      const resume = () => {
+        if (!frame.suspended) return;
+        frame.suspended = false;
+        const meta = getPromiseMeta(value);
+        if (meta) {
+          if (meta.clockMs > frame.clockMs) frame.clockMs = meta.clockMs;
+          if (meta.serialDepth > frame.serialDepth) frame.serialDepth = meta.serialDepth;
+          if (meta.hasIo) frame.hasIo = true;
+        }
+        recordMaxClock(frame);
+        pushFrame(frame);
+      };
+
+      if (value && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {
+        return value.then(
+          (resolved) => {
+            resume();
+            return resolved;
+          },
+          (err) => {
+            resume();
+            throw err;
+          },
+        );
+      }
+
+      // Non-thenable `await 42`: resume on microtask
+      return Promise.resolve(value).then((resolved) => {
+        resume();
+        return resolved;
+      });
+    },
+    awaitExit(_id, _fnName, value) {
+      return value;
+    },
+  };
+
+  const mergedMocks = ioBoundary ? { ...ioBoundary.mocks, ...mocks } : mocks;
+  const mergedGlobals = ioBoundary
+    ? { ...ioBoundary.globals, ...extraGlobals, __SYM__ }
+    : { ...extraGlobals, __SYM__ };
+
+  const { ctx, moduleObj } = makeSandboxGlobals(mergedMocks, mergedGlobals, {
+    isolatePromise: true,
+  });
+  new vm.Script(PROMISE_COMBINATOR_PATCH_CODE, { filename: "sym-promise-patch.js" }).runInContext(ctx);
+  new vm.Script(code, { filename }).runInContext(ctx);
+
+  const exportedVal = options.globalName ? ctx[options.globalName] : moduleObj.exports;
+
+  return {
+    exports: exportedVal,
+    trace,
+    resetTrace,
+    branchMeta,
+    awaitMeta,
+    fnMeta,
+    bodyRegexes,
+    clockBridge,
+    ioBoundary,
+  };
+}
+
+/**
+ * Compile an uninstrumented CommonJS or IIFE bundle for real V8 CPU profiling at small N.
+ * When `options.precompiled` is true (e.g. an esbuild CJS/IIFE bundle), execute directly
+ * without re-transpiling so V8 line/column numbers align 1:1 with the bundle's source map.
+ */
+export function loadUninstrumentedModule(sourceText, filename = "target.ts", options = {}) {
+  const {
+    mocks = {},
+    extraGlobals = {},
+    precompiled = false,
+    ioBoundary = null,
+    globalName = null,
+  } = options;
+  const code = precompiled
+    ? sourceText
+    : ts.transpileModule(sourceText, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.CommonJS,
+          esModuleInterop: true,
+        },
+        fileName: filename,
+      }).outputText;
+  const mergedMocks = ioBoundary ? { ...ioBoundary.mocks, ...mocks } : mocks;
+  const mergedGlobals = ioBoundary ? { ...ioBoundary.globals, ...extraGlobals } : extraGlobals;
+  const { ctx, moduleObj } = makeSandboxGlobals(mergedMocks, mergedGlobals);
+  new vm.Script(code, { filename }).runInContext(ctx);
+  return globalName ? ctx[globalName] : moduleObj.exports;
+}

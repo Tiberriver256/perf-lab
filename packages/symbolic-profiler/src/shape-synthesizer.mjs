@@ -1,0 +1,1896 @@
+import ts from "typescript";
+import { createSymbolicClientProxy } from "./io-boundary.mjs";
+
+export const MULTI_ARG_SYMBOL = Symbol.for("@perf-lab/symbolic-profiler/multi-arg");
+export const BATCH_SYMBOL = Symbol.for("@perf-lab/symbolic-profiler/batch");
+
+export function makeMultiArg(args) {
+  return { [MULTI_ARG_SYMBOL]: true, args };
+}
+
+export function isMultiArg(val) {
+  return Boolean(val && typeof val === "object" && val[MULTI_ARG_SYMBOL]);
+}
+
+export function makeBatch(items) {
+  return { [BATCH_SYMBOL]: true, items };
+}
+
+export function isBatch(val) {
+  return Boolean(val && typeof val === "object" && val[BATCH_SYMBOL]);
+}
+
+/**
+ * Generic invoker supporting single-argument, multi-argument, and batched inputs.
+ */
+export function invokeSynthesized(fn, inp) {
+  if (isBatch(inp)) {
+    const items = inp.items;
+    let last;
+    for (let i = 0; i < items.length; i++) {
+      last = invokeSynthesized(fn, items[i]);
+      if (last && typeof last.then === "function") {
+        return (async () => {
+          let res = await last;
+          for (let j = i + 1; j < items.length; j++) {
+            res = await invokeSynthesized(fn, items[j]);
+          }
+          return res;
+        })();
+      }
+    }
+    return last;
+  }
+  if (isMultiArg(inp)) {
+    return fn(...inp.args);
+  }
+  return fn(inp);
+}
+
+// ---------------------------------------------------------------------------
+// 1. TypeScript AST / Type Inference
+// ---------------------------------------------------------------------------
+
+function collectTypeDeclarations(sf) {
+  const interfaces = new Map();
+  const typeAliases = new Map();
+  const enums = new Map();
+
+  for (const stmt of sf.statements) {
+    if (ts.isInterfaceDeclaration(stmt)) {
+      const name = stmt.name.text;
+      if (!interfaces.has(name)) interfaces.set(name, []);
+      interfaces.get(name).push(stmt);
+    } else if (ts.isTypeAliasDeclaration(stmt)) {
+      typeAliases.set(stmt.name.text, stmt.type);
+    } else if (ts.isEnumDeclaration(stmt)) {
+      const vals = [];
+      let nextNum = 0;
+      for (const m of stmt.members) {
+        if (m.initializer) {
+          if (ts.isStringLiteral(m.initializer)) {
+            vals.push(m.initializer.text);
+          } else if (ts.isNumericLiteral(m.initializer)) {
+            nextNum = Number(m.initializer.text);
+            vals.push(nextNum++);
+          } else {
+            vals.push(nextNum++);
+          }
+        } else {
+          vals.push(nextNum++);
+        }
+      }
+      enums.set(stmt.name.text, vals);
+    }
+  }
+
+  return { interfaces, typeAliases, enums };
+}
+
+function extractReactFcPropsType(typeNode, sf) {
+  if (!typeNode) return null;
+  let node = typeNode;
+  while (ts.isParenthesizedTypeNode(node)) node = node.type;
+  if (!ts.isTypeReferenceNode(node)) return null;
+  const rawName = ts.isIdentifier(node.typeName)
+    ? node.typeName.text
+    : node.typeName.getText(sf);
+  const shortName = rawName.includes(".") ? rawName.split(".").pop() : rawName;
+  if (
+    shortName === "FC" ||
+    shortName === "FunctionComponent" ||
+    shortName === "VFC" ||
+    shortName === "NamedExoticComponent" ||
+    shortName === "ExoticComponent"
+  ) {
+    return node.typeArguments?.[0] ?? null;
+  }
+  if (shortName === "ForwardRefExoticComponent" || shortName === "MemoExoticComponent") {
+    return node.typeArguments?.[0] ?? null;
+  }
+  return null;
+}
+
+function unwrapReactComponentCall(expr, sf, seenNames = new Set()) {
+  if (!expr) return { fnNode: null, propsTypeNode: null, refIdentifier: null };
+  if (ts.isParenthesizedExpression(expr)) {
+    return unwrapReactComponentCall(expr.expression, sf, seenNames);
+  }
+  if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+    return { fnNode: expr, propsTypeNode: null, refIdentifier: null };
+  }
+  if (ts.isCallExpression(expr)) {
+    const callee = expr.expression;
+    let calleeName = null;
+    if (ts.isIdentifier(callee)) {
+      calleeName = callee.text;
+    } else if (ts.isPropertyAccessExpression(callee)) {
+      calleeName = callee.name.text;
+    }
+    if (calleeName === "memo" || calleeName === "forwardRef") {
+      const inner = expr.arguments?.[0];
+      let callPropsType = null;
+      if (calleeName === "forwardRef" && expr.typeArguments && expr.typeArguments.length >= 2) {
+        callPropsType = expr.typeArguments[1];
+      } else if (calleeName === "memo" && expr.typeArguments && expr.typeArguments.length >= 1) {
+        callPropsType = expr.typeArguments[0];
+      }
+      if (inner) {
+        if (ts.isIdentifier(inner)) {
+          return { fnNode: null, propsTypeNode: callPropsType, refIdentifier: inner.text };
+        }
+        const sub = unwrapReactComponentCall(inner, sf, seenNames);
+        return {
+          fnNode: sub.fnNode,
+          propsTypeNode: sub.propsTypeNode ?? callPropsType,
+          refIdentifier: sub.refIdentifier,
+        };
+      }
+    }
+  }
+  return { fnNode: null, propsTypeNode: null, refIdentifier: null };
+}
+
+function findTargetFunctionInfo(sf, exportName, seenNames = new Set()) {
+  if (seenNames.has(exportName)) return { fnNode: null, propsTypeNode: null };
+  seenNames.add(exportName);
+
+  for (const stmt of sf.statements) {
+    if (exportName === "default") {
+      if (
+        ts.isFunctionDeclaration(stmt) &&
+        stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)
+      ) {
+        return { fnNode: stmt, propsTypeNode: null };
+      }
+      if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+        if (ts.isIdentifier(stmt.expression)) {
+          return findTargetFunctionInfo(sf, stmt.expression.text, seenNames);
+        }
+        const unwrapped = unwrapReactComponentCall(stmt.expression, sf, seenNames);
+        if (unwrapped.fnNode) {
+          return { fnNode: unwrapped.fnNode, propsTypeNode: unwrapped.propsTypeNode };
+        }
+        if (unwrapped.refIdentifier) {
+          const inner = findTargetFunctionInfo(sf, unwrapped.refIdentifier, seenNames);
+          return {
+            fnNode: inner.fnNode,
+            propsTypeNode: unwrapped.propsTypeNode ?? inner.propsTypeNode,
+          };
+        }
+      }
+    }
+
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === exportName) {
+      return { fnNode: stmt, propsTypeNode: null };
+    }
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.name.text === exportName && decl.initializer) {
+          const declPropsType = extractReactFcPropsType(decl.type, sf);
+          const unwrapped = unwrapReactComponentCall(decl.initializer, sf, seenNames);
+          if (unwrapped.fnNode) {
+            return {
+              fnNode: unwrapped.fnNode,
+              propsTypeNode: declPropsType ?? unwrapped.propsTypeNode,
+            };
+          }
+          if (unwrapped.refIdentifier) {
+            const inner = findTargetFunctionInfo(sf, unwrapped.refIdentifier, seenNames);
+            return {
+              fnNode: inner.fnNode,
+              propsTypeNode: declPropsType ?? unwrapped.propsTypeNode ?? inner.propsTypeNode,
+            };
+          }
+        }
+      }
+    }
+  }
+  return { fnNode: null, propsTypeNode: null };
+}
+
+function findTargetFunctionNode(sf, exportName) {
+  return findTargetFunctionInfo(sf, exportName).fnNode;
+}
+
+function getPropertyNameText(nameNode) {
+  if (!nameNode) return null;
+  if (ts.isIdentifier(nameNode)) return nameNode.text;
+  if (ts.isStringLiteral(nameNode) || ts.isNumericLiteral(nameNode)) return nameNode.text;
+  return null;
+}
+
+function extractLiteralKeys(typeNode, sf) {
+  const keys = new Set();
+  if (!typeNode) return keys;
+  if (ts.isLiteralTypeNode(typeNode) && ts.isStringLiteral(typeNode.literal)) {
+    keys.add(typeNode.literal.text);
+  } else if (ts.isUnionTypeNode(typeNode)) {
+    for (const t of typeNode.types) {
+      for (const k of extractLiteralKeys(t, sf)) keys.add(k);
+    }
+  }
+  return keys;
+}
+
+function unwrapPromiseTypeNode(typeNode, sf) {
+  if (!typeNode) return { isPromise: false, innerType: null };
+  let node = typeNode;
+  while (ts.isParenthesizedTypeNode(node)) node = node.type;
+
+  if (ts.isTypeReferenceNode(node)) {
+    const typeName = ts.isIdentifier(node.typeName)
+      ? node.typeName.text
+      : node.typeName.getText(sf);
+    if (typeName === "Promise" || typeName === "PromiseLike") {
+      return { isPromise: true, innerType: node.typeArguments?.[0] ?? null };
+    }
+  }
+  if (ts.isUnionTypeNode(node)) {
+    for (const member of node.types) {
+      const unwrapped = unwrapPromiseTypeNode(member, sf);
+      if (unwrapped.isPromise) return unwrapped;
+    }
+  }
+  return { isPromise: false, innerType: null };
+}
+
+function collectMembersIntoSchema(members, decls, sf, seen, { name = null, props = {}, asyncMethods = [], syncMethods = [] } = {}) {
+  for (const member of members) {
+    if (ts.isMethodSignature(member)) {
+      const methodName = getPropertyNameText(member.name);
+      if (!methodName) continue;
+      const prom = unwrapPromiseTypeNode(member.type, sf);
+      if (prom.isPromise) {
+        asyncMethods.push({
+          name: methodName,
+          optional: Boolean(member.questionToken),
+          returnSchema: prom.innerType ? typeNodeToSchema(prom.innerType, decls, sf, seen) : { kind: "unknown" },
+        });
+      } else {
+        syncMethods.push({
+          name: methodName,
+          optional: Boolean(member.questionToken),
+          returnSchema: member.type ? typeNodeToSchema(member.type, decls, sf, seen) : { kind: "unknown" },
+        });
+      }
+      continue;
+    }
+    if (ts.isPropertySignature(member)) {
+      const propName = getPropertyNameText(member.name);
+      if (!propName) continue;
+      let propType = member.type;
+      while (propType && ts.isParenthesizedTypeNode(propType)) propType = propType.type;
+      // Handle `readonly fn?: (...) => Promise<T>` or `fn: ((...) => Promise<T>) | undefined`
+      let fnNode = null;
+      if (propType && ts.isFunctionTypeNode(propType)) {
+        fnNode = propType;
+      } else if (propType && ts.isUnionTypeNode(propType)) {
+        fnNode = propType.types.find((t) => ts.isFunctionTypeNode(t)) ?? null;
+      }
+      if (fnNode) {
+        const prom = unwrapPromiseTypeNode(fnNode.type, sf);
+        if (prom.isPromise) {
+          asyncMethods.push({
+            name: propName,
+            optional: Boolean(member.questionToken),
+            returnSchema: prom.innerType ? typeNodeToSchema(prom.innerType, decls, sf, seen) : { kind: "unknown" },
+          });
+        } else {
+          const retSchema = fnNode.type ? typeNodeToSchema(fnNode.type, decls, sf, seen) : { kind: "undefined" };
+          syncMethods.push({
+            name: propName,
+            optional: Boolean(member.questionToken),
+            returnSchema: retSchema,
+          });
+          // Preserve sync callback props (e.g. React `onClick: () => void`, `onSelect: (x) => void`)
+          props[propName] = {
+            schema: { kind: "function", returnSchema: retSchema },
+            optional: Boolean(member.questionToken),
+          };
+        }
+        continue;
+      }
+      props[propName] = {
+        schema: typeNodeToSchema(member.type, decls, sf, seen),
+        optional: Boolean(member.questionToken),
+      };
+    }
+  }
+
+  if (asyncMethods.length > 0) {
+    return {
+      kind: "async-client",
+      ...(name ? { name } : {}),
+      asyncMethods,
+      syncMethods,
+      props,
+    };
+  }
+  return name ? { kind: "object", name, props } : { kind: "object", props };
+}
+
+function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
+  if (!typeNode) return { kind: "unknown" };
+
+  switch (typeNode.kind) {
+    case ts.SyntaxKind.StringKeyword:
+      return { kind: "string" };
+    case ts.SyntaxKind.NumberKeyword:
+      return { kind: "number" };
+    case ts.SyntaxKind.BooleanKeyword:
+      return { kind: "boolean" };
+    case ts.SyntaxKind.BigIntKeyword:
+      return { kind: "bigint" };
+    case ts.SyntaxKind.UndefinedKeyword:
+      return { kind: "undefined" };
+    case ts.SyntaxKind.NullKeyword:
+      return { kind: "null" };
+    case ts.SyntaxKind.VoidKeyword:
+      return { kind: "undefined" };
+    case ts.SyntaxKind.AnyKeyword:
+    case ts.SyntaxKind.UnknownKeyword:
+      return { kind: "unknown" };
+    default:
+      break;
+  }
+
+  if (ts.isParenthesizedTypeNode(typeNode)) {
+    return typeNodeToSchema(typeNode.type, decls, sf, seen);
+  }
+
+  if (ts.isFunctionTypeNode(typeNode)) {
+    return {
+      kind: "function",
+      returnSchema: typeNode.type ? typeNodeToSchema(typeNode.type, decls, sf, seen) : { kind: "undefined" },
+    };
+  }
+
+  if (ts.isTypeOperatorNode(typeNode)) {
+    // e.g. readonly T[]
+    return typeNodeToSchema(typeNode.type, decls, sf, seen);
+  }
+
+  if (ts.isLiteralTypeNode(typeNode)) {
+    const lit = typeNode.literal;
+    if (ts.isStringLiteral(lit) || ts.isNoSubstitutionTemplateLiteral(lit)) {
+      return { kind: "literal", value: lit.text, valueType: "string" };
+    }
+    if (ts.isNumericLiteral(lit)) {
+      return { kind: "literal", value: Number(lit.text), valueType: "number" };
+    }
+    if (
+      ts.isPrefixUnaryExpression(lit) &&
+      lit.operator === ts.SyntaxKind.MinusToken &&
+      ts.isNumericLiteral(lit.operand)
+    ) {
+      return { kind: "literal", value: -Number(lit.operand.text), valueType: "number" };
+    }
+    if (lit.kind === ts.SyntaxKind.TrueKeyword) {
+      return { kind: "literal", value: true, valueType: "boolean" };
+    }
+    if (lit.kind === ts.SyntaxKind.FalseKeyword) {
+      return { kind: "literal", value: false, valueType: "boolean" };
+    }
+    if (lit.kind === ts.SyntaxKind.NullKeyword) {
+      return { kind: "null" };
+    }
+    return { kind: "unknown" };
+  }
+
+  if (ts.isArrayTypeNode(typeNode)) {
+    return {
+      kind: "array",
+      element: typeNodeToSchema(typeNode.elementType, decls, sf, seen),
+    };
+  }
+
+  if (ts.isTupleTypeNode(typeNode)) {
+    return {
+      kind: "tuple",
+      elements: typeNode.elements.map((el) =>
+        typeNodeToSchema(ts.isNamedTupleMember(el) ? el.type : el, decls, sf, seen),
+      ),
+    };
+  }
+
+  if (ts.isTypeLiteralNode(typeNode)) {
+    return collectMembersIntoSchema(typeNode.members, decls, sf, seen);
+  }
+
+  if (ts.isUnionTypeNode(typeNode)) {
+    const members = typeNode.types.map((t) => typeNodeToSchema(t, decls, sf, seen));
+    const optional = members.some((m) => m.kind === "undefined");
+    const nullable = members.some((m) => m.kind === "null");
+    const nonNullish = members.filter((m) => m.kind !== "undefined" && m.kind !== "null");
+    const literals = nonNullish.filter((m) => m.kind === "literal").map((m) => m.value);
+    if (nonNullish.length === 1 && (optional || nullable)) {
+      return { ...nonNullish[0], optional: optional || nonNullish[0].optional, nullable: nullable || nonNullish[0].nullable };
+    }
+    return { kind: "union", members: nonNullish, literals, optional, nullable };
+  }
+
+  if (ts.isIntersectionTypeNode(typeNode)) {
+    const mergedProps = {};
+    let hasObject = false;
+    for (const t of typeNode.types) {
+      const sub = typeNodeToSchema(t, decls, sf, seen);
+      if (sub.kind === "object") {
+        hasObject = true;
+        Object.assign(mergedProps, sub.props);
+      }
+    }
+    return hasObject ? { kind: "object", props: mergedProps } : { kind: "unknown" };
+  }
+
+  if (ts.isIndexedAccessTypeNode(typeNode)) {
+    const objSchema = typeNodeToSchema(typeNode.objectType, decls, sf, seen);
+    if (
+      objSchema.kind === "object" &&
+      ts.isLiteralTypeNode(typeNode.indexType) &&
+      ts.isStringLiteral(typeNode.indexType.literal)
+    ) {
+      const key = typeNode.indexType.literal.text;
+      if (objSchema.props[key]) return objSchema.props[key].schema;
+    }
+    return { kind: "external", name: typeNode.getText(sf) };
+  }
+
+  if (ts.isTypeReferenceNode(typeNode)) {
+    const typeName = ts.isIdentifier(typeNode.typeName)
+      ? typeNode.typeName.text
+      : typeNode.typeName.getText(sf);
+    const typeArgs = typeNode.typeArguments ?? [];
+
+    if (typeName === "Array" || typeName === "ReadonlyArray") {
+      return {
+        kind: "array",
+        element: typeNodeToSchema(typeArgs[0], decls, sf, seen),
+      };
+    }
+    const shortTypeName = typeName.includes(".") ? typeName.split(".").pop() : typeName;
+    if (
+      shortTypeName === "ReactNode" ||
+      shortTypeName === "ReactElement" ||
+      typeName === "JSX.Element" ||
+      typeName === "React.JSX.Element"
+    ) {
+      return { kind: "react-node" };
+    }
+    if (shortTypeName === "CSSProperties") {
+      return { kind: "object", props: {} };
+    }
+    if (
+      shortTypeName === "Ref" ||
+      shortTypeName === "RefObject" ||
+      shortTypeName === "MutableRefObject"
+    ) {
+      return {
+        kind: "object",
+        props: { current: { schema: { kind: "null" }, optional: false } },
+      };
+    }
+    if (typeName === "Map" || typeName === "ReadonlyMap") {
+      return {
+        kind: "map",
+        key: typeNodeToSchema(typeArgs[0], decls, sf, seen),
+        value: typeNodeToSchema(typeArgs[1], decls, sf, seen),
+      };
+    }
+    if (typeName === "Set" || typeName === "ReadonlySet") {
+      return {
+        kind: "set",
+        element: typeNodeToSchema(typeArgs[0], decls, sf, seen),
+      };
+    }
+    if (typeName === "Record") {
+      return {
+        kind: "record",
+        key: typeNodeToSchema(typeArgs[0], decls, sf, seen),
+        value: typeNodeToSchema(typeArgs[1], decls, sf, seen),
+      };
+    }
+    if (typeName === "Readonly" || typeName === "Required" || typeName === "Partial") {
+      const inner = typeNodeToSchema(typeArgs[0], decls, sf, seen);
+      if (typeName === "Partial" && inner.kind === "object") {
+        const props = {};
+        for (const [k, v] of Object.entries(inner.props)) {
+          props[k] = { ...v, optional: true };
+        }
+        return { ...inner, props };
+      }
+      return inner;
+    }
+    if (typeName === "Pick" || typeName === "Omit") {
+      const inner = typeNodeToSchema(typeArgs[0], decls, sf, seen);
+      const keys = extractLiteralKeys(typeArgs[1], sf);
+      if (inner.kind === "async-client") {
+        const keepKey = (k) => (typeName === "Pick" ? keys.has(k) : !keys.has(k));
+        const asyncMethods = (inner.asyncMethods ?? []).filter((m) => keepKey(m.name));
+        const syncMethods = (inner.syncMethods ?? []).filter((m) => keepKey(m.name));
+        const props = {};
+        for (const [k, v] of Object.entries(inner.props ?? {})) {
+          if (keepKey(k)) props[k] = v;
+        }
+        if (asyncMethods.length > 0) {
+          return { ...inner, asyncMethods, syncMethods, props };
+        }
+        return { kind: "object", props };
+      }
+      if (inner.kind === "object") {
+        const props = {};
+        for (const [k, v] of Object.entries(inner.props)) {
+          const keep = typeName === "Pick" ? keys.has(k) : !keys.has(k);
+          if (keep) props[k] = v;
+        }
+        return { ...inner, props };
+      }
+      if (typeName === "Pick" && keys.size > 0) {
+        const props = {};
+        for (const k of keys) {
+          props[k] = { schema: { kind: "unknown" }, optional: false };
+        }
+        return { kind: "object", props };
+      }
+      return inner;
+    }
+
+    if (seen.has(typeName)) {
+      return { kind: "external", name: typeName };
+    }
+
+    if (decls.interfaces.has(typeName)) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(typeName);
+      const props = {};
+      const asyncMethods = [];
+      const syncMethods = [];
+      for (const iface of decls.interfaces.get(typeName)) {
+        if (iface.heritageClauses) {
+          for (const clause of iface.heritageClauses) {
+            for (const expr of clause.types) {
+              const parentName = expr.expression.getText(sf);
+              if (decls.interfaces.has(parentName) && !nextSeen.has(parentName)) {
+                const parentRef = ts.factory.createTypeReferenceNode(parentName);
+                const parentSchema = typeNodeToSchema(parentRef, decls, sf, nextSeen);
+                if (parentSchema.kind === "object") {
+                  Object.assign(props, parentSchema.props);
+                } else if (parentSchema.kind === "async-client") {
+                  Object.assign(props, parentSchema.props ?? {});
+                  asyncMethods.push(...(parentSchema.asyncMethods ?? []));
+                  syncMethods.push(...(parentSchema.syncMethods ?? []));
+                }
+              }
+            }
+          }
+        }
+        collectMembersIntoSchema(iface.members, decls, sf, nextSeen, {
+          name: typeName,
+          props,
+          asyncMethods,
+          syncMethods,
+        });
+      }
+      if (asyncMethods.length > 0) {
+        return { kind: "async-client", name: typeName, asyncMethods, syncMethods, props };
+      }
+      return { kind: "object", name: typeName, props };
+    }
+
+    if (decls.typeAliases.has(typeName)) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(typeName);
+      return typeNodeToSchema(decls.typeAliases.get(typeName), decls, sf, nextSeen);
+    }
+
+    if (decls.enums.has(typeName)) {
+      const vals = decls.enums.get(typeName);
+      return {
+        kind: "union",
+        literals: vals,
+        members: vals.map((v) => ({ kind: "literal", value: v, valueType: typeof v })),
+        optional: false,
+        nullable: false,
+      };
+    }
+
+    return { kind: "external", name: typeName };
+  }
+
+  return { kind: "unknown" };
+}
+
+function collectBodyHints(sf, fnNode, paramNames) {
+  const paramSet = new Set(paramNames);
+  const hints = new Map();
+  const ensure = (name) => {
+    if (!hints.has(name)) {
+      hints.set(name, { literals: new Set(), methods: new Set(), props: new Set(), regexes: new Set() });
+    }
+    return hints.get(name);
+  };
+
+  function visit(node) {
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      const isEq =
+        op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        op === ts.SyntaxKind.EqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsToken;
+      if (isEq) {
+        if (ts.isIdentifier(node.left) && paramSet.has(node.left.text)) {
+          if (ts.isStringLiteral(node.right)) ensure(node.left.text).literals.add(node.right.text);
+          if (ts.isNumericLiteral(node.right)) ensure(node.left.text).literals.add(Number(node.right.text));
+        } else if (ts.isIdentifier(node.right) && paramSet.has(node.right.text)) {
+          if (ts.isStringLiteral(node.left)) ensure(node.right.text).literals.add(node.left.text);
+          if (ts.isNumericLiteral(node.left)) ensure(node.right.text).literals.add(Number(node.left.text));
+        }
+      }
+    }
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const target = node.expression.expression;
+      const method = node.expression.name.text;
+      if (ts.isIdentifier(target) && paramSet.has(target.text)) {
+        const h = ensure(target.text);
+        h.methods.add(method);
+        for (const arg of node.arguments) {
+          if (ts.isStringLiteral(arg)) h.literals.add(arg.text);
+          if (ts.isRegularExpressionLiteral(arg)) h.regexes.add(arg.text);
+        }
+      }
+    }
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+      if (paramSet.has(node.expression.text)) {
+        ensure(node.expression.text).props.add(node.name.text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  if (fnNode) visit(fnNode);
+  return hints;
+}
+
+function scriptKindForFile(filename) {
+  if (filename.endsWith(".tsx")) return ts.ScriptKind.TSX;
+  if (filename.endsWith(".ts") || filename.endsWith(".mts") || filename.endsWith(".cts")) {
+    return ts.ScriptKind.TS;
+  }
+  if (filename.endsWith(".jsx")) return ts.ScriptKind.JSX;
+  return ts.ScriptKind.JS;
+}
+
+/**
+ * Parse a JS/TS/TSX source file and infer parameter schemas for `exportName`.
+ */
+export function inferParameterSchemas(
+  sourceText,
+  filename = "target.ts",
+  exportName,
+  { extraTypeSources = [] } = {},
+) {
+  const sf = ts.createSourceFile(
+    filename,
+    sourceText,
+    ts.ScriptTarget.ES2022,
+    true,
+    scriptKindForFile(filename),
+  );
+
+  const decls = collectTypeDeclarations(sf);
+  for (const extra of extraTypeSources) {
+    if (!extra?.sourceText) continue;
+    const extraFile = extra.filename ?? "imported.ts";
+    const extraSf = ts.createSourceFile(
+      extraFile,
+      extra.sourceText,
+      ts.ScriptTarget.ES2022,
+      true,
+      scriptKindForFile(extraFile),
+    );
+    const extraDecls = collectTypeDeclarations(extraSf);
+    for (const [k, v] of extraDecls.interfaces.entries()) {
+      if (!decls.interfaces.has(k)) decls.interfaces.set(k, v);
+    }
+    for (const [k, v] of extraDecls.typeAliases.entries()) {
+      if (!decls.typeAliases.has(k)) decls.typeAliases.set(k, v);
+    }
+    for (const [k, v] of extraDecls.enums.entries()) {
+      if (!decls.enums.has(k)) decls.enums.set(k, v);
+    }
+  }
+  const { fnNode, propsTypeNode } = findTargetFunctionInfo(sf, exportName);
+  if (!fnNode) {
+    return { exportName, found: false, params: [], paramNames: [], bodyHints: new Map() };
+  }
+
+  const params = [];
+  const paramNames = [];
+
+  for (let i = 0; i < fnNode.parameters.length; i++) {
+    const p = fnNode.parameters[i];
+    const optional = Boolean(p.questionToken || p.initializer);
+    const effectiveTypeNode = p.type ?? (i === 0 ? propsTypeNode : null);
+    let schema = typeNodeToSchema(effectiveTypeNode, decls, sf);
+    let name = `arg${i}`;
+    let destructuredProps = null;
+
+    if (ts.isIdentifier(p.name)) {
+      name = p.name.text;
+    } else if (ts.isObjectBindingPattern(p.name)) {
+      destructuredProps = [];
+      for (const el of p.name.elements) {
+        const propName = el.propertyName ? getPropertyNameText(el.propertyName) : getPropertyNameText(el.name);
+        if (propName) destructuredProps.push(propName);
+      }
+      if (schema.kind === "unknown") {
+        const props = {};
+        for (const propName of destructuredProps) {
+          props[propName] = { schema: { kind: "unknown" }, optional: false };
+        }
+        schema = { kind: "object", props };
+      }
+    }
+
+    if (optional && schema.kind !== "undefined") {
+      schema = { ...schema, optional: true };
+    }
+
+    paramNames.push(name);
+    params.push({ name, optional, destructuredProps, schema });
+  }
+
+  // If the component takes 0 declared parameters but has a React.FC<Props> annotation,
+  // synthesize the single props parameter from propsTypeNode.
+  if (params.length === 0 && propsTypeNode) {
+    const schema = typeNodeToSchema(propsTypeNode, decls, sf);
+    paramNames.push("props");
+    params.push({ name: "props", optional: false, destructuredProps: null, schema });
+  }
+
+  const allHintNames = [...paramNames];
+  for (const p of params) {
+    if (p.destructuredProps) allHintNames.push(...p.destructuredProps);
+  }
+  const bodyHints = collectBodyHints(sf, fnNode, allHintNames);
+
+  return { exportName, found: true, params, paramNames, bodyHints };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Recursive Proxy Runtime Shape Discovery
+// ---------------------------------------------------------------------------
+
+const ARRAY_METHODS = new Set([
+  "map",
+  "filter",
+  "find",
+  "findIndex",
+  "some",
+  "every",
+  "forEach",
+  "reduce",
+  "flatMap",
+  "slice",
+  "concat",
+  "join",
+  "includes",
+  "indexOf",
+  "push",
+]);
+
+const MAP_METHODS = new Set(["get", "has", "set", "delete", "entries", "keys", "values", "clear"]);
+const SET_METHODS = new Set(["has", "add", "delete", "values", "clear"]);
+const STRING_METHODS = new Set([
+  "startsWith",
+  "endsWith",
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "replace",
+  "replaceAll",
+  "split",
+  "charAt",
+  "charCodeAt",
+  "toLowerCase",
+  "toUpperCase",
+  "match",
+  "matchAll",
+  "substring",
+  "substr",
+  "padStart",
+  "padEnd",
+]);
+
+function createShapeRecord(name = null) {
+  return {
+    name,
+    props: new Map(),
+    methods: new Set(),
+    isArray: false,
+    isMap: false,
+    isSet: false,
+    isString: false,
+    isNumber: false,
+    arrayElemRecord: null,
+    mapValueRecord: null,
+  };
+}
+
+function inferPrimitiveKindFromName(propName) {
+  if (!propName) return "string";
+  if (/^(is|has|can|should|enabled|disabled|active|valid|visible|open|closed)/i.test(propName)) {
+    return "boolean";
+  }
+  if (/(count|index|idx|length|size|seq|sequence|timestamp|port|age|width|height|offset|limit|depth|At|Start|End|Ms|Us)$/i.test(propName)) {
+    return "number";
+  }
+  return "string";
+}
+
+function buildSnapshotFromRecord(record, depth = 0) {
+  if (depth > 4) return "sym_0";
+  if (record.isArray) {
+    return [record.arrayElemRecord ? buildSnapshotFromRecord(record.arrayElemRecord, depth + 1) : "sym_0"];
+  }
+  if (record.isMap) return {};
+  if (record.isString && record.props.size === 0) return "sym_0";
+  if (record.isNumber && record.props.size === 0) return 1;
+  if (record.props.size > 0) {
+    const obj = {};
+    for (const [k, child] of record.props.entries()) {
+      obj[k] = buildSnapshotFromRecord(child, depth + 1);
+    }
+    return obj;
+  }
+  const guessed = inferPrimitiveKindFromName(record.name);
+  if (guessed === "boolean") return true;
+  if (guessed === "number") return 1;
+  return "sym_0";
+}
+
+function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {}) {
+  if (depth > 5) return fixedKeyValue;
+
+  const target = {};
+  const proxy = new Proxy(target, {
+    get(_t, prop) {
+      if (prop === Symbol.toPrimitive) {
+        return (hint) => {
+          if (hint === "number") {
+            record.isNumber = true;
+            return 1;
+          }
+          // Template-literal coercion (`${x}`) hits both strings and numbers;
+          // only mark as string if the property name does not indicate a number/boolean.
+          const guessed = inferPrimitiveKindFromName(record.name);
+          if (guessed === "number") {
+            record.isNumber = true;
+            return 1;
+          }
+          record.isString = true;
+          return fixedKeyValue;
+        };
+      }
+      if (prop === "toJSON") {
+        return () => buildSnapshotFromRecord(record, depth);
+      }
+      if (prop === Symbol.iterator) {
+        record.isArray = true;
+        if (!record.arrayElemRecord) record.arrayElemRecord = createShapeRecord("item");
+        return function* () {
+          yield createRecordingProxy(record.arrayElemRecord, { depth: depth + 1, fixedKeyValue });
+        };
+      }
+      if (typeof prop === "symbol" || prop === "then" || prop === "constructor" || prop === "valueOf") {
+        if (prop === "valueOf") return () => fixedKeyValue;
+        return undefined;
+      }
+      if (prop === "toString") {
+        record.isString = true;
+        return () => fixedKeyValue;
+      }
+
+      // Check string methods
+      if (STRING_METHODS.has(prop)) {
+        record.isString = true;
+        record.methods.add(prop);
+        return (...args) => fixedKeyValue[prop](...args);
+      }
+      if (
+        record.isString &&
+        (prop === "includes" || prop === "indexOf" || prop === "lastIndexOf" || prop === "slice" || prop === "concat")
+      ) {
+        record.methods.add(prop);
+        return (...args) => fixedKeyValue[prop](...args);
+      }
+
+      // Check Map methods
+      if (MAP_METHODS.has(prop)) {
+        record.isMap = true;
+        record.methods.add(prop);
+        if (!record.mapValueRecord) record.mapValueRecord = createShapeRecord("value");
+        if (prop === "get") {
+          return () => createRecordingProxy(record.mapValueRecord, { depth: depth + 1, fixedKeyValue });
+        }
+        if (prop === "has") return () => true;
+        if (prop === "keys") return () => [fixedKeyValue];
+        if (prop === "values") {
+          return () => [createRecordingProxy(record.mapValueRecord, { depth: depth + 1, fixedKeyValue })];
+        }
+        if (prop === "entries") {
+          return () => [[fixedKeyValue, createRecordingProxy(record.mapValueRecord, { depth: depth + 1, fixedKeyValue })]];
+        }
+        return () => proxy;
+      }
+
+      // Check Set methods (when not already Map)
+      if (SET_METHODS.has(prop) && !record.isMap) {
+        record.isSet = true;
+        record.methods.add(prop);
+        if (prop === "has") return () => true;
+        if (prop === "values") return () => [fixedKeyValue];
+        return () => proxy;
+      }
+
+      // Check Array methods (skip if already known to be a string from string-only methods)
+      if (ARRAY_METHODS.has(prop) && !record.isString) {
+        record.isArray = true;
+        record.methods.add(prop);
+        if (!record.arrayElemRecord) record.arrayElemRecord = createShapeRecord("item");
+        if (
+          prop === "map" ||
+          prop === "filter" ||
+          prop === "find" ||
+          prop === "some" ||
+          prop === "every" ||
+          prop === "forEach" ||
+          prop === "flatMap"
+        ) {
+          return (cb) => {
+            const elemProxy = createRecordingProxy(record.arrayElemRecord, {
+              depth: depth + 1,
+              fixedKeyValue,
+            });
+            const arr = [elemProxy];
+            return arr[prop](cb);
+          };
+        }
+        if (prop === "reduce") {
+          return (cb, init) => {
+            const elemProxy = createRecordingProxy(record.arrayElemRecord, {
+              depth: depth + 1,
+              fixedKeyValue,
+            });
+            return init !== undefined ? cb(init, elemProxy, 0, [elemProxy]) : elemProxy;
+          };
+        }
+        if (prop === "includes") return () => true;
+        if (prop === "indexOf") return () => 0;
+        if (prop === "slice" || prop === "concat") {
+          return () => [createRecordingProxy(record.arrayElemRecord, { depth: depth + 1, fixedKeyValue })];
+        }
+        if (prop === "join") return () => fixedKeyValue;
+        return () => 1;
+      }
+
+      if (prop === "length") {
+        record.methods.add("length");
+        return record.isArray ? 1 : fixedKeyValue.length;
+      }
+      if (prop === "size") {
+        record.methods.add("size");
+        return 1;
+      }
+
+      // Nested property access!
+      if (!record.props.has(prop)) {
+        record.props.set(prop, createShapeRecord(prop));
+      }
+      const childRecord = record.props.get(prop);
+
+      // For key-like primitive properties (e.g. `id`), return a concrete string so
+      // `previousRowsById.get(row.id)` matches the Map key `"sym_0"`!
+      if (prop === "id" || prop === "key") {
+        childRecord.isString = true;
+        return fixedKeyValue;
+      }
+
+      return createRecordingProxy(childRecord, { depth: depth + 1, fixedKeyValue });
+    },
+    ownKeys() {
+      return [...record.props.keys()];
+    },
+    getOwnPropertyDescriptor(_t, prop) {
+      if (record.props.has(prop)) {
+        return { enumerable: true, configurable: true, value: fixedKeyValue };
+      }
+      return undefined;
+    },
+  });
+
+  return proxy;
+}
+
+function recordToSchema(record, propName = null) {
+  if (record.isArray) {
+    return {
+      kind: "array",
+      element: record.arrayElemRecord ? recordToSchema(record.arrayElemRecord) : { kind: "string" },
+    };
+  }
+  if (record.isMap) {
+    return {
+      kind: "map",
+      key: { kind: "string" },
+      value: record.mapValueRecord ? recordToSchema(record.mapValueRecord) : { kind: "string" },
+    };
+  }
+  if (record.isSet) {
+    return { kind: "set", element: { kind: "string" } };
+  }
+  if (record.props.size > 0) {
+    const props = {};
+    for (const [k, child] of record.props.entries()) {
+      props[k] = { schema: recordToSchema(child, k), optional: false };
+    }
+    return { kind: "object", props };
+  }
+  if (record.isString) return { kind: "string" };
+  if (record.isNumber) return { kind: "number" };
+  const guessed = inferPrimitiveKindFromName(propName ?? record.name);
+  return { kind: guessed };
+}
+
+function schemaNeedsDiscovery(schema) {
+  if (!schema) return true;
+  if (
+    schema.kind === "async-client" ||
+    schema.kind === "function" ||
+    schema.kind === "react-node"
+  ) {
+    return false;
+  }
+  if (schema.kind === "external" || schema.kind === "unknown") return true;
+  if (schema.kind === "array" || schema.kind === "set") return schemaNeedsDiscovery(schema.element);
+  if (schema.kind === "map" || schema.kind === "record") {
+    return schemaNeedsDiscovery(schema.key) || schemaNeedsDiscovery(schema.value);
+  }
+  if (schema.kind === "object") {
+    return Object.values(schema.props ?? {}).some((p) => schemaNeedsDiscovery(p.schema));
+  }
+  if (schema.kind === "union") {
+    return (schema.members ?? []).some((m) => schemaNeedsDiscovery(m));
+  }
+  return false;
+}
+
+function buildAsyncClientProxyFromSchema(schema, { propName = null, ioBoundary = null, mode = "active" } = {}) {
+  const clientName = schema.name ?? propName ?? "client";
+  const methods = {};
+
+  for (const m of schema.asyncMethods ?? []) {
+    const retSchema = m.returnSchema;
+    methods[m.name] = () => {
+      if (!retSchema || retSchema.kind === "unknown" || retSchema.kind === "external") {
+        return { ok: true, id: "sym_0" };
+      }
+      return generateValueFromSchema(retSchema, { mode, propName: m.name, ioBoundary });
+    };
+  }
+
+  for (const m of schema.syncMethods ?? []) {
+    const retSchema = m.returnSchema;
+    methods[m.name] = () =>
+      generateValueFromSchema(retSchema, { mode, propName: m.name, ioBoundary });
+  }
+
+  for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+    methods[k] = generateValueFromSchema(propInfo.schema, { mode, propName: k, ioBoundary });
+  }
+
+  if (ioBoundary && typeof ioBoundary.createClientProxy === "function") {
+    return ioBoundary.createClientProxy(clientName, { methods });
+  }
+  return createSymbolicClientProxy(clientName, { methods });
+}
+
+export function hasAsyncClientSchema(schema) {
+  if (!schema || typeof schema !== "object") return false;
+  if (schema.kind === "async-client") return true;
+  if (schema.kind === "object") {
+    return Object.values(schema.props ?? {}).some((p) => hasAsyncClientSchema(p.schema));
+  }
+  if (schema.kind === "union") {
+    return (schema.members ?? []).some((m) => hasAsyncClientSchema(m));
+  }
+  return false;
+}
+
+function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null) {
+  if (schema?.kind === "async-client") {
+    return buildAsyncClientProxyFromSchema(schema, { propName: tagPrefix, ioBoundary });
+  }
+  if (!schema || schema.kind === "unknown" || schema.kind === "external") {
+    const tag = schema?.name ? `ext:${schema.name}` : tagPrefix;
+    if (!recordsByTag.has(tag)) recordsByTag.set(tag, createShapeRecord(schema?.name ?? tagPrefix));
+    return createRecordingProxy(recordsByTag.get(tag), { fixedKeyValue: "sym_0" });
+  }
+  if (schema.kind === "string") return "sym_0";
+  if (schema.kind === "number") return 1;
+  if (schema.kind === "boolean") return true;
+  if (schema.kind === "literal") return schema.value;
+  if (schema.kind === "null") return null;
+  if (schema.kind === "undefined") return undefined;
+  if (schema.kind === "function") return () => {};
+  if (schema.kind === "react-node") return "sym_node";
+  if (schema.kind === "array") {
+    return [buildProbeValue(schema.element, recordsByTag, `${tagPrefix}[]`)];
+  }
+  if (schema.kind === "map") {
+    const key = schema.key?.kind === "number" ? 0 : "sym_0";
+    const val = buildProbeValue(schema.value, recordsByTag, `${tagPrefix}.val`);
+    return new Map([[key, val]]);
+  }
+  if (schema.kind === "set") {
+    return new Set([buildProbeValue(schema.element, recordsByTag, `${tagPrefix}.el`)]);
+  }
+  if (schema.kind === "object") {
+    const obj = {};
+    for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+      obj[k] = buildProbeValue(propInfo.schema, recordsByTag, `${tagPrefix}.${k}`);
+    }
+    return obj;
+  }
+  if (schema.kind === "union" && schema.members?.length > 0) {
+    return buildProbeValue(schema.members[0], recordsByTag, tagPrefix);
+  }
+  return "sym_0";
+}
+
+function mergeDiscoveredIntoSchema(schema, recordsByTag, tagPrefix) {
+  if (!schema || schema.kind === "unknown" || schema.kind === "external") {
+    const tag = schema?.name ? `ext:${schema.name}` : tagPrefix;
+    const rec = recordsByTag.get(tag);
+    if (rec && (rec.props.size > 0 || rec.isArray || rec.isMap || rec.isSet || rec.isString || rec.isNumber)) {
+      return recordToSchema(rec, schema?.name);
+    }
+    return schema ?? { kind: "unknown" };
+  }
+  if (schema.kind === "array") {
+    return { ...schema, element: mergeDiscoveredIntoSchema(schema.element, recordsByTag, `${tagPrefix}[]`) };
+  }
+  if (schema.kind === "map") {
+    return {
+      ...schema,
+      key: mergeDiscoveredIntoSchema(schema.key, recordsByTag, `${tagPrefix}.key`),
+      value: mergeDiscoveredIntoSchema(schema.value, recordsByTag, `${tagPrefix}.val`),
+    };
+  }
+  if (schema.kind === "set") {
+    return { ...schema, element: mergeDiscoveredIntoSchema(schema.element, recordsByTag, `${tagPrefix}.el`) };
+  }
+  if (schema.kind === "object") {
+    const props = {};
+    for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+      props[k] = {
+        ...propInfo,
+        schema: mergeDiscoveredIntoSchema(propInfo.schema, recordsByTag, `${tagPrefix}.${k}`),
+      };
+    }
+    return { ...schema, props };
+  }
+  return schema;
+}
+
+/**
+ * Run `rawFn` once with recording Proxy values for any `unknown` or `external`
+ * schema nodes, returning refined parameter schemas with discovered nested shapes.
+ */
+export function discoverShapeWithProxy(rawFn, params) {
+  const needs = params.some((p) => schemaNeedsDiscovery(p.schema));
+  if (!needs || typeof rawFn !== "function") return params;
+
+  const recordsByTag = new Map();
+  const probeArgs = params.map((p, i) => buildProbeValue(p.schema, recordsByTag, `p${i}`));
+
+  try {
+    const ret = rawFn(...probeArgs);
+    if (ret && typeof ret.catch === "function") ret.catch(() => {});
+  } catch {
+    // Expected if proxy hits an unsupported operation; recorded accesses remain valid.
+  }
+
+  return params.map((p, i) => ({
+    ...p,
+    schema: mergeDiscoveredIntoSchema(p.schema, recordsByTag, `p${i}`),
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Seed Synthesis & Correlated Variant Generation
+// ---------------------------------------------------------------------------
+
+function makeSampleString(propName, index = 0) {
+  if (propName && /className/i.test(propName)) {
+    return "sym-class";
+  }
+  if (propName && /^(to|route|pathname)$/i.test(propName)) {
+    return `/item/${index}`;
+  }
+  if (propName && /href|url/i.test(propName)) {
+    return `http://127.0.0.1:3000/item/${index}`;
+  }
+  if (propName && /host/i.test(propName)) {
+    return "remote.example.com";
+  }
+  if (propName && /^(id|key)$/i.test(propName)) {
+    return `r${index}`;
+  }
+  if (propName && /command|cmd/i.test(propName)) {
+    return `cmd_${index}`;
+  }
+  if (propName && /shortcut/i.test(propName)) {
+    return "Mod+K";
+  }
+  if (propName && /scope/i.test(propName)) {
+    return "global";
+  }
+  if (propName && /kind|type/i.test(propName)) {
+    return "item";
+  }
+  return index === 0 ? "sample" : `sample_${index}`;
+}
+
+function generateValueFromSchema(schema, { mode = "minimal", propName = null, index = 0, hint = null, ioBoundary = null } = {}) {
+  if (!schema) return mode === "minimal" ? "" : "sample";
+
+  if (schema.kind === "async-client") {
+    return buildAsyncClientProxyFromSchema(schema, { propName, ioBoundary, mode: "active" });
+  }
+
+  if (mode === "minimal") {
+    if (schema.optional) return undefined;
+    if (schema.nullable) return null;
+  }
+
+  switch (schema.kind) {
+    case "string":
+      if (mode === "minimal") {
+        if (hint?.literals?.size > 0) {
+          const firstStr = [...hint.literals].find((l) => typeof l === "string");
+          if (firstStr !== undefined) return firstStr;
+        }
+        return "";
+      }
+      return makeSampleString(propName, index);
+    case "number":
+      return mode === "minimal" ? 0 : index + 1;
+    case "boolean":
+      return mode === "minimal" ? false : true;
+    case "bigint":
+      return mode === "minimal" ? 0n : BigInt(index + 1);
+    case "undefined":
+      return undefined;
+    case "null":
+      return null;
+    case "function": {
+      const retSchema = schema.returnSchema;
+      if (!retSchema || retSchema.kind === "undefined" || retSchema.kind === "null") {
+        return () => {};
+      }
+      return () => generateValueFromSchema(retSchema, { mode, propName, index, ioBoundary });
+    }
+    case "react-node":
+      return mode === "minimal" ? null : `node_${index}`;
+    case "literal":
+      return schema.value;
+    case "union": {
+      if (schema.members?.length > 0) {
+        return generateValueFromSchema(schema.members[0], { mode, propName, index, hint });
+      }
+      return mode === "minimal" ? "" : "sample";
+    }
+    case "array": {
+      if (mode === "minimal") return [];
+      const el0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0 });
+      const el1 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 1 });
+      return [el0, el1];
+    }
+    case "map": {
+      if (mode === "minimal") return new Map();
+      const k0 = schema.key?.kind === "number" ? 0 : makeSampleString("id", 0);
+      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0 });
+      return new Map([[k0, v0]]);
+    }
+    case "set": {
+      if (mode === "minimal") return new Set();
+      const e0 = generateValueFromSchema(schema.element, { mode: "active", propName, index: 0 });
+      return new Set([e0]);
+    }
+    case "record": {
+      if (mode === "minimal") return {};
+      const v0 = generateValueFromSchema(schema.value, { mode: "active", propName, index: 0 });
+      return { k0: v0 };
+    }
+    case "tuple": {
+      return (schema.elements ?? []).map((el, i) =>
+        generateValueFromSchema(el, { mode, propName, index: i }),
+      );
+    }
+    case "object": {
+      const obj = {};
+      for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+        const subSchema = propInfo.optional ? { ...propInfo.schema, optional: true } : propInfo.schema;
+        obj[k] = generateValueFromSchema(subSchema, { mode, propName: k, index, ioBoundary });
+      }
+      return obj;
+    }
+    case "external":
+    case "unknown":
+    default: {
+      if (hint?.literals?.size > 0) {
+        const first = [...hint.literals][0];
+        return mode === "minimal" ? first : `${first}_alt`;
+      }
+      return mode === "minimal" ? "" : makeSampleString(propName, index);
+    }
+  }
+}
+
+function findObjectKeyField(objSchema) {
+  if (!objSchema || objSchema.kind !== "object") return null;
+  const keys = Object.keys(objSchema.props ?? {});
+  for (const preferred of ["id", "key", "command", "name"]) {
+    if (keys.includes(preferred)) return preferred;
+  }
+  for (const k of keys) {
+    if (objSchema.props[k]?.schema?.kind === "string") return k;
+  }
+  return keys[0] ?? null;
+}
+
+function mutateNonKeyField(obj, keyField) {
+  const copy = { ...obj };
+  let mutated = false;
+  for (const [k, v] of Object.entries(copy)) {
+    if (k === keyField) continue;
+    if (typeof v === "string") {
+      copy[k] = `${v}_changed`;
+      mutated = true;
+      break;
+    }
+    if (typeof v === "number") {
+      copy[k] = v + 99;
+      mutated = true;
+      break;
+    }
+    if (typeof v === "boolean") {
+      copy[k] = !v;
+      mutated = true;
+      break;
+    }
+  }
+  if (!mutated) copy.__diff = "changed";
+  return copy;
+}
+
+function generateObjectCorrelatedVariants(objSchema) {
+  const variants = [];
+  if (!objSchema || objSchema.kind !== "object") return variants;
+
+  const props = objSchema.props ?? {};
+  const arrayProps = [];
+  const mapProps = [];
+  const setProps = [];
+  const scalarProps = [];
+
+  for (const [k, info] of Object.entries(props)) {
+    const s = info.schema;
+    if (s.kind === "array") arrayProps.push([k, s]);
+    else if (s.kind === "map") mapProps.push([k, s]);
+    else if (s.kind === "set") setProps.push([k, s]);
+    else if (s.kind === "string" || s.kind === "number") scalarProps.push([k, s]);
+  }
+
+  // Correlated Pattern A: Array<Object> + Map<K, Object>
+  if (arrayProps.length > 0 && mapProps.length > 0) {
+    for (const [arrKey, arrSchema] of arrayProps) {
+      if (arrSchema.element?.kind !== "object") continue;
+      const keyField = findObjectKeyField(arrSchema.element);
+      if (!keyField) continue;
+
+      const base = generateValueFromSchema(objSchema, { mode: "active", index: 0 });
+      const item0 = generateValueFromSchema(arrSchema.element, { mode: "active", index: 0 });
+      const id0 = item0[keyField] ?? "r0";
+      item0[keyField] = id0;
+
+      // Variant 1: Correlated identical copy (same key, equal fields)
+      const equalVariant = { ...base, [arrKey]: [item0] };
+      for (const [mapKey] of mapProps) {
+        equalVariant[mapKey] = new Map([[id0, { ...item0 }]]);
+      }
+      variants.push(equalVariant);
+
+      // Variant 2: Correlated modified non-key field (triggers diff / cache-miss branch)
+      const diffFieldVariant = { ...base, [arrKey]: [{ ...item0 }] };
+      for (const [mapKey] of mapProps) {
+        diffFieldVariant[mapKey] = new Map([[id0, mutateNonKeyField(item0, keyField)]]);
+      }
+      variants.push(diffFieldVariant);
+
+      // Variant 3: Correlated same-signature + different extra payload (triggers deep-diff / JSON.stringify)
+      const deepDiffVariant = { ...base, [arrKey]: [{ ...item0, payload: "a" }] };
+      for (const [mapKey] of mapProps) {
+        deepDiffVariant[mapKey] = new Map([[id0, { ...item0, payload: "b" }]]);
+      }
+      variants.push(deepDiffVariant);
+    }
+  }
+
+  // Correlated Pattern B: Scalar field K + Array<Object> containing field K (e.g. `command` + `defaults: Array<{ command, ... }>`)
+  if (arrayProps.length > 0 && scalarProps.length > 0) {
+    for (const [arrKey, arrSchema] of arrayProps) {
+      if (arrSchema.element?.kind !== "object") continue;
+      const elemProps = arrSchema.element.props ?? {};
+      for (const [scalarKey] of scalarProps) {
+        if (!elemProps[scalarKey]) continue;
+        const base = generateValueFromSchema(objSchema, { mode: "active", index: 0 });
+        const item0 = generateValueFromSchema(arrSchema.element, { mode: "active", index: 0 });
+        const item1 = generateValueFromSchema(arrSchema.element, { mode: "active", index: 0 });
+        const sharedVal = base[scalarKey];
+        item0[scalarKey] = sharedVal;
+        item1[scalarKey] = typeof sharedVal === "string" ? `${sharedVal}_1` : Number(sharedVal) + 1;
+        variants.push({
+          ...base,
+          [arrKey]: [item0, item1],
+        });
+      }
+    }
+  }
+
+  // Correlated Pattern C: Array<Object> + Set<K>
+  if (arrayProps.length > 0 && setProps.length > 0) {
+    for (const [arrKey, arrSchema] of arrayProps) {
+      if (arrSchema.element?.kind !== "object") continue;
+      const keyField = findObjectKeyField(arrSchema.element);
+      if (!keyField) continue;
+      const base = generateValueFromSchema(objSchema, { mode: "active", index: 0 });
+      const item0 = generateValueFromSchema(arrSchema.element, { mode: "active", index: 0 });
+      const setVariant = { ...base, [arrKey]: [item0] };
+      for (const [setKey] of setProps) {
+        setVariant[setKey] = new Set([item0[keyField]]);
+      }
+      variants.push(setVariant);
+    }
+  }
+
+  return variants;
+}
+
+function generateParamVariants(param, hint, { ioBoundary = null } = {}) {
+  const variants = [];
+  const schema = param.schema;
+
+  // Always include an active/populated variant
+  variants.push(generateValueFromSchema(schema, { mode: "active", propName: param.name, hint, ioBoundary }));
+
+  // Union members (discriminated unions or literal unions)
+  if (schema.kind === "union" && schema.members?.length > 1) {
+    for (const member of schema.members) {
+      variants.push(generateValueFromSchema(member, { mode: "active", propName: param.name, hint, ioBoundary }));
+    }
+  }
+
+  // Correlated object variants
+  if (schema.kind === "object") {
+    variants.push(...generateObjectCorrelatedVariants(schema));
+  }
+
+  // Body literal variants (e.g. `initiator === "user"` -> also try non-matching `"other"`)
+  if (hint?.literals?.size > 0) {
+    for (const lit of hint.literals) {
+      variants.push(lit);
+      if (typeof lit === "string") variants.push(`${lit}_other`);
+    }
+  }
+
+  return variants;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Generic Parametric Scaler
+// ---------------------------------------------------------------------------
+
+function detectVaryingKeyField(arr, parentObj = null) {
+  if (!Array.isArray(arr) || arr.length === 0) return null;
+  const first = arr[0];
+  if (!first || typeof first !== "object") return null;
+
+  // If a parent object has a scalar field matching a field on the element, that's the key!
+  if (parentObj && typeof parentObj === "object") {
+    for (const [k, v] of Object.entries(parentObj)) {
+      if ((typeof v === "string" || typeof v === "number") && k in first) {
+        return k;
+      }
+    }
+  }
+
+  // If arr has >=2 elements, find a field that differs between element 0 and element 1
+  if (arr.length >= 2 && arr[1] && typeof arr[1] === "object") {
+    for (const k of Object.keys(first)) {
+      if (first[k] !== arr[1][k] && (typeof first[k] === "string" || typeof first[k] === "number")) {
+        return k;
+      }
+    }
+  }
+
+  for (const preferred of ["id", "key", "path", "childId", "gen", "command", "name", "label"]) {
+    if (preferred in first) return preferred;
+  }
+  return null;
+}
+
+function cloneElementWithIndex(sample, index, keyField, preserveFirstKeyValue = null) {
+  if (!sample || typeof sample !== "object") {
+    return typeof sample === "string" ? `${sample}_${index}` : sample;
+  }
+  const clone = { ...sample };
+  for (const [k, v] of Object.entries(clone)) {
+    if (k === keyField) {
+      if (index === 0 && preserveFirstKeyValue !== null) {
+        clone[k] = preserveFirstKeyValue;
+      } else if (typeof v === "string") {
+        clone[k] = `r_${index}`;
+      } else if (typeof v === "number") {
+        clone[k] = index;
+      }
+    } else if (
+      typeof v === "number" &&
+      /(seq|sequence|index|idx|At|Start|End)$/i.test(k)
+    ) {
+      clone[k] = v + index;
+    }
+  }
+  return clone;
+}
+
+function isPlainScalableObject(v) {
+  return (
+    Boolean(v) &&
+    typeof v === "object" &&
+    !Array.isArray(v) &&
+    !(v instanceof Map) &&
+    !(v instanceof Set) &&
+    !(v instanceof Date) &&
+    !(v instanceof RegExp)
+  );
+}
+
+function objectHasCollection(obj, depth = 0) {
+  if (!isPlainScalableObject(obj) || depth > 2) return false;
+  return Object.values(obj).some(
+    (v) =>
+      Array.isArray(v) ||
+      v instanceof Map ||
+      v instanceof Set ||
+      (depth < 2 && isPlainScalableObject(v) && objectHasCollection(v, depth + 1)),
+  );
+}
+
+function scaleObjectWithCollections(tmpl, n, depth = 0) {
+  const result = { ...tmpl };
+  const arrayEntries = Object.entries(tmpl).filter(([, v]) => Array.isArray(v));
+  const mapEntries = Object.entries(tmpl).filter(([, v]) => v instanceof Map);
+  const setEntries = Object.entries(tmpl).filter(([, v]) => v instanceof Set);
+  const nestedObjEntries =
+    depth < 2
+      ? Object.entries(tmpl).filter(
+          ([, v]) => isPlainScalableObject(v) && objectHasCollection(v, depth + 1),
+        )
+      : [];
+
+  // Build scaled arrays and record generated keys for lockstep Map/Set scaling
+  let primaryKeys = null;
+  let primaryKeyField = null;
+
+  for (const [arrKey, arrVal] of arrayEntries) {
+    const sample = arrVal[0] ?? { id: "r_0" };
+    const keyField = detectVaryingKeyField(arrVal, tmpl);
+    const parentMatchVal =
+      keyField && (typeof tmpl[keyField] === "string" || typeof tmpl[keyField] === "number")
+        ? tmpl[keyField]
+        : null;
+
+    const scaledArr = [];
+    const keys = [];
+    for (let i = 0; i < n; i++) {
+      const item = cloneElementWithIndex(sample, i, keyField, parentMatchVal);
+      scaledArr.push(item);
+      if (keyField && item && typeof item === "object") {
+        keys.push(item[keyField]);
+      } else {
+        keys.push(`r_${i}`);
+      }
+    }
+    result[arrKey] = scaledArr;
+    if (!primaryKeys) {
+      primaryKeys = keys;
+      primaryKeyField = keyField;
+    }
+  }
+
+  for (const [nestedKey, nestedVal] of nestedObjEntries) {
+    result[nestedKey] = scaleObjectWithCollections(nestedVal, n, depth + 1);
+  }
+
+  for (const [mapKey, mapVal] of mapEntries) {
+    const sampleVal = [...mapVal.values()][0] ?? { id: "r_0" };
+    const scaledMap = new Map();
+    for (let i = 0; i < n; i++) {
+      const key = primaryKeys ? primaryKeys[i] : `r_${i}`;
+      const val =
+        sampleVal && typeof sampleVal === "object"
+          ? cloneElementWithIndex(sampleVal, i, primaryKeyField ?? "id", i === 0 ? key : null)
+          : sampleVal;
+      if (val && typeof val === "object" && (primaryKeyField ?? "id") in val) {
+        val[primaryKeyField ?? "id"] = key;
+      }
+      scaledMap.set(key, val);
+    }
+    result[mapKey] = scaledMap;
+  }
+
+  for (const [setKey, setVal] of setEntries) {
+    const scaledSet = new Set();
+    for (let i = 0; i < n; i++) {
+      scaledSet.add(primaryKeys ? primaryKeys[i] : `r_${i}`);
+    }
+    result[setKey] = scaledSet;
+  }
+
+  return result;
+}
+
+function makeStringScaler(strategy) {
+  if (strategy === "extend_whitespace") {
+    return (tmpl, n) => {
+      const base = typeof tmpl === "string" && tmpl.length > 0 ? tmpl : "sample ";
+      return base + " ".repeat(n);
+    };
+  }
+  return (tmpl, n) => {
+    const base = typeof tmpl === "string" && tmpl.length > 0 ? tmpl : "sample";
+    return Array.from({ length: n }, () => base).join(" ");
+  };
+}
+
+function chooseBestStringStrategy(tmpl, inst, instFn, wrapArg) {
+  if (!inst || !instFn) return "repeat_tokens";
+
+  const strategies = ["repeat_tokens"];
+  if (typeof tmpl === "string" && /\s$/.test(tmpl)) {
+    strategies.push("extend_whitespace");
+  }
+  if (strategies.length === 1) return strategies[0];
+
+  let bestStrategy = strategies[0];
+  let bestGrowth = -1;
+
+  for (const strat of strategies) {
+    const scaler = makeStringScaler(strat);
+    const measure = (n) => {
+      inst.resetTrace();
+      try {
+        const ret = invokeSynthesized(instFn, wrapArg(scaler(tmpl, n)));
+        if (ret && typeof ret.catch === "function") ret.catch(() => {});
+      } catch {
+        return 0;
+      }
+      let units = 0;
+      for (const u of inst.trace.fnSelfUnits.values()) units += u;
+      return units;
+    };
+    const u16 = measure(16);
+    const u32 = measure(32);
+    const growth = u16 > 0 ? u32 / u16 : 0;
+    if (growth > bestGrowth) {
+      bestGrowth = growth;
+      bestStrategy = strat;
+    }
+  }
+  return bestStrategy;
+}
+
+/**
+ * Create a generic parametric scaler `scaleInput(template, n)` for any synthesized input.
+ */
+export function createGenericScaler({ inst = null, instFn = null } = {}) {
+  const stringStrategyCache = new WeakMap();
+  let cachedTopStringStrategy = null;
+
+  return function scaleInput(tmpl, n) {
+    // Multi-parameter tuple
+    if (isMultiArg(tmpl)) {
+      const args = tmpl.args;
+      // 1. Look for a collection or object-with-collection arg
+      const colIdx = args.findIndex(
+        (a) => Array.isArray(a) || a instanceof Map || a instanceof Set || objectHasCollection(a),
+      );
+      if (colIdx !== -1) {
+        const nextArgs = args.slice();
+        nextArgs[colIdx] = scaleInput(args[colIdx], n);
+        return makeMultiArg(nextArgs);
+      }
+
+      // 2. Look for a string arg (prefer the longest string arg)
+      let strIdx = -1;
+      let maxLen = -1;
+      for (let i = 0; i < args.length; i++) {
+        if (typeof args[i] === "string" && args[i].length > maxLen) {
+          maxLen = args[i].length;
+          strIdx = i;
+        }
+      }
+      if (strIdx !== -1) {
+        let strat = stringStrategyCache.get(tmpl);
+        if (!strat) {
+          strat = chooseBestStringStrategy(args[strIdx], inst, instFn, (s) => {
+            const copy = args.slice();
+            copy[strIdx] = s;
+            return makeMultiArg(copy);
+          });
+          stringStrategyCache.set(tmpl, strat);
+        }
+        const nextArgs = args.slice();
+        nextArgs[strIdx] = makeStringScaler(strat)(args[strIdx], n);
+        return makeMultiArg(nextArgs);
+      }
+
+      // 3. Fallback: batch multi-arg calls
+      return makeBatch(Array.from({ length: n }, () => tmpl));
+    }
+
+    // String
+    if (typeof tmpl === "string") {
+      if (!cachedTopStringStrategy) {
+        cachedTopStringStrategy = chooseBestStringStrategy(tmpl, inst, instFn, (s) => s);
+      }
+      return makeStringScaler(cachedTopStringStrategy)(tmpl, n);
+    }
+
+    // Array
+    if (Array.isArray(tmpl)) {
+      const sample = tmpl[0] ?? "item";
+      const keyField = detectVaryingKeyField(tmpl);
+      return Array.from({ length: n }, (_, i) => cloneElementWithIndex(sample, i, keyField));
+    }
+
+    // Map
+    if (tmpl instanceof Map) {
+      const sampleVal = [...tmpl.values()][0] ?? "val";
+      const out = new Map();
+      for (let i = 0; i < n; i++) out.set(`r_${i}`, sampleVal);
+      return out;
+    }
+
+    // Set
+    if (tmpl instanceof Set) {
+      return new Set(Array.from({ length: n }, (_, i) => `r_${i}`));
+    }
+
+    // Plain object with collections -> scale collections in lockstep
+    if (objectHasCollection(tmpl)) {
+      return scaleObjectWithCollections(tmpl, n);
+    }
+
+    // Non-collection scalar object or primitive -> batch N invocations
+    return makeBatch(Array.from({ length: n }, () => tmpl));
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. End-to-end Zero-Hint Synthesizer Entry Point
+// ---------------------------------------------------------------------------
+
+/**
+ * Automatically infer parameter shapes (via TypeScript AST + recursive Proxy probing),
+ * synthesize initial seed + correlated seed variants, and build a generic parametric
+ * scaler + invoker for any exported function — with ZERO manual hints.
+ */
+export function autoSynthesizeForFunction({
+  sourceText,
+  filename = "target.ts",
+  exportName,
+  rawFn,
+  inst = null,
+  instFn = null,
+  extraTypeSources = [],
+  ioBoundary = null,
+}) {
+  const inferred = inferParameterSchemas(sourceText, filename, exportName, { extraTypeSources });
+  const refinedParams = discoverShapeWithProxy(rawFn, inferred.params);
+
+  const paramCount = refinedParams.length;
+  const asyncClientParams = refinedParams
+    .filter((p) => hasAsyncClientSchema(p.schema))
+    .map((p) => ({ name: p.name, typeName: p.schema.name ?? p.name }));
+  let initialInput;
+  const seedVariants = [];
+
+  if (paramCount === 0) {
+    initialInput = undefined;
+  } else if (paramCount === 1) {
+    const p = refinedParams[0];
+    const hint = inferred.bodyHints.get(p.name) ?? null;
+    initialInput = generateValueFromSchema(p.schema, { mode: "minimal", propName: p.name, hint, ioBoundary });
+    seedVariants.push(...generateParamVariants(p, hint, { ioBoundary }));
+  } else {
+    const minArgs = refinedParams.map((p) =>
+      generateValueFromSchema(p.schema, {
+        mode: "minimal",
+        propName: p.name,
+        hint: inferred.bodyHints.get(p.name) ?? null,
+        ioBoundary,
+      }),
+    );
+    initialInput = makeMultiArg(minArgs);
+
+    const activeArgs = refinedParams.map((p) =>
+      generateValueFromSchema(p.schema, {
+        mode: "active",
+        propName: p.name,
+        hint: inferred.bodyHints.get(p.name) ?? null,
+        ioBoundary,
+      }),
+    );
+    seedVariants.push(makeMultiArg(activeArgs));
+
+    // Per-parameter variant combinations
+    for (let i = 0; i < refinedParams.length; i++) {
+      const p = refinedParams[i];
+      const pVariants = generateParamVariants(p, inferred.bodyHints.get(p.name) ?? null, { ioBoundary });
+      for (const pv of pVariants) {
+        const combo = activeArgs.slice();
+        combo[i] = pv;
+        seedVariants.push(makeMultiArg(combo));
+      }
+    }
+  }
+
+  const scaleInput = createGenericScaler({ inst, instFn });
+
+  return {
+    exportName,
+    paramCount,
+    paramNames: inferred.paramNames,
+    params: refinedParams,
+    asyncClientParams,
+    bodyHints: inferred.bodyHints,
+    initialInput,
+    seedVariants,
+    invoke: invokeSynthesized,
+    scaleInput,
+  };
+}

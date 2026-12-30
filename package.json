@@ -1,7 +1,7 @@
 {
   "name": "perf-lab",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Experimental performance profiling, context-switch, React, SQL, and V8 bytecode/deopt analysis tools for TypeScript/JavaScript codebases",
   "type": "module",
   "packageManager": "pnpm@9.15.0",
@@ -31,6 +31,7 @@
     "subprocess-scan": "node packages/subprocess-redundancy/src/cli.mjs",
     "v8-bytecode-scan": "node packages/v8-bytecode-scanner/src/cli.mjs",
     "v8-deopt-mine": "node packages/v8-deopt-miner/src/cli.mjs",
+    "symbolic-profile": "node packages/symbolic-profiler/src/cli.mjs",
     "react-blast-scan": "node packages/react-blast-radius/src/cli.mjs",
     "react-bundle-scan": "node packages/react-bundle-leaks/src/cli.mjs",
     "react-effects-scan": "node packages/react-effect-cascades/src/cli.mjs",
