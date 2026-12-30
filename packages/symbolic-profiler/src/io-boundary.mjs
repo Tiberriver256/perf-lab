@@ -492,6 +492,30 @@ export function createIoBoundary(options = {}) {
     writeFileSync(filePath) {
       recordOp("fs", "fs.writeFileSync", filePath, config.defaultDiskMs);
     },
+    openSync(filePath) {
+      recordOp("fs", "fs.openSync", filePath, config.defaultDiskMs);
+      return 3;
+    },
+    closeSync() {
+      return undefined;
+    },
+    readSync(_fd, buffer, offset = 0, length = 0) {
+      recordOp("fs", "fs.readSync", "fd", config.defaultDiskMs);
+      if (buffer && typeof buffer.fill === "function" && length > 0) {
+        const n = Math.min(length, 64);
+        buffer.fill(0x20, offset, offset + n);
+        return n;
+      }
+      return 0;
+    },
+    writeSync(_fd, buffer) {
+      recordOp("fs", "fs.writeSync", "fd", config.defaultDiskMs);
+      return typeof buffer === "string" ? buffer.length : buffer?.byteLength ?? 0;
+    },
+    fstatSync() {
+      recordOp("fs", "fs.fstatSync", "fd", config.defaultDiskMs);
+      return makeSyntheticStat({});
+    },
     writeFile(filePath, ...rest) {
       invokeFsCallback(rest, () => {
         recordOp("fs", "fs.writeFile", filePath, config.defaultDiskMs);
@@ -616,10 +640,15 @@ export function createIoBoundary(options = {}) {
       {},
       {
         get(_target, prop) {
+          if (prop === Symbol.toPrimitive) {
+            return (hint) => (hint === "number" ? 0 : "");
+          }
           if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {
             return undefined;
           }
           const method = String(prop);
+          if (method === "toString") return () => "";
+          if (method === "valueOf") return () => 0;
           if (method === "bind") {
             return (...moreArgs) =>
               createStatementProxy(clientName, sql, [...boundArgs, ...moreArgs], latencyOverride);
@@ -701,6 +730,26 @@ export function createIoBoundary(options = {}) {
         name: "item_1",
         value: "sym_1",
         items: [{ id: 1, key: "item_1", name: "item_1", value: "sym_1" }],
+        body: {
+          locked: false,
+          async cancel() {
+            return undefined;
+          },
+          getReader() {
+            let done = false;
+            return {
+              async read() {
+                if (done) return { done: true, value: undefined };
+                done = true;
+                return { done: false, value: new Uint8Array(0) };
+              },
+              async cancel() {
+                done = true;
+              },
+              releaseLock() {},
+            };
+          },
+        },
       };
     }
     return synthesizeDbResult(clientName, m, args);
@@ -718,10 +767,15 @@ export function createIoBoundary(options = {}) {
       {},
       {
         get(_target, prop) {
+          if (prop === Symbol.toPrimitive) {
+            return (hint) => (hint === "number" ? 0 : "");
+          }
           if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {
             return undefined;
           }
           const method = String(prop);
+          if (method === "toString") return () => "";
+          if (method === "valueOf") return () => 0;
           if (disabledMethods.has(method)) {
             return undefined;
           }
@@ -760,6 +814,11 @@ export function createIoBoundary(options = {}) {
           });
           return new Proxy(invokeMethod, {
             get(fnTarget, subProp) {
+              if (subProp === Symbol.toPrimitive) {
+                return (hint) => (hint === "number" ? 0 : "");
+              }
+              if (subProp === "toString") return () => "";
+              if (subProp === "valueOf") return () => 0;
               if (
                 subProp === "then" ||
                 typeof subProp === "symbol" ||

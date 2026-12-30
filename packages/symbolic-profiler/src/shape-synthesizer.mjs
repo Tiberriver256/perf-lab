@@ -926,6 +926,18 @@ export function inferParameterSchemas(
         return schema;
       }
       if (
+        paramName &&
+        /(?:Impl|Fn|Func|Callback|Fetcher|Loader|Resolver|Handler|Predicate|Comparator)$|^fetch[A-Z]|^on[A-Z]/.test(
+          paramName,
+        )
+      ) {
+        return {
+          kind: "function",
+          isFetch: /fetch/i.test(paramName),
+          ...(schema.optional ? { optional: true } : {}),
+        };
+      }
+      if (
         (shortName && LOGGER_TYPE_RE.test(shortName)) ||
         (paramName && LOGGER_PARAM_NAME_RE.test(paramName))
       ) {
@@ -1632,6 +1644,25 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
     case "null":
       return null;
     case "function": {
+      if (schema.isFetch || (propName && /fetch/i.test(propName))) {
+        if (ioBoundary?.globals?.fetch) return ioBoundary.globals.fetch;
+        return async () => ({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: new Headers({ "content-type": "application/json" }),
+          async json() {
+            return { ok: true, data: {} };
+          },
+          async text() {
+            return '{"ok":true,"data":{}}';
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+          body: { async cancel() {} },
+        });
+      }
       const retSchema = schema.returnSchema;
       if (!retSchema || retSchema.kind === "undefined" || retSchema.kind === "null") {
         return () => {};
@@ -2204,6 +2235,10 @@ function makeStringScaler(strategy) {
   }
   return (tmpl, n) => {
     const base = typeof tmpl === "string" && tmpl.length > 0 ? tmpl : "sample";
+    if (/^https?:\/\/\S+$/i.test(base)) {
+      const sep = base.includes("?") ? "&" : "?";
+      return `${base}${sep}n=${n}&pad=${"a".repeat(Math.min(n, 256))}`;
+    }
     return Array.from({ length: n }, () => base).join(" ");
   };
 }

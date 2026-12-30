@@ -34,7 +34,7 @@ const SKIP_DIRS = new Set([
 
 const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs)$/i;
 const TEST_FILE_RE =
-  /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i;
+  /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:ContractSuite|ContractTests)\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i;
 const SCRIPT_FILE_RE = /(?:^|\/)scripts\//i;
 const CLI_ENTRYPOINT_RE =
   /^(?:main|cmd[A-Z]|run[A-Z].*(?:Command|Subcommand|Cli)|start[A-Z].*Server)$/;
@@ -457,10 +457,24 @@ export function computeBottleneckRiskScore(profileResult) {
     reasons.push(`projected-wall (${peakLatencyMs.toFixed(2)}ms)`);
   }
 
+  const hd = profileResult?.hookDiagnostics ?? null;
+  const hasHookCascade = Boolean(hd && (hd.cascadeCapped || hd.effectCascades >= 2));
+  const hasUnstableSnapshot = Boolean(hd && hd.unstableSnapshots >= 1);
+  if (hasHookCascade) {
+    riskScore += hd.cascadeCapped ? 95 : 55 + Math.min(30, hd.effectCascades * 10);
+    reasons.push(
+      `react-hook-cascade (cascades=${hd.effectCascades}${hd.cascadeCapped ? ", capped" : ""})`,
+    );
+  }
+  if (hasUnstableSnapshot) {
+    riskScore += 45;
+    reasons.push(`unstable-external-store-snapshot (${hd.unstableSnapshots})`);
+  }
+
   let riskTier = "low";
-  if (isSuperlinear || (isSerialWaterfall && predictedTotalWallMs >= 100)) {
+  if (isSuperlinear || (isSerialWaterfall && predictedTotalWallMs >= 100) || hd?.cascadeCapped) {
     riskTier = "critical";
-  } else if (isSerialWaterfall || peakLatencyMs >= 50) {
+  } else if (isSerialWaterfall || peakLatencyMs >= 50 || hasHookCascade || hasUnstableSnapshot) {
     riskTier = "high";
   } else if (peakLatencyMs >= 5 || globalAlpha >= 1.1) {
     riskTier = "medium";

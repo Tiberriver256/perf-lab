@@ -72,6 +72,11 @@ import {
   profileReactComponent,
 } from "./react-harness.mjs";
 import {
+  createReactHookDispatcher,
+  createReactHookMock,
+  isReactHookName,
+} from "./react-hook-harness.mjs";
+import {
   bundleBrowserSlice,
   captureChromiumProfile,
   compareProfiles,
@@ -222,6 +227,9 @@ export {
   bundleReactSlice,
   createBrowserGlobals,
   profileReactComponent,
+  createReactHookDispatcher,
+  createReactHookMock,
+  isReactHookName,
   bundleBrowserSlice,
   captureChromiumProfile,
   compareProfiles,
@@ -343,6 +351,12 @@ async function prepareAndSearchTarget({
   const resolvedFilename = filename ?? (file ? path.basename(file) : "target.ts");
 
   const hasMocks = mocks && Object.keys(mocks).length > 0;
+  const isHookTarget = isReactHookName(exportName) && !(mocks && "react" in mocks);
+  const instHookDispatcher = isHookTarget ? createReactHookDispatcher() : null;
+  const rawHookDispatcher = isHookTarget ? createReactHookDispatcher() : null;
+  const effectiveExternal = isHookTarget
+    ? [...new Set([...external, "react"])]
+    : external;
   const shouldBundle =
     bundle === true ||
     (bundle === "auto" &&
@@ -391,7 +405,7 @@ async function prepareAndSearchTarget({
         sourceText,
         repoRoot,
         platform,
-        external,
+        external: effectiveExternal,
         stubs,
         externalizeNodeModules: fastSweep && platform === "node",
       };
@@ -465,7 +479,7 @@ async function prepareAndSearchTarget({
       precompiled = true;
       extraTypeSources = collectImportedTypeSources(file, {
         repoRoot: bundleInfo.repoRoot,
-        ...(fastSweep ? { maxDepth: 2, maxFiles: 24 } : {}),
+        ...(fastSweep ? { maxDepth: 3, maxFiles: 64 } : {}),
       });
 
       if (bundleCacheKey) {
@@ -502,15 +516,22 @@ async function prepareAndSearchTarget({
     rawIoBoundary = createIoBoundary();
   }
 
+  const instMocks = isHookTarget
+    ? { ...mocks, react: createReactHookMock(instHookDispatcher, file) }
+    : mocks;
+  const rawMocks = isHookTarget
+    ? { ...mocks, react: createReactHookMock(rawHookDispatcher, file) }
+    : mocks;
+
   const inst = loadInstrumentedModule(instSource, execFilename, {
-    mocks,
+    mocks: instMocks,
     extraGlobals,
     ioBoundary: instIoBoundary,
     preInstrumented,
     resolveFrom: file ?? null,
   });
   const raw = loadUninstrumentedModule(execSource, execFilename, {
-    mocks,
+    mocks: rawMocks,
     extraGlobals,
     precompiled,
     ioBoundary: rawIoBoundary,
@@ -565,6 +586,16 @@ async function prepareAndSearchTarget({
   }
   if (typeof instFn !== "function" || typeof rawFn !== "function") {
     throw new Error(`Export "${exportName}" not found or not a function in ${resolvedFilename}`);
+  }
+
+  // For React Hooks (`useXxx`), wrap both instrumented and raw functions in a full
+  // multi-render lifecycle (mount -> layout/passive effects + synchronous cascades -> re-render -> cleanup)
+  // so hooks execute legitimately with real memo/effect/store semantics instead of throwing on null dispatcher.
+  if (isHookTarget && instHookDispatcher && rawHookDispatcher) {
+    const bareInstFn = instFn;
+    const bareRawFn = rawFn;
+    instFn = (...args) => instHookDispatcher.runLifecycle(bareInstFn, args, { rerenders: 1 });
+    rawFn = (...args) => rawHookDispatcher.runLifecycle(bareRawFn, args, { rerenders: 1 });
   }
 
   // 0. Zero-hint automatic shape synthesis from ORIGINAL TypeScript source + imported type defs
@@ -677,6 +708,8 @@ async function prepareAndSearchTarget({
     inst,
     instFn,
     rawFn,
+    instHookDispatcher,
+    rawHookDispatcher,
     instIoBoundary,
     resolvedInitialInput,
     resolvedInvoke,
@@ -714,6 +747,8 @@ async function projectSinglePath({
     inst,
     instFn,
     rawFn,
+    instHookDispatcher,
+    rawHookDispatcher,
     instIoBoundary,
     resolvedInvoke,
     resolvedScale,
@@ -961,6 +996,9 @@ export async function profileTarget({
       frameScales: projection.frameScales,
     },
     ioBreakdown,
+    ...(prepared.instHookDispatcher
+      ? { hookDiagnostics: prepared.instHookDispatcher.getStats() }
+      : {}),
     cpuProfile: projection.cpuProfile,
   };
 }
