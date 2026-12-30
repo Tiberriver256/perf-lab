@@ -10,6 +10,133 @@ export function isReactHookName(exportName) {
   return typeof exportName === "string" && /^use[A-Z]/.test(exportName);
 }
 
+/**
+ * Returns true if `exportName` is a PascalCase React component exported from a `.tsx`/`.jsx` file.
+ */
+export function isReactComponentExport(exportName, filename) {
+  return (
+    typeof exportName === "string" &&
+    /^[A-Z][A-Za-z0-9_$]*$/.test(exportName) &&
+    typeof filename === "string" &&
+    /\.[jt]sx$/i.test(filename)
+  );
+}
+
+/**
+ * Create a high-fidelity TanStack Query `QueryClient`-compatible mock object
+ * supporting `getQueryCache`, `getMutationCache`, `getQueriesData`, `defaultQueryOptions`, etc.
+ */
+export function createQueryClientMock() {
+  const dataStore = new Map();
+  const queryCache = {
+    findAll: () => [],
+    getAll: () => [],
+    find: () => undefined,
+    get: () => undefined,
+    subscribe: () => () => {},
+    clear: () => dataStore.clear(),
+  };
+  const mutationCache = {
+    findAll: () => [],
+    getAll: () => [],
+    find: () => undefined,
+    subscribe: () => () => {},
+    clear: () => {},
+  };
+  const keyStr = (k) => {
+    try {
+      return JSON.stringify(k);
+    } catch {
+      return String(k);
+    }
+  };
+  return {
+    getQueryCache: () => queryCache,
+    getMutationCache: () => mutationCache,
+    getQueriesData: () => [...dataStore.entries()].map(([k, v]) => [[k], v]),
+    getQueryData: (key) => dataStore.get(keyStr(key)),
+    getQueryState: () => undefined,
+    setQueryData: (key, updater) => {
+      const ks = keyStr(key);
+      const prev = dataStore.get(ks);
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      dataStore.set(ks, next);
+      return next;
+    },
+    setQueriesData: () => [],
+    invalidateQueries: () => Promise.resolve(),
+    cancelQueries: () => Promise.resolve(),
+    refetchQueries: () => Promise.resolve(),
+    resetQueries: () => Promise.resolve(),
+    removeQueries: () => undefined,
+    fetchQuery: () => Promise.resolve({}),
+    ensureQueryData: () => Promise.resolve({}),
+    prefetchQuery: () => Promise.resolve(),
+    defaultQueryOptions: (opts = {}) => ({ ...opts }),
+    defaultMutationOptions: (opts = {}) => ({ ...opts }),
+    getDefaultOptions: () => ({ queries: {}, mutations: {} }),
+    setDefaultOptions: () => undefined,
+    getQueryDefaults: () => ({}),
+    setQueryDefaults: () => undefined,
+    getMutationDefaults: () => ({}),
+    setMutationDefaults: () => undefined,
+    isFetching: () => 0,
+    isMutating: () => 0,
+    mount: () => undefined,
+    unmount: () => undefined,
+    clear: () => dataStore.clear(),
+  };
+}
+
+function collectRealReactInstances(resolveFrom) {
+  const instances = new Set();
+  if (resolveFrom) {
+    try {
+      const targetReq = createRequire(resolveFrom);
+      const r = targetReq("react");
+      if (r && typeof r === "object") instances.add(r);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    const r = localRequire("react");
+    if (r && typeof r === "object") instances.add(r);
+  } catch {
+    // ignore
+  }
+  return [...instances];
+}
+
+function installRealReactDispatchers(reactInstances, dispatcherHooks) {
+  const restores = [];
+  for (const r of reactInstances) {
+    const r19 = r.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+    if (r19 && typeof r19 === "object" && "H" in r19) {
+      const prev = r19.H;
+      r19.H = dispatcherHooks;
+      restores.push(() => {
+        r19.H = prev;
+      });
+      continue;
+    }
+    const r18 =
+      r.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED?.ReactCurrentDispatcher;
+    if (r18 && typeof r18 === "object" && "current" in r18) {
+      const prev = r18.current;
+      r18.current = dispatcherHooks;
+      restores.push(() => {
+        r18.current = prev;
+      });
+    }
+  }
+  return () => {
+    for (let i = restores.length - 1; i >= 0; i--) {
+      restores[i]();
+    }
+  };
+}
+
 function depsEqual(prevDeps, nextDeps) {
   if (!Array.isArray(prevDeps) || !Array.isArray(nextDeps)) return false;
   if (prevDeps.length !== nextDeps.length) return false;
@@ -43,7 +170,9 @@ function makeFallbackContextProxy(name = "Context") {
  * - `useSyncExternalStore` snapshot stability tracking
  * - Unmount cleanup flush
  */
-export function createReactHookDispatcher() {
+export function createReactHookDispatcher({ resolveFrom = null } = {}) {
+  const realReactInstances = collectRealReactInstances(resolveFrom);
+  let sharedQueryClient = null;
   let slots = [];
   let cursor = 0;
   let isMount = true;
@@ -293,8 +422,21 @@ export function createReactHookDispatcher() {
         if (context._defaultValue !== undefined && context._defaultValue !== null) {
           return context._defaultValue;
         }
+        const ctxName = String(context.displayName ?? "");
+        if (/QueryClient/i.test(ctxName)) {
+          if (!sharedQueryClient) sharedQueryClient = createQueryClientMock();
+          return sharedQueryClient;
+        }
       }
       return makeFallbackContextProxy(context?.displayName ?? "Context");
+    },
+
+    // React 19 `use(Context | Promise)` support
+    use(usable) {
+      if (usable && typeof usable === "object" && ("_currentValue" in usable || "$$typeof" in usable)) {
+        return hooks.useContext(usable);
+      }
+      return usable;
     },
 
     useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot) {
@@ -385,37 +527,20 @@ export function createReactHookDispatcher() {
    */
   function runLifecycle(hookFn, args, { rerenders = 1 } = {}) {
     reset();
+    const restoreRealReact = installRealReactDispatchers(realReactInstances, hooks);
     let result;
-
-    // 1. Mount render
-    beginRender();
-    result = hookFn(...args);
-    finishRender();
-
-    // Flush effects and follow any synchronous setState cascades
-    let cascadeCount = 0;
-    while (flushEffects()) {
-      cascadeCount++;
-      stats.effectCascades++;
-      if (cascadeCount >= MAX_CASCADE_RENDERS) {
-        stats.cascadeCapped = true;
-        break;
-      }
+    try {
+      // 1. Mount render
       beginRender();
       result = hookFn(...args);
       finishRender();
-    }
 
-    // 2. Re-render pass(es) to measure memo stability & effect churn
-    for (let r = 0; r < rerenders; r++) {
-      beginRender();
-      result = hookFn(...args);
-      finishRender();
-      let reCascade = 0;
+      // Flush effects and follow any synchronous setState cascades
+      let cascadeCount = 0;
       while (flushEffects()) {
-        reCascade++;
+        cascadeCount++;
         stats.effectCascades++;
-        if (reCascade >= MAX_CASCADE_RENDERS) {
+        if (cascadeCount >= MAX_CASCADE_RENDERS) {
           stats.cascadeCapped = true;
           break;
         }
@@ -423,11 +548,32 @@ export function createReactHookDispatcher() {
         result = hookFn(...args);
         finishRender();
       }
-    }
 
-    // 3. Unmount cleanup
-    flushCleanups();
-    return result;
+      // 2. Re-render pass(es) to measure memo stability & effect churn
+      for (let r = 0; r < rerenders; r++) {
+        beginRender();
+        result = hookFn(...args);
+        finishRender();
+        let reCascade = 0;
+        while (flushEffects()) {
+          reCascade++;
+          stats.effectCascades++;
+          if (reCascade >= MAX_CASCADE_RENDERS) {
+            stats.cascadeCapped = true;
+            break;
+          }
+          beginRender();
+          result = hookFn(...args);
+          finishRender();
+        }
+      }
+
+      // 3. Unmount cleanup
+      flushCleanups();
+      return result;
+    } finally {
+      restoreRealReact();
+    }
   }
 
   return {
@@ -483,4 +629,26 @@ export function createReactHookMock(dispatcher, resolveFrom = null) {
   };
   mock.default = mock;
   return mock;
+}
+
+const REACT_FRAGMENT = Symbol.for("react.fragment");
+const REACT_ELEMENT = Symbol.for("react.transitional.element");
+
+/**
+ * Lightweight JSX runtime mock (`react/jsx-runtime` & `react/jsx-dev-runtime`) so `.tsx`/`.jsx`
+ * components execute cleanly even when `react` is not installed in the target directory.
+ */
+export function createJsxRuntimeMock() {
+  const jsx = (type, props, key) => ({
+    $$typeof: REACT_ELEMENT,
+    type,
+    key: key ?? null,
+    props: props ?? {},
+  });
+  return {
+    Fragment: REACT_FRAGMENT,
+    jsx,
+    jsxs: jsx,
+    jsxDEV: jsx,
+  };
 }

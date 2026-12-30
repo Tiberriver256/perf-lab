@@ -75,8 +75,11 @@ import {
   profileReactComponent,
 } from "./react-harness.mjs";
 import {
+  createJsxRuntimeMock,
+  createQueryClientMock,
   createReactHookDispatcher,
   createReactHookMock,
+  isReactComponentExport,
   isReactHookName,
 } from "./react-hook-harness.mjs";
 import {
@@ -233,8 +236,10 @@ export {
   bundleReactSlice,
   createBrowserGlobals,
   profileReactComponent,
+  createQueryClientMock,
   createReactHookDispatcher,
   createReactHookMock,
+  isReactComponentExport,
   isReactHookName,
   bundleBrowserSlice,
   captureChromiumProfile,
@@ -648,9 +653,11 @@ async function prepareAndSearchTarget({
   const resolvedFilename = filename ?? (file ? path.basename(file) : "target.ts");
 
   const hasMocks = mocks && Object.keys(mocks).length > 0;
-  const isHookTarget = isReactHookName(exportName) && !(mocks && "react" in mocks);
-  const instHookDispatcher = isHookTarget ? createReactHookDispatcher() : null;
-  const rawHookDispatcher = isHookTarget ? createReactHookDispatcher() : null;
+  const isHookTarget =
+    (isReactHookName(exportName) || isReactComponentExport(exportName, resolvedFilename)) &&
+    !(mocks && "react" in mocks);
+  const instHookDispatcher = isHookTarget ? createReactHookDispatcher({ resolveFrom: file ?? null }) : null;
+  const rawHookDispatcher = isHookTarget ? createReactHookDispatcher({ resolveFrom: file ?? null }) : null;
   const effectiveExternal = isHookTarget
     ? [...new Set([...external, "react"])]
     : external;
@@ -696,11 +703,22 @@ async function prepareAndSearchTarget({
     rawIoBoundary = createIoBoundary();
   }
 
+  const jsxRuntimeMock = isHookTarget ? createJsxRuntimeMock() : null;
   const instMocks = isHookTarget
-    ? { ...mocks, react: createReactHookMock(instHookDispatcher, file) }
+    ? {
+        ...mocks,
+        react: createReactHookMock(instHookDispatcher, file),
+        "react/jsx-runtime": jsxRuntimeMock,
+        "react/jsx-dev-runtime": jsxRuntimeMock,
+      }
     : mocks;
   const rawMocks = isHookTarget
-    ? { ...mocks, react: createReactHookMock(rawHookDispatcher, file) }
+    ? {
+        ...mocks,
+        react: createReactHookMock(rawHookDispatcher, file),
+        "react/jsx-runtime": jsxRuntimeMock,
+        "react/jsx-dev-runtime": jsxRuntimeMock,
+      }
     : mocks;
 
   let inst;

@@ -127,3 +127,48 @@ test("io-boundary proxies support Symbol.toPrimitive, fs.openSync, and R2/SDK bo
   assert.equal(typeof obj.body.cancel, "function");
   await obj.body.cancel();
 });
+
+test("profileTarget auto-profiles PascalCase TSX components and synthesizes QueryClient params", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sym-tsx-qc-"));
+  try {
+    const file = path.join(dir, "SummaryPanel.tsx");
+    fs.writeFileSync(
+      file,
+      `import React, { useMemo, useState } from "react";
+import type { QueryClient } from "@tanstack/react-query";
+
+export function SummaryPanel(props: { items: Array<{ id: string; group: string }>; queryClient: QueryClient }) {
+  const [open] = useState(true);
+  const cached = props.queryClient.getQueriesData({ queryKey: ["items"] });
+  const muts = props.queryClient.getMutationCache().findAll();
+  const pairs = useMemo(() => {
+    let n = 0;
+    for (let i = 0; i < props.items.length; i++) {
+      for (let j = i + 1; j < props.items.length; j++) {
+        if (props.items[i].group === props.items[j].group) n++;
+      }
+    }
+    return n + cached.length + muts.length;
+  }, [props.items, cached.length, muts.length]);
+  return open ? <div>{pairs}</div> : null;
+}
+`,
+    );
+
+    const res = await profileTarget({
+      file,
+      exportName: "SummaryPanel",
+      fastSweep: true,
+      smallNs: [6, 12, 24],
+      largeN: 200,
+      maxSteps: 15,
+      calibrationDurationMs: 25,
+    });
+
+    assert.ok(res.scaling.globalAlpha >= 1.6, `Expected O(N^2) alpha >= 1.6, got ${res.scaling.globalAlpha}`);
+    assert.ok(res.hookDiagnostics, "expected hookDiagnostics for PascalCase TSX component");
+    assert.equal(res.hookDiagnostics.renders, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

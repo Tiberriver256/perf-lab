@@ -4,6 +4,7 @@ import {
   createLoggerProxy,
   createSymbolicClientProxy,
 } from "./io-boundary.mjs";
+import { createQueryClientMock } from "./react-hook-harness.mjs";
 
 export const MULTI_ARG_SYMBOL = Symbol.for("@perf-lab/symbolic-profiler/multi-arg");
 export const BATCH_SYMBOL = Symbol.for("@perf-lab/symbolic-profiler/batch");
@@ -1282,6 +1283,15 @@ export function inferParameterSchemas(
         return schema;
       }
       if (
+        shortName === "QueryClient" ||
+        (paramName && /^queryClient$/i.test(paramName))
+      ) {
+        return {
+          kind: "query-client",
+          ...(schema.optional ? { optional: true } : {}),
+        };
+      }
+      if (
         paramName &&
         /(?:Impl|Fn|Func|Callback|Fetcher|Loader|Resolver|Handler|Predicate|Comparator)$|^fetch[A-Z]|^on[A-Z]/.test(
           paramName,
@@ -1869,6 +1879,7 @@ function schemaNeedsDiscovery(schema) {
     schema.kind === "async-client" ||
     schema.kind === "fluent-db" ||
     schema.kind === "logger" ||
+    schema.kind === "query-client" ||
     schema.kind === "function" ||
     schema.kind === "react-node" ||
     schema.kind === "recursive-ref"
@@ -1954,6 +1965,9 @@ function buildProbeValue(schema, recordsByTag, tagPrefix, ioBoundary = null) {
   }
   if (schema?.kind === "logger") {
     return createLoggerProxy();
+  }
+  if (schema?.kind === "query-client") {
+    return createQueryClientMock();
   }
   if (schema?.kind === "external") {
     const builtin = makeBuiltinExternalValue(schema.name, 0);
@@ -2107,6 +2121,9 @@ function generateValueFromSchema(schema, { mode = "minimal", propName = null, in
   }
   if (schema.kind === "logger") {
     return createLoggerProxy();
+  }
+  if (schema.kind === "query-client") {
+    return createQueryClientMock();
   }
 
   if (mode === "minimal") {
