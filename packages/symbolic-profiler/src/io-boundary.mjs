@@ -372,6 +372,10 @@ export function createIoBoundary(options = {}) {
       const entry = recordOp("fs", "fs.rm", targetPath, config.defaultDiskMs);
       return makeTrackedIoPromise(entry, undefined);
     },
+    mkdtemp(prefix) {
+      const entry = recordOp("fs", "fs.mkdtemp", prefix, config.defaultDiskMs);
+      return makeTrackedIoPromise(entry, `${String(prefix ?? "/tmp/sym-")}000000`);
+    },
     unlink(targetPath) {
       const entry = recordOp("fs", "fs.unlink", targetPath, config.defaultDiskMs);
       return makeTrackedIoPromise(entry, undefined);
