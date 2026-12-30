@@ -544,7 +544,12 @@ function getCachedVmScript(code, filename) {
   const key = `${filename}\0${code}`;
   let script = vmScriptCache.get(key);
   if (script) return script;
-  script = new vm.Script(code, { filename });
+  script = new vm.Script(code, {
+    filename,
+    ...(vm.constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER
+      ? { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }
+      : {}),
+  });
   if (vmScriptCache.size >= MAX_VM_SCRIPT_CACHE) {
     const oldest = vmScriptCache.keys().next().value;
     if (oldest !== undefined) vmScriptCache.delete(oldest);

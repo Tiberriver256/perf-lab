@@ -1374,7 +1374,12 @@ export function profileModuleColdStart({
   const wrappedCode = `(function(exports, require, module, __filename, __dirname) {\n${transpiled.outputText}\n})`;
 
   const tParse0 = performance.now();
-  const script = new vm.Script(wrappedCode, { filename: resolvedFile });
+  const script = new vm.Script(wrappedCode, {
+    filename: resolvedFile,
+    ...(vm.constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER
+      ? { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }
+      : {}),
+  });
   const parseCompileMs = performance.now() - tParse0;
 
   const exportsObj = {};

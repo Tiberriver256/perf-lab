@@ -279,3 +279,59 @@ test("createWorkspaceModuleLoader resolves relative glob JSON imports (e.g. ../i
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("bundleSlice supports experimental TypeScript parameter decorators", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-param-dec-"));
+  try {
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "dec-test" }));
+    const entry = path.join(dir, "src/service.ts");
+    fs.writeFileSync(
+      entry,
+      `function Inject(_target: unknown, _key: string | symbol | undefined, _idx: number) {}
+export class Greeter {
+  constructor(@Inject private readonly prefix: string) {}
+  greet(name: string) { return this.prefix + ":" + name; }
+}
+`,
+    );
+
+    const bundled = await bundleSlice({ entryFile: entry, repoRoot: dir, format: "cjs" });
+    assert.ok(bundled.bundledCode.includes("Greeter"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("createWorkspaceModuleLoader handles top-level const module shadowing and dynamic import()", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-mod-shadow-"));
+  try {
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "shadow-test" }));
+    const vendored = path.join(dir, "src/vendored.js");
+    fs.writeFileSync(
+      vendored,
+      `const exports = {};
+const module = { exports };
+module.exports.double = (n) => n * 2;
+export const double = module.exports.double;
+`,
+    );
+    const entry = path.join(dir, "src/entry.ts");
+    fs.writeFileSync(
+      entry,
+      `import { double } from "./vendored.js";
+export async function run(n: number) {
+  const mod = await import("./vendored.js");
+  return double(n) + mod.double(n);
+}
+`,
+    );
+
+    const loader = createWorkspaceModuleLoader({ repoRoot: dir });
+    const exports = loader.loadUninstrumented(entry);
+    assert.equal(await exports.run(5), 20);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -235,3 +235,30 @@ test("CLI runs in zero-hint mode without --seed on real TypeScript file", () => 
   assert.match(out, /Target: compute-muted-prefix-length\.ts#computeMutedPrefixLength/);
   assert.match(out, /Global symbolic alpha:/);
 });
+
+test("inferParameterSchemas synthesizes callable TypeScript interfaces (e.g. Event<T>) as functions", () => {
+  const source = `
+export interface IDisposable {
+  dispose(): void;
+}
+export interface Event<T> {
+  (listener: (e: T) => unknown): IDisposable;
+}
+export interface IOptions {
+  onDidChange: Event<void>;
+  enabled(): boolean;
+}
+export class Watcher {
+  constructor(private readonly opts: IOptions) {
+    this.opts.onDidChange(() => {});
+  }
+  isOn() {
+    return this.opts.enabled();
+  }
+}
+`;
+  const inferred = inferParameterSchemas(source, "watcher.ts", "Watcher.constructor");
+  assert.equal(inferred.found, true);
+  assert.equal(inferred.params.length, 1);
+  assert.equal(inferred.params[0].schema.props.onDidChange.schema.kind, "function");
+});

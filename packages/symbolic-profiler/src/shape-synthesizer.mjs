@@ -782,8 +782,19 @@ function collectMembersIntoSchema(
   seen,
   { name = null, props = {}, asyncMethods = [], syncMethods = [] } = {},
 ) {
+  let hasCallSignature = false;
+  let callSignatureReturn = null;
   for (const member of members) {
     if (isNonPublicClassMember(member)) continue;
+    if (ts.isCallSignatureDeclaration(member)) {
+      hasCallSignature = true;
+      if (!callSignatureReturn) {
+        callSignatureReturn = member.type
+          ? typeNodeToSchema(member.type, decls, sf, seen)
+          : { kind: "undefined" };
+      }
+      continue;
+    }
     if (ts.isConstructorDeclaration(member)) {
       for (const param of member.parameters) {
         if (!ts.isIdentifier(param.name)) continue;
@@ -898,6 +909,12 @@ function collectMembersIntoSchema(
       asyncMethods,
       syncMethods,
       props,
+    };
+  }
+  if (hasCallSignature && Object.keys(props).length === 0) {
+    return {
+      kind: "function",
+      returnSchema: callSignatureReturn ?? { kind: "undefined" },
     };
   }
   return name ? { kind: "object", name, props } : { kind: "object", props };
@@ -1254,6 +1271,7 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
       const props = {};
       const asyncMethods = [];
       const syncMethods = [];
+      let callSignatureSchema = null;
       for (const iface of decls.interfaces.get(typeName)) {
         if (iface.heritageClauses) {
           for (const clause of iface.heritageClauses) {
@@ -1268,20 +1286,28 @@ function typeNodeToSchema(typeNode, decls, sf, seen = new Set()) {
                   Object.assign(props, parentSchema.props ?? {});
                   asyncMethods.push(...(parentSchema.asyncMethods ?? []));
                   syncMethods.push(...(parentSchema.syncMethods ?? []));
+                } else if (parentSchema.kind === "function" && !callSignatureSchema) {
+                  callSignatureSchema = parentSchema;
                 }
               }
             }
           }
         }
-        collectMembersIntoSchema(iface.members, decls, sf, nextSeen, {
+        const memberSchema = collectMembersIntoSchema(iface.members, decls, sf, nextSeen, {
           name: typeName,
           props,
           asyncMethods,
           syncMethods,
         });
+        if (memberSchema.kind === "function" && !callSignatureSchema) {
+          callSignatureSchema = memberSchema;
+        }
       }
       if (asyncMethods.length > 0) {
         return { kind: "async-client", name: typeName, asyncMethods, syncMethods, props };
+      }
+      if (callSignatureSchema && Object.keys(props).length === 0) {
+        return callSignatureSchema;
       }
       return { kind: "object", name: typeName, props };
     }

@@ -1343,6 +1343,12 @@ export async function bundleSlice({
     target: "es2022",
     absWorkingDir: resolvedRoot,
     treeShaking: true,
+    tsconfigRaw: {
+      compilerOptions: {
+        experimentalDecorators: true,
+        useDefineForClassFields: false,
+      },
+    },
     plugins: [resolverPlugin],
     logLevel: "silent",
     ...(resolvedJsx ? { jsx: resolvedJsx } : {}),
@@ -1779,7 +1785,7 @@ export function createWorkspaceModuleLoader({
         module: {
           type: "commonjs",
           lazy: true,
-          ignoreDynamic: true,
+          ignoreDynamic: false,
         },
       });
       cjsCode = out.code;
@@ -1796,9 +1802,54 @@ export function createWorkspaceModuleLoader({
       if (cacheKey) writeDiskCjsCache(cacheKey, cjsCode);
     }
     stats.transpileMs += performance.now() - t0;
-    const wrapped = `(function(exports, require, module, __filename, __dirname, __SYM_IMPORT_META_ENV__, __SYM__, process, console, fetch, setTimeout, setInterval, setImmediate, queueMicrotask, Promise) {\n${cjsCode}\n})`;
+    const vmScriptOpts = {
+      filename: absFile,
+      ...(vm.constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER
+        ? { importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }
+        : {}),
+    };
+    const wrapperParams = [
+      "exports",
+      "require",
+      "module",
+      "__filename",
+      "__dirname",
+      "__SYM_IMPORT_META_ENV__",
+      "__SYM__",
+      "process",
+      "console",
+      "fetch",
+      "setTimeout",
+      "setInterval",
+      "setImmediate",
+      "queueMicrotask",
+      "Promise",
+    ];
+    const compileWrapped = (body) => {
+      const params = [...wrapperParams];
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const wrapped = `(function(${params.join(", ")}) {\n${body}\n})`;
+        try {
+          return new vm.Script(wrapped, vmScriptOpts);
+        } catch (err) {
+          const dupMatch =
+            err instanceof SyntaxError
+              ? err.message.match(/Identifier '([A-Za-z0-9_$]+)' has already been declared/)
+              : null;
+          if (dupMatch) {
+            const idx = params.indexOf(dupMatch[1]);
+            if (idx >= 0 && dupMatch[1] !== "exports") {
+              params[idx] = `__sym_shadow_${dupMatch[1]}`;
+              continue;
+            }
+          }
+          throw err;
+        }
+      }
+      return new vm.Script(`(function(${params.join(", ")}) {\n${body}\n})`, vmScriptOpts);
+    };
     try {
-      return new vm.Script(wrapped, { filename: absFile });
+      return compileWrapped(cjsCode);
     } catch (err) {
       // Handle ESM files containing top-level `await` (e.g. `if (import.meta.main) await main()`)
       // cleanly in CJS wrapper without stripping `await` inside `async function` bodies.
@@ -1825,8 +1876,7 @@ export function createWorkspaceModuleLoader({
           }
           return outLine;
         });
-        const retryWrapped = `(function(exports, require, module, __filename, __dirname, __SYM_IMPORT_META_ENV__, __SYM__, process, console, fetch, setTimeout, setInterval, setImmediate, queueMicrotask, Promise) {\n${fixed.join("\n")}\n})`;
-        return new vm.Script(retryWrapped, { filename: absFile });
+        return compileWrapped(fixed.join("\n"));
       }
       throw err;
     }
