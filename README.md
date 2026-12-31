@@ -185,6 +185,18 @@ To keep `@tiberriver256/perf-lab` lean on npm, .NET/C# analysis lives in [`sidec
 
 Full .NET setup, rule catalog, and IDE analyzer instructions live in **[docs/dotnet.md](./docs/dotnet.md)**.
 
+### 7. Python Sidecar (102 CLI Rules — Zero `pip` Dependencies, Zero npm Bloat)
+
+Python analysis lives in [`sidecars/python/`](./sidecars/python) (`perf_lab_python`, pure Python 3.10+ stdlib) and is invoked automatically by [`packages/cli/src/python-bridge.mjs`](./packages/cli/src/python-bridge.mjs) whenever Python markers (`pyproject.toml`, `setup.py`, `requirements.txt`, `*.py`) are detected — adding **0 bytes** to the npm download. Hardened and empirically benchmarked on CPython 3.12 across **40 flagship Python repositories** (Django, FastAPI, Pydantic, SQLAlchemy, Pandas, NumPy, PyTorch Vision, Polars, Dask, SciPy, Scikit-Learn, LangChain, Home Assistant, Mypy, Black, Scrapy, Gradio, Streamlit, and more).
+
+| Component         | Engine                                                                  | Coverage                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `python-ast`      | **Parallel `ast` + scope/type/loop/async tracker** (**82 rules**)       | Core allocations, $O(N^2)$ shifts/scans & ReDoS (29), AsyncIO/HTTP/I/O & thread locks (11), Django/SQLAlchemy/Pydantic ORM & SQL (7), Pandas/NumPy/PyTorch/Polars/SciPy vectorization & GPU sync (24), memory leaks (`@lru_cache` on methods), `struct.Struct`, `strptime`, `yaml.CSafeLoader` & `operator.itemgetter` (11)                                                                                                                                                                      |
+| `python-bytecode` | **Zero-exec CPython `compile()` + `dis` CFG dominators** (**18 rules**) | True basic-block CFG + iterative dominators (immune to CPython 3.11+/3.12+ out-of-line `except` `JUMP_BACKWARD`): `MAKE_FUNCTION` closures, `LOAD_BUILD_CLASS`, `IMPORT_NAME`, `re.*`, `eval`/`exec`, blocking calls in `CO_COROUTINE`, `BINARY_OP (+=)` strings, `deepcopy`, `.insert(0)`/`.pop(0)`, `.remove()`/`.index()`, `setdefault` container allocs, `strptime`, `np.append`, `cuda.synchronize`, `struct.pack`, `list.sort`, `BINARY_OP (\|)` set/dict copies, and `DataFrame.iterrows` |
+| `python-symbolic` | **Isolated subprocess + `tracemalloc`** (**2 rules**)                   | Measures wall-clock CPU scaling ($\alpha_{\text{cpu}} \ge 1.75$) and exact heap allocation scaling ($\alpha_{\text{alloc}} \ge 1.75$) across scaled inputs                                                                                                                                                                                                                                                                                                                                       |
+
+Full Python setup, CPython 3.12 empirical benchmarks, and rule catalog live in **[docs/python.md](./docs/python.md)**.
+
 ---
 
 ## Development
@@ -201,6 +213,9 @@ pnpm test
 
 # Build & test the optional .NET sidecar and Roslyn IDE analyzer
 dotnet test sidecars/dotnet/PerfLab.DotNet.slnx
+
+# Test the optional zero-dependency Python sidecar
+python3 -m unittest discover -s sidecars/python/tests -v
 ```
 
 ### Trunk-Based Automated Releases
