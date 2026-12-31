@@ -2826,3 +2826,122 @@ export async function retryFetchGood(urls: string[], fetchFn: (u: string, s: Abo
     },
   );
 });
+
+test("detects Solid-mined patterns (Rules 107-111) with zero false positives on fixed code", () => {
+  withTempRepo(
+    {
+      "solid-bad.ts": `
+export function applyClassBad(node: any, value: unknown, prev: unknown) {
+  if (typeof value === "string") {
+    node._$classes = undefined;
+    if (value !== prev) node.setAttribute("class", value);
+    return;
+  }
+}
+
+export function createRootBad<T>(init: (dispose: () => void) => T) {
+  const owner = { dispose() {} };
+  const runWithOwner = (_o: any, fn: () => T) => fn();
+  return runWithOwner(owner, () => init(() => owner.dispose()));
+}
+
+export function randomTraceId(bytes: number): string {
+  const buffer = new Uint8Array(bytes);
+  crypto.getRandomValues(buffer);
+  let out = "";
+  for (let i = 0; i < buffer.length; i++) {
+    out += buffer[i].toString(16);
+  }
+  return out;
+}
+
+export function updateTextBad(prev: any, item: string) {
+  if (prev && prev.nodeType === 3) {
+    if (prev.data !== "" + item) prev.data = item;
+  }
+}
+
+export function keepPendingBad(value: any[], current: any[]) {
+  const items = [].concat(value ?? []);
+  let kept: any[] | undefined;
+  current.forEach((n, k) => {
+    const at = k;
+    if (n.pinned) {
+      items.splice(at, 0, n);
+      kept = items;
+    }
+  });
+  return kept || value;
+}
+`,
+      "solid-good.ts": `
+export function applyClassGood(node: any, value: unknown, prev: unknown) {
+  if (typeof value === "string") {
+    if (node._$classes !== undefined) node._$classes = undefined;
+    if (value !== prev) node.setAttribute("class", value);
+    return;
+  }
+}
+
+function disposeOwner(this: { dispose(): void }) {
+  this.dispose();
+}
+
+export function createRootGood<T>(init: (dispose: () => void) => T) {
+  const owner = { dispose() {} };
+  const runWithOwner = (_o: any, fn: () => T) => fn();
+  return runWithOwner(owner, () => init(disposeOwner.bind(owner)));
+}
+
+export function randomTraceIdGood(bytes: number): string {
+  let out = "";
+  for (let i = 0; i < bytes; i += 4) {
+    out += ((Math.random() * 0x100000000) >>> 0).toString(16).padStart(8, "0");
+  }
+  return out.slice(0, bytes * 2);
+}
+
+export function generateSessionToken(bytes: number): Uint8Array {
+  const buffer = new Uint8Array(bytes);
+  crypto.getRandomValues(buffer);
+  return buffer;
+}
+
+export function updateTextGood(prev: any, item: string) {
+  if (prev && prev.nodeType === 3) {
+    const last = prev._$d;
+    if (last !== item && (last !== undefined || prev.data !== "" + item)) {
+      prev.data = prev._$d = item;
+    }
+  }
+}
+
+export function keepPendingGood(value: any[], current: any[]) {
+  let items: any[] | undefined;
+  current.forEach((n, k) => {
+    if (!n.pinned) return;
+    if (!items) items = [].concat(value ?? []);
+    items.splice(k, 0, n);
+  });
+  return items || value;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("solid-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("solid-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("unconditional-dom-expando-undefined-clear"), true);
+      assert.equal(rules.has("sibling-closure-retains-init-callback"), true);
+      assert.equal(rules.has("crypto-random-in-trace-id-generator"), true);
+      assert.equal(rules.has("dom-text-data-read-before-write"), true);
+      assert.equal(rules.has("unconditional-array-copy-before-conditional-mutate"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

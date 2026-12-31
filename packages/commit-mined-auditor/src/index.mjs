@@ -9475,6 +9475,465 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSignalWrites(sf, false, new Map());
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 111: unconditional-dom-expando-undefined-clear (solidjs/solid #4819 3ce08e95)
+  // Flags unconditionally assigning `undefined` / `void 0` to a private DOM
+  // expando property (e.g. `node._$classes = undefined`, `el.__handlers = undefined`)
+  // on a DOM-element-like parameter without first checking whether the property
+  // exists. On V8/Blink DOM wrappers, writing `undefined` to an absent property
+  // allocates a new own property and out-of-object properties store per element.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("undefined") || sourceText.includes("void 0")) &&
+    /\.(?:_\$|\$\$|__)[A-Za-z0-9_$]+\s*=\s*(?:undefined|void\s+0)\b/.test(sourceText)
+  ) {
+    const DOM_NODE_PARAM_RE =
+      /^(?:el|elem|element|node|dom|domNode|host|container|parent|child|target|textNode|svg|input|button|div|span)$/i;
+    const EXPANDO_PROP_RE = /^(?:_\$|\$\$|__)[A-Za-z0-9_$]+$/;
+    const isUndefinedExpr = (expr) =>
+      (ts.isIdentifier(expr) && expr.text === "undefined") ||
+      (ts.isVoidExpression(expr) &&
+        ts.isNumericLiteral(expr.expression) &&
+        expr.expression.text === "0");
+
+    const isGuardedByPropCheck = (stmt, objName, propName) => {
+      let cur = stmt.parent;
+      while (cur && !ts.isFunctionLike(cur)) {
+        if (ts.isIfStatement(cur)) {
+          const condText = cur.expression.getText(sf);
+          if (
+            condText.includes(`${objName}.${propName}`) ||
+            condText.includes(`"${propName}" in ${objName}`) ||
+            condText.includes(`'${propName}' in ${objName}`) ||
+            condText.includes(`Object.hasOwn(${objName}, "${propName}")`) ||
+            condText.includes(`Object.hasOwn(${objName}, '${propName}')`)
+          ) {
+            return true;
+          }
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const scanExpandoClear = (fn) => {
+      if (!fn.body || !ts.isBlock(fn.body)) return;
+      if (ts.isConstructorDeclaration(fn)) return;
+      const domParams = new Set();
+      for (const p of fn.parameters ?? []) {
+        if (ts.isIdentifier(p.name) && DOM_NODE_PARAM_RE.test(p.name.text)) {
+          domParams.add(p.name.text);
+        }
+      }
+      if (domParams.size === 0) return;
+
+      const walk = (n) => {
+        if (n !== fn && ts.isFunctionLike(n)) return;
+        if (
+          ts.isExpressionStatement(n) &&
+          ts.isBinaryExpression(n.expression) &&
+          n.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isPropertyAccessExpression(n.expression.left) &&
+          ts.isIdentifier(n.expression.left.expression) &&
+          domParams.has(n.expression.left.expression.text) &&
+          EXPANDO_PROP_RE.test(n.expression.left.name.text) &&
+          isUndefinedExpr(n.expression.right)
+        ) {
+          const objName = n.expression.left.expression.text;
+          const propName = n.expression.left.name.text;
+          if (!isGuardedByPropCheck(n, objName, propName)) {
+            push(
+              "unconditional-dom-expando-undefined-clear",
+              "medium",
+              n,
+              `Unconditionally assigning \`${objName}.${propName} = undefined\` adds an own property and out-of-object property store to every DOM wrapper even when \`${propName}\` was never set.`,
+              `Guard the clear so it only writes when present: \`if (${objName}.${propName} !== undefined) ${objName}.${propName} = undefined;\`.`,
+            );
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(fn.body);
+    };
+
+    const walkFns = (n) => {
+      if (ts.isFunctionLike(n)) scanExpandoClear(n);
+      ts.forEachChild(n, walkFns);
+    };
+    walkFns(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 108: sibling-closure-retains-init-callback (solidjs/solid #4095 3643c5e7)
+  // Flags a function taking an init/setup callback parameter (e.g. `createRoot(init)`)
+  // that invokes `init` inside a wrapper closure `outer(..., () => init(() => owner.dispose()))`
+  // where the inner cleanup/dispose arrow does not reference `init`. In V8, all
+  // closures in the same lexical scope share one Context, so holding the inner
+  // dispose handle retains `init` and everything `init` closes over until GC.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("=>") &&
+    /\b(?:dispose|unsubscribe|cleanup|destroy|abort|close|release|teardown)\b/.test(sourceText)
+  ) {
+    const INIT_PARAM_RE = /^(?:init|fn|setup|factory|render|callback|cb|runner|mount|effect)$/;
+    const CLEANUP_CALL_RE =
+      /\b(?:dispose|unsubscribe|cleanup|destroy|abort|close|release|teardown)\s*\(/;
+
+    const identifierUsedIn = (node, name) => {
+      let found = false;
+      const walk = (n) => {
+        if (found) return;
+        if (ts.isIdentifier(n) && n.text === name) {
+          if (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) return;
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(node);
+      return found;
+    };
+
+    const scanSiblingClosureLeak = (fn) => {
+      if (!fn.body || !ts.isBlock(fn.body)) return;
+      const initParams = new Set();
+      for (const p of fn.parameters ?? []) {
+        if (ts.isIdentifier(p.name) && INIT_PARAM_RE.test(p.name.text)) {
+          initParams.add(p.name.text);
+        }
+      }
+      if (initParams.size === 0) return;
+
+      const walkOuter = (n) => {
+        if (n !== fn && ts.isFunctionLike(n)) {
+          // n is a direct child closure inside fn's scope (e.g. `() => init(() => owner.dispose())`)
+          const checkInner = (cur) => {
+            if (
+              ts.isCallExpression(cur) &&
+              ts.isIdentifier(cur.expression) &&
+              initParams.has(cur.expression.text)
+            ) {
+              const initName = cur.expression.text;
+              for (const arg of cur.arguments) {
+                if (
+                  (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) &&
+                  CLEANUP_CALL_RE.test(arg.getText(sf)) &&
+                  !identifierUsedIn(arg, initName)
+                ) {
+                  push(
+                    "sibling-closure-retains-init-callback",
+                    "high",
+                    arg,
+                    `Inline cleanup closure inside a wrapper capturing \`${initName}\` shares V8's lexical Context with \`${initName}\`, retaining \`${initName}\` and its entire closure graph for the lifetime of the cleanup handle.`,
+                    `Build the cleanup handle with \`.bind(...)\` or a module-level factory function outside this scope so it does not share a V8 Context with \`${initName}\`.`,
+                  );
+                }
+              }
+            }
+            if (cur !== n && ts.isFunctionLike(cur)) return;
+            ts.forEachChild(cur, checkInner);
+          };
+          checkInner(n);
+          return;
+        }
+        ts.forEachChild(n, walkOuter);
+      };
+      walkOuter(fn.body);
+    };
+
+    const walkFns = (n) => {
+      if (ts.isFunctionLike(n)) scanSiblingClosureLeak(n);
+      ts.forEachChild(n, walkFns);
+    };
+    walkFns(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 109: crypto-random-in-trace-id-generator (solidjs/solid #4115 8268cfd9)
+  // Flags `crypto.getRandomValues(...)` or `crypto.randomBytes(...)` inside
+  // functions specifically named for non-cryptographic trace/span ID generation
+  // (e.g. `randomTraceId`, `generateSpanId`). W3C Trace Context / OpenTelemetry
+  // only need well-spread uniqueness; CSPRNG syscalls add ~10us per SSR render.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("getRandomValues") || sourceText.includes("randomBytes")) &&
+    /(?:trace|span)/i.test(sourceText)
+  ) {
+    const TRACE_FN_RE =
+      /^(?:random|generate|create|make|new|next|mint)?(?:Trace|Span|Traceparent)(?:Id|Hex)?$/i;
+    const SECURITY_NAME_RE =
+      /(?:token|secret|nonce|csrf|session|auth|key|salt|password|hmac|sign|crypt)/i;
+
+    const getFnName = (fn) => {
+      if ((ts.isFunctionDeclaration(fn) || ts.isMethodDeclaration(fn)) && fn.name) {
+        return ts.isIdentifier(fn.name) ? fn.name.text : "";
+      }
+      if (fn.parent && ts.isVariableDeclaration(fn.parent) && ts.isIdentifier(fn.parent.name)) {
+        return fn.parent.name.text;
+      }
+      if (fn.parent && ts.isPropertyAssignment(fn.parent) && ts.isIdentifier(fn.parent.name)) {
+        return fn.parent.name.text;
+      }
+      return "";
+    };
+
+    const scanTraceCrypto = (fn) => {
+      const name = getFnName(fn);
+      if (!name || !TRACE_FN_RE.test(name) || SECURITY_NAME_RE.test(name)) return;
+      const walk = (n) => {
+        if (n !== fn && ts.isFunctionLike(n)) return;
+        if (ts.isCallExpression(n)) {
+          const callee = n.expression;
+          const isCryptoRandom =
+            (ts.isPropertyAccessExpression(callee) &&
+              (callee.name.text === "getRandomValues" || callee.name.text === "randomBytes")) ||
+            (ts.isIdentifier(callee) && callee.text === "randomBytes");
+          if (isCryptoRandom) {
+            push(
+              "crypto-random-in-trace-id-generator",
+              "medium",
+              n,
+              `\`${callee.getText(sf)}(...)\` inside non-cryptographic trace/span ID generator \`${name}\` invokes a CSPRNG syscall on every request/render (~10us overhead).`,
+              "Generate non-cryptographic trace/span IDs from `Math.random()` 32-bit words (matching OpenTelemetry's default IdGenerator).",
+            );
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(fn.body);
+    };
+
+    const walkFns = (n) => {
+      if (ts.isFunctionLike(n) && n.body) scanTraceCrypto(n);
+      ts.forEachChild(n, walkFns);
+    };
+    walkFns(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 110: dom-text-data-read-before-write (solidjs/solid #4735 b3731b00)
+  // Flags `if (textNode.data !== next) textNode.data = next` inside a
+  // `nodeType === 3` guard without a JS-side cached value check. Reading
+  // `Text.prototype.data` crosses the JS->C++ DOM bridge and allocates a new
+  // string on every reactive update (~50% of a fine-grained text update).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".data") && sourceText.includes("nodeType")) {
+    const isTextNodeGuard = (ifStmt) => {
+      const condText = ifStmt.expression.getText(sf);
+      const m = condText.match(/\b([A-Za-z_$][\w$]*)\.nodeType\s*===?\s*(?:3|Node\.TEXT_NODE)\b/);
+      return m ? m[1] : null;
+    };
+
+    const scanTextDataReadWrite = (n) => {
+      if (ts.isIfStatement(n)) {
+        const textVar = isTextNodeGuard(n);
+        if (textVar) {
+          const walkThen = (cur) => {
+            if (ts.isFunctionLike(cur)) return;
+            if (ts.isIfStatement(cur)) {
+              const cond = cur.expression;
+              const thenText = cur.thenStatement.getText(sf);
+              const writesData = new RegExp(`\\b${textVar}\\.data\\s*=`).test(thenText);
+              // Direct unguarded `if (prev.data !== ...)` (not `if (last !== val && (last !== undefined || prev.data !== ...))`)
+              const isDirectDataCompare =
+                ts.isBinaryExpression(cond) &&
+                (cond.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+                  cond.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken) &&
+                ((ts.isPropertyAccessExpression(cond.left) &&
+                  ts.isIdentifier(cond.left.expression) &&
+                  cond.left.expression.text === textVar &&
+                  cond.left.name.text === "data") ||
+                  (ts.isPropertyAccessExpression(cond.right) &&
+                    ts.isIdentifier(cond.right.expression) &&
+                    cond.right.expression.text === textVar &&
+                    cond.right.name.text === "data"));
+              if (writesData && isDirectDataCompare) {
+                push(
+                  "dom-text-data-read-before-write",
+                  "medium",
+                  cur,
+                  `Reading \`${textVar}.data\` on a Text node before every write crosses the JS->C++ DOM bridge and allocates a new string on each update (~50% of a fine-grained text update).`,
+                  `Cache the last written value in JS state (e.g. a slot/variable) and compare against the cached value before reading or writing \`${textVar}.data\`.`,
+                );
+              }
+            }
+            ts.forEachChild(cur, walkThen);
+          };
+          walkThen(n.thenStatement);
+        }
+      }
+      ts.forEachChild(n, scanTextDataReadWrite);
+    };
+    scanTextDataReadWrite(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 107: unconditional-array-copy-before-conditional-mutate (solidjs/solid #5656 4151b59d)
+  // Flags eagerly cloning an array (`const copy = arr.slice()` / `[...arr]` /
+  // `[].concat(arr)` / `Array.from(arr)`) right before a loop that only mutates
+  // `copy` inside an `if (...)` branch and returns the original array when
+  // untouched (`return changed ? copy : arr` or `return kept || arr`).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".slice(") ||
+    sourceText.includes(".concat(") ||
+    sourceText.includes("Array.from(") ||
+    sourceText.includes("[...")
+  ) {
+    const MUTATING_METHODS = new Set([
+      "push",
+      "pop",
+      "shift",
+      "unshift",
+      "splice",
+      "sort",
+      "reverse",
+    ]);
+
+    const getClonedSourceName = (init) => {
+      if (!init) return null;
+      if (
+        ts.isArrayLiteralExpression(init) &&
+        init.elements.length === 1 &&
+        ts.isSpreadElement(init.elements[0]) &&
+        ts.isIdentifier(init.elements[0].expression)
+      ) {
+        return init.elements[0].expression.text;
+      }
+      if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression)) {
+        const method = init.expression.name.text;
+        const recv = init.expression.expression;
+        if (method === "slice" && ts.isIdentifier(recv) && init.arguments.length <= 1) {
+          if (
+            init.arguments.length === 0 ||
+            (ts.isNumericLiteral(init.arguments[0]) && init.arguments[0].text === "0")
+          ) {
+            return recv.text;
+          }
+        }
+        if (
+          method === "concat" &&
+          ts.isArrayLiteralExpression(recv) &&
+          recv.elements.length === 0 &&
+          init.arguments.length === 1
+        ) {
+          const arg = init.arguments[0];
+          if (ts.isIdentifier(arg)) return arg.text;
+          if (
+            ts.isBinaryExpression(arg) &&
+            (arg.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+              arg.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
+            ts.isIdentifier(arg.left)
+          ) {
+            return arg.left.text;
+          }
+        }
+        if (
+          method === "from" &&
+          ts.isIdentifier(recv) &&
+          recv.text === "Array" &&
+          init.arguments.length === 1 &&
+          ts.isIdentifier(init.arguments[0])
+        ) {
+          return init.arguments[0].text;
+        }
+      }
+      return null;
+    };
+
+    const scanEagerCopyBeforeConditionalMutate = (fn) => {
+      if (!fn.body || !ts.isBlock(fn.body)) return;
+      const stmts = fn.body.statements;
+      if (stmts.length < 3) return;
+      const bodyText = fn.body.getText(sf);
+
+      for (let i = 0; i < stmts.length - 2; i++) {
+        const stmt = stmts[i];
+        if (!ts.isVariableStatement(stmt)) continue;
+        for (const decl of stmt.declarationList.declarations) {
+          if (!ts.isIdentifier(decl.name)) continue;
+          const copyName = decl.name.text;
+          const srcName = getClonedSourceName(decl.initializer);
+          if (!srcName || srcName === copyName) continue;
+
+          // Check that the function returns a conditional falling back to `srcName`
+          const fallbackReturnRe = new RegExp(
+            `return\\s+(?:[A-Za-z_$][\\w$]*\\s*\\?\\s*${copyName}\\s*:\\s*${srcName}|[A-Za-z_$][\\w$]*\\s*\\|\\|\\s*${srcName})\\b`,
+          );
+          if (!fallbackReturnRe.test(bodyText)) continue;
+
+          // Verify `copyName` is mutated only inside a conditional inside a loop after this stmt
+          let mutatedInCondLoop = false;
+          let mutatedUnconditionally = false;
+          const walkAfter = (n, inLoop, inCond) => {
+            if (ts.isFunctionLike(n)) {
+              // Allow `.forEach(...)` callback as a loop body
+              if (
+                n.parent &&
+                ts.isCallExpression(n.parent) &&
+                ts.isPropertyAccessExpression(n.parent.expression) &&
+                n.parent.expression.name.text === "forEach"
+              ) {
+                ts.forEachChild(n, (c) => walkAfter(c, true, inCond));
+              }
+              return;
+            }
+            const nextInLoop =
+              inLoop ||
+              ts.isForStatement(n) ||
+              ts.isForOfStatement(n) ||
+              ts.isForInStatement(n) ||
+              ts.isWhileStatement(n) ||
+              ts.isDoStatement(n);
+            const nextInCond = inCond || ts.isIfStatement(n);
+
+            if (
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              ts.isIdentifier(n.expression.expression) &&
+              n.expression.expression.text === copyName &&
+              MUTATING_METHODS.has(n.expression.name.text)
+            ) {
+              if (nextInLoop && nextInCond) mutatedInCondLoop = true;
+              else mutatedUnconditionally = true;
+            }
+            if (
+              ts.isBinaryExpression(n) &&
+              n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isElementAccessExpression(n.left) &&
+              ts.isIdentifier(n.left.expression) &&
+              n.left.expression.text === copyName
+            ) {
+              if (nextInLoop && nextInCond) mutatedInCondLoop = true;
+              else mutatedUnconditionally = true;
+            }
+            ts.forEachChild(n, (c) => walkAfter(c, nextInLoop, nextInCond));
+          };
+
+          for (let j = i + 1; j < stmts.length; j++) {
+            walkAfter(stmts[j], false, false);
+          }
+
+          if (mutatedInCondLoop && !mutatedUnconditionally) {
+            push(
+              "unconditional-array-copy-before-conditional-mutate",
+              "medium",
+              decl,
+              `\`${copyName}\` eagerly copies \`${srcName}\` on every call even though it is only mutated conditionally inside a loop and falls back to returning \`${srcName}\` when untouched.`,
+              `Defer the copy until the first mutation branch executes (copy-on-write: \`if (!${copyName}) ${copyName} = ${srcName}.slice();\`).`,
+            );
+          }
+        }
+      }
+    };
+
+    const walkFns = (n) => {
+      if (ts.isFunctionLike(n)) scanEagerCopyBeforeConditionalMutate(n);
+      ts.forEachChild(n, walkFns);
+    };
+    walkFns(sf);
+  }
+
   return findings;
 }
 
