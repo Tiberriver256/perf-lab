@@ -744,3 +744,63 @@ export async function teardownSession(transport, created) {
     },
   );
 });
+
+test("0.69.0 Kinloom Round 3 FPs (Rules 366, 379, 382, 393, 394)", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "kinloom-r3-fp-repro" }),
+      // 1. localecompare-in-tosorted-memo: non-React script .toSorted without useMemo
+      "src/script.mjs": `export function sortNames(names) {
+  return names.toSorted((a, b) => a.localeCompare(b));
+}
+`,
+      // 2. uncancelled-response-body-on-head-branch: string DTO feed.body, not a Response stream
+      "src/feed.js": `export function serveFeed(feed, headOnly) {
+  return new Response(headOnly ? null : feed.body, { status: 200 });
+}
+`,
+      // 3. eager-mount-effect-calling-ensure-loader: called only inside nested keydown listener
+      "src/ui.jsx": `import { useEffect } from "react";
+export function Shortcut({ ensureReadings }) {
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "k") ensureReadings();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [ensureReadings]);
+  return null;
+}
+`,
+      // 4. unvalidated-og-cache-write-on-get: guarded by canUseSharedCache
+      "src/og.js": `export async function renderOg(canUseSharedCache, ogImageCache, cacheKey, png) {
+  if (canUseSharedCache && ogImageCache && cacheKey) {
+    await tryWriteOgImageCache(ogImageCache, cacheKey, png);
+  }
+}
+`,
+      // 5. pre-routing-auth-before-asset-handler: outer factory must not duplicate inner fetch()
+      "src/router.js": `export function createServer(assetHandler, resolveCallerPrincipal) {
+  return {
+    async fetch(request) {
+      await resolveCallerPrincipal(request);
+      return assetHandler.fetch(request);
+    },
+  };
+}
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: ["commit-mined"],
+      });
+      // Only 1 finding allowed: the inner fetch() in router.js (NOT duplicated on createServer!)
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.rule}:${f.line}`),
+        ["src/router.js:pre-routing-auth-before-asset-handler:3"],
+        `Unexpected findings on Kinloom R3 FP repros:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

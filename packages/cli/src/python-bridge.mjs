@@ -98,7 +98,7 @@ export function resolvePythonSidecar({ pythonBin = null } = {}) {
     reason:
       "The optional Python sidecar (`perf-lab-python`) is not installed. " +
       "Install Python 3.10+ with `sidecars/python` available, place `perf-lab-python` on PATH, " +
-      "or pass `--python-bin <path>` / `PERF_LAB_PYTHON_BIN`.",
+      "or set `PERF_LAB_PYTHON_BIN`.",
   };
 }
 

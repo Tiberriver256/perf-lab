@@ -24848,8 +24848,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.body
       ) {
         const bodyText = node.body.getText(sf);
+        const m = bodyText.match(
+          /new\s+Response\s*\(\s*[^,)]*\?\s*null\s*:\s*([A-Za-z_$][\w$.]*)\.body\b/,
+        );
         if (
-          /new\s+Response\s*\(\s*[^,)]*\?\s*null\s*:\s*[A-Za-z_$][\w$.]*\.body\b/.test(bodyText) &&
+          m &&
+          /(?:res|resp|response|upstream|asset|fetched|object|obj|cached|r2|entry)/i.test(m[1]) &&
           !/\.body\??\.cancel\s*\(/.test(bodyText)
         ) {
           push(
@@ -25261,14 +25265,34 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // packages/ui/src/context/ViewerPerspectiveContext.tsx:96-105)
   // Flags `.toSorted((a, b) => a.*.localeCompare(b.*))` inside `useMemo`.
   // -------------------------------------------------------------------------
-  if (sourceText.includes(".toSorted(") && sourceText.includes(".localeCompare(")) {
+  if (
+    sourceText.includes(".toSorted(") &&
+    sourceText.includes(".localeCompare(") &&
+    sourceText.includes("useMemo(")
+  ) {
+    const isInsideUseMemo = (n) => {
+      let cur = n.parent;
+      while (cur) {
+        if (
+          ts.isCallExpression(cur) &&
+          ((ts.isIdentifier(cur.expression) && cur.expression.text === "useMemo") ||
+            (ts.isPropertyAccessExpression(cur.expression) &&
+              cur.expression.name.text === "useMemo"))
+        ) {
+          return true;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
     const scanToSortedLocaleCompare = (node) => {
       if (
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "toSorted" &&
         node.arguments.length >= 1 &&
-        /\.localeCompare\s*\(/.test(node.arguments[0].getText(sf))
+        /\.localeCompare\s*\(/.test(node.arguments[0].getText(sf)) &&
+        isInsideUseMemo(node)
       ) {
         push(
           "localecompare-in-tosorted-memo",
@@ -25350,6 +25374,30 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // an on-demand `ensure*` loader unconditionally on mount.
   // -------------------------------------------------------------------------
   if (sourceText.includes("useEffect(") && /\bensure[A-Z]\w*\s*\(\s*\)/.test(sourceText)) {
+    const EAGER_ENSURE_RE = /^ensure(?:Readings|SearchIndex|Transcripts|Catalog|MediaChecklist)$/;
+    const findDirectEnsureCall = (effectCb) => {
+      if (!(ts.isArrowFunction(effectCb) || ts.isFunctionExpression(effectCb)) || !effectCb.body) {
+        return null;
+      }
+      let found = null;
+      const walkDirect = (n) => {
+        if (found) return;
+        // Do not descend into nested event listener / closure functions inside useEffect
+        if (n !== effectCb.body && ts.isFunctionLike(n)) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.arguments.length === 0 &&
+          EAGER_ENSURE_RE.test(n.expression.text)
+        ) {
+          found = n.expression.text;
+          return;
+        }
+        ts.forEachChild(n, walkDirect);
+      };
+      walkDirect(effectCb.body);
+      return found;
+    };
     const scanEagerEnsureEffect = (node) => {
       if (
         ts.isCallExpression(node) &&
@@ -25357,20 +25405,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.expression.text === "useEffect" &&
         node.arguments.length >= 1
       ) {
-        const cbText = node.arguments[0].getText(sf);
-        const m = cbText.match(
-          /\b(ensure(?:Readings|SearchIndex|Transcripts|Catalog|MediaChecklist))\s*\(\s*\)/,
-        );
-        if (m) {
+        const ensureName = findDirectEnsureCall(node.arguments[0]);
+        if (ensureName) {
           push(
             "eager-mount-effect-calling-ensure-loader",
             "high",
             node,
             "`useEffect` unconditionally calls lazy loader `" +
-              m[1] +
+              ensureName +
               "()` on mount, defeating on-demand loading and triggering full-app context re-renders during initial hydration.",
             "Remove the eager mount `useEffect` and invoke `" +
-              m[1] +
+              ensureName +
               "()` only from the user interactions (e.g., opening Search or Reader) that need the secondary corpus.",
           );
         }
@@ -25725,7 +25770,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags `tryWriteOgImageCache(...)` / `ogImageCache.put(...)` without
   // checking `isFallback` (allowing unauthenticated 404/random URLs to bloat R2).
   // -------------------------------------------------------------------------
-  if (sourceText.includes("tryWriteOgImageCache(") && !sourceText.includes("isFallback")) {
+  if (
+    sourceText.includes("tryWriteOgImageCache(") &&
+    !/\b(?:isFallback|canUseSharedCache|canCache|shouldCache)\b/.test(sourceText)
+  ) {
     const scanOgCacheWrite = (node) => {
       if (ts.isCallExpression(node) && node.expression.getText(sf) === "tryWriteOgImageCache") {
         push(
@@ -25751,6 +25799,30 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     sourceText.includes("resolveCallerPrincipal(") &&
     sourceText.includes("assetHandler.fetch(")
   ) {
+    const hasInnerMatchingFn = (fnBody) => {
+      let foundInner = false;
+      const checkInner = (n) => {
+        if (foundInner) return;
+        if (
+          (ts.isFunctionDeclaration(n) ||
+            ts.isMethodDeclaration(n) ||
+            ts.isArrowFunction(n) ||
+            ts.isFunctionExpression(n)) &&
+          n.body
+        ) {
+          const t = n.body.getText(sf);
+          const ai = t.indexOf("resolveCallerPrincipal(");
+          const fi = t.indexOf("assetHandler.fetch(");
+          if (ai >= 0 && fi > ai) {
+            foundInner = true;
+            return;
+          }
+        }
+        ts.forEachChild(n, checkInner);
+      };
+      ts.forEachChild(fnBody, checkInner);
+      return foundInner;
+    };
     const scanPreRoutingAuth = (node) => {
       if (
         (ts.isFunctionDeclaration(node) ||
@@ -25761,7 +25833,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const bodyText = node.body.getText(sf);
         const authIdx = bodyText.indexOf("resolveCallerPrincipal(");
         const assetIdx = bodyText.indexOf("assetHandler.fetch(");
-        if (authIdx >= 0 && assetIdx > authIdx) {
+        if (authIdx >= 0 && assetIdx > authIdx && !hasInnerMatchingFn(node.body)) {
           push(
             "pre-routing-auth-before-asset-handler",
             "high",
