@@ -2312,3 +2312,121 @@ export function sortByStaticOrderGood(items: Array<{ kind: string }>) {
     },
   );
 });
+
+test("Directus-mined Rules 93-97: promise-race-timeout-leak, promise-race-subscribe-leak, timeout-missing-listener-cleanup, sequential-await-before-queue-add, redis-keys-blocking-scan", () => {
+  withTempRepo(
+    {
+      "src/directus-bad.ts": `
+export async function getSchemaBad(bus: any, key: string, ms: number) {
+  const timeout = new Promise((_, reject) => setTimeout(reject, ms));
+  const subscription = new Promise((resolve, reject) => {
+    function listener(msg: any) {
+      bus.unsubscribe(key, listener);
+      resolve(msg);
+    }
+    bus.subscribe(key, listener).catch(reject);
+  });
+  return Promise.race([timeout, subscription]);
+}
+
+export function pingClientsBad(emitter: any, clients: Set<any>, freq: number) {
+  const pending = new Set(clients);
+  const timeout = setTimeout(() => {
+    for (const c of pending) c.close();
+  }, freq);
+  const watcher = (ev: any) => {
+    pending.delete(ev.client);
+    if (pending.size === 0) {
+      clearTimeout(timeout);
+      emitter.offAction("ws.message", watcher);
+    }
+  };
+  emitter.onAction("ws.message", watcher);
+}
+
+export async function syncExtensionsBad(disk: any, files: string[], queue: any) {
+  for (const filepath of files) {
+    const unchanged = await disk.stat(filepath);
+    if (unchanged) continue;
+    const stream = await disk.read(filepath);
+    queue.add(() => stream.pipe());
+  }
+  await queue.onIdle();
+}
+
+export async function clearCacheBad(redisClient: any, ns: string) {
+  const keys = await redisClient.keys(\`\${ns}:*\`);
+  if (keys.length > 0) await redisClient.del(...keys);
+}
+`,
+      "src/directus-good.ts": `
+export async function getSchemaGood(bus: any, key: string, ms: number) {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let listener: ((msg: any) => void) | undefined;
+  const timeout = new Promise((_, reject) => {
+    timeoutId = setTimeout(reject, ms);
+  });
+  const subscription = new Promise((resolve, reject) => {
+    listener = (msg: any) => resolve(msg);
+    bus.subscribe(key, listener).catch(reject);
+  });
+  try {
+    return await Promise.race([timeout, subscription]);
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (listener) await bus.unsubscribe(key, listener);
+  }
+}
+
+export function pingClientsGood(emitter: any, clients: Set<any>, freq: number) {
+  const pending = new Set(clients);
+  const timeout = setTimeout(() => {
+    for (const c of pending) c.close();
+    emitter.offAction("ws.message", watcher);
+  }, freq);
+  const watcher = (ev: any) => {
+    pending.delete(ev.client);
+    if (pending.size === 0) {
+      clearTimeout(timeout);
+      emitter.offAction("ws.message", watcher);
+    }
+  };
+  emitter.onAction("ws.message", watcher);
+}
+
+export async function syncExtensionsGood(disk: any, files: string[], queue: any, tracker: any) {
+  for (const filepath of files) {
+    await tracker.passedFile(filepath);
+    queue.add(async () => {
+      const unchanged = await disk.stat(filepath);
+      if (unchanged) return;
+      const stream = await disk.read(filepath);
+      await stream.pipe();
+    });
+  }
+  await queue.onIdle();
+}
+
+export async function clearCacheGood(redisClient: any, ns: string) {
+  await redisClient.unlink(ns);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("directus-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("directus-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("promise-race-timeout-leak"), true);
+      assert.equal(rules.has("promise-race-subscribe-leak"), true);
+      assert.equal(rules.has("timeout-missing-listener-cleanup"), true);
+      assert.equal(rules.has("sequential-await-before-queue-add"), true);
+      assert.equal(rules.has("redis-keys-blocking-scan"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

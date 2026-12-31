@@ -7223,6 +7223,449 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSortLinearScan(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 93: promise-race-timeout-leak (directus/directus #28178 84feabef)
+  // Flags `Promise.race([...])` racing a `new Promise` that schedules a
+  // `setTimeout` without capturing the timer ID / clearing it via `clearTimeout`
+  // (or calling `.unref()`), leaking active timers and closure references on
+  // every fast-path win.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Promise.race") && sourceText.includes("setTimeout")) {
+    const isNewPromiseWithUncapturedTimeout = (expr) => {
+      if (!expr || !ts.isNewExpression(expr)) return false;
+      if (!ts.isIdentifier(expr.expression) || expr.expression.text !== "Promise") return false;
+      const exec = expr.arguments?.[0];
+      if (!exec || !(ts.isArrowFunction(exec) || ts.isFunctionExpression(exec))) return false;
+      let hasUncapturedTimeout = false;
+      let hasUnref = false;
+      const walkExec = (c) => {
+        if (!c) return;
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          c.expression.name.text === "unref"
+        ) {
+          hasUnref = true;
+        }
+        if (
+          ts.isCallExpression(c) &&
+          ts.isIdentifier(c.expression) &&
+          c.expression.text === "setTimeout"
+        ) {
+          const p = c.parent;
+          const isCaptured =
+            (p && ts.isVariableDeclaration(p) && p.initializer === c) ||
+            (p &&
+              ts.isBinaryExpression(p) &&
+              p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              p.right === c) ||
+            (p && ts.isPropertyAccessExpression(p) && p.expression === c);
+          if (!isCaptured) {
+            hasUncapturedTimeout = true;
+          }
+        }
+        ts.forEachChild(c, walkExec);
+      };
+      walkExec(exec.body);
+      return hasUncapturedTimeout && !hasUnref;
+    };
+
+    const scanRaceTimeoutLeak = (fn) => {
+      if (!fn || !fn.body) return;
+      const bodyText = fn.body.getText(sf);
+      if (!bodyText.includes("Promise.race") || !bodyText.includes("setTimeout")) return;
+      if (bodyText.includes("clearTimeout")) return;
+
+      const localTimeoutPromises = new Set();
+      const collectDecls = (c) => {
+        if (!c) return;
+        if (c !== fn && ts.isFunctionLike(c)) return;
+        if (
+          ts.isVariableDeclaration(c) &&
+          ts.isIdentifier(c.name) &&
+          c.initializer &&
+          isNewPromiseWithUncapturedTimeout(c.initializer)
+        ) {
+          localTimeoutPromises.add(c.name.text);
+        }
+        ts.forEachChild(c, collectDecls);
+      };
+      collectDecls(fn.body);
+
+      const findRaces = (c) => {
+        if (!c) return;
+        if (c !== fn && ts.isFunctionLike(c)) return;
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          ts.isIdentifier(c.expression.expression) &&
+          c.expression.expression.text === "Promise" &&
+          c.expression.name.text === "race" &&
+          c.arguments.length >= 1 &&
+          ts.isArrayLiteralExpression(c.arguments[0])
+        ) {
+          for (const elem of c.arguments[0].elements) {
+            const leaks =
+              isNewPromiseWithUncapturedTimeout(elem) ||
+              (ts.isIdentifier(elem) && localTimeoutPromises.has(elem.text));
+            if (leaks) {
+              push(
+                "promise-race-timeout-leak",
+                "high",
+                c,
+                "`Promise.race(...)` races a `setTimeout` promise without capturing or clearing the timer ID, leaking an active timer handle on every fast win.",
+                "Capture `const timerId = setTimeout(...)` and call `clearTimeout(timerId)` inside a `finally` block after `Promise.race(...)` settles.",
+              );
+              break;
+            }
+          }
+        }
+        ts.forEachChild(c, findRaces);
+      };
+      findRaces(fn.body);
+    };
+
+    const walkForRaceTimeout = (n) => {
+      if (ts.isFunctionLike(n)) scanRaceTimeoutLeak(n);
+      ts.forEachChild(n, walkForRaceTimeout);
+    };
+    walkForRaceTimeout(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 94: promise-race-subscribe-leak (directus/directus #28178 84feabef)
+  // Flags `Promise.race([...])` where a raced `new Promise(...)` registers a
+  // `.subscribe(...)` / `.on(...)` / `.onAction(...)` / `.addEventListener(...)`
+  // listener, and the enclosing function has no `finally` cleanup calling
+  // `.unsubscribe` / `.off` / `.offAction` / `.removeListener` / `.removeEventListener`.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("Promise.race") &&
+    /\.(?:subscribe|on|onAction|addEventListener)\s*\(/.test(sourceText)
+  ) {
+    const SUB_METHODS = new Set(["subscribe", "on", "onAction", "addEventListener"]);
+    const UNSUB_RE = /\.(?:unsubscribe|off|offAction|removeListener|removeEventListener)\s*\(/;
+
+    const isSubscribingPromise = (expr) => {
+      if (!expr || !ts.isNewExpression(expr)) return false;
+      if (!ts.isIdentifier(expr.expression) || expr.expression.text !== "Promise") return false;
+      const exec = expr.arguments?.[0];
+      if (!exec || !(ts.isArrowFunction(exec) || ts.isFunctionExpression(exec))) return false;
+      let foundSub = false;
+      const walkExec = (c) => {
+        if (!c || foundSub) return;
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          SUB_METHODS.has(c.expression.name.text) &&
+          c.arguments.length >= 2
+        ) {
+          // Ignore `{ once: true }` addEventListener registrations
+          const optsArg = c.arguments[2];
+          if (
+            c.expression.name.text === "addEventListener" &&
+            optsArg &&
+            /\bonce\s*:\s*true\b/.test(optsArg.getText(sf))
+          ) {
+            return;
+          }
+          foundSub = true;
+        }
+        ts.forEachChild(c, walkExec);
+      };
+      walkExec(exec.body);
+      return foundSub;
+    };
+
+    const hasFinallyCleanup = (fnBody) => {
+      let cleaned = false;
+      const walk = (c) => {
+        if (!c || cleaned) return;
+        if (ts.isTryStatement(c) && c.finallyBlock && UNSUB_RE.test(c.finallyBlock.getText(sf))) {
+          cleaned = true;
+          return;
+        }
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          c.expression.name.text === "finally" &&
+          c.arguments.length >= 1 &&
+          UNSUB_RE.test(c.arguments[0].getText(sf))
+        ) {
+          cleaned = true;
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(fnBody);
+      return cleaned;
+    };
+
+    const scanRaceSubLeak = (fn) => {
+      if (!fn || !fn.body) return;
+      const bodyText = fn.body.getText(sf);
+      if (!bodyText.includes("Promise.race")) return;
+      if (hasFinallyCleanup(fn.body)) return;
+
+      const localSubPromises = new Set();
+      const collectDecls = (c) => {
+        if (!c) return;
+        if (c !== fn && ts.isFunctionLike(c)) return;
+        if (
+          ts.isVariableDeclaration(c) &&
+          ts.isIdentifier(c.name) &&
+          c.initializer &&
+          isSubscribingPromise(c.initializer)
+        ) {
+          localSubPromises.add(c.name.text);
+        }
+        ts.forEachChild(c, collectDecls);
+      };
+      collectDecls(fn.body);
+
+      const findRaces = (c) => {
+        if (!c) return;
+        if (c !== fn && ts.isFunctionLike(c)) return;
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          ts.isIdentifier(c.expression.expression) &&
+          c.expression.expression.text === "Promise" &&
+          c.expression.name.text === "race" &&
+          c.arguments.length >= 1 &&
+          ts.isArrayLiteralExpression(c.arguments[0])
+        ) {
+          for (const elem of c.arguments[0].elements) {
+            const leaks =
+              isSubscribingPromise(elem) ||
+              (ts.isIdentifier(elem) && localSubPromises.has(elem.text));
+            if (leaks) {
+              push(
+                "promise-race-subscribe-leak",
+                "high",
+                c,
+                "`Promise.race(...)` races a listener/subscription promise without unsubscribing in a `finally` block — when the competing branch settles first, the subscription leaks permanently.",
+                "Store the listener reference outside the `Promise` constructor and call `unsubscribe()` / `off()` / `removeEventListener()` inside a `finally` block.",
+              );
+              break;
+            }
+          }
+        }
+        ts.forEachChild(c, findRaces);
+      };
+      findRaces(fn.body);
+    };
+
+    const walkForRaceSub = (n) => {
+      if (ts.isFunctionLike(n)) scanRaceSubLeak(n);
+      ts.forEachChild(n, walkForRaceSub);
+    };
+    walkForRaceSub(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 95: timeout-missing-listener-cleanup (directus/directus #28117 63a554b7)
+  // Flags a function that pairs `const timer = setTimeout(onTimeout, ms)` with
+  // a listener registered via `.on` / `.onAction` / `.addEventListener` whose
+  // own callback calls BOTH `clearTimeout(timer)` and `.off`/`.offAction`/
+  // `.removeListener`/`.removeEventListener` (proving it is a timeout-guarded
+  // listener), while `onTimeout` forgets to deregister the listener.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("setTimeout") &&
+    sourceText.includes("clearTimeout") &&
+    /\.(?:off|offAction|removeListener|removeEventListener)\s*\(/.test(sourceText)
+  ) {
+    const ON_METHODS = new Set(["on", "onAction", "addEventListener"]);
+    const OFF_METHODS = new Set(["off", "offAction", "removeListener", "removeEventListener"]);
+
+    const scanTimeoutListenerLeak = (fn) => {
+      if (!fn || !fn.body || !ts.isBlock(fn.body)) return;
+      const bodyText = fn.body.getText(sf);
+      if (!bodyText.includes("setTimeout") || !bodyText.includes("clearTimeout")) return;
+
+      const timers = new Map(); // timerVar -> timeoutCallbackNode
+      const handlers = new Map(); // handlerVar -> handlerFnNode
+      const registeredHandlers = new Set();
+
+      const walk = (c) => {
+        if (!c) return;
+        if (c !== fn && ts.isFunctionLike(c)) return;
+        if (ts.isVariableDeclaration(c) && ts.isIdentifier(c.name) && c.initializer) {
+          if (
+            ts.isCallExpression(c.initializer) &&
+            ts.isIdentifier(c.initializer.expression) &&
+            c.initializer.expression.text === "setTimeout" &&
+            c.initializer.arguments.length >= 1 &&
+            (ts.isArrowFunction(c.initializer.arguments[0]) ||
+              ts.isFunctionExpression(c.initializer.arguments[0]))
+          ) {
+            timers.set(c.name.text, c.initializer.arguments[0]);
+          } else if (ts.isArrowFunction(c.initializer) || ts.isFunctionExpression(c.initializer)) {
+            handlers.set(c.name.text, c.initializer);
+          }
+        } else if (ts.isFunctionDeclaration(c) && c.name) {
+          handlers.set(c.name.text, c);
+        }
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          ON_METHODS.has(c.expression.name.text) &&
+          c.arguments.length >= 2 &&
+          ts.isIdentifier(c.arguments[1])
+        ) {
+          registeredHandlers.add(c.arguments[1].text);
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(fn.body);
+
+      if (timers.size === 0 || registeredHandlers.size === 0) return;
+
+      for (const handlerName of registeredHandlers) {
+        const handlerNode = handlers.get(handlerName);
+        if (!handlerNode || !handlerNode.body) continue;
+        const handlerText = handlerNode.body.getText(sf);
+        const deregistersSelf = Array.from(OFF_METHODS).some((m) =>
+          new RegExp(`\\.${m}\\s*\\([^)]*\\b${handlerName}\\b`).test(handlerText),
+        );
+        if (!deregistersSelf) continue;
+
+        for (const [timerName, timeoutCb] of timers.entries()) {
+          if (!new RegExp(`\\bclearTimeout\\s*\\(\\s*${timerName}\\s*\\)`).test(handlerText)) {
+            continue;
+          }
+          const timeoutText = timeoutCb.body.getText(sf);
+          const timeoutDeregisters =
+            Array.from(OFF_METHODS).some((m) =>
+              new RegExp(`\\.${m}\\s*\\([^)]*\\b${handlerName}\\b`).test(timeoutText),
+            ) || /\bcleanup\s*\(\s*\)/.test(timeoutText);
+          if (!timeoutDeregisters) {
+            push(
+              "timeout-missing-listener-cleanup",
+              "high",
+              timeoutCb,
+              `\`setTimeout\` callback for \`${timerName}\` does not deregister \`${handlerName}\`, even though \`${handlerName}\` clears \`${timerName}\` and removes itself on success — every timeout leaks a permanent listener.`,
+              `Deregister \`${handlerName}\` (via \`.off()\` / \`.removeEventListener()\`) inside the \`setTimeout\` callback as well.`,
+            );
+          }
+        }
+      }
+    };
+
+    const walkForTimeoutListener = (n) => {
+      if (ts.isFunctionLike(n)) scanTimeoutListenerLeak(n);
+      ts.forEachChild(n, walkForTimeoutListener);
+    };
+    walkForTimeoutListener(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 96: sequential-await-before-queue-add (directus/directus #27989 b1d7a45a)
+  // Flags loops that enqueue tasks into a concurrency-bounded queue
+  // (`queue.add(...)`, `pool.add(...)`, `limiter.schedule(...)`) while also
+  // directly `await`-ing I/O or async work in the same loop body outside the
+  // queued callback, serializing per-item round trips before enqueuing.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("await") &&
+    /\b[A-Za-z0-9_$]*(?:queue|pool|limiter|concurrency)[A-Za-z0-9_$]*\.(?:add|enqueue|schedule)\s*\(/i.test(
+      sourceText,
+    )
+  ) {
+    const QUEUE_RECV_RE = /(?:queue|pool|limiter|concurrency)/i;
+    const QUEUE_ADD_METHODS = new Set(["add", "enqueue", "schedule"]);
+    const IO_AWAIT_RE =
+      /\b(?:read|readFile|write|writeFile|stat|lstat|mkdir|readdir|open|unlink|copyFile|rename|exists|fetch|request|get|post|put|patch|delete|head|download|upload|query|select|insert|update|exec|execute|compareFileMetadata)\s*\(/i;
+
+    const scanQueueLoops = (n) => {
+      if (!n) return;
+      if (
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n)
+      ) {
+        let queueAddNode = null;
+        let serialAwaitNode = null;
+        const walkLoopBody = (c) => {
+          if (!c) return;
+          if (ts.isFunctionLike(c)) return;
+          if (
+            !queueAddNode &&
+            ts.isCallExpression(c) &&
+            ts.isPropertyAccessExpression(c.expression) &&
+            QUEUE_ADD_METHODS.has(c.expression.name.text) &&
+            QUEUE_RECV_RE.test(c.expression.expression.getText(sf)) &&
+            c.arguments.length >= 1 &&
+            (ts.isArrowFunction(c.arguments[0]) || ts.isFunctionExpression(c.arguments[0]))
+          ) {
+            queueAddNode = c;
+          }
+          if (!serialAwaitNode && ts.isAwaitExpression(c)) {
+            const inner = c.expression;
+            const isQueueCall =
+              ts.isCallExpression(inner) &&
+              ts.isPropertyAccessExpression(inner.expression) &&
+              QUEUE_RECV_RE.test(inner.expression.expression.getText(sf));
+            if (!isQueueCall && IO_AWAIT_RE.test(inner.getText(sf))) {
+              serialAwaitNode = c;
+            }
+          }
+          ts.forEachChild(c, walkLoopBody);
+        };
+        walkLoopBody(n.statement);
+        if (
+          queueAddNode &&
+          serialAwaitNode &&
+          serialAwaitNode.getStart(sf) < queueAddNode.getStart(sf)
+        ) {
+          push(
+            "sequential-await-before-queue-add",
+            "high",
+            serialAwaitNode,
+            "Loop `await`s per-item async work before calling `queue.add(...)`, serializing round-trips one-by-one and defeating the concurrency queue.",
+            "Move the per-item `await` work inside the async callback passed to `queue.add(() => ...)` so all per-item I/O runs concurrently up to the queue's concurrency limit.",
+          );
+        }
+      }
+      ts.forEachChild(n, scanQueueLoops);
+    };
+    scanQueueLoops(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 97: redis-keys-blocking-scan (directus/directus #28214 9f2d2e48)
+  // Flags `redis.keys(pattern)` calls in runtime code: Redis `KEYS` performs an
+  // O(N) blocking scan over the entire keyspace on the single-threaded Redis
+  // server, stalling all concurrent requests.
+  // -------------------------------------------------------------------------
+  if (/\.keys\s*\(/.test(sourceText) && /redis/i.test(sourceText)) {
+    const REDIS_RECV_RE = /redis/i;
+    const scanRedisKeys = (n) => {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "keys" &&
+        REDIS_RECV_RE.test(n.expression.expression.getText(sf)) &&
+        n.arguments.length >= 1 &&
+        (ts.isStringLiteral(n.arguments[0]) ||
+          ts.isNoSubstitutionTemplateLiteral(n.arguments[0]) ||
+          ts.isTemplateExpression(n.arguments[0]))
+      ) {
+        push(
+          "redis-keys-blocking-scan",
+          "high",
+          n,
+          `\`${n.expression.getText(sf)}(...)\` invokes Redis \`KEYS\`, which blocks the single-threaded Redis server for O(N) over the entire keyspace.`,
+          "Use cursor-based `SCAN` (`scanStream`) for incremental iteration or store namespaced keys in a Redis Hash (`HSET`/`UNLINK`) for O(1) clears.",
+        );
+      }
+      ts.forEachChild(n, scanRedisKeys);
+    };
+    scanRedisKeys(sf);
+  }
+
   return findings;
 }
 
