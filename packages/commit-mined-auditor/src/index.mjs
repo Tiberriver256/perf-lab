@@ -16756,9 +16756,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // CLI or MCP server entrypoints (defer via dynamic `import()` to cut cold start).
   // -------------------------------------------------------------------------
   const isCliEntrypoint =
-    sourceText.startsWith("#!/") ||
-    /\bStdioServerTransport\b/.test(sourceText) ||
-    /(?:^|\/)(?:cli|bin)\.[cm]?[jt]s$/i.test(relPath);
+    !/(?:^|\/)scripts\//i.test(relPath) &&
+    (sourceText.startsWith("#!/") ||
+      /\bStdioServerTransport\b/.test(sourceText) ||
+      /(?:^|\/)(?:cli|bin)\.[cm]?[jt]s$/i.test(relPath));
   if (isCliEntrypoint) {
     const HEAVY_CLI_SDK_RE =
       /^(?:@azure\/identity|@azure\/msal-node|@azure\/msal-node-extensions|azure-devops-node-api|aws-sdk|puppeteer|playwright|googleapis|firebase-admin|keytar|sharp|canvas)(?:\/|$)/;
