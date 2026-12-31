@@ -3963,3 +3963,182 @@ module.exports = {
     },
   );
 });
+
+test("Rules 147-151: Rollup-mined zero-FP performance & leak rules", () => {
+  withTempRepo(
+    {
+      "src/rollup-bad.ts": `
+import process from 'node:process';
+
+export function renderDepsBad(
+  deps: { reexports: { reexported: string }[] }[],
+  renderedExports: { exported: string }[]
+) {
+  for (const dep of deps) {
+    dep.reexports = dep.reexports.filter(
+      ({ reexported }) => !renderedExports.find(({ exported }) => exported === reexported)
+    );
+  }
+}
+
+export function readNativeReportBad() {
+  return process.report.getReport().header;
+}
+
+export class EntityPathTrackerBad {
+  private readonly entityPaths = Object.create(null, {
+    entities: { value: new Set<unknown>() }
+  });
+  get() {
+    return this.entityPaths;
+  }
+}
+
+const HOOKS = ['buildStart', 'transform', 'load'] as const;
+function wrapHook(fn: unknown, label: string) {
+  return (...args: unknown[]) => (fn as Function)(...args);
+}
+export function instrumentPluginBad(plugin: Record<string, unknown>, idx: number) {
+  for (const hook of HOOKS) {
+    if (hook in plugin) {
+      plugin[hook] = wrapHook(plugin[hook], \`plugin \${idx} \${hook}\`);
+    }
+  }
+  return plugin;
+}
+
+export function assignExportsToNamesBad(
+  exports: Set<{ name: string }>,
+  exportsByName: Map<string, { name: string }>
+) {
+  for (const variable of exports) {
+    let nameIndex = 0;
+    let exportName = variable.name;
+    while (exportsByName.has(exportName)) {
+      exportName = variable.name + '$' + ++nameIndex;
+    }
+    exportsByName.set(exportName, variable);
+  }
+}
+
+export function filterLoopLocalOptionsGood(
+  questions: { id: string; options: { value: string }[] }[],
+  selectedByQuestion: Record<string, string[]>
+) {
+  const out: Record<string, string[]> = {};
+  for (const question of questions) {
+    out[question.id] = (selectedByQuestion[question.id] ?? []).filter((sel) =>
+      question.options.some((opt) => opt.value === sel)
+    );
+  }
+  return out;
+}
+
+export function paintScreenRowsGood(screen: string[], rows: number) {
+  for (let row = 0; row < rows; row++) {
+    screen[row] = (screen[row] ?? '').trim();
+  }
+}
+`,
+      "src/rollup-good.ts": `
+import process from 'node:process';
+
+export function renderDepsGood(
+  deps: { reexports: { reexported: string }[] }[],
+  renderedExports: { exported: string }[]
+) {
+  const renderedExportNames = new Set(renderedExports.map(({ exported }) => exported));
+  for (const dep of deps) {
+    dep.reexports = dep.reexports.filter(({ reexported }) => !renderedExportNames.has(reexported));
+  }
+}
+
+export function readNativeReportGood() {
+  const report = process.report;
+  const prev = report.excludeNetwork;
+  report.excludeNetwork = true;
+  const header = report.getReport().header;
+  report.excludeNetwork = prev;
+  return header;
+}
+
+export class EntityPathTrackerGood {
+  private entityPaths: Record<string, unknown> | null = null;
+  get() {
+    return (this.entityPaths ||= Object.create(null, {
+      entities: { value: new Set<unknown>() }
+    }));
+  }
+}
+
+const HOOKS = ['buildStart', 'transform', 'load'] as const;
+function wrapHook(fn: unknown, label: string) {
+  return (...args: unknown[]) => (fn as Function)(...args);
+}
+export function instrumentPluginGood(plugin: Record<string, unknown>, idx: number) {
+  if (plugin._hasTimer) return plugin;
+  plugin._hasTimer = true;
+  for (const hook of HOOKS) {
+    if (hook in plugin) {
+      plugin[hook] = wrapHook(plugin[hook], \`plugin \${idx} \${hook}\`);
+    }
+  }
+  return plugin;
+}
+
+export function assignExportsToNamesGood(
+  exports: Set<{ name: string }>,
+  exportsByName: Map<string, { name: string }>
+) {
+  const nextIndexByName = new Map<string, number>();
+  for (const variable of exports) {
+    let exportName = variable.name;
+    if (exportsByName.has(exportName)) {
+      let nameIndex = nextIndexByName.get(variable.name) ?? 0;
+      do {
+        exportName = variable.name + '$' + ++nameIndex;
+      } while (exportsByName.has(exportName));
+      nextIndexByName.set(variable.name, nameIndex);
+    }
+    exportsByName.set(exportName, variable);
+  }
+}
+
+export function filterLoopLocalOptionsGood(
+  questions: { id: string; options: { value: string }[] }[],
+  selectedByQuestion: Record<string, string[]>
+) {
+  const out: Record<string, string[]> = {};
+  for (const question of questions) {
+    out[question.id] = (selectedByQuestion[question.id] ?? []).filter((sel) =>
+      question.options.some((opt) => opt.value === sel)
+    );
+  }
+  return out;
+}
+
+export function paintScreenRowsGood(screen: string[], rows: number) {
+  for (let row = 0; row < rows; row++) {
+    screen[row] = (screen[row] ?? '').trim();
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("rollup-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("rollup-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("filter-nested-array-find"), true);
+      assert.equal(rules.has("process-report-getreport-without-exclude-network"), true);
+      assert.equal(rules.has("eager-object-create-collection-field"), true);
+      assert.equal(rules.has("repeated-wrapper-mutation-without-guard"), true);
+      assert.equal(rules.has("linear-collision-probe-in-loop"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

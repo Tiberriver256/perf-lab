@@ -13428,6 +13428,658 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSetFromSlice(sf, 0, new Set());
   }
 
+  // Rule 147: filter-nested-array-find (rollup/rollup #6534 f48508c7)
+  // Calling `arrA.filter(x => ... arrB.find/some/findIndex(y => y.k === x.k))` inside an
+  // enclosing loop performs O(L * N * M) repeated linear scans; precompute a Set of keys before
+  // the loop for O(1) membership checks.
+  if (
+    sourceText.includes(".filter(") &&
+    (sourceText.includes(".find(") ||
+      sourceText.includes(".some(") ||
+      sourceText.includes(".findIndex("))
+  ) {
+    const INNER_SCAN_METHODS = new Set(["find", "some", "findIndex"]);
+    const hasEqualityCheck = (body) => {
+      let found = false;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          (n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+            n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+            n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+            n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
+        ) {
+          found = true;
+          return;
+        }
+        if (ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(body);
+      return found;
+    };
+
+    const getRootIdentifier = (expr) => {
+      let cur = expr;
+      while (cur && ts.isPropertyAccessExpression(cur)) cur = cur.expression;
+      return cur && ts.isIdentifier(cur) ? cur.text : null;
+    };
+
+    const collectBoundNames = (nameNode, out) => {
+      if (!nameNode) return;
+      if (ts.isIdentifier(nameNode)) {
+        out.add(nameNode.text);
+      } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+        for (const el of nameNode.elements) {
+          if (ts.isBindingElement(el)) collectBoundNames(el.name, out);
+        }
+      }
+    };
+
+    const collectLoopLocalVars = (loopNode, out) => {
+      if (ts.isForOfStatement(loopNode) || ts.isForInStatement(loopNode)) {
+        if (ts.isVariableDeclarationList(loopNode.initializer)) {
+          for (const d of loopNode.initializer.declarations) collectBoundNames(d.name, out);
+        } else if (ts.isIdentifier(loopNode.initializer)) {
+          out.add(loopNode.initializer.text);
+        }
+      } else if (ts.isForStatement(loopNode) && loopNode.initializer) {
+        if (ts.isVariableDeclarationList(loopNode.initializer)) {
+          for (const d of loopNode.initializer.declarations) collectBoundNames(d.name, out);
+        }
+      }
+      if (loopNode.statement && ts.isBlock(loopNode.statement)) {
+        for (const stmt of loopNode.statement.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) collectBoundNames(d.name, out);
+          }
+        }
+      }
+    };
+
+    const findNestedArrayScan = (filterBody, outerReceiverText, excludedRoots) => {
+      let hit = null;
+      const walk = (n) => {
+        if (!n || hit) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          INNER_SCAN_METHODS.has(n.expression.name.text) &&
+          n.arguments.length >= 1
+        ) {
+          const innerReceiver = n.expression.expression;
+          const innerCb = n.arguments[0];
+          const isStaticRef =
+            ts.isIdentifier(innerReceiver) || ts.isPropertyAccessExpression(innerReceiver);
+          const rootName = isStaticRef ? getRootIdentifier(innerReceiver) : null;
+          if (
+            isStaticRef &&
+            (!rootName || !excludedRoots.has(rootName)) &&
+            innerReceiver.getText(sf) !== outerReceiverText &&
+            (ts.isArrowFunction(innerCb) || ts.isFunctionExpression(innerCb)) &&
+            hasEqualityCheck(innerCb.body)
+          ) {
+            hit = {
+              node: n,
+              method: n.expression.name.text,
+              innerReceiver: innerReceiver.getText(sf),
+            };
+            return;
+          }
+        }
+        if (ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(filterBody);
+      return hit;
+    };
+
+    const scanFilterNestedFind = (node, loopDepth, loopLocals) => {
+      if (!node) return;
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+      let nextLocals = loopLocals;
+      if (isLoop) {
+        nextLocals = new Set(loopLocals);
+        collectLoopLocalVars(node, nextLocals);
+      }
+
+      if (
+        loopDepth > 0 &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "filter" &&
+        node.arguments.length >= 1
+      ) {
+        const cb = node.arguments[0];
+        if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+          const excludedRoots = new Set(loopLocals);
+          for (const p of cb.parameters) collectBoundNames(p.name, excludedRoots);
+          const outerReceiverText = node.expression.expression.getText(sf);
+          const hit = findNestedArrayScan(cb.body, outerReceiverText, excludedRoots);
+          if (hit) {
+            push(
+              "filter-nested-array-find",
+              "high",
+              hit.node,
+              `\`.filter(...)\` inside a loop linearly scans \`${hit.innerReceiver}.${hit.method}(...)\` on every element (O(L * N * M)).`,
+              `Hoist a \`Set\` of keys from \`${hit.innerReceiver}\` before the outer loop and check \`set.has(...)\` in O(1).`,
+            );
+          }
+        }
+      }
+
+      if (ts.isFunctionLike(node)) {
+        ts.forEachChild(node, (c) => scanFilterNestedFind(c, 0, new Set()));
+      } else {
+        ts.forEachChild(node, (c) => scanFilterNestedFind(c, nextDepth, nextLocals));
+      }
+    };
+    scanFilterNestedFind(sf, 0, new Set());
+  }
+
+  // Rule 148: process-report-getreport-without-exclude-network (rollup/rollup #6404 91b6dc4d)
+  // Calling `process.report.getReport()` without setting `report.excludeNetwork = true` first
+  // triggers synchronous blocking reverse-DNS (PTR) lookups on open TCP sockets (nodejs/node#55576).
+  if (sourceText.includes("getReport(")) {
+    const processReportAliases = new Set();
+    const processAliases = new Set(["process"]);
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const spec = stmt.moduleSpecifier.text;
+        if (spec === "process" || spec === "node:process") {
+          const clause = stmt.importClause;
+          if (clause?.name) processAliases.add(clause.name.text);
+          if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+              const orig = el.propertyName ? el.propertyName.text : el.name.text;
+              if (orig === "report") processReportAliases.add(el.name.text);
+            }
+          }
+        }
+      }
+    }
+
+    const collectAliasesInScope = (node, pAliases, rAliases) => {
+      if (!ts.isVariableDeclaration(node) || !node.initializer) return;
+      const initText = node.initializer.getText(sf);
+      if (ts.isObjectBindingPattern(node.name)) {
+        const isProcessSource =
+          pAliases.has(initText) || /require\(\s*['"](?:node:)?process['"]\s*\)/.test(initText);
+        if (isProcessSource) {
+          for (const el of node.name.elements) {
+            const orig = el.propertyName ? el.propertyName.getText(sf) : el.name.getText(sf);
+            if (orig === "report" && ts.isIdentifier(el.name)) {
+              rAliases.add(el.name.text);
+            }
+          }
+        }
+      } else if (ts.isIdentifier(node.name)) {
+        if (
+          ts.isPropertyAccessExpression(node.initializer) &&
+          node.initializer.name.text === "report" &&
+          (pAliases.has(node.initializer.expression.getText(sf)) ||
+            /require\(\s*['"](?:node:)?process['"]\s*\)/.test(
+              node.initializer.expression.getText(sf),
+            ))
+        ) {
+          rAliases.add(node.name.text);
+        }
+      }
+    };
+
+    const hasExcludeNetworkSetBefore = (scopeNode, callPos) => {
+      let found = false;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (n.getStart(sf) >= callPos) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isPropertyAccessExpression(n.left) &&
+          n.left.name.text === "excludeNetwork" &&
+          n.right.kind === ts.SyntaxKind.TrueKeyword
+        ) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(scopeNode);
+      return found;
+    };
+
+    const scanGetReport = (node, enclosingScope, pAliases, rAliases) => {
+      if (!node) return;
+      let curScope = enclosingScope;
+      let curP = pAliases;
+      let curR = rAliases;
+      if (ts.isFunctionLike(node) || ts.isBlock(node)) {
+        curScope = node;
+        curP = new Set(pAliases);
+        curR = new Set(rAliases);
+      }
+      collectAliasesInScope(node, curP, curR);
+
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "getReport"
+      ) {
+        const recv = node.expression.expression;
+        const isProcessReport =
+          (ts.isIdentifier(recv) && curR.has(recv.text)) ||
+          (ts.isPropertyAccessExpression(recv) &&
+            recv.name.text === "report" &&
+            (curP.has(recv.expression.getText(sf)) ||
+              /require\(\s*['"](?:node:)?process['"]\s*\)/.test(recv.expression.getText(sf))));
+        if (isProcessReport && !hasExcludeNetworkSetBefore(curScope, node.getStart(sf))) {
+          push(
+            "process-report-getreport-without-exclude-network",
+            "high",
+            node,
+            "`process.report.getReport()` called without setting `report.excludeNetwork = true` first triggers blocking reverse-DNS (PTR) lookups on open TCP sockets.",
+            "Set `report.excludeNetwork = true` before calling `report.getReport()` (and restore the previous value afterward).",
+          );
+        }
+      }
+
+      ts.forEachChild(node, (c) => scanGetReport(c, curScope, curP, curR));
+    };
+    scanGetReport(sf, sf, processAliases, processReportAliases);
+  }
+
+  // Rule 149: eager-object-create-collection-field (rollup/rollup #6698 1aa2f092)
+  // Class instance fields initialized with `Object.create(null, { ... new Set()/Map() ... })`
+  // eagerly allocate null-prototype objects, descriptor objects, and collections on every instance
+  // even when the tracker is never populated.
+  if (
+    sourceText.includes("Object.create(") &&
+    (sourceText.includes("new Set") || sourceText.includes("new Map"))
+  ) {
+    const unwrapExpr = (expr) => {
+      let cur = expr;
+      while (cur) {
+        if (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+        else if (ts.isAsExpression(cur) || ts.isTypeAssertionExpression(cur)) cur = cur.expression;
+        else if (ts.isNonNullExpression(cur)) cur = cur.expression;
+        else break;
+      }
+      return cur;
+    };
+
+    const containsCollectionNew = (node) => {
+      let found = false;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (
+          ts.isNewExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          (n.expression.text === "Set" || n.expression.text === "Map")
+        ) {
+          found = true;
+          return;
+        }
+        if (ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(node);
+      return found;
+    };
+
+    const scanEagerField = (node) => {
+      if (!node) return;
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        for (const member of node.members) {
+          if (!ts.isPropertyDeclaration(member) || !member.initializer) continue;
+          const isStatic = member.modifiers?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword);
+          if (isStatic) continue;
+          const init = unwrapExpr(member.initializer);
+          if (
+            init &&
+            ts.isCallExpression(init) &&
+            ts.isPropertyAccessExpression(init.expression) &&
+            ts.isIdentifier(init.expression.expression) &&
+            init.expression.expression.text === "Object" &&
+            init.expression.name.text === "create" &&
+            init.arguments.length >= 2 &&
+            init.arguments[0].kind === ts.SyntaxKind.NullKeyword &&
+            ts.isObjectLiteralExpression(init.arguments[1]) &&
+            containsCollectionNew(init.arguments[1])
+          ) {
+            push(
+              "eager-object-create-collection-field",
+              "medium",
+              member,
+              `Class instance field \`${member.name.getText(sf)}\` eagerly allocates \`Object.create(null, { ... new Set/Map() })\` on every instance construction.`,
+              `Initialize \`${member.name.getText(sf)}\` to \`null\` and allocate lazily on first write (\`this.${member.name.getText(sf)} ||= Object.create(...)\`).`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanEagerField);
+    };
+    scanEagerField(sf);
+  }
+
+  // Rule 150: repeated-wrapper-mutation-without-guard (rollup/rollup #5114 1d0c6be0)
+  // A function that loops over keys and wraps `param[key] = wrap(param[key], ...)` in place
+  // without an idempotency guard (`WeakSet.has(param)` or sentinel property check) stacks
+  // redundant closures on repeated invocations (e.g., watch-mode rebuilds).
+  if (sourceText.includes("for")) {
+    const hasIdempotencyGuardOn = (fnBody, paramName) => {
+      let guarded = false;
+      const walk = (n) => {
+        if (!n || guarded) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "has" &&
+          n.arguments.length === 1 &&
+          ts.isIdentifier(n.arguments[0]) &&
+          n.arguments[0].text === paramName
+        ) {
+          guarded = true;
+          return;
+        }
+        if (ts.isIfStatement(n)) {
+          const condText = n.expression.getText(sf);
+          const hasReturnInThen = (stmt) => {
+            let ret = false;
+            const w = (x) => {
+              if (!x || ret) return;
+              if (ts.isReturnStatement(x)) {
+                ret = true;
+                return;
+              }
+              if (ts.isFunctionLike(x)) return;
+              ts.forEachChild(x, w);
+            };
+            w(stmt);
+            return ret;
+          };
+          if (
+            hasReturnInThen(n.thenStatement) &&
+            (new RegExp(`\\b${paramName}\\s*(?:\\.|\\[)`).test(condText) ||
+              new RegExp(`\\bin\\s+${paramName}\\b`).test(condText))
+          ) {
+            guarded = true;
+            return;
+          }
+        }
+        if (ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(fnBody);
+      return guarded;
+    };
+
+    const exprReferencesElement = (expr, paramName, keyText, aliasVars) => {
+      let found = false;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (
+          ts.isElementAccessExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === paramName &&
+          n.argumentExpression?.getText(sf) === keyText
+        ) {
+          found = true;
+          return;
+        }
+        if (ts.isIdentifier(n) && aliasVars.has(n.text)) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(expr);
+      return found;
+    };
+
+    const scanWrapperMutation = (node) => {
+      if (!node) return;
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isMethodDeclaration(node)) &&
+        node.body &&
+        ts.isBlock(node.body) &&
+        node.parameters.length >= 1
+      ) {
+        const isArrayTypeNode = (t) => {
+          if (!t) return false;
+          if (ts.isArrayTypeNode(t) || ts.isTupleTypeNode(t)) return true;
+          if (ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName)) {
+            return t.typeName.text === "Array" || t.typeName.text === "ReadonlyArray";
+          }
+          return false;
+        };
+        const paramNames = new Set();
+        for (const p of node.parameters) {
+          if (ts.isIdentifier(p.name) && !isArrayTypeNode(p.type)) paramNames.add(p.name.text);
+        }
+        if (paramNames.size > 0) {
+          const flaggedParams = new Set();
+          const walkBody = (n, inKeyLoop, aliasMap) => {
+            if (!n) return;
+            const isKeyLoop = ts.isForInStatement(n) || ts.isForOfStatement(n);
+            const nextInLoop = inKeyLoop || isKeyLoop;
+            const curAliases = isKeyLoop ? new Map() : aliasMap;
+
+            if (
+              nextInLoop &&
+              ts.isVariableDeclaration(n) &&
+              ts.isIdentifier(n.name) &&
+              n.initializer &&
+              ts.isElementAccessExpression(n.initializer) &&
+              ts.isIdentifier(n.initializer.expression) &&
+              paramNames.has(n.initializer.expression.text) &&
+              n.initializer.argumentExpression
+            ) {
+              const pName = n.initializer.expression.text;
+              const kText = n.initializer.argumentExpression.getText(sf);
+              const mapKey = `${pName}[${kText}]`;
+              let set = curAliases.get(mapKey);
+              if (!set) {
+                set = new Set();
+                curAliases.set(mapKey, set);
+              }
+              set.add(n.name.text);
+            }
+
+            if (
+              nextInLoop &&
+              ts.isBinaryExpression(n) &&
+              n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isElementAccessExpression(n.left) &&
+              ts.isIdentifier(n.left.expression) &&
+              paramNames.has(n.left.expression.text) &&
+              n.left.argumentExpression
+            ) {
+              const pName = n.left.expression.text;
+              const kText = n.left.argumentExpression.getText(sf);
+              if (!flaggedParams.has(pName)) {
+                const rhs = n.right;
+                const aliases = curAliases.get(`${pName}[${kText}]`) ?? new Set();
+                const isWrapCall =
+                  ts.isCallExpression(rhs) &&
+                  rhs.arguments.some((arg) => exprReferencesElement(arg, pName, kText, aliases));
+                const isWrapFn =
+                  (ts.isArrowFunction(rhs) || ts.isFunctionExpression(rhs)) &&
+                  exprReferencesElement(rhs.body, pName, kText, aliases);
+                if ((isWrapCall || isWrapFn) && !hasIdempotencyGuardOn(node.body, pName)) {
+                  flaggedParams.add(pName);
+                  push(
+                    "repeated-wrapper-mutation-without-guard",
+                    "medium",
+                    n,
+                    `Mutating \`${pName}[${kText}]\` in a loop by wrapping its existing value without an idempotency guard stacks nested wrappers on repeated calls.`,
+                    `Guard the function with a \`WeakSet\` check or sentinel flag on \`${pName}\` (e.g. \`if (wrapped.has(${pName})) return ${pName}; wrapped.add(${pName});\`).`,
+                  );
+                }
+              }
+            }
+
+            if (ts.isFunctionLike(n)) return;
+            ts.forEachChild(n, (c) => walkBody(c, nextInLoop, curAliases));
+          };
+          ts.forEachChild(node.body, (c) => walkBody(c, false, new Map()));
+        }
+      }
+      ts.forEachChild(node, scanWrapperMutation);
+    };
+    scanWrapperMutation(sf);
+  }
+
+  // Rule 151: linear-collision-probe-in-loop (rollup/rollup src/utils/exportNames.ts)
+  // Resetting a counter to 0/1 inside an outer loop and linearly probing `while (used.has(name))`
+  // before inserting `name` into `used` causes O(K^2) probes when K items share the same base name.
+  if (sourceText.includes("while") && sourceText.includes(".has(")) {
+    const extractHasCheck = (expr) => {
+      let match = null;
+      const walk = (n) => {
+        if (!n || match) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "has" &&
+          n.arguments.length === 1 &&
+          ts.isIdentifier(n.arguments[0])
+        ) {
+          match = {
+            collection: n.expression.expression.getText(sf),
+            candidate: n.arguments[0].text,
+          };
+          return;
+        }
+        if (ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(expr);
+      return match;
+    };
+
+    const whileMutatesWithCounter = (whileBody, candidateName, resetCounters) => {
+      let assignsCandidate = false;
+      let incrementsCounter = null;
+      const walk = (n) => {
+        if (!n) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(n.left) &&
+          n.left.text === candidateName
+        ) {
+          assignsCandidate = true;
+        }
+        if (
+          (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+          n.operator === ts.SyntaxKind.PlusPlusToken &&
+          ts.isIdentifier(n.operand) &&
+          resetCounters.has(n.operand.text)
+        ) {
+          incrementsCounter = n.operand.text;
+        }
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken &&
+          ts.isIdentifier(n.left) &&
+          resetCounters.has(n.left.text)
+        ) {
+          incrementsCounter = n.left.text;
+        }
+        if (ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(whileBody);
+      return assignsCandidate && incrementsCounter ? incrementsCounter : null;
+    };
+
+    const loopInsertsCandidate = (loopBody, collectionText, candidateName) => {
+      let inserted = false;
+      const walk = (n) => {
+        if (!n || inserted) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          (n.expression.name.text === "set" || n.expression.name.text === "add") &&
+          n.expression.expression.getText(sf) === collectionText &&
+          n.arguments.length >= 1 &&
+          ts.isIdentifier(n.arguments[0]) &&
+          n.arguments[0].text === candidateName
+        ) {
+          inserted = true;
+          return;
+        }
+        if (ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(loopBody);
+      return inserted;
+    };
+
+    const scanLinearProbe = (node) => {
+      if (!node) return;
+      const isOuterLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+
+      if (isOuterLoop && node.statement && ts.isBlock(node.statement)) {
+        const resetCounters = new Set();
+        for (const stmt of node.statement.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+              if (
+                ts.isIdentifier(decl.name) &&
+                decl.initializer &&
+                ts.isNumericLiteral(decl.initializer) &&
+                (decl.initializer.text === "0" || decl.initializer.text === "1")
+              ) {
+                resetCounters.add(decl.name.text);
+              }
+            }
+          }
+          if (ts.isWhileStatement(stmt) && resetCounters.size > 0) {
+            const hasCheck = extractHasCheck(stmt.expression);
+            if (hasCheck) {
+              const counter = whileMutatesWithCounter(
+                stmt.statement,
+                hasCheck.candidate,
+                resetCounters,
+              );
+              if (
+                counter &&
+                loopInsertsCandidate(node.statement, hasCheck.collection, hasCheck.candidate)
+              ) {
+                push(
+                  "linear-collision-probe-in-loop",
+                  "high",
+                  stmt,
+                  `Resetting \`${counter}\` on every outer-loop iteration before \`while (${hasCheck.collection}.has(${hasCheck.candidate}))\` causes O(K^2) linear probing when K items collide on the same base name.`,
+                  `Track the next suffix index per base name in a \`Map<string, number>\` outside the loop so each collision resolves in O(1).`,
+                );
+              }
+            }
+          }
+        }
+      }
+
+      ts.forEachChild(node, scanLinearProbe);
+    };
+    scanLinearProbe(sf);
+  }
+
   return findings;
 }
 
