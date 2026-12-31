@@ -82,10 +82,21 @@ process.on("message", async (msg) => {
     };
     process.send?.({ id, ok: true, entry });
   } catch (err) {
+    let errText = "Unknown error";
+    try {
+      const m = err?.message;
+      errText = m != null ? String(m) : String(err);
+    } catch {
+      try {
+        errText = String(err);
+      } catch {
+        errText = "Unknown error";
+      }
+    }
     process.send?.({
       id,
       ok: false,
-      error: String(err?.message ?? err),
+      error: errText,
       durationMs: +(performance.now() - t0).toFixed(1),
     });
   }

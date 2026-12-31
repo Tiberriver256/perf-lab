@@ -1,6 +1,20 @@
 import { fork } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+
+function safeErrorMessage(err) {
+  try {
+    const msg = err?.message;
+    if (msg != null) return String(msg);
+  } catch {
+    // Custom Error subclasses can define a lazy `get message()` getter that throws.
+  }
+  try {
+    return String(err);
+  } catch {
+    return "Unknown error";
+  }
+}
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { profileTarget } from "./index.mjs";
@@ -719,7 +733,7 @@ async function runTargetsInWorkerPool({
         finish({
           ok: false,
           timedOut: false,
-          error: String(err?.message ?? err),
+          error: safeErrorMessage(err),
           durationMs: +(performance.now() - t0).toFixed(1),
           needsRespawn: true,
         });
@@ -1207,7 +1221,7 @@ export async function scanDirectory({
             exportName: target.exportName,
             line: target.line,
             timedOut: err?.code === "ETIMEDOUT",
-            error: String(err?.message ?? err),
+            error: safeErrorMessage(err),
             durationMs: +(performance.now() - t0).toFixed(1),
           };
           failures.push(failure);

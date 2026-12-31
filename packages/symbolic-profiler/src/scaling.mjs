@@ -1,3 +1,17 @@
+function safeErrorMessage(err) {
+  try {
+    const msg = err?.message;
+    if (msg != null) return String(msg);
+  } catch {
+    // Custom Error subclasses can define a lazy `get message()` getter that throws.
+  }
+  try {
+    return String(err);
+  } catch {
+    return "Unknown error";
+  }
+}
+
 /**
  * Fit a power-law scaling model T(N) = c * N^alpha from measured (n, val) pairs
  * using ordinary least squares in log-log space.
@@ -164,7 +178,7 @@ export function measureParametricScaling({
         const res = invoke(instFn, templateInput);
         if (res && typeof res.then === "function") await res;
       } catch (err) {
-        const msg = String(err?.message ?? err);
+        const msg = safeErrorMessage(err);
         if (msg.includes("SYM_LOOP_LIMIT") || msg.includes("SYM_UNSETTLED_PROMISE")) {
           hitLoopLimit = true;
           return;
@@ -224,7 +238,7 @@ export function measureParametricScaling({
       }
       ret = invoke(instFn, scaled);
     } catch (err) {
-      if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+      if (safeErrorMessage(err).includes("SYM_LOOP_LIMIT")) {
         hitLoopLimit = true;
         snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
         lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
@@ -280,10 +294,8 @@ export function measureParametricScaling({
         try {
           await awaitWithSettleCap(ret);
         } catch (err) {
-          if (
-            String(err?.message ?? err).includes("SYM_LOOP_LIMIT") ||
-            String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")
-          ) {
+          const errMsg = safeErrorMessage(err);
+          if (errMsg.includes("SYM_LOOP_LIMIT") || errMsg.includes("SYM_UNSETTLED_PROMISE")) {
             hitLoopLimit = true;
             snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
@@ -318,10 +330,8 @@ export function measureParametricScaling({
               await awaitWithSettleCap(Promise.resolve(invoke(instFn, scaledJ)));
             }
           } catch (err) {
-            if (
-              String(err?.message ?? err).includes("SYM_LOOP_LIMIT") ||
-              String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")
-            ) {
+            const errMsg = safeErrorMessage(err);
+            if (errMsg.includes("SYM_LOOP_LIMIT") || errMsg.includes("SYM_UNSETTLED_PROMISE")) {
               hitLoopLimit = true;
               snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
               lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);

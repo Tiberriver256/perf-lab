@@ -4,6 +4,7 @@ import vm from "node:vm";
 import { createRequire } from "node:module";
 import ts from "typescript";
 import { collectFunctionDefUse, extractSymbolicExpr } from "./constraint-solver.mjs";
+import { isFlowSource, stripFlowToTypeScript } from "./flow-strip.mjs";
 import { IO_PROMISE_META } from "./io-boundary.mjs";
 
 const defaultRequire = createRequire(import.meta.url);
@@ -51,9 +52,11 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
     typeof sourceText === "string" && sourceText.startsWith("#!")
       ? sourceText.replace(/^#![^\r\n]*/, "")
       : sourceText;
+  const flowFile = isFlowSource(cleanSource, filename);
+  const normalizedSource = flowFile ? stripFlowToTypeScript(cleanSource, filename) : cleanSource;
   const sf = ts.createSourceFile(
     filename,
-    cleanSource,
+    normalizedSource,
     ts.ScriptTarget.ES2022,
     true,
     filename.endsWith(".tsx")
@@ -61,8 +64,12 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
       : filename.endsWith(".ts") || filename.endsWith(".mts") || filename.endsWith(".cts")
         ? ts.ScriptKind.TS
         : filename.endsWith(".jsx")
-          ? ts.ScriptKind.JSX
-          : ts.ScriptKind.JS,
+          ? flowFile
+            ? ts.ScriptKind.TSX
+            : ts.ScriptKind.JSX
+          : flowFile
+            ? ts.ScriptKind.TS
+            : ts.ScriptKind.JS,
   );
 
   const ids = idState ?? { nextBranchId: 1, nextLoopId: 1, nextAwaitId: 1 };

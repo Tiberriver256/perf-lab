@@ -1,5 +1,23 @@
 import fs from "node:fs";
 import path from "node:path";
+
+function safeErrorMessage(err) {
+  try {
+    const msg = err?.message;
+    if (msg != null) return String(msg);
+  } catch {
+    // Custom Error subclasses can define a lazy `get message()` getter that throws.
+  }
+  try {
+    return String(err);
+  } catch {
+    try {
+      return err?.name ? String(err.name) : "Unknown error";
+    } catch {
+      return "Unknown error";
+    }
+  }
+}
 import {
   instrumentSource,
   loadInstrumentedModule,
@@ -1224,7 +1242,7 @@ async function prepareAndSearchTarget({
         }
       } catch (e) {
         ok = false;
-        error = String(e?.message ?? e);
+        error = safeErrorMessage(e);
       }
       if (fastSweep) {
         if (ok) hasSeenOkEval = true;
@@ -1353,7 +1371,7 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5, { allowThrow = false
     try {
       ret = fn();
     } catch (err) {
-      const msg = String(err?.message ?? err);
+      const msg = safeErrorMessage(err);
       if (
         allowThrow ||
         (!msg.includes("SYM_UNSETTLED_PROMISE") && !msg.includes("SYM_LOOP_LIMIT"))
@@ -1371,7 +1389,7 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5, { allowThrow = false
       try {
         await Promise.race([ret, cap]);
       } catch (err) {
-        const msg = String(err?.message ?? err);
+        const msg = safeErrorMessage(err);
         if (msg.includes("SYM_UNSETTLED_PROMISE")) return "unsettled";
         if (allowThrow || !msg.includes("SYM_LOOP_LIMIT")) return;
         throw err;

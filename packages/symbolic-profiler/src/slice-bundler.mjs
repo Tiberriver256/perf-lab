@@ -8,6 +8,7 @@ import vm from "node:vm";
 import * as swc from "@swc/core";
 import esbuild from "esbuild";
 import ts from "typescript";
+import { isFlowSource, stripFlowToTypeScript } from "./flow-strip.mjs";
 import {
   createSandboxContext,
   createSymTracer,
@@ -1320,9 +1321,16 @@ export async function bundleSlice({
           if (cacheHit) astCacheHits++;
           else astCacheMisses++;
           mergeInstResult(instRes, relFile);
+          const fileLoader = loaderForExt(args.path);
+          const flowFile = isFlowSource(raw, args.path);
           return {
             contents: instRes.code,
-            loader: loaderForExt(args.path),
+            loader:
+              flowFile && (fileLoader === "js" || fileLoader === "jsx")
+                ? fileLoader === "jsx"
+                  ? "tsx"
+                  : "ts"
+                : fileLoader,
           };
         });
       }
@@ -1866,7 +1874,23 @@ function createMacroStubObject() {
           return UNINSTALLED_TYPE_GUARDS[prop];
         }
         if (prop === "files" || prop === "docs" || prop === "toc") return [];
-        if (prop === "flatMap" || prop === "map" || prop === "filter") return () => [];
+        if (prop === "flatMap" || prop === "map" || prop === "filter") {
+          return () =>
+            new Proxy([], {
+              get(arrTarget, arrProp, _receiver) {
+                if (
+                  arrProp in arrTarget ||
+                  typeof arrProp === "symbol" ||
+                  arrProp === "then" ||
+                  arrProp === "__esModule"
+                ) {
+                  const val = Reflect.get(arrTarget, arrProp, arrTarget);
+                  return typeof val === "function" ? val.bind(arrTarget) : val;
+                }
+                return makeStub(typeof arrProp === "string" ? arrProp : "", depth + 1);
+              },
+            });
+        }
         if (prop === "scan") {
           return (input = "") => ({
             base: String(input || ""),
@@ -2206,9 +2230,10 @@ export function createWorkspaceModuleLoader({
     let cjsCode = cacheKey ? readDiskCjsCache(cacheKey) : null;
     if (cjsCode === null) {
       const loader = loaderForExt(absFile);
-      const isTs = loader === "ts" || loader === "tsx";
+      const flowFile = !(loader === "ts" || loader === "tsx") && isFlowSource(code, absFile);
+      const isTs = loader === "ts" || loader === "tsx" || flowFile;
       const isJsx = loader === "tsx" || loader === "jsx";
-      let inputCode = code;
+      let inputCode = flowFile ? stripFlowToTypeScript(code, absFile) : code;
       if (inputCode.startsWith("#!")) {
         inputCode = inputCode.replace(/^#![^\r\n]*/, "");
       }
@@ -2693,6 +2718,7 @@ export function createWorkspaceModuleLoader({
           hash: "",
         },
         navigator: { userAgent: "symbolic-profiler", language: "en-US", languages: ["en-US"] },
+        performance: globalThis.performance,
         document: doc,
         env: {},
         localStorage: localStorageStub,
@@ -2739,6 +2765,13 @@ export function createWorkspaceModuleLoader({
       };
     }
 
+    // Define standard bundler compile-time feature flags when absent (React, Relay, Vite, Webpack).
+    for (const flag of ["__DEV__", "__EXPERIMENTAL__", "__PROFILE__", "__UMD__", "__VARIANT__"]) {
+      if (typeof globalThis[flag] === "undefined") {
+        globalThis[flag] = false;
+      }
+    }
+
     if (typeof globalThis.requestAnimationFrame === "undefined") {
       globalThis.requestAnimationFrame = (cb) => {
         const h = setTimeout(() => cb(Date.now()), 0);
@@ -2754,6 +2787,9 @@ export function createWorkspaceModuleLoader({
     // same process), ensure `document`, `self`, and observer constructors also exist so
     // `typeof window !== "undefined"` guards never crash on missing DOM globals.
     if (typeof globalThis.window !== "undefined") {
+      if (typeof globalThis.window.performance === "undefined") {
+        globalThis.window.performance = globalThis.performance;
+      }
       if (typeof globalThis.window.indexedDB === "undefined") {
         globalThis.window.indexedDB = {
           databases: async () => [],
