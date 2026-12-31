@@ -5570,3 +5570,212 @@ export async function loadStoriesChunked(entries: Array<{ slug: string }>) {
     },
   );
 });
+
+test("Rules 215-224: Round 3 memory-leak & OOM rules across bb/kinloom/pi detect all 10 patterns with 0 FPs", () => {
+  withTempRepo(
+    {
+      "r3-bad.ts": `
+let trimScheduled = false;
+function trimOldest() {
+  // forgot trimScheduled = false
+}
+export function scheduleTrim() {
+  if (trimScheduled) return;
+  trimScheduled = true;
+  requestIdleCallback(trimOldest);
+}
+
+export class LeakyRateLimiter {
+  private readonly buckets = new Map<string, { expires: number; count: number }>();
+  check(key: string, now: number) {
+    const entry = this.buckets.get(key);
+    if (entry && entry.expires <= now) this.buckets.delete(key);
+    this.buckets.set(key, { expires: now + 60000, count: 1 });
+  }
+}
+
+export function byteLoopBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
+export function uncancelledStream(runWork: () => Promise<string>) {
+  return new ReadableStream({
+    async start(controller) {
+      const data = await runWork();
+      controller.enqueue(data);
+      controller.close();
+    },
+  });
+}
+
+export function clonedResponse(pdfBytes: Uint8Array) {
+  return new Response(new Uint8Array(pdfBytes), { status: 200 });
+}
+
+const recentlyClosedTabs = new Map<string, string[]>();
+export function rememberClosed(ctxKey: string, tab: string) {
+  const stack = recentlyClosedTabs.get(ctxKey) ?? [];
+  stack.push(tab);
+  if (stack.length > 25) stack.splice(0, stack.length - 25);
+  recentlyClosedTabs.set(ctxKey, stack);
+}
+
+export async function* readSseLeaky(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      yield value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export class LeakyRpcClient {
+  private stderr = "";
+  attach(child: any) {
+    child.stderr.on("data", (chunk: Buffer) => {
+      this.stderr += chunk.toString();
+    });
+  }
+}
+
+export function leakySleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(t);
+      reject(new Error("aborted"));
+    });
+  });
+}
+
+export function exportCanvas(img: any, w: number, h: number) {
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  canvas.getContext("2d")?.drawImage(img, 0, 0, w, h);
+  canvas.toBlob((blob) => {
+    void blob;
+  }, "image/png");
+}
+`,
+      "r3-good.ts": `
+let flushScheduled = false;
+function runFlush() {
+  try {
+    // flush
+  } finally {
+    flushScheduled = false;
+  }
+}
+export function scheduleFlush() {
+  if (flushScheduled) return;
+  flushScheduled = true;
+  requestIdleCallback(runFlush);
+}
+
+export class BoundedRateLimiter {
+  private readonly buckets = new Map<string, { expires: number; count: number }>();
+  check(key: string, now: number) {
+    if (this.buckets.size >= 1000) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest !== undefined) this.buckets.delete(oldest);
+    }
+    this.buckets.set(key, { expires: now + 60000, count: 1 });
+  }
+}
+
+export function cancellableStream(runWork: (sig: AbortSignal) => Promise<string>) {
+  const ac = new AbortController();
+  return new ReadableStream({
+    async start(controller) {
+      const data = await runWork(ac.signal);
+      controller.enqueue(data);
+      controller.close();
+    },
+    cancel() {
+      ac.abort();
+    },
+  });
+}
+
+export async function* readSseClean(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader();
+  let finished = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      yield value;
+    }
+  } finally {
+    if (!finished) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+export function cleanSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new Error("aborted"));
+    };
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export function exportCanvasClean(img: any, w: number, h: number) {
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  canvas.getContext("2d")?.drawImage(img, 0, 0, w, h);
+  canvas.toBlob((blob) => {
+    canvas.width = 0;
+    canvas.height = 0;
+    void blob;
+  }, "image/png");
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r3-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r3-good."));
+      for (const expected of [
+        "oneshot-schedule-flag-never-reset",
+        "ttl-map-no-global-eviction",
+        "byte-loop-charcode-base64",
+        "readablestream-async-start-no-cancel",
+        "redundant-response-uint8array-clone",
+        "bounded-inner-unbounded-outer-map",
+        "reader-release-lock-without-cancel",
+        "unbounded-stderr-data-concat",
+        "inline-abort-listener-in-promise",
+        "offscreen-canvas-toblob-no-release",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r3-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

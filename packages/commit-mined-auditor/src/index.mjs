@@ -18351,6 +18351,450 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanReadAfterWriteLoop(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 215: oneshot-schedule-flag-never-reset (Round 3 BB #4: code-fence-box-memory.ts:36,57)
+  // Flags `let flag = false; ... if (flag) return; flag = true; schedule(fn)`
+  // where `flag = false` is never reset inside `fn`, permanently disabling periodic
+  // trim/flush/gc callbacks after the very first invocation.
+  // -------------------------------------------------------------------------
+  if (
+    /\b(?:setTimeout|requestIdleCallback|requestBrowserIdle|requestAnimationFrame|queueMicrotask)\s*\(/.test(
+      sourceText,
+    )
+  ) {
+    const scheduleFlags = new Set();
+    for (const stmt of sf.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (
+            ts.isIdentifier(decl.name) &&
+            decl.initializer?.kind === ts.SyntaxKind.FalseKeyword &&
+            /(?:scheduled|queued|pending|trim|flush|prune|dirty)/i.test(decl.name.text)
+          ) {
+            scheduleFlags.add(decl.name.text);
+          }
+        }
+      }
+    }
+    if (scheduleFlags.size > 0) {
+      for (const flag of scheduleFlags) {
+        const esc = flag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const hasGuard = new RegExp(
+          `if\\s*\\(\\s*${esc}\\s*\\)\\s*return\\s*;?[\\s\\S]{0,80}${esc}\\s*=\\s*true\\b`,
+        ).test(sourceText);
+        let hasReset = false;
+        const checkReset = (n, inTestResetFn) => {
+          const isTestFn =
+            inTestResetFn ||
+            (ts.isFunctionDeclaration(n) && Boolean(n.name && /ForTest/i.test(n.name.text)));
+          if (
+            !isTestFn &&
+            ts.isBinaryExpression(n) &&
+            n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(n.left) &&
+            n.left.text === flag &&
+            n.right.kind === ts.SyntaxKind.FalseKeyword
+          ) {
+            hasReset = true;
+            return;
+          }
+          if (!hasReset) ts.forEachChild(n, (c) => checkReset(c, isTestFn));
+        };
+        checkReset(sf, false);
+        if (hasGuard && !hasReset) {
+          const scanFlagDecl = (node) => {
+            if (
+              ts.isVariableDeclaration(node) &&
+              ts.isIdentifier(node.name) &&
+              node.name.text === flag
+            ) {
+              push(
+                "oneshot-schedule-flag-never-reset",
+                "high",
+                node,
+                `Scheduling guard \`${flag}\` is set to \`true\` before scheduling work but never reset to \`false\` when the callback runs, permanently disabling subsequent trim/flush passes.`,
+                `Reset \`${flag} = false\` inside the scheduled callback (in a \`finally\` block) so future writes can reschedule trimming/flushing.`,
+              );
+            }
+            ts.forEachChild(node, scanFlagDecl);
+          };
+          scanFlagDecl(sf);
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 216: ttl-map-no-global-eviction (Round 3 Kinloom #1/#2, BB #1/#2, Pi #9)
+  // Flags a class-level `Map` that tracks per-key expiry/window timestamps and
+  // only prunes on single-key lookup or TTL-only sweep with no unconditional
+  // max-size eviction, allowing unbounded growth under high key cardinality.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("new Map") &&
+    /\b(?:expires|expiresAt|cutoff|windowMs|ttlMs|MINUTE)\b/.test(sourceText)
+  ) {
+    const scanTtlClass = (node) => {
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        const classText = node.getText(sf);
+        const hasCapEviction =
+          /\.keys\(\)\.next\(\)\.value/.test(classText) ||
+          /\.size\s*>=?\s*(?:MAX_|this\.max|maxEntries|limit)/i.test(classText);
+        if (!hasCapEviction) {
+          for (const member of node.members) {
+            if (
+              ts.isPropertyDeclaration(member) &&
+              member.initializer &&
+              /new\s+Map\b/.test(member.initializer.getText(sf))
+            ) {
+              const propName = member.name.getText(sf);
+              const esc = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              if (
+                new RegExp(`this\\.${esc}\\.set\\s*\\(`).test(classText) &&
+                /\b(?:expires|expiresAt|cutoff|now\s*-\s*\w+\.from)\b/.test(classText)
+              ) {
+                push(
+                  "ttl-map-no-global-eviction",
+                  "high",
+                  member,
+                  `TTL/rate-limiter Map \`${propName}\` has no unconditional max-size eviction cap, allowing unbounded memory growth under high key cardinality.`,
+                  `Enforce a hard max-entries cap with LRU/FIFO eviction (\`while (this.${propName}.size >= MAX) this.${propName}.delete(this.${propName}.keys().next().value)\`) alongside TTL pruning.`,
+                );
+                break;
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanTtlClass);
+    };
+    scanTtlClass(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 217: byte-loop-charcode-base64 (Round 3 Kinloom #3: crypto.ts:13)
+  // Flags `for (const b of bytes) binary += String.fromCharCode(b); btoa(binary)`
+  // which allocates millions of ConsString nodes and 3-5x peak RAM on large buffers.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("String.fromCharCode") && sourceText.includes("btoa(")) {
+    const scanByteBase64 = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isMethodDeclaration(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\bfor\s*\([\s\S]*?\)\s*\{[\s\S]*?\+=\s*String\.fromCharCode\s*\(/.test(bodyText) &&
+          /\bbtoa\s*\(/.test(bodyText)
+        ) {
+          push(
+            "byte-loop-charcode-base64",
+            "high",
+            node,
+            "Building a binary string byte-by-byte with `+= String.fromCharCode(byte)` before `btoa(...)` causes massive ConsString/GC amplification on multi-MB payloads.",
+            "Use `Buffer.from(bytes).toString('base64')` / `Uint8Array.prototype.toBase64()` or chunked `String.fromCharCode.apply(null, chunk)` (8–32 KiB chunks).",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanByteBase64);
+    };
+    scanByteBase64(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 218: readablestream-async-start-no-cancel (Round 3 Kinloom #8: memberCompileRoute.ts:107)
+  // Flags `new ReadableStream({ async start(controller) { ... await ... } })`
+  // with no `cancel()` callback, leaving abandoned producers & timers running.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new ReadableStream")) {
+    const scanReadableStart = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "ReadableStream" &&
+        node.arguments &&
+        node.arguments.length >= 1 &&
+        ts.isObjectLiteralExpression(node.arguments[0])
+      ) {
+        const props = node.arguments[0].properties;
+        let asyncStart = null;
+        let hasCancel = false;
+        for (const p of props) {
+          if (ts.isMethodDeclaration(p) && ts.isIdentifier(p.name)) {
+            if (p.name.text === "cancel") hasCancel = true;
+            if (
+              p.name.text === "start" &&
+              p.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+            ) {
+              asyncStart = p;
+            }
+          } else if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) {
+            if (p.name.text === "cancel") hasCancel = true;
+            if (
+              p.name.text === "start" &&
+              (ts.isArrowFunction(p.initializer) || ts.isFunctionExpression(p.initializer)) &&
+              p.initializer.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+            ) {
+              asyncStart = p;
+            }
+          }
+        }
+        if (asyncStart && !hasCancel && /\bawait\b/.test(asyncStart.getText(sf))) {
+          push(
+            "readablestream-async-start-no-cancel",
+            "high",
+            node,
+            "`new ReadableStream({ async start(...) })` omits a `cancel()` handler, so client disconnects leave heavy async producers and timers running concurrently.",
+            "Wire an `AbortController` into `start(...)` and call `abortController.abort()` inside `cancel()` so abandoned streams stop immediately.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanReadableStart);
+    };
+    scanReadableStart(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 219: redundant-response-uint8array-clone (Round 3 Kinloom #9: cookbookExportRoutes.ts:418)
+  // Flags `new Response(new Uint8Array(buf), ...)` cloning a local Uint8Array payload.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Response(") && sourceText.includes("new Uint8Array(")) {
+    const scanRespClone = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "Response" &&
+        node.arguments &&
+        node.arguments.length >= 1
+      ) {
+        const arg0 = node.arguments[0];
+        if (
+          ts.isNewExpression(arg0) &&
+          ts.isIdentifier(arg0.expression) &&
+          arg0.expression.text === "Uint8Array" &&
+          arg0.arguments &&
+          arg0.arguments.length === 1 &&
+          (ts.isIdentifier(arg0.arguments[0]) || ts.isPropertyAccessExpression(arg0.arguments[0]))
+        ) {
+          push(
+            "redundant-response-uint8array-clone",
+            "medium",
+            node,
+            `\`new Response(${arg0.getText(sf)})\` performs a full synchronous copy of the binary payload right before returning the Response.`,
+            "Pass the owned `Uint8Array` (or its `ArrayBuffer` when unshared) directly to `new Response(bytes, ...)` to avoid doubling peak memory.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanRespClone);
+    };
+    scanRespClone(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 220: bounded-inner-unbounded-outer-map (Round 3 BB #8: recentlyClosedPanelTabs.ts)
+  // Flags a module-level `Map` whose inner array is bounded via `length > N` +
+  // `splice`/`shift`, while the outer Map has no size bound or eviction.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("new Map") &&
+    (sourceText.includes(".splice(") || sourceText.includes(".shift("))
+  ) {
+    for (const stmt of sf.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (
+            ts.isIdentifier(decl.name) &&
+            decl.initializer &&
+            /new\s+Map\b/.test(decl.initializer.getText(sf))
+          ) {
+            const mapName = decl.name.text;
+            const esc = mapName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const hasOuterCap = new RegExp(`\\b${esc}\\.size\\s*>=?`).test(sourceText);
+            const hasInnerTrim = new RegExp(
+              `const\\s+(\\w+)\\s*=\\s*${esc}\\.get\\([\\s\\S]{0,180}\\1\\.length\\s*>\\s*\\d+[\\s\\S]{0,80}\\1\\.(?:splice|shift)\\s*\\(`,
+            ).test(sourceText);
+            if (!hasOuterCap && hasInnerTrim) {
+              push(
+                "bounded-inner-unbounded-outer-map",
+                "high",
+                decl,
+                `Module-level Map \`${mapName}\` caps its inner per-key array but has no max-size eviction on the outer Map, leaking one bucket per historical key forever.`,
+                `Add an LRU/FIFO size cap on \`${mapName}\` (\`if (${mapName}.size > MAX_KEYS) ${mapName}.delete(${mapName}.keys().next().value)\`).`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 221: reader-release-lock-without-cancel (Round 3 Pi #7: anthropic-messages.ts:659 + 4 files)
+  // Flags `reader = body.getReader(); try { ... } finally { reader.releaseLock(); }`
+  // where `finally` releases the lock without cancelling unread streams on early exit.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".getReader(") && sourceText.includes(".releaseLock(")) {
+    const scanReaderFinally = (node) => {
+      if (ts.isTryStatement(node) && node.finallyBlock) {
+        const tryText = node.tryBlock.getText(sf);
+        const finallyText = node.finallyBlock.getText(sf);
+        const relMatch = finallyText.match(/\b([A-Za-z_$][\w$]*)\.releaseLock\s*\(\s*\)/);
+        if (relMatch) {
+          const readerName = relMatch[1];
+          const esc = readerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const hasEarlyExit = /\b(?:throw|return|yield)\b/.test(tryText);
+          const hasCancel =
+            new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(finallyText) ||
+            /\.body\??\.cancel\s*\(/.test(finallyText);
+          if (hasEarlyExit && !hasCancel && new RegExp(`\\b${esc}\\.read\\s*\\(`).test(tryText)) {
+            push(
+              "reader-release-lock-without-cancel",
+              "high",
+              node.finallyBlock,
+              `\`${readerName}.releaseLock()\` in \`finally\` without cancelling unread streams leaks the underlying Undici/HTTP socket and receive buffers on abort, throw, or early \`break\`.`,
+              `Track \`let finished = false\` (set on \`done\`) and call \`if (!finished) void ${readerName}.cancel().catch(() => {});\` before \`${readerName}.releaseLock()\`.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanReaderFinally);
+    };
+    scanReaderFinally(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 222: unbounded-stderr-data-concat (Round 3 Pi #8: rpc-client.ts:104)
+  // Flags `.on("data", (chunk) => { this.stderr += ... })` accumulating subprocess
+  // output onto a class field with no length/slice cap.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".on(") && sourceText.includes("data") && sourceText.includes("+=")) {
+    const scanDataConcat = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "on" &&
+        node.arguments.length >= 2 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text === "data" &&
+        (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1]))
+      ) {
+        const cbText = node.arguments[1].getText(sf);
+        const concatMatch = cbText.match(/\bthis\.([A-Za-z_$][\w$]*)\s*\+=\s*/);
+        if (
+          concatMatch &&
+          !/\.slice\s*\(\s*-|\b(?:maxBytes|maxChars|MAX_|LIMIT|cap|truncate)\b/i.test(cbText)
+        ) {
+          push(
+            "unbounded-stderr-data-concat",
+            "high",
+            node,
+            `Streaming \`.on("data", ...)\` appends unconditionally to \`this.${concatMatch[1]}\` with no length/byte cap, causing unbounded heap growth over long-lived processes.`,
+            `Keep only a bounded tail window (e.g. \`if (this.${concatMatch[1]}.length > MAX_TAIL) this.${concatMatch[1]} = this.${concatMatch[1]}.slice(-MAX_TAIL);\`).`,
+          );
+        }
+      }
+      ts.forEachChild(node, scanDataConcat);
+    };
+    scanDataConcat(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 223: inline-abort-listener-in-promise (Round 3 Pi #10: utils/sleep.ts:13, send.ts:62)
+  // Flags `signal.addEventListener("abort", () => ...)` inside `new Promise(...)`
+  // that also settles independently (`setTimeout`, `onload`, `on("close")`), since
+  // an inline listener can never be removed on normal completion.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("addEventListener(") && sourceText.includes("new Promise")) {
+    const scanInlineAbort = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "Promise" &&
+        node.arguments &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        const execText = node.arguments[0].getText(sf);
+        const hasIndependentSettle =
+          /\b(?:setTimeout|onload|onerror|onclose|once\s*\(\s*["'](?:close|exit|end|finish)["'])/.test(
+            execText,
+          );
+        if (hasIndependentSettle) {
+          const findInline = (sub) => {
+            if (
+              ts.isCallExpression(sub) &&
+              ts.isPropertyAccessExpression(sub.expression) &&
+              sub.expression.name.text === "addEventListener" &&
+              sub.arguments.length >= 2 &&
+              ts.isStringLiteral(sub.arguments[0]) &&
+              sub.arguments[0].text === "abort" &&
+              (ts.isArrowFunction(sub.arguments[1]) || ts.isFunctionExpression(sub.arguments[1]))
+            ) {
+              push(
+                "inline-abort-listener-in-promise",
+                "high",
+                sub,
+                'Inline `addEventListener("abort", () => ...)` inside a Promise with normal completion paths can never be removed via `removeEventListener`, leaking closures on long-lived `AbortSignal`s.',
+                'Bind a named `const onAbort = () => ...` handler and call `signal?.removeEventListener("abort", onAbort)` when the Promise settles normally.',
+              );
+            }
+            ts.forEachChild(sub, findInline);
+          };
+          findInline(node.arguments[0]);
+        }
+      }
+      ts.forEachChild(node, scanInlineAbort);
+    };
+    scanInlineAbort(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 224: offscreen-canvas-toblob-no-release (Round 3 Kinloom #10: wallPrintExport.ts:285)
+  // Flags offscreen `document.createElement("canvas")` passed to `.toBlob(...)`
+  // without releasing the backing store (`canvas.width = 0; canvas.height = 0`).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("createElement(") && sourceText.includes(".toBlob(")) {
+    const scanOffscreenCanvas = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isMethodDeclaration(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        const m = bodyText.match(
+          /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*document\.createElement\s*\(\s*["']canvas["']\s*\)/,
+        );
+        if (m) {
+          const cv = m[1];
+          const esc = cv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const callsToBlob = new RegExp(`\\b${esc}\\.toBlob\\s*\\(`).test(bodyText);
+          const attachedToDom = new RegExp(
+            `(?:appendChild|append|replaceChildren)\\s*\\([^)]*\\b${esc}\\b`,
+          ).test(bodyText);
+          const released = new RegExp(`\\b${esc}\\.width\\s*=\\s*0\\b`).test(bodyText);
+          if (callsToBlob && !attachedToDom && !released) {
+            push(
+              "offscreen-canvas-toblob-no-release",
+              "medium",
+              node,
+              `Offscreen canvas \`${cv}\` calls \`.toBlob(...)\` without releasing its RGBA backing store (\`${cv}.width = 0; ${cv}.height = 0\`), pinning tens of MB of GPU/RAM on mobile Safari.`,
+              `Reset \`${cv}.width = 0; ${cv}.height = 0;\` inside the \`.toBlob(...)\` callback once encoding finishes.`,
+            );
+            return;
+          }
+        }
+      }
+      ts.forEachChild(node, scanOffscreenCanvas);
+    };
+    scanOffscreenCanvas(sf);
+  }
+
   return findings;
 }
 
