@@ -16,7 +16,9 @@ export function makeMultiArg(args) {
 }
 
 export function isMultiArg(val) {
-  return Boolean(val && typeof val === "object" && val[MULTI_ARG_SYMBOL]);
+  return Boolean(
+    val && typeof val === "object" && val[MULTI_ARG_SYMBOL] === true && Array.isArray(val.args),
+  );
 }
 
 export function makeBatch(items) {
@@ -24,7 +26,9 @@ export function makeBatch(items) {
 }
 
 export function isBatch(val) {
-  return Boolean(val && typeof val === "object" && val[BATCH_SYMBOL]);
+  return Boolean(
+    val && typeof val === "object" && val[BATCH_SYMBOL] === true && Array.isArray(val.items),
+  );
 }
 
 /**
