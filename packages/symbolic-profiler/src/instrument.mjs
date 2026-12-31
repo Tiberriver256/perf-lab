@@ -1056,7 +1056,15 @@ function makeSandboxGlobals(
         };
         return el;
       };
-      class SandboxHTMLElement {
+      class SandboxNode {
+        static ELEMENT_NODE = 1;
+        static TEXT_NODE = 3;
+        static DOCUMENT_NODE = 9;
+        static DOCUMENT_FRAGMENT_NODE = 11;
+        nodeType = 1;
+      }
+      class SandboxElement extends SandboxNode {}
+      class SandboxHTMLElement extends SandboxElement {
         shadowRoot = null;
         style = {};
         classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
@@ -1082,15 +1090,120 @@ function makeSandboxGlobals(
           return [];
         }
       }
+      class SandboxSVGElement extends SandboxElement {}
+      class SandboxDocumentFragment extends SandboxNode {
+        nodeType = 11;
+      }
+      class SandboxShadowRoot extends SandboxDocumentFragment {}
+      const SandboxBaseEvent =
+        typeof globalThis.Event === "function"
+          ? globalThis.Event
+          : class Event {
+              constructor(type, init = {}) {
+                this.type = type;
+                Object.assign(this, init);
+              }
+            };
+      class SandboxUIEvent extends SandboxBaseEvent {
+        constructor(type, init = {}) {
+          super(type, init);
+          this.detail = init?.detail ?? 0;
+          this.view = init?.view ?? null;
+        }
+      }
+      class SandboxMouseEvent extends SandboxUIEvent {}
+      class SandboxKeyboardEvent extends SandboxUIEvent {}
+      class SandboxPointerEvent extends SandboxMouseEvent {}
+      class SandboxFocusEvent extends SandboxUIEvent {}
+      class SandboxInputEvent extends SandboxUIEvent {}
+      class SandboxDragEvent extends SandboxMouseEvent {}
+      class SandboxWheelEvent extends SandboxMouseEvent {}
+      class SandboxCompositionEvent extends SandboxUIEvent {}
+      class SandboxTouchEvent extends SandboxUIEvent {}
+      class SandboxClipboardEvent extends SandboxBaseEvent {}
+      class SandboxTransitionEvent extends SandboxBaseEvent {}
+      class SandboxAnimationEvent extends SandboxBaseEvent {}
+      class SandboxHashChangeEvent extends SandboxBaseEvent {}
+      class SandboxPopStateEvent extends SandboxBaseEvent {}
+      class SandboxStorageEvent extends SandboxBaseEvent {}
+      class SandboxDOMRect {
+        constructor(x = 0, y = 0, width = 0, height = 0) {
+          this.x = x;
+          this.y = y;
+          this.width = width;
+          this.height = height;
+          this.top = y;
+          this.left = x;
+          this.right = x + width;
+          this.bottom = y + height;
+        }
+      }
+      class SandboxRange {
+        getBoundingClientRect() {
+          return new SandboxDOMRect();
+        }
+        getClientRects() {
+          return [];
+        }
+        selectNodeContents() {}
+        collapse() {}
+      }
+      class SandboxMutationObserver {
+        observe() {}
+        disconnect() {}
+        takeRecords() {
+          return [];
+        }
+      }
+      class SandboxResizeObserver {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+      class SandboxIntersectionObserver {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+        takeRecords() {
+          return [];
+        }
+      }
       const registry = new Map();
       return {
+        Node: SandboxNode,
+        Element: SandboxElement,
         HTMLElement: SandboxHTMLElement,
+        SVGElement: SandboxSVGElement,
+        DocumentFragment: SandboxDocumentFragment,
+        ShadowRoot: SandboxShadowRoot,
+        Event: SandboxBaseEvent,
+        UIEvent: SandboxUIEvent,
+        MouseEvent: SandboxMouseEvent,
+        KeyboardEvent: SandboxKeyboardEvent,
+        PointerEvent: SandboxPointerEvent,
+        FocusEvent: SandboxFocusEvent,
+        InputEvent: SandboxInputEvent,
+        DragEvent: SandboxDragEvent,
+        WheelEvent: SandboxWheelEvent,
+        CompositionEvent: SandboxCompositionEvent,
+        TouchEvent: SandboxTouchEvent,
+        ClipboardEvent: SandboxClipboardEvent,
+        TransitionEvent: SandboxTransitionEvent,
+        AnimationEvent: SandboxAnimationEvent,
+        HashChangeEvent: SandboxHashChangeEvent,
+        PopStateEvent: SandboxPopStateEvent,
+        StorageEvent: SandboxStorageEvent,
+        DOMRect: SandboxDOMRect,
+        Range: SandboxRange,
+        MutationObserver: SandboxMutationObserver,
+        ResizeObserver: SandboxResizeObserver,
+        IntersectionObserver: SandboxIntersectionObserver,
         customElements: {
           define(name, ctor) {
-            registry.set(name, ctor);
+            registry.set(String(name), ctor);
           },
           get(name) {
-            return registry.get(name);
+            return registry.get(String(name));
           },
           whenDefined: async () => undefined,
         },

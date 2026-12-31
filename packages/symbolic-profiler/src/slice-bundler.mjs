@@ -1800,7 +1800,7 @@ const SAFE_HOST_PROCESS = new Proxy(globalThis.process, {
 });
 
 const MISSING_BROWSER_GLOBAL_RE =
-  /\b(?:window|document|navigator|localStorage|sessionStorage|HTMLElement|SVGElement|Element|Node|CustomEvent|UIEvent|MouseEvent|KeyboardEvent|PointerEvent|FocusEvent|WheelEvent|DragEvent|InputEvent|ClipboardEvent|EventTarget|customElements|DOMParser|CSSStyleSheet|DocumentFragment|ShadowRoot|Range|MutationObserver|ResizeObserver|IntersectionObserver|HTML(?:Canvas|Input|TextArea|Anchor|Image|Button|Div|Span|IFrame)Element)\b.*is not defined/i;
+  /\b(?:window|document|navigator|localStorage|sessionStorage|HTMLElement|SVGElement|Element|Node|CustomEvent|UIEvent|MouseEvent|KeyboardEvent|PointerEvent|FocusEvent|WheelEvent|DragEvent|InputEvent|ClipboardEvent|CompositionEvent|TouchEvent|TransitionEvent|AnimationEvent|HashChangeEvent|PopStateEvent|StorageEvent|EventTarget|customElements|DOMParser|DOMRect|CSSStyleSheet|DocumentFragment|ShadowRoot|Range|MutationObserver|ResizeObserver|IntersectionObserver|HTML(?:Canvas|Input|TextArea|Anchor|Image|Button|Div|Span|IFrame)Element)\b.*is not defined/i;
 
 export function isMissingBrowserGlobalError(err) {
   return Boolean(
@@ -3027,6 +3027,9 @@ export function createWorkspaceModuleLoader({
               preventDefault() {}
               stopPropagation() {}
             };
+      if (typeof globalThis.Event === "undefined") {
+        globalThis.Event = BaseDomEvent;
+      }
       if (typeof globalThis.UIEvent === "undefined") {
         globalThis.UIEvent = class UIEvent extends BaseDomEvent {
           constructor(type, init = {}) {
@@ -3035,6 +3038,9 @@ export function createWorkspaceModuleLoader({
             this.view = init?.view ?? null;
           }
         };
+      }
+      if (typeof globalThis.window.UIEvent === "undefined") {
+        globalThis.window.UIEvent = globalThis.UIEvent;
       }
       for (const evtName of [
         "MouseEvent",
@@ -3045,6 +3051,8 @@ export function createWorkspaceModuleLoader({
         "DragEvent",
         "InputEvent",
         "ClipboardEvent",
+        "CompositionEvent",
+        "TouchEvent",
       ]) {
         if (typeof globalThis[evtName] === "undefined") {
           globalThis[evtName] = class extends globalThis.UIEvent {
@@ -3057,6 +3065,21 @@ export function createWorkspaceModuleLoader({
               }
             }
           };
+          Object.defineProperty(globalThis[evtName], "name", { value: evtName });
+        }
+        if (typeof globalThis.window[evtName] === "undefined") {
+          globalThis.window[evtName] = globalThis[evtName];
+        }
+      }
+      for (const evtName of [
+        "TransitionEvent",
+        "AnimationEvent",
+        "HashChangeEvent",
+        "PopStateEvent",
+        "StorageEvent",
+      ]) {
+        if (typeof globalThis[evtName] === "undefined") {
+          globalThis[evtName] = class extends BaseDomEvent {};
           Object.defineProperty(globalThis[evtName], "name", { value: evtName });
         }
         if (typeof globalThis.window[evtName] === "undefined") {
@@ -3102,18 +3125,38 @@ export function createWorkspaceModuleLoader({
         };
       }
       if (typeof globalThis.DocumentFragment === "undefined") {
-        globalThis.DocumentFragment = class DocumentFragment extends globalThis.Node {};
+        globalThis.DocumentFragment = class DocumentFragment extends globalThis.Node {
+          nodeType = 11;
+        };
       }
       if (typeof globalThis.ShadowRoot === "undefined") {
         globalThis.ShadowRoot = class ShadowRoot extends globalThis.DocumentFragment {};
+      }
+      if (typeof globalThis.DOMRect === "undefined") {
+        globalThis.DOMRect = class DOMRect {
+          constructor(x = 0, y = 0, width = 0, height = 0) {
+            this.x = x;
+            this.y = y;
+            this.width = width;
+            this.height = height;
+            this.top = y;
+            this.left = x;
+            this.right = x + width;
+            this.bottom = y + height;
+          }
+        };
       }
       if (typeof globalThis.Range === "undefined") {
         globalThis.Range = class Range {
           setStart() {}
           setEnd() {}
           selectNodeContents() {}
+          collapse() {}
+          getClientRects() {
+            return [];
+          }
           getBoundingClientRect() {
-            return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
+            return new globalThis.DOMRect();
           }
         };
       }
