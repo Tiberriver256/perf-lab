@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 155 .NET sidecar performance rules (137 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 163 .NET sidecar performance rules (145 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -182,6 +182,16 @@ public static class RuleCatalog
         new("cs-file-readalllines-streaming", "dotnet-roslyn", "io", "high", "File.ReadAllLines() in foreach or LINQ buffers the entire file instead of lazy File.ReadLines()"),
         new("cs-collection-addrange-materialized", "dotnet-roslyn", "allocations", "medium", "AddRange/new List/new HashSet with inline .ToList()/.ToArray() materializes twice"),
         new("cs-linq-count-method-on-collection-in-loop", "dotnet-roslyn", "collections", "medium", "Calling LINQ .Count() extension on a known collection inside a loop instead of .Count/.Length"),
+
+        // Wave 17 Quadratic Collection Shifts, WPF MultiSelect & Regex.Matches rules (8 -> 145 Roslyn AST, 163 total)
+        new("cs-wpf-selecteditems-mutate-in-loop", "dotnet-roslyn", "wpf", "high", "Mutating SelectedItems.Add/Remove inside a loop triggers SelectionChanged per row"),
+        new("cs-list-insert-zero-in-loop", "dotnet-roslyn", "collections", "critical", "List.Insert(0, item) inside a loop shifts all elements per iteration (O(N^2))"),
+        new("cs-list-removeat-zero-in-loop", "dotnet-roslyn", "collections", "critical", "List.RemoveAt(0) inside a loop shifts all remaining elements per iteration (O(N^2))"),
+        new("cs-array-resize-in-loop", "dotnet-roslyn", "allocations", "critical", "Array.Resize() inside a loop reallocates and copies the entire array per iteration (O(N^2))"),
+        new("cs-regex-matches-count", "dotnet-roslyn", "regex", "medium", "Regex.Matches(...).Count allocates Match objects instead of zero-alloc Regex.Count()"),
+        new("cs-regex-matches-any", "dotnet-roslyn", "regex", "medium", "Regex.Matches(...).Any() / .Count > 0 scans all matches instead of short-circuiting Regex.IsMatch()"),
+        new("cs-string-split-then-trim-or-filter-empty", "dotnet-roslyn", "strings", "medium", "Split().Select(Trim) / Where(IsNullOrEmpty) instead of StringSplitOptions.TrimEntries/RemoveEmptyEntries"),
+        new("cs-linq-reverse-then-count-or-any", "dotnet-roslyn", "linq", "medium", ".Reverse().Count()/.Any()/.ToHashSet() buffers full sequence and discards order"),
 
         // ECMA-335 IL bytecode rules (16)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),

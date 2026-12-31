@@ -1169,6 +1169,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckModernDotNetInvocation(node, ma, methodName);
             // Wave 16 Streaming I/O, Async Stream R/W & Materialization Rules (145–152)
             CheckStreamingInvocation(node, ma, methodName);
+            // Wave 17 Quadratic Collection Shifts, WPF MultiSelect & Regex.Matches Rules (153–160)
+            CheckQuadraticCollectionAndRegexInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

@@ -86,7 +86,8 @@ public static class PathFilters
         ],
         StringComparer.OrdinalIgnoreCase);
 
-    public static bool IsIgnoredDirectory(string dirName) => IgnoredDirNames.Contains(dirName);
+    public static bool IsIgnoredDirectory(string dirName) =>
+        (dirName.Length > 0 && dirName[0] == '.') || IgnoredDirNames.Contains(dirName);
 
     public static bool IsGeneratedFile(string relPath)
     {

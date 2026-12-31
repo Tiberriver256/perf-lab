@@ -544,6 +544,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ListInsertZeroInLoop = new(
+        id: "PLAB067",
+        title: "Avoid O(N^2) List.Insert(0, item) inside a loop",
+        messageFormat: "Calling List.Insert(0, item) inside a loop shifts all elements per iteration; append with Add() and call Reverse()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ListRemoveAtZeroInLoop = new(
+        id: "PLAB068",
+        title: "Avoid O(N^2) List.RemoveAt(0) inside a loop",
+        messageFormat: "Calling List.RemoveAt(0) inside a loop shifts all remaining elements per iteration; use Queue<T>.Dequeue()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ArrayResizeInLoop = new(
+        id: "PLAB069",
+        title: "Avoid O(N^2) Array.Resize inside a loop",
+        messageFormat: "Calling Array.Resize inside a loop reallocates and copies the entire array per iteration; accumulate in a List<T>",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor RegexMatchesCount = new(
+        id: "PLAB070",
+        title: "Use Regex.Count instead of Regex.Matches().Count",
+        messageFormat: "Regex.Matches().Count allocates Match objects solely to count matches; use Regex.Count() instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor RegexMatchesAny = new(
+        id: "PLAB071",
+        title: "Use Regex.IsMatch instead of Regex.Matches().Any()",
+        messageFormat: "Regex.Matches().Any() allocates a MatchCollection instead of short-circuiting; use Regex.IsMatch() instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ReverseBeforeOrderIndependent = new(
+        id: "PLAB072",
+        title: "Avoid Enumerable.Reverse() before Count, Any, or ToHashSet",
+        messageFormat: "Calling Reverse() before {0}() buffers the full sequence only to discard order; call {0}() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -610,7 +658,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         MaterializeBeforeAnyOrFirst,
         SplitJustForLength,
         FileReadAllLinesStreaming,
-        AddRangeMaterialized);
+        AddRangeMaterialized,
+        ListInsertZeroInLoop,
+        ListRemoveAtZeroInLoop,
+        ArrayResizeInLoop,
+        RegexMatchesCount,
+        RegexMatchesAny,
+        ReverseBeforeOrderIndependent);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -1651,6 +1705,71 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && addRangeMatInv.TargetMethod.Name is "ToList" or "ToArray")
         {
             ctx.ReportDiagnostic(Diagnostic.Create(AddRangeMaterialized, inv.Syntax.GetLocation(), addRangeMatInv.TargetMethod.Name, "List.AddRange"));
+            return;
+        }
+
+        // PLAB067: List<T>.Insert(0, item) inside a loop
+        if (method.Name == "Insert"
+            && SymbolEqualityComparer.Default.Equals(containingType.OriginalDefinition, s.ListGeneric)
+            && inv.Arguments.Length == 2
+            && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: 0 }
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ListInsertZeroInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB068: List<T>.RemoveAt(0) inside a loop
+        if (method.Name == "RemoveAt"
+            && SymbolEqualityComparer.Default.Equals(containingType.OriginalDefinition, s.ListGeneric)
+            && inv.Arguments.Length == 1
+            && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: 0 }
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ListRemoveAtZeroInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB069: Array.Resize(ref arr, ...) inside a loop
+        if (method.IsStatic
+            && method.Name == "Resize"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.ArrayType)
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ArrayResizeInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB070: Regex.Matches(...).Count (use Regex.Count)
+        if (method.Name == "Matches"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.Regex)
+            && inv.Parent is IPropertyReferenceOperation { Property.Name: "Count" } regexCountProp)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(RegexMatchesCount, regexCountProp.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB071: Regex.Matches(...).Any() (use Regex.IsMatch)
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "Any"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation matchesInv
+            && SymbolEqualityComparer.Default.Equals(matchesInv.TargetMethod.ContainingType, s.Regex)
+            && matchesInv.TargetMethod.Name == "Matches")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(RegexMatchesAny, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB072: Enumerable.Reverse().Count() / .LongCount() / .Any() / .ToHashSet()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "Count" or "LongCount" or "Any" or "ToHashSet"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation revInv
+            && SymbolEqualityComparer.Default.Equals(revInv.TargetMethod.ContainingType, s.Enumerable)
+            && revInv.TargetMethod.Name == "Reverse")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ReverseBeforeOrderIndependent, inv.Syntax.GetLocation(), method.Name));
         }
     }
 

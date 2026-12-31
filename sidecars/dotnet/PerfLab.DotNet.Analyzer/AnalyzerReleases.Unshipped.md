@@ -71,3 +71,9 @@ PLAB063 | Performance | Warning | PerfLabDiagnosticAnalyzer
 PLAB064 | Performance | Warning | PerfLabDiagnosticAnalyzer
 PLAB065 | Performance | Warning | PerfLabDiagnosticAnalyzer
 PLAB066 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB067 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB068 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB069 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB070 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB071 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB072 | Performance | Warning | PerfLabDiagnosticAnalyzer

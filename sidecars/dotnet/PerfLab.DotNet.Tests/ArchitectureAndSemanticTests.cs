@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(155, RuleCatalog.All.Count);
-        Assert.Equal(155, RuleCatalog.ById.Count);
-        Assert.Equal(137, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(163, RuleCatalog.All.Count);
+        Assert.Equal(163, RuleCatalog.ById.Count);
+        Assert.Equal(145, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
         Assert.Equal(16, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(155, roundTrip!.Count);
+        Assert.Equal(163, roundTrip!.Count);
     }
 
     [Fact]
@@ -869,6 +869,85 @@ public class ArchitectureAndSemanticTests
                 var list = new List<int>();
                 list.AddRange(xs.Where(x => x > 0));
                 return n + segs + list.Count + (any ? 1 : 0) + appended.Count();
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave17_PLAB067_Through_PLAB072()
+    {
+        var bad = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+        using System.Text.RegularExpressions;
+
+        public class Wave17SemanticBad
+        {
+            private static readonly Regex Digits = new(@"\d+");
+
+            public int Run(IEnumerable<int> xs, string text)
+            {
+                var list = new List<int>();
+                var arr = Array.Empty<int>();
+                for (int i = 0; i < 5; i++)
+                {
+                    list.Insert(0, i);
+                    Array.Resize(ref arr, arr.Length + 1);
+                }
+                while (list.Count > 0)
+                {
+                    list.RemoveAt(0);
+                }
+                var cnt = Digits.Matches(text).Count;
+                var any = Digits.Matches(text).Any();
+                var rev = xs.Reverse().Count();
+                return cnt + rev + arr.Length + (any ? 1 : 0);
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB067", ids);
+        Assert.Contains("PLAB068", ids);
+        Assert.Contains("PLAB069", ids);
+        Assert.Contains("PLAB070", ids);
+        Assert.Contains("PLAB071", ids);
+        Assert.Contains("PLAB072", ids);
+
+        var good = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+        using System.Text.RegularExpressions;
+
+        public class Wave17SemanticGood
+        {
+            private static readonly Regex Digits = new(@"\d+");
+
+            public int Run(IEnumerable<int> xs, string text)
+            {
+                var list = new List<int>(5);
+                var queue = new Queue<int>();
+                for (int i = 0; i < 5; i++)
+                {
+                    list.Add(i);
+                    queue.Enqueue(i);
+                }
+                list.Reverse();
+                while (queue.Count > 0)
+                {
+                    _ = queue.Dequeue();
+                }
+                var cnt = Digits.Count(text);
+                var any = Digits.IsMatch(text);
+                var direct = xs.Count();
+                return cnt + direct + list.Count + (any ? 1 : 0);
             }
         }
         """;
