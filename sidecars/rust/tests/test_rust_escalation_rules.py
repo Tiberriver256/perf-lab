@@ -329,6 +329,117 @@ class TestEscalationRustRules(unittest.TestCase):
         """
         self.assertNotIn("rust-r2-per-block-vec-alloc-in-dsp", self._rules(good_reused))
 
+    def test_r3_all_pairs_segment_cross_without_sweep(self) -> None:
+        bad = """
+        fn fill_nonzero(edges: &[(f32, f32)]) -> Vec<f32> {
+            let mut ys = Vec::new();
+            for i in 0..edges.len() {
+                for j in i + 1..edges.len() {
+                    if let Some(y) = crossing_y(edges[i], edges[j]) {
+                        ys.push(y);
+                    }
+                }
+            }
+            ys
+        }
+        """
+        self.assertIn("rust-r3-all-pairs-segment-cross-without-sweep", self._rules(bad))
+
+        good_sweep = """
+        fn fill_nonzero(edges: &[(f32, f32)]) -> Vec<f32> {
+            let mut ys = Vec::new();
+            for i in 0..edges.len() {
+                for j in i + 1..edges.len() {
+                    if edges[j].0 > edges[i].1 { break; }
+                    if let Some(y) = crossing_y(edges[i], edges[j]) {
+                        ys.push(y);
+                    }
+                }
+            }
+            ys
+        }
+        """
+        self.assertNotIn("rust-r3-all-pairs-segment-cross-without-sweep", self._rules(good_sweep))
+
+    def test_r3_zero_init_overwrite_vec_in_readback(self) -> None:
+        bad = """
+        fn render_linear(width: usize, height: usize, data: &[u8]) -> Vec<Vec4> {
+            let mut pixels = vec![Vec4::ZERO; width * height];
+            pixels.par_chunks_mut(width).for_each(|dst| {
+                for pixel in dst.iter_mut() {
+                    *pixel = Vec4::splat(half::f16::from_bits(0).to_f32());
+                }
+            });
+            pixels
+        }
+        """
+        self.assertIn("rust-r3-zero-init-overwrite-vec-in-readback", self._rules(bad))
+
+        good_lut = """
+        fn render_linear(pixels: &mut [Vec4], lut: &[f32; 65536], width: usize) {
+            pixels.par_chunks_mut(width).for_each(|dst| {
+                for pixel in dst.iter_mut() {
+                    *pixel = Vec4::splat(lut[0]);
+                }
+            });
+        }
+        """
+        self.assertNotIn("rust-r3-zero-init-overwrite-vec-in-readback", self._rules(good_lut))
+
+    def test_r3_repeated_window_sum_and_vec_extend_bytes_and_z3_div_index(self) -> None:
+        bad = """
+        fn loudness(channel: &[f32], hop: usize) -> Vec<f64> {
+            let mut hops = vec![0.0; channel.len() / hop];
+            for (i, sample) in channel.iter().enumerate().take(hops.len() * hop) {
+                hops[i / hop] += f64::from(*sample);
+            }
+            (0..=hops.len() - 4)
+                .map(|i| hops[i..i + 4].iter().sum::<f64>())
+                .collect()
+        }
+        fn encode(left: &[f32], right: &[f32], out: &mut Vec<u8>) {
+            for (&l, &r) in left.iter().zip(right) {
+                for s in [l, r] {
+                    out.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+        }
+        """
+        rules = self._rules(bad)
+        self.assertIn("rust-z3-div-index-chunks-exact", rules)
+        self.assertIn("rust-r3-repeated-window-sum-without-sliding", rules)
+        self.assertIn("rust-r3-vec-extend-bytes-in-loop", rules)
+
+        good = """
+        fn loudness(channel: &[f32], hop: usize) -> Vec<f64> {
+            let mut hops = Vec::with_capacity(channel.len() / hop);
+            for chunk in channel.chunks_exact(hop) {
+                hops.push(chunk.iter().map(|&s| f64::from(s)).sum());
+            }
+            hops
+        }
+        """
+        good_rules = self._rules(good)
+        self.assertNotIn("rust-z3-div-index-chunks-exact", good_rules)
+        self.assertNotIn("rust-r3-repeated-window-sum-without-sliding", good_rules)
+
+    def test_r3_serialize_path_to_svg_per_draw(self) -> None:
+        bad = """
+        fn draw(&mut self, path: &BezPath, transform: &str) {
+            let d = path.to_svg();
+            let node = svgr!(<path d={d} transform={transform} />);
+            self.nodes.push(node);
+        }
+        """
+        self.assertIn("rust-r3-serialize-path-to-svg-per-draw", self._rules(bad))
+
+        good_export = """
+        fn export_svg_file(path: &BezPath) -> String {
+            path.to_svg()
+        }
+        """
+        self.assertNotIn("rust-r3-serialize-path-to-svg-per-draw", self._rules(good_export))
+
 
 if __name__ == "__main__":
     unittest.main()

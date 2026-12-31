@@ -133,6 +133,22 @@ def _prove_wrap_plus_one_mod_z3() -> bool:
     return s.check() == z3.unsat
 
 
+DIV_INDEX_BUCKET_RE = re.compile(
+    r"\b([a-zA-Z_]\w*)\s*\[\s*([a-zA-Z_]\w*)\s*/\s*([a-zA-Z_]\w*)\s*\]"
+)
+
+
+def _prove_div_index_chunks_exact_z3() -> bool:
+    """Uses Z3 to formally prove: for all stride >= 1, b >= 0, 0 <= r < stride,
+    `(b * stride + r) / stride == b` (integer division), so `slice.chunks_exact(stride)`
+    assigns every element to the exact same bucket `b` with zero per-element divisions."""
+    stride, b, r = z3.Ints("stride b r")
+    s = z3.Solver()
+    s.add(stride >= 1, b >= 0, r >= 0, r < stride)
+    s.add((b * stride + r) / stride != b)
+    return s.check() == z3.unsat
+
+
 def _prove_lock_order_cycle_z3(edges: list[tuple[str, str, int, str]]) -> tuple[str, str, int, str] | None:
     """Uses Z3 strict partial-order satisfiability to prove a static lock-order inversion cycle.
 
@@ -443,6 +459,52 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
                                 ),
                             )
                         )
+
+            # Tier-2 Z3 rule: bucket[i / stride] inside enumerated slice loop -> chunks_exact(stride)
+            if (
+                nt == "for_expression"
+                and body is not None
+                and not in_cold
+                and b".enumerate()" in source[node.start_byte : body.start_byte]
+                and b"/" in source[body.start_byte : body.end_byte]
+            ):
+                pat_node = node.child_by_field_name("pattern")
+                if pat_node is not None:
+                    pat_txt = _node_text(pat_node, source)
+                    m_enum = re.match(r"^\s*\(\s*([a-zA-Z_]\w*)\s*,", pat_txt)
+                    if m_enum:
+                        idx_var = m_enum.group(1)
+                        btxt = _node_text(body, source)
+                        for m_div in DIV_INDEX_BUCKET_RE.finditer(btxt):
+                            bucket_var, numer_var, stride_var = m_div.group(1), m_div.group(2), m_div.group(3)
+                            if (
+                                numer_var == idx_var
+                                and not stride_var.isdigit()
+                                and _prove_div_index_chunks_exact_z3()
+                            ):
+                                line = node.start_point[0] + 1
+                                if ("div_idx", cur_fn, bucket_var) not in seen:
+                                    seen.add(("div_idx", cur_fn, bucket_var))
+                                    findings.append(
+                                        Finding(
+                                            tool=SYMBOLIC_TOOL,
+                                            rule="rust-z3-div-index-chunks-exact",
+                                            severity="high",
+                                            score=91,
+                                            file=rel_path,
+                                            line=line,
+                                            fn=cur_fn,
+                                            message=(
+                                                f"Z3 proved `{bucket_var}[{idx_var} / {stride_var}]` inside enumerated loop "
+                                                f"in `{cur_fn}` executes a 64-bit integer division per element equivalent to `chunks_exact({stride_var})`"
+                                            ),
+                                            fix=(
+                                                f"Iterate `slice.chunks_exact({stride_var}).enumerate()` and accumulate into "
+                                                f"`{bucket_var}[b]` once per chunk to eliminate all per-element integer divisions."
+                                            ),
+                                        )
+                                    )
+                                break
 
             for ch in node.children:
                 walk(ch, cur_fn, next_depth, next_bounds, next_dyn, in_cold)

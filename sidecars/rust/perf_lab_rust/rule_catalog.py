@@ -436,6 +436,56 @@ ALL_RULES: list[RuleMeta] = [
         tier=1,
         description="Z3-proven redundant modulo `(x + 1) % w` when `0 <= x < w` is already established by `rem_euclid(w)` or `% w`",
     ),
+    # --- Escalation Round 3: All-pairs segment crossing, GPU readback zero-fill+f16, sliding window sum, byte extend, SVG round-trip, Z3 div-index chunks ---
+    RuleMeta(
+        id="rust-r3-all-pairs-segment-cross-without-sweep",
+        tool=AST_TOOL,
+        severity="critical",
+        score=94,
+        tier=2,
+        description="O(E^2) all-pairs segment-crossing triangular loop without sweep-line active set or spatial pruning",
+    ),
+    RuleMeta(
+        id="rust-r3-zero-init-overwrite-vec-in-readback",
+        tool=AST_TOOL,
+        severity="critical",
+        score=94,
+        tier=1,
+        description="Zero-initialized full-frame Vec immediately overwritten pixel-by-pixel via software f16::from_bits().to_f32()",
+    ),
+    RuleMeta(
+        id="rust-r3-repeated-window-sum-without-sliding",
+        tool=AST_TOOL,
+        severity="high",
+        score=88,
+        tier=2,
+        description="O(N*k) repeated slice[i..i + k].iter().sum() inside sliding-window map instead of O(N) running sum or prefix sums",
+    ),
+    RuleMeta(
+        id="rust-r3-vec-extend-bytes-in-loop",
+        tool=AST_TOOL,
+        severity="high",
+        score=87,
+        tier=1,
+        description="Nested sample loop calling .extend_from_slice(&val.to_*_bytes()) per scalar instead of writing into pre-sized chunks_exact_mut",
+    ),
+    RuleMeta(
+        id="rust-r3-serialize-path-to-svg-per-draw",
+        tool=AST_TOOL,
+        severity="critical",
+        score=95,
+        tier=2,
+        description="Per-shape draw/render serializing structured vector paths via .to_svg() strings only to re-parse them every frame",
+    ),
+    RuleMeta(
+        id="rust-z3-div-index-chunks-exact",
+        tool=SYMBOLIC_TOOL,
+        severity="high",
+        score=91,
+        tier=2,
+        description="Z3-proven equivalence of bucket[i / stride] inside enumerated slice loop to zero-division slice.chunks_exact(stride)",
+    ),
 ]
+
 
 

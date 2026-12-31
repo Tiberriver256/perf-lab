@@ -287,6 +287,9 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
         and b".rem_euclid(" not in source
         and b"vec![" not in source
         and b"left" not in source
+        and b".to_svg()" not in source
+        and b"f16::from_bits" not in source
+        and b".iter().sum" not in source
     ):
         return []
 
@@ -1057,6 +1060,7 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
 
     from .ast_escalation_r1_rules import analyze_r1_rules
     from .ast_escalation_r2_rules import analyze_r2_rules
+    from .ast_escalation_r3_rules import analyze_r3_rules
 
     findings.extend(
         analyze_r1_rules(
@@ -1071,6 +1075,17 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
     )
     findings.extend(
         analyze_r2_rules(
+            rel_path,
+            source,
+            tree.root_node,
+            _has_test_attr,
+            _is_cold_node,
+            _ident_escapes_loop,
+            LOOP_NODES,
+        )
+    )
+    findings.extend(
+        analyze_r3_rules(
             rel_path,
             source,
             tree.root_node,
