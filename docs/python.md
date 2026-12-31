@@ -11,8 +11,8 @@ The Python engine lives under [`sidecars/python/`](../sidecars/python) (`perf_la
 ```mermaid
 flowchart LR
     CLI["perf-lab CLI<br/>(python-bridge.mjs)"] -->|auto-detects pyproject.toml / *.py| SIDECAR["perf_lab_python Sidecar<br/>(Pure Python 3.10+ stdlib)"]
-    SIDECAR --> AST["python-ast<br/>82 parallel AST rules<br/>(scope/type/loop/async tracking)"]
-    SIDECAR --> BC["python-bytecode<br/>18 zero-exec CFG dominator rules<br/>(compile + dis natural loops)"]
+    SIDECAR --> AST["python-ast<br/>112 parallel AST rules<br/>(scope/type/loop/async tracking)"]
+    SIDECAR --> BC["python-bytecode<br/>20 zero-exec CFG dominator rules<br/>(compile + dis natural loops)"]
     SIDECAR --> SYM["python-symbolic<br/>2 isolated-subprocess rules<br/>(CPU α & tracemalloc α_alloc)"]
 ```
 
@@ -22,22 +22,25 @@ In CPython 3.11+ zero-cost exception handling, `except` handler blocks are laid 
 
 ### Empirical CPython 3.12 Verification
 
-Every transformation recommended by `perf-lab-python` was empirically benchmarked on CPython 3.12 (including PEP 709 inlined comprehensions). Folklore rules that actually **regress** performance on CPython 3.12 (such as rewriting `"".join([...])`, `list.extend([...])`, `sum([...])`, or `min([...])` to generator expressions) are intentionally **excluded**.
+Every transformation recommended by `perf-lab-python` was empirically benchmarked on CPython 3.12 (including PEP 709 inlined comprehensions). Folklore rules that actually **regress** performance on CPython 3.12 (such as rewriting `"".join([...])`, `list.extend([...])`, `tuple([...])`, `sum([...])`, or `min([...])` to generator expressions) are intentionally **excluded** — and `str.join(genexpr)` inside loops recommends the faster `[listcomp]`.
 
-| Anti-Pattern                       | Recommended Fix                       | Measured CPython 3.12 Speedup |
-| ---------------------------------- | ------------------------------------- | ----------------------------- |
-| `any([x == 5 for x in r])`         | `any(x == 5 for x in r)`              | **502.7x** (short-circuit)    |
-| `[x for x in r if x == 5][0]`      | `next(x for x in r if x == 5)`        | **370.8x** (short-circuit)    |
-| `all([x < 5 for x in r])`          | `all(x < 5 for x in r)`               | **365.1x** (short-circuit)    |
-| `datetime.strptime(s, "%Y-%m-%d")` | `datetime.fromisoformat(s)`           | **33.5x**                     |
-| `s = s \| chunk` in loop           | `s \|= chunk`                         | **20.0x** ($O(N^2) \to O(N)$) |
-| `sum(lists, [])`                   | `[x for sub in lists for x in sub]`   | **19.8x** ($O(N^2) \to O(N)$) |
-| `re.sub("foo", "bar", s)`          | `s.replace("foo", "bar")`             | **5.3x**                      |
-| 3x chained `s.startswith(...)`     | `s.startswith(("a", "b", "c"))`       | **3.0x**                      |
-| `max(xs, key=lambda kv: kv[1])`    | `max(xs, key=operator.itemgetter(1))` | **2.5x**                      |
-| `list(map(lambda x: ..., xs))`     | `[... for x in xs]`                   | **2.1x**                      |
-| `dict([(k, v) for ...])`           | `{k: v for ...}`                      | **2.0x**                      |
-| `d.setdefault(k, []).append(v)`    | `collections.defaultdict(list)`       | **2.0x**                      |
+| Anti-Pattern                              | Recommended Fix                              | Measured CPython 3.12 Speedup |
+| ----------------------------------------- | -------------------------------------------- | ----------------------------- |
+| `any([x == 5 for x in r])`                | `any(x == 5 for x in r)`                     | **502.7x** (short-circuit)    |
+| `[x for x in r if x == 5][0]`             | `next(x for x in r if x == 5)`               | **370.8x** (short-circuit)    |
+| `all([x < 5 for x in r])`                 | `all(x < 5 for x in r)`                      | **365.1x** (short-circuit)    |
+| `s.split(",")[0]` (200 fields)            | `s.partition(",")[0]` / `s.split(",", 1)[0]` | **39.2x** / **33.2x**         |
+| `datetime.strptime(s, "%Y-%m-%d")`        | `datetime.fromisoformat(s)`                  | **33.5x**                     |
+| `s = s \| chunk` in loop                  | `s \|= chunk`                                | **20.0x** ($O(N^2) \to O(N)$) |
+| `sum(lists, [])`                          | `[x for sub in lists for x in sub]`          | **19.8x** ($O(N^2) \to O(N)$) |
+| `re.sub(r'(?:[^.[\]]+\.)+...', r'\1', x)` | `x.rsplit(".", 1)[-1]`                       | **6.6x**                      |
+| `re.sub("foo", "bar", s)`                 | `s.replace("foo", "bar")`                    | **5.3x**                      |
+| 3x chained `s.startswith(...)`            | `s.startswith(("a", "b", "c"))`              | **3.0x**                      |
+| `max(xs, key=lambda kv: kv[1])`           | `max(xs, key=operator.itemgetter(1))`        | **2.5x**                      |
+| `list(map(lambda x: ..., xs))`            | `[... for x in xs]`                          | **2.1x**                      |
+| `dict([(k, v) for ...])`                  | `{k: v for ...}`                             | **2.0x**                      |
+| `d.setdefault(k, []).append(v)`           | `collections.defaultdict(list)`              | **2.0x**                      |
+| `",".join(x.upper() for x in xs)`         | `",".join([x.upper() for x in xs])`          | **1.4x** (PEP 709)            |
 
 ---
 
@@ -62,7 +65,7 @@ PYTHONPATH=sidecars/python python3 -m perf_lab_python scan --root /path/to/pytho
 # Include isolated-subprocess CPU & tracemalloc scaling profiler
 PYTHONPATH=sidecars/python python3 -m perf_lab_python scan --root /path/to/python-repo --symbolic
 
-# List all 102 registered Python rules as JSON
+# List all 134 registered Python rules as JSON
 PYTHONPATH=sidecars/python python3 -m perf_lab_python --list-rules
 
 # Run all Python sidecar unit tests
@@ -75,7 +78,7 @@ python3 -m unittest discover -s sidecars/python/tests -v
 # Ignore a specific rule on the current line
 result = re.compile(r"\d+")  # perf-lab-ignore py-regex-compile-in-loop
 
-# Ignore the next line (also supports `# noqa: py-...`)
+# Ignore the next line (also honors Ruff/Flake8 noqa aliases: B019, RUF006, S307, S608)
 # perf-lab-disable-next-line py-string-concat-in-loop
 text += chunk
 
@@ -87,21 +90,35 @@ items.insert(0, header)
 
 ---
 
-## Real-World Flywheel Validation (40 Flagship Repositories)
+## Real-World Flywheel Validation (18 Waves / 40 Flagship Repositories)
 
-All 102 rules were mined, audited, and precision-hardened across **40 active open-source Python repositories** spanning web frameworks, ORMs, async runtimes, data science, ML, and systems tooling:
+All 134 rules were mined, audited, and precision-hardened across **18 flywheel waves** spanning **40 active open-source Python repositories**:
 
-- **Wave 1 (Web, HTTP & ORM — 12 repos):** `django`, `fastapi`, `pydantic`, `sqlalchemy`, `httpx`, `starlette`, `uvicorn`, `requests`, `flask`, `aiohttp`, `celery`, `pytest`
-- **Wave 2 (Data Science, ML & Scientific — 12 repos):** `pandas`, `numpy`, `scikit-learn`, `polars`, `dask`, `xarray`, `scipy`, `matplotlib`, `pytorch/vision`, `huggingface/datasets`, `langchain`, `prefect`
-- **Wave 3 (Systems, Tooling & Async — 16 repos):** `home-assistant/core` (11,686 files scanned in 27.4s), `mypy`, `black`, `scrapy`, `tornado`, `litestar`, `rich`, `urllib3`, `werkzeug`, `django-rest-framework`, `sqlmodel`, `streamlit`, `gradio`, `jinja`, `click`, `pyyaml`
+- **Waves 1–3 (Broad Ecosystem — 40 repos):** Web/ORM (`django`, `fastapi`, `pydantic`, `sqlalchemy`, `httpx`, `starlette`, `uvicorn`, `requests`, `flask`, `aiohttp`, `celery`, `pytest`), Data Science/ML (`pandas`, `numpy`, `scikit-learn`, `polars`, `dask`, `xarray`, `scipy`, `matplotlib`, `pytorch/vision`, `huggingface/datasets`, `langchain`, `prefect`), Systems/Tooling (`home-assistant/core` — 11,686 files scanned in 27.4s, `mypy`, `black`, `scrapy`, `tornado`, `litestar`, `rich`, `urllib3`, `werkzeug`, `django-rest-framework`, `sqlmodel`, `streamlit`, `gradio`, `jinja`, `click`, `pyyaml`)
+- **Waves 4–18 (15 Deep 2-Repo Domain Waves):**
+  - Wave 4 (CLI Startup): `pallets/click` + `psf/black`
+  - Wave 5 (Compilers & Test Runners): `python/mypy` + `pytest-dev/pytest`
+  - Wave 6 (ASGI Servers): `encode/uvicorn` + `encode/starlette`
+  - Wave 7 (Async HTTP): `aio-libs/aiohttp` + `encode/httpx`
+  - Wave 8 (Web & Schema): `fastapi/fastapi` + `pydantic/pydantic`
+  - Wave 9 (ORM Core): `sqlalchemy/sqlalchemy` + `django/django`
+  - Wave 10 (DataFrames): `pandas-dev/pandas` + `pola-rs/polars`
+  - Wave 11 (Scientific Kernels): `numpy/numpy` + `scipy/scipy`
+  - Wave 12 (Distributed Scheduling): `dask/dask` + `celery/celery`
+  - Wave 13 (ML Data Pipelines): `huggingface/datasets` + `pytorch/vision`
+  - Wave 14 (LLM & Retrieval): `langchain-ai/langchain` + `gradio-app/gradio`
+  - Wave 15 (Reactive Apps & Orchestration): `streamlit/streamlit` + `PrefectHQ/prefect`
+  - Wave 16 (Event Loops & IoT): `home-assistant/core` + `tornadoweb/tornado`
+  - Wave 17 (Crawlers & HTTP Core): `scrapy/scrapy` + `urllib3/urllib3`
+  - Wave 18 (Rendering & Templates): `Textualize/rich` + `pallets/jinja`
 
 ---
 
-## Complete Python Rule Catalog (102 CLI Rules)
+## Complete Python Rule Catalog (134 CLI Rules)
 
-All 102 rules are centrally registered in [`sidecars/python/perf_lab_python/rule_catalog.py`](../sidecars/python/perf_lab_python/rule_catalog.py).
+All 134 rules are centrally registered in [`sidecars/python/perf_lab_python/rule_catalog.py`](../sidecars/python/perf_lab_python/rule_catalog.py).
 
-### 1. `python-ast` — 82 Parallel AST Rules
+### 1. `python-ast` — 112 Parallel AST Rules
 
 #### Core Allocations, Algorithms, Regex, Logging & Imports (14 rules)
 
@@ -203,7 +220,15 @@ All 102 rules are centrally registered in [`sidecars/python/perf_lab_python/rule
 - `py-listcomp-index-zero` — `[expr for ...][0]` materializing full list vs `next(expr for ...)`
 - `py-list-sort-in-loop` — Calling `outer_list.sort()` inside a loop ($O(N^2 \log N)$)
 
-### 2. `python-bytecode` — 18 Zero-Execution CPython Bytecode CFG Natural-Loop Rules
+#### Waves 4–18 Deep 2-Repo Domain Flywheel Packs (30 rules)
+
+- **Waves 4–6 (CLI Startup, Compilers & ASGI — 6 rules):** `py-eager-heavy-stdlib-import-cold-only`, `py-star-unpack-concat-in-loop`, `py-regex-match-slice-in-loop`, `py-redundant-list-around-generator-in-for`, `py-path-resolve-in-walk-loop`, `py-list-concat-in-for-iter`
+- **Waves 7–9 (HTTP, FastAPI, Pydantic & ORMs — 6 rules):** `py-membership-on-listcomp`, `py-nested-def-in-loop`, `py-re-call-in-comprehension`, `py-bfs-visited-list-append` (**critical**), `py-loop-invariant-str-case-in-compare`, `py-regex-compile-dynamic-in-loop`
+- **Waves 10–12 (DataFrames, NumPy, SciPy & Distributed — 6 rules):** `py-dict-dispatch-with-eager-calls-in-loop`, `py-eval-in-loop` (**critical**), `py-pandas-iloc-loop-access` (**critical**), `py-list-in-then-index`, `py-np-isin-in-loop`, `py-re-fstring-in-loop`
+- **Waves 13–15 (ML, LLM & Interactive Apps — 6 rules):** `py-redundant-list-dict-view-in-for`, `py-async-io-or-sleep-under-lock` (**critical**), `py-async-orm-commit-in-loop`, `py-str-join-genexpr-in-loop`, `py-loop-invariant-json-loads`, `py-subprocess-spawn-in-loop`
+- **Waves 16–18 (Event Loops, Networking & Rendering — 6 rules):** `py-str-split-without-maxsplit`, `py-re-split-plain-literal-in-loop`, `py-redundant-encode-decode-roundtrip`, `py-dict-fromkeys-mutable-default`, `py-deepcopy-in-comprehension`, `py-loop-invariant-sorted`
+
+### 2. `python-bytecode` — 20 Zero-Execution CPython Bytecode CFG Natural-Loop Rules
 
 - `pybc-closure-or-func-alloc-in-loop` — `MAKE_FUNCTION` inside a natural loop
 - `pybc-class-def-in-loop` (**critical**) — `LOAD_BUILD_CLASS` inside a natural loop
@@ -212,6 +237,8 @@ All 102 rules are centrally registered in [`sidecars/python/perf_lab_python/rule
 - `pybc-eval-or-exec-in-loop` (**critical**) — `eval()`/`exec()`/`compile()` inside a natural loop
 - `pybc-blocking-call-in-coroutine` (**critical**) — Blocking `time.sleep`/`requests`/`subprocess` inside `CO_COROUTINE`
 - `pybc-string-concat-in-loop` — `BINARY_OP (+=)` on string locals inside a natural loop
+- `pybc-bytes-concat-in-loop` — `BINARY_OP (+=)` on `bytes` locals inside a natural loop (bytearray-promotion aware)
+- `pybc-star-unpack-in-loop` — `LIST_EXTEND` rebuilding outer list `[*acc, ...]` inside a natural loop
 - `pybc-deepcopy-in-loop` — `deepcopy()` inside a natural loop
 - `pybc-list-insert-zero-in-loop` (**critical**) — `.insert(0, ...)` / `.pop(0)` inside a natural loop
 - `pybc-pandas-iterrows-in-code` (**critical**) — `LOAD_ATTR iterrows` in compiled bytecode
