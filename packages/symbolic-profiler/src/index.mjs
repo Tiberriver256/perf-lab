@@ -57,6 +57,7 @@ import {
   getAstCacheStats,
   getSharedWorkspaceLoader,
   hasLocalOrWorkspaceImports,
+  isMissingBrowserGlobalError,
   resolveWorkspaceSpecifier,
 } from "./slice-bundler.mjs";
 import {
@@ -963,26 +964,34 @@ async function prepareAndSearchTarget({
       instFn = InstClass[methodName].bind(InstClass);
       rawFn = RawClass[methodName].bind(RawClass);
     } else {
-      const instCtorArgs = synthesizeConstructorArgs({
-        sourceText: resolvedSource,
-        filename: resolvedFilename,
-        className,
-        extraTypeSources,
-        ioBoundary: instIoBoundary,
-        Ctor: InstClass,
-        checkerInferred: resolvedCheckerCtorInferred,
-      });
-      const rawCtorArgs = synthesizeConstructorArgs({
-        sourceText: resolvedSource,
-        filename: resolvedFilename,
-        className,
-        extraTypeSources,
-        ioBoundary: rawIoBoundary,
-        Ctor: RawClass,
-        checkerInferred: resolvedCheckerCtorInferred,
-      });
-      const instInstance = new InstClass(...instCtorArgs);
-      const rawInstance = new RawClass(...rawCtorArgs);
+      const constructWithBrowserFallback = () => {
+        const makeArgs = (Ctor, ioBoundary) =>
+          synthesizeConstructorArgs({
+            sourceText: resolvedSource,
+            filename: resolvedFilename,
+            className,
+            extraTypeSources,
+            ioBoundary,
+            Ctor,
+            checkerInferred: resolvedCheckerCtorInferred,
+          });
+        try {
+          const instCtorArgs = makeArgs(InstClass, instIoBoundary);
+          const rawCtorArgs = makeArgs(RawClass, rawIoBoundary);
+          return [new InstClass(...instCtorArgs), new RawClass(...rawCtorArgs)];
+        } catch (ctorErr) {
+          if (isMissingBrowserGlobalError(ctorErr)) {
+            getSharedWorkspaceLoader(repoRoot ?? process.cwd()).ensureBrowserGlobals(
+              resolvedFilename,
+            );
+            const instCtorArgs = makeArgs(InstClass, instIoBoundary);
+            const rawCtorArgs = makeArgs(RawClass, rawIoBoundary);
+            return [new InstClass(...instCtorArgs), new RawClass(...rawCtorArgs)];
+          }
+          throw ctorErr;
+        }
+      };
+      const [instInstance, rawInstance] = constructWithBrowserFallback();
       if (
         methodName !== "init" &&
         typeof instInstance?.init === "function" &&
@@ -1585,15 +1594,35 @@ export async function profileTarget({
   const bestInput = search.best ? search.best.input : resolvedInitialInput;
 
   const { scaling, calN, calProfile, projection, ioBreakdown, effectiveLargeN, largeNRec } =
-    await projectSinglePath({
-      prepared,
-      templateInput: bestInput,
-      smallNs,
-      largeN,
-      calibrationDurationMs,
-      samplingIntervalUs,
-      fastSweep,
-    });
+    await (async () => {
+      try {
+        return await projectSinglePath({
+          prepared,
+          templateInput: bestInput,
+          smallNs,
+          largeN,
+          calibrationDurationMs,
+          samplingIntervalUs,
+          fastSweep,
+        });
+      } catch (err) {
+        if (isMissingBrowserGlobalError(err)) {
+          getSharedWorkspaceLoader(repoRoot ?? process.cwd()).ensureBrowserGlobals(
+            resolvedFilename,
+          );
+          return await projectSinglePath({
+            prepared,
+            templateInput: bestInput,
+            smallNs,
+            largeN,
+            calibrationDurationMs,
+            samplingIntervalUs,
+            fastSweep,
+          });
+        }
+        throw err;
+      }
+    })();
 
   const seedCost = search.discovered[0]?.cost ?? 0;
   const bestCost = search.best?.cost ?? 0;

@@ -1458,6 +1458,187 @@ export async function bundleSlice({
 // Zero-Bundler Cached VM Workspace Module Loader (Fast Node Sweeps)
 // ---------------------------------------------------------------------------
 
+const UNINSTALLED_TYPE_GUARDS = {
+  isPlainObject: (v) =>
+    v !== null &&
+    typeof v === "object" &&
+    (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null),
+  isArray: (v) => Array.isArray(v),
+  isString: (v) => typeof v === "string",
+  isNumber: (v) => typeof v === "number" && !Number.isNaN(v),
+  isBoolean: (v) => typeof v === "boolean",
+  isFunction: (v) => typeof v === "function",
+  isNull: (v) => v === null,
+  isUndefined: (v) => v === undefined,
+  isNil: (v) => v == null,
+  isSymbol: (v) => typeof v === "symbol",
+  isDate: (v) => v instanceof Date,
+  isRegExp: (v) => v instanceof RegExp,
+  isMap: (v) => v instanceof Map,
+  isSet: (v) => v instanceof Set,
+  isError: (v) => v instanceof Error,
+  isObject: (v) => v !== null && (typeof v === "object" || typeof v === "function"),
+  isObjectLike: (v) => v !== null && typeof v === "object",
+  isEmpty: (v) =>
+    v == null ||
+    (typeof v === "string" || Array.isArray(v)
+      ? v.length === 0
+      : v instanceof Map || v instanceof Set
+        ? v.size === 0
+        : typeof v === "object"
+          ? Object.keys(v).length === 0
+          : true),
+  parseToRgb: (color) => {
+    const s = typeof color === "string" ? color.trim().replace(/^#/, "") : "";
+    if (/^[0-9a-f]{3,4}$/i.test(s)) {
+      return {
+        red: parseInt(s[0] + s[0], 16),
+        green: parseInt(s[1] + s[1], 16),
+        blue: parseInt(s[2] + s[2], 16),
+      };
+    }
+    if (/^[0-9a-f]{6,8}$/i.test(s)) {
+      return {
+        red: parseInt(s.slice(0, 2), 16),
+        green: parseInt(s.slice(2, 4), 16),
+        blue: parseInt(s.slice(4, 6), 16),
+      };
+    }
+    return { red: 0, green: 0, blue: 0 };
+  },
+  parseToHsl: () => ({ hue: 0, saturation: 0, lightness: 0 }),
+  darken: (_amt, color) => (typeof color === "string" ? color : "#000000"),
+  lighten: (_amt, color) => (typeof color === "string" ? color : "#ffffff"),
+  tint: (_amt, color) => (typeof color === "string" ? color : "#ffffff"),
+  shade: (_amt, color) => (typeof color === "string" ? color : "#000000"),
+  mix: (_w, color) => (typeof color === "string" ? color : "#000000"),
+  rgba: (color) => (typeof color === "string" ? color : "rgba(0,0,0,1)"),
+  transparentize: (_amt, color) => (typeof color === "string" ? color : "rgba(0,0,0,0.5)"),
+  opacify: (_amt, color) => (typeof color === "string" ? color : "rgba(0,0,0,1)"),
+  getContrast: () => 4.5,
+  getLuminance: () => 0.5,
+  renderSpec: (doc) => {
+    const dom =
+      typeof doc?.createElement === "function"
+        ? doc.createElement("div")
+        : (globalThis.document?.createElement?.("div") ?? {});
+    const contentDOM =
+      typeof doc?.createElement === "function"
+        ? doc.createElement("div")
+        : (globalThis.document?.createElement?.("div") ?? {});
+    return { dom, contentDOM };
+  },
+};
+
+function ensureReflectMetadataPolyfill() {
+  if (typeof Reflect.getMetadata === "function") return;
+  const metaStore = new WeakMap();
+  const getMap = (target, propertyKey, create) => {
+    let byKey = metaStore.get(target);
+    if (!byKey) {
+      if (!create) return undefined;
+      byKey = new Map();
+      metaStore.set(target, byKey);
+    }
+    let map = byKey.get(propertyKey);
+    if (!map) {
+      if (!create) return undefined;
+      map = new Map();
+      byKey.set(propertyKey, map);
+    }
+    return map;
+  };
+  Reflect.defineMetadata = (metadataKey, metadataValue, target, propertyKey) => {
+    if (target == null || (typeof target !== "object" && typeof target !== "function")) return;
+    getMap(target, propertyKey, true).set(metadataKey, metadataValue);
+  };
+  Reflect.getOwnMetadata = (metadataKey, target, propertyKey) => {
+    if (target == null || (typeof target !== "object" && typeof target !== "function")) {
+      return undefined;
+    }
+    return getMap(target, propertyKey, false)?.get(metadataKey);
+  };
+  Reflect.getMetadata = (metadataKey, target, propertyKey) => {
+    let cur = target;
+    while (cur != null && (typeof cur === "object" || typeof cur === "function")) {
+      const map = getMap(cur, propertyKey, false);
+      if (map?.has(metadataKey)) return map.get(metadataKey);
+      cur = Object.getPrototypeOf(cur);
+    }
+    return undefined;
+  };
+  Reflect.hasOwnMetadata = (metadataKey, target, propertyKey) => {
+    if (target == null || (typeof target !== "object" && typeof target !== "function")) {
+      return false;
+    }
+    return Boolean(getMap(target, propertyKey, false)?.has(metadataKey));
+  };
+  Reflect.hasMetadata = (metadataKey, target, propertyKey) => {
+    let cur = target;
+    while (cur != null && (typeof cur === "object" || typeof cur === "function")) {
+      if (getMap(cur, propertyKey, false)?.has(metadataKey)) return true;
+      cur = Object.getPrototypeOf(cur);
+    }
+    return false;
+  };
+  Reflect.getOwnMetadataKeys = (target, propertyKey) => {
+    if (target == null || (typeof target !== "object" && typeof target !== "function")) return [];
+    const map = getMap(target, propertyKey, false);
+    return map ? [...map.keys()] : [];
+  };
+  Reflect.getMetadataKeys = (target, propertyKey) => {
+    const keys = new Set();
+    let cur = target;
+    while (cur != null && (typeof cur === "object" || typeof cur === "function")) {
+      const map = getMap(cur, propertyKey, false);
+      if (map) {
+        for (const k of map.keys()) keys.add(k);
+      }
+      cur = Object.getPrototypeOf(cur);
+    }
+    return [...keys];
+  };
+  Reflect.deleteMetadata = (metadataKey, target, propertyKey) => {
+    if (target == null || (typeof target !== "object" && typeof target !== "function")) {
+      return false;
+    }
+    return Boolean(getMap(target, propertyKey, false)?.delete(metadataKey));
+  };
+  Reflect.metadata = (metadataKey, metadataValue) => (target, propertyKey) => {
+    Reflect.defineMetadata(metadataKey, metadataValue, target, propertyKey);
+  };
+}
+
+const SAFE_UNREF_SET_TIMEOUT = (fn, ms, ...args) => {
+  const h = globalThis.setTimeout(fn, ms, ...args);
+  if (h && typeof h.unref === "function") h.unref();
+  return h;
+};
+const SAFE_UNREF_SET_INTERVAL = (fn, ms, ...args) => {
+  const h = globalThis.setInterval(fn, ms, ...args);
+  if (h && typeof h.unref === "function") h.unref();
+  return h;
+};
+
+const SAFE_HOST_PROCESS = new Proxy(globalThis.process, {
+  get(target, prop) {
+    if (prop === "exit" || prop === "abort" || prop === "kill") {
+      return () => {};
+    }
+    const val = Reflect.get(target, prop);
+    return typeof val === "function" ? val.bind(target) : val;
+  },
+});
+
+const MISSING_BROWSER_GLOBAL_RE =
+  /\b(?:window|document|navigator|localStorage|sessionStorage|HTMLElement|Element|Node|CustomEvent|MutationObserver|ResizeObserver|IntersectionObserver)\b.*is not defined/i;
+
+export function isMissingBrowserGlobalError(err) {
+  return Boolean(
+    err && err.name === "ReferenceError" && MISSING_BROWSER_GLOBAL_RE.test(err.message),
+  );
+}
+
 function createMacroStubObject() {
   const makeStub = () => {
     const fn = function () {
@@ -1466,9 +1647,26 @@ function createMacroStubObject() {
     return new Proxy(fn, {
       get(target, prop) {
         if (prop === "__esModule") return true;
-        if (prop === "then") return undefined;
+        if (
+          prop === "then" ||
+          prop === "parent" ||
+          prop === "parentNode" ||
+          prop === "parentElement" ||
+          prop === "offsetParent" ||
+          prop === "nextSibling" ||
+          prop === "previousSibling" ||
+          prop === "cause"
+        ) {
+          return undefined;
+        }
         if (prop === Symbol.toPrimitive) return () => "";
         if (prop === Symbol.iterator) return function* () {};
+        if (
+          typeof prop === "string" &&
+          Object.prototype.hasOwnProperty.call(UNINSTALLED_TYPE_GUARDS, prop)
+        ) {
+          return UNINSTALLED_TYPE_GUARDS[prop];
+        }
         if (prop === "files" || prop === "docs" || prop === "meta" || prop === "toc") return [];
         if (prop === "flatMap" || prop === "map" || prop === "filter") return () => [];
         if (prop === "scan") {
@@ -2160,6 +2358,9 @@ export function createWorkspaceModuleLoader({
           y: 0,
         }),
       };
+      if (typeof globalThis.HTMLElement === "function") {
+        Object.setPrototypeOf(el, globalThis.HTMLElement.prototype);
+      }
       return el;
     };
     const head = makeEl("head");
@@ -2195,15 +2396,18 @@ export function createWorkspaceModuleLoader({
 
   const SYNTHETIC_WINDOW = Symbol.for("@perf-lab/symbolic-profiler/synthetic-window");
 
-  function ensureHostBrowserGlobals(absFile) {
+  function ensureHostBrowserGlobals(absFile, { force = false, allowClear = false } = {}) {
     const isWorker = /[/\\]worker[/\\]|worker\.[cm]?[jt]sx?$/i.test(absFile);
     const isBrowserLike =
-      /\.[jt]sx$/i.test(absFile) || /[/\\](?:web|browser|ui|client|in-page)[/\\]/i.test(absFile);
+      force ||
+      /\.[jt]sx$/i.test(absFile) ||
+      /[/\\](?:web|browser|ui|client|in-page)[/\\]/i.test(absFile);
 
     // Server-side modules (e.g. Next.js/Prisma server helpers) often guard with
     // `if (typeof window !== "undefined") throw ...`. Clear our own synthetic window
-    // whenever loading a non-browser module so earlier TSX targets never leak into server modules.
-    if (!isBrowserLike && globalThis.window?.[SYNTHETIC_WINDOW]) {
+    // at top-level target entry (never during lazy transitive requires) so earlier TSX
+    // targets never leak into server modules while forced browser targets keep window alive.
+    if (allowClear && !isBrowserLike && globalThis.window?.[SYNTHETIC_WINDOW]) {
       if (globalThis.self === globalThis.window) delete globalThis.self;
       if (globalThis.document === globalThis.window.document) delete globalThis.document;
       if (globalThis.indexedDB === globalThis.window.indexedDB) delete globalThis.indexedDB;
@@ -2215,6 +2419,27 @@ export function createWorkspaceModuleLoader({
         typeof globalThis.document !== "undefined"
           ? globalThis.document
           : createLightweightDocumentStub();
+      const makeStorage = () => {
+        const store = new Map();
+        return {
+          getItem: (k) => (store.has(String(k)) ? store.get(String(k)) : null),
+          setItem: (k, v) => {
+            store.set(String(k), String(v));
+          },
+          removeItem: (k) => {
+            store.delete(String(k));
+          },
+          clear: () => {
+            store.clear();
+          },
+          key: (i) => [...store.keys()][i] ?? null,
+          get length() {
+            return store.size;
+          },
+        };
+      };
+      const localStorageStub = makeStorage();
+      const sessionStorageStub = makeStorage();
       globalThis.window = {
         [SYNTHETIC_WINDOW]: true,
         location: {
@@ -2226,6 +2451,11 @@ export function createWorkspaceModuleLoader({
         },
         navigator: { userAgent: "symbolic-profiler", language: "en-US", languages: ["en-US"] },
         document: doc,
+        env: {},
+        localStorage: localStorageStub,
+        sessionStorage: sessionStorageStub,
+        history: { pushState() {}, replaceState() {}, back() {}, forward() {}, state: null },
+        screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800 },
         addEventListener() {},
         removeEventListener() {},
         dispatchEvent() {
@@ -2298,6 +2528,31 @@ export function createWorkspaceModuleLoader({
       }
       if (typeof globalThis.self === "undefined") {
         globalThis.self = globalThis.window;
+      }
+      if (typeof globalThis.Node === "undefined") {
+        globalThis.Node = class Node {
+          static ELEMENT_NODE = 1;
+          static TEXT_NODE = 3;
+          static DOCUMENT_NODE = 9;
+          nodeType = 1;
+        };
+      }
+      if (typeof globalThis.Element === "undefined") {
+        globalThis.Element = class Element extends globalThis.Node {};
+      }
+      if (typeof globalThis.HTMLElement === "undefined") {
+        globalThis.HTMLElement = class HTMLElement extends globalThis.Element {};
+      }
+      if (typeof globalThis.SVGElement === "undefined") {
+        globalThis.SVGElement = class SVGElement extends globalThis.Element {};
+      }
+      if (typeof globalThis.CustomEvent === "undefined") {
+        globalThis.CustomEvent = class CustomEvent {
+          constructor(type, init = {}) {
+            this.type = type;
+            this.detail = init?.detail ?? null;
+          }
+        };
       }
       if (typeof globalThis.MutationObserver === "undefined") {
         globalThis.MutationObserver = class MutationObserver {
@@ -2441,34 +2696,47 @@ export function createWorkspaceModuleLoader({
     });
 
     try {
+      ensureReflectMetadataPolyfill();
       ensureHostBrowserGlobals(absFile);
       // Run shared uninstrumented workspace modules in the host realm so Object.prototype,
       // Array.prototype, Map, Set, and instanceof match node_modules 1:1 (avoiding cross-realm
       // isPlainObject / Schema failures) while keeping require/exports/module isolated.
       const fn = entry.script.runInThisContext();
-      fn.call(
-        mod.exports,
-        mod.exports,
-        sharedRequire,
-        mod,
-        absFile,
-        dir,
-        {
-          DEV: false,
-          PROD: true,
-          MODE: "production",
-          SSR: true,
-        },
-        undefined,
-        globalThis.process,
-        globalThis.console,
-        globalThis.fetch,
-        globalThis.setTimeout,
-        globalThis.setInterval,
-        globalThis.setImmediate,
-        globalThis.queueMicrotask,
-        globalThis.Promise,
-      );
+      const invokeShared = () =>
+        fn.call(
+          mod.exports,
+          mod.exports,
+          sharedRequire,
+          mod,
+          absFile,
+          dir,
+          {
+            DEV: false,
+            PROD: true,
+            MODE: "production",
+            SSR: true,
+          },
+          undefined,
+          SAFE_HOST_PROCESS,
+          globalThis.console,
+          globalThis.fetch,
+          SAFE_UNREF_SET_TIMEOUT,
+          SAFE_UNREF_SET_INTERVAL,
+          globalThis.setImmediate,
+          globalThis.queueMicrotask,
+          globalThis.Promise,
+        );
+      try {
+        invokeShared();
+      } catch (modErr) {
+        if (isMissingBrowserGlobalError(modErr)) {
+          ensureHostBrowserGlobals(absFile, { force: true });
+          mod.exports = {};
+          invokeShared();
+        } else {
+          throw modErr;
+        }
+      }
       return mod.exports;
     } catch (err) {
       sharedRawModules.delete(absFile);
@@ -2710,7 +2978,8 @@ export function createWorkspaceModuleLoader({
       const useHostRealm =
         Object.keys(extraGlobals).length === 0 && Object.keys(defineGlobals).length === 0;
       if (useHostRealm) {
-        ensureHostBrowserGlobals(absFile);
+        ensureReflectMetadataPolyfill();
+        ensureHostBrowserGlobals(absFile, { allowClear: absFile === absEntryFile });
         const sandboxPromise =
           instrumented && tracer.__SYM__
             ? new Proxy(Promise, {
@@ -2734,29 +3003,41 @@ export function createWorkspaceModuleLoader({
               })
             : Promise;
         const fn = entry.script.runInThisContext();
-        fn.call(
-          mod.exports,
-          mod.exports,
-          childRequire,
-          mod,
-          absFile,
-          dir,
-          {
-            DEV: false,
-            PROD: true,
-            MODE: "production",
-            SSR: true,
-          },
-          instrumented ? tracer.__SYM__ : undefined,
-          ctx.process,
-          ctx.console,
-          ctx.fetch ?? globalThis.fetch,
-          ctx.setTimeout,
-          ctx.setInterval,
-          ctx.setImmediate,
-          ctx.queueMicrotask,
-          sandboxPromise,
-        );
+        const invokeModule = () =>
+          fn.call(
+            mod.exports,
+            mod.exports,
+            childRequire,
+            mod,
+            absFile,
+            dir,
+            {
+              DEV: false,
+              PROD: true,
+              MODE: "production",
+              SSR: true,
+            },
+            instrumented ? tracer.__SYM__ : undefined,
+            SAFE_HOST_PROCESS,
+            ctx.console,
+            ctx.fetch ?? globalThis.fetch,
+            SAFE_UNREF_SET_TIMEOUT,
+            SAFE_UNREF_SET_INTERVAL,
+            ctx.setImmediate,
+            ctx.queueMicrotask,
+            sandboxPromise,
+          );
+        try {
+          invokeModule();
+        } catch (modErr) {
+          if (isMissingBrowserGlobalError(modErr)) {
+            ensureHostBrowserGlobals(absFile, { force: true });
+            mod.exports = {};
+            invokeModule();
+          } else {
+            throw modErr;
+          }
+        }
       } else {
         const fn = entry.script.runInContext(ctx);
         fn.call(
@@ -2858,6 +3139,9 @@ export function createWorkspaceModuleLoader({
         instrumentedFiles: inst.instrumentedFiles,
         repoRoot: inst.repoRoot,
       };
+    },
+    ensureBrowserGlobals(absFile = "browser.tsx") {
+      ensureHostBrowserGlobals(absFile, { force: true });
     },
     getStats() {
       return {

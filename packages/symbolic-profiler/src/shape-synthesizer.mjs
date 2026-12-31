@@ -2702,7 +2702,18 @@ function schemaNeedsDiscovery(schema) {
   }
   if (schema.kind === "external") {
     const shortName = schema.name?.includes(".") ? schema.name.split(".").pop() : schema.name;
-    if (shortName && NON_CLIENT_EXTERNAL_TYPES.has(shortName)) return false;
+    // Names like Node / Document / Element / Event collide with non-DOM libraries
+    // (ProseMirror Node, TypeScript Node, GraphQL Document), so allow proxy discovery.
+    if (
+      shortName &&
+      NON_CLIENT_EXTERNAL_TYPES.has(shortName) &&
+      shortName !== "Node" &&
+      shortName !== "Document" &&
+      shortName !== "Element" &&
+      shortName !== "Event"
+    ) {
+      return false;
+    }
     return true;
   }
   if (schema.kind === "unknown") return true;
@@ -2840,7 +2851,26 @@ function buildProbeValue(
   }
   if (schema?.kind === "external") {
     const builtin = makeBuiltinExternalValue(schema.name, 0);
-    if (builtin !== undefined) return builtin;
+    if (builtin !== undefined) {
+      if (
+        builtin &&
+        typeof builtin === "object" &&
+        Object.getPrototypeOf(builtin) === Object.prototype
+      ) {
+        const tag = tagPrefix;
+        if (!recordsByTag.has(tag)) recordsByTag.set(tag, createShapeRecord(schema.name ?? tag));
+        const fallbackProxy = createRecordingProxy(recordsByTag.get(tag), {
+          fixedKeyValue: "sym_0",
+        });
+        return new Proxy(builtin, {
+          get(target, prop, receiver) {
+            if (prop in target) return Reflect.get(target, prop, receiver);
+            return fallbackProxy[prop];
+          },
+        });
+      }
+      return builtin;
+    }
   }
   if (!schema || schema.kind === "unknown" || schema.kind === "external") {
     const tag = tagPrefix;
@@ -3302,7 +3332,13 @@ function generateValueFromSchema(
             });
             if (val && typeof val === "object") {
               if ("parentId" in val) val.parentId = undefined;
-              if ("parent" in val) val.parent = undefined;
+              const parentProp = retSchema.props?.parent;
+              const parentHasRequiredObject =
+                parentProp &&
+                !parentProp.optional &&
+                parentProp.schema?.kind === "object" &&
+                Object.keys(parentProp.schema.props ?? {}).length > 0;
+              if ("parent" in val && !parentHasRequiredObject) val.parent = undefined;
             }
             return val;
           }

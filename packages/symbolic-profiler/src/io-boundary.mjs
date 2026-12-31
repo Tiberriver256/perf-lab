@@ -1061,6 +1061,17 @@ export function createIoBoundary(options = {}) {
               return makeTrackedIoPromise(entry, () => handler(...args));
             };
           }
+          if (
+            method === "parent" ||
+            method === "parentNode" ||
+            method === "parentElement" ||
+            method === "offsetParent" ||
+            method === "nextSibling" ||
+            method === "previousSibling" ||
+            method === "cause"
+          ) {
+            return undefined;
+          }
           if (recursive && /(?:Url|URL|Href|Uri|URI|Endpoint)$/.test(method)) {
             return "https://example.com/sym-org";
           }
@@ -1259,6 +1270,17 @@ export function createIoBoundary(options = {}) {
           const method = String(prop);
           if (method === "toString") return () => "row_0";
           if (method === "valueOf") return () => 0;
+          if (
+            method === "parent" ||
+            method === "parentNode" ||
+            method === "parentElement" ||
+            method === "offsetParent" ||
+            method === "nextSibling" ||
+            method === "previousSibling" ||
+            method === "cause"
+          ) {
+            return undefined;
+          }
           if (method === "$client") {
             return fluentProxy;
           }
