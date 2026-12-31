@@ -496,6 +496,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ConcatSingleElementArray = new(
+        id: "PLAB061",
+        title: "Use Append/Prepend instead of Concat with a single-element array",
+        messageFormat: "Calling Concat with a single-element array allocates an unnecessary array; use Append or Prepend directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SyncStreamReadWriteInAsync = new(
+        id: "PLAB062",
+        title: "Avoid blocking Stream.Read/Write inside an async method",
+        messageFormat: "Blocking Stream.{0} inside an async method stalls a thread-pool worker; use {0}Async instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor MaterializeBeforeAnyOrFirst = new(
+        id: "PLAB063",
+        title: "Avoid materializing before Any, First, or FirstOrDefault",
+        messageFormat: "Calling {0}() before {1}() materializes the entire sequence unnecessarily; call {1}() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SplitJustForLength = new(
+        id: "PLAB064",
+        title: "Avoid string.Split().Length solely to count segments",
+        messageFormat: "Calling string.Split().Length allocates a string[] and substrings solely to count delimiters; use MemoryExtensions.Count",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor FileReadAllLinesStreaming = new(
+        id: "PLAB065",
+        title: "Use lazy File.ReadLines instead of File.ReadAllLines when streaming",
+        messageFormat: "File.ReadAllLines eagerly buffers every line into memory before streaming; use File.ReadLines instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor AddRangeMaterialized = new(
+        id: "PLAB066",
+        title: "Avoid materializing sequence before List.AddRange or collection constructor",
+        messageFormat: "Passing an inline {0}() into {1} allocates a throwaway collection; pass the sequence directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -556,7 +604,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         DistinctBeforeToHashSet,
         SingleCharStringSearchInLoop,
         TaskWhenAllToListAlloc,
-        RedundantSubstringZero);
+        RedundantSubstringZero,
+        ConcatSingleElementArray,
+        SyncStreamReadWriteInAsync,
+        MaterializeBeforeAnyOrFirst,
+        SplitJustForLength,
+        FileReadAllLinesStreaming,
+        AddRangeMaterialized);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -1524,8 +1578,84 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: 0 })
         {
             ctx.ReportDiagnostic(Diagnostic.Create(RedundantSubstringZero, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB061: seq.Concat(new[] { x }) or new[] { x }.Concat(seq)
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "Concat"
+            && inv.Arguments.Length == 2
+            && (IsSingleElementArrayOp(inv.Arguments[0].Value) || IsSingleElementArrayOp(inv.Arguments[1].Value)))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ConcatSingleElementArray, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB062: Blocking Stream.Read(byte[], int, int) / Stream.Write(byte[], int, int) inside an async method
+        if (ctx.ContainingSymbol is IMethodSymbol { IsAsync: true }
+            && method.Name is "Read" or "Write"
+            && inv.Arguments.Length == 3
+            && inv.Instance?.Type is INamedTypeSymbol rwStreamType
+            && DerivesFrom(rwStreamType, s.Stream)
+            && !DerivesFrom(rwStreamType, s.MemoryStream))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(SyncStreamReadWriteInAsync, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB063: seq.ToList().Any() / .ToArray().Any() / .ToList().First* / .ToArray().First*
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "Any" or "First" or "FirstOrDefault"
+            && inv.Arguments.Length is 1 or 2
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation matBeforeInv
+            && SymbolEqualityComparer.Default.Equals(matBeforeInv.TargetMethod.ContainingType, s.Enumerable)
+            && matBeforeInv.TargetMethod.Name is "ToList" or "ToArray")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(MaterializeBeforeAnyOrFirst, inv.Syntax.GetLocation(), matBeforeInv.TargetMethod.Name, method.Name));
+            return;
+        }
+
+        // PLAB064: str.Split(...).Length
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name == "Split"
+            && inv.Parent is IPropertyReferenceOperation { Property.Name: "Length" } splitLenProp)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(SplitJustForLength, splitLenProp.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB065: File.ReadAllLines(...) streamed directly into foreach or LINQ
+        if (method.IsStatic
+            && method.Name == "ReadAllLines"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.File))
+        {
+            var p = inv.Parent;
+            while (p is IConversionOperation) p = p.Parent;
+            var isStreamed = p is IForEachLoopOperation
+                || (p is IArgumentOperation { Parent: IInvocationOperation outerLinq }
+                    && SymbolEqualityComparer.Default.Equals(outerLinq.TargetMethod.ContainingType, s.Enumerable)
+                    && outerLinq.TargetMethod.Name is "Where" or "Select" or "First" or "FirstOrDefault" or "Any" or "Skip" or "Take" or "Count");
+            if (isStreamed)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(FileReadAllLinesStreaming, inv.Syntax.GetLocation()));
+                return;
+            }
+        }
+
+        // PLAB066: list.AddRange(seq.ToList()/ToArray())
+        if (method.Name == "AddRange"
+            && SymbolEqualityComparer.Default.Equals(containingType.OriginalDefinition, s.ListGeneric)
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation addRangeMatInv
+            && SymbolEqualityComparer.Default.Equals(addRangeMatInv.TargetMethod.ContainingType, s.Enumerable)
+            && addRangeMatInv.TargetMethod.Name is "ToList" or "ToArray")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(AddRangeMaterialized, inv.Syntax.GetLocation(), addRangeMatInv.TargetMethod.Name, "List.AddRange"));
         }
     }
+
+    private static bool IsSingleElementArrayOp(IOperation op) =>
+        UnwrapConversion(op) is IArrayCreationOperation { Initializer.ElementValues.Length: 1 };
 
     private static bool HasInterpolationPart(IInterpolatedStringOperation interp)
     {

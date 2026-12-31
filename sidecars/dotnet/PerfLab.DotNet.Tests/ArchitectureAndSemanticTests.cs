@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(147, RuleCatalog.All.Count);
-        Assert.Equal(147, RuleCatalog.ById.Count);
-        Assert.Equal(129, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(155, RuleCatalog.All.Count);
+        Assert.Equal(155, RuleCatalog.ById.Count);
+        Assert.Equal(137, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
         Assert.Equal(16, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(147, roundTrip!.Count);
+        Assert.Equal(155, roundTrip!.Count);
     }
 
     [Fact]
@@ -804,6 +804,71 @@ public class ArchitectureAndSemanticTests
                 }
                 await Task.WhenAll(tasks);
                 return $"{Cached}:{cachedNs}:{count}:{uniq.Count}:{hits}";
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave16_PLAB061_Through_PLAB066()
+    {
+        var bad = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Threading.Tasks;
+
+        public class Wave16SemanticBad
+        {
+            public string? SyncFirstLine(string path) => File.ReadAllLines(path).FirstOrDefault();
+
+            public async Task<int> RunAsync(IEnumerable<int> xs, FileStream fs, byte[] buf, string csv)
+            {
+                await Task.Yield();
+                var appended = xs.Concat(new[] { 99 });
+                var n = fs.Read(buf, 0, buf.Length);
+                var any = xs.Where(x => x > 0).ToList().Any();
+                var segs = csv.Split(',').Length;
+                var list = new List<int>();
+                list.AddRange(xs.Where(x => x > 0).ToList());
+                return n + segs + list.Count + (any ? 1 : 0) + appended.Count();
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB061", ids);
+        Assert.Contains("PLAB062", ids);
+        Assert.Contains("PLAB063", ids);
+        Assert.Contains("PLAB064", ids);
+        Assert.Contains("PLAB065", ids);
+        Assert.Contains("PLAB066", ids);
+
+        var good = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Threading.Tasks;
+
+        public class Wave16SemanticGood
+        {
+            public string? SyncFirstLine(string path) => File.ReadLines(path).FirstOrDefault();
+
+            public async Task<int> RunAsync(IEnumerable<int> xs, FileStream fs, MemoryStream ms, byte[] buf, string csv)
+            {
+                var appended = xs.Append(99);
+                var n = await fs.ReadAsync(buf, 0, buf.Length) + ms.Read(buf, 0, buf.Length);
+                var any = xs.Any(x => x > 0);
+                var segs = csv.AsSpan().Count(',') + 1;
+                var list = new List<int>();
+                list.AddRange(xs.Where(x => x > 0));
+                return n + segs + list.Count + (any ? 1 : 0) + appended.Count();
             }
         }
         """;

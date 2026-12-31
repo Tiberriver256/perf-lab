@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 147 .NET sidecar performance rules (129 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 155 .NET sidecar performance rules (137 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -172,6 +172,16 @@ public static class RuleCatalog
         new("cs-string-single-char-search-in-loop", "dotnet-roslyn", "strings", "medium", "Calling IndexOf/StartsWith/EndsWith/Contains with a 1-char string literal in a loop misses SIMD char overload"),
         new("cs-task-whenall-tolist-alloc", "dotnet-roslyn", "async", "medium", "Task.WhenAll(seq.ToList()) / Task.WhenAny(seq.ToList()) allocates List<Task> then copies into Task[]"),
         new("cs-string-substring-full-copy", "dotnet-roslyn", "strings", "medium", "Redundant .Substring(0) or .Substring(0, str.Length) on immutable string"),
+
+        // Wave 16 Streaming I/O, Async Stream R/W & Materialization rules (8 -> 137 Roslyn AST, 155 total)
+        new("cs-linq-concat-single-element-array", "dotnet-roslyn", "linq", "medium", "Concat(new[] { x }) / new[] { x }.Concat(seq) allocates a 1-element array instead of Append/Prepend"),
+        new("cs-sync-stream-rw-in-async", "dotnet-roslyn", "io", "high", "Blocking Stream.Read/Write(buf, offset, count) inside an async method stalls a thread-pool worker"),
+        new("cs-linq-toarray-then-index", "dotnet-roslyn", "linq", "medium", "Calling .ToArray()[i] or .ToList()[i] materializes the full sequence for a single element"),
+        new("cs-linq-materialize-then-any-or-first", "dotnet-roslyn", "linq", "medium", "Calling .ToList()/.ToArray() before .Any()/.First()/.FirstOrDefault() materializes unnecessarily"),
+        new("cs-string-split-then-length", "dotnet-roslyn", "strings", "medium", "string.Split(...).Length allocates string[] + substrings solely to count delimiters"),
+        new("cs-file-readalllines-streaming", "dotnet-roslyn", "io", "high", "File.ReadAllLines() in foreach or LINQ buffers the entire file instead of lazy File.ReadLines()"),
+        new("cs-collection-addrange-materialized", "dotnet-roslyn", "allocations", "medium", "AddRange/new List/new HashSet with inline .ToList()/.ToArray() materializes twice"),
+        new("cs-linq-count-method-on-collection-in-loop", "dotnet-roslyn", "collections", "medium", "Calling LINQ .Count() extension on a known collection inside a loop instead of .Count/.Length"),
 
         // ECMA-335 IL bytecode rules (16)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),

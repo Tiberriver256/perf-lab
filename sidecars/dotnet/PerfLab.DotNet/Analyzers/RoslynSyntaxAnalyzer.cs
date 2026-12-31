@@ -955,6 +955,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
                 CheckAdvancedObjectCreation(node, simpleType);
                 CheckLoggingAndResourceObjectCreation(node, simpleType);
                 CheckModernDotNetObjectCreation(node, simpleType);
+                CheckStreamingObjectCreation(node, simpleType);
             }
         }
 
@@ -1166,6 +1167,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckRuntimeAndSpanInvocation(node, ma, methodName);
             // Wave 15 XmlSerializer Leaks, Dictionary Iteration, Stream I/O & SIMD String Rules (137–144)
             CheckModernDotNetInvocation(node, ma, methodName);
+            // Wave 16 Streaming I/O, Async Stream R/W & Materialization Rules (145–152)
+            CheckStreamingInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")
