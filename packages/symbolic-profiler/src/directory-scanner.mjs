@@ -167,7 +167,14 @@ function collectPublicClassMethods(classNode, className, sf) {
   const methods = [];
   if (hasModifier(classNode, ts.SyntaxKind.AbstractKeyword)) return methods;
   for (const member of classNode.members) {
-    if (!ts.isMethodDeclaration(member) || !member.body) continue;
+    const isMethod = ts.isMethodDeclaration(member) && Boolean(member.body);
+    const propInit =
+      ts.isPropertyDeclaration(member) && member.initializer
+        ? unwrapInitializer(member.initializer)
+        : null;
+    const isArrowProp =
+      propInit && (ts.isArrowFunction(propInit) || ts.isFunctionExpression(propInit));
+    if (!isMethod && !isArrowProp) continue;
     if (
       hasModifier(member, ts.SyntaxKind.PrivateKeyword) ||
       hasModifier(member, ts.SyntaxKind.ProtectedKeyword)
@@ -181,11 +188,12 @@ function collectPublicClassMethods(classNode, className, sf) {
         ? member.name.text
         : null;
     if (!methodName || methodName === "constructor") continue;
-    if (isTinyGetterMethod(member)) continue;
+    const fnNode = isMethod ? member : propInit;
+    if (isTinyGetterMethod(fnNode)) continue;
     methods.push({
       exportName: `${className}.${methodName}`,
-      node: member,
-      isAsync: hasModifier(member, ts.SyntaxKind.AsyncKeyword),
+      node: fnNode,
+      isAsync: hasModifier(fnNode, ts.SyntaxKind.AsyncKeyword),
     });
   }
   return methods;

@@ -705,7 +705,7 @@ async function prepareAndSearchTarget({
   file,
   sourceText,
   filename,
-  exportName,
+  exportName = "default",
   mocks = {},
   extraGlobals = {},
   ioBoundary = "auto",
@@ -1008,6 +1008,7 @@ async function prepareAndSearchTarget({
     return modExports[name];
   };
 
+  exportName = typeof exportName === "string" && exportName.length > 0 ? exportName : "default";
   let instFn;
   let rawFn;
   if (exportName.includes(".")) {
@@ -1703,7 +1704,7 @@ export async function profileTarget({
   file,
   sourceText,
   filename,
-  exportName,
+  exportName = "default",
   mocks = {},
   extraGlobals = {},
   ioBoundary = "auto",
@@ -1868,7 +1869,7 @@ export async function profileMultiPath({
   file,
   sourceText,
   filename,
-  exportName,
+  exportName = "default",
   mocks = {},
   extraGlobals = {},
   ioBoundary = "auto",

@@ -858,6 +858,19 @@ function makeSandboxGlobals(
     exit: (code = 0) => {
       throw new Error(`SYM_PROCESS_EXIT(${code})`);
     },
+    abort: () => {
+      throw new Error("SYM_PROCESS_ABORT");
+    },
+    kill: () => false,
+    chdir: () => {},
+    exitCode: undefined,
+    memoryUsage: () => process.memoryUsage(),
+    cpuUsage: (...args) => process.cpuUsage(...args),
+    uptime: () => process.uptime(),
+    report: {
+      excludeNetwork: true,
+      getReport: () => ({}),
+    },
     getuid: () => (typeof process.getuid === "function" ? process.getuid() : 1000),
     getgid: () => (typeof process.getgid === "function" ? process.getgid() : 1000),
     geteuid: () => (typeof process.geteuid === "function" ? process.geteuid() : 1000),
@@ -937,6 +950,7 @@ function makeSandboxGlobals(
         ? customRequire
         : (spec) => {
             if (resolvedMocks && resolvedMocks[spec]) return resolvedMocks[spec];
+            if (spec === "process" || spec === "node:process") return safeProcess;
             if (targetRequire) {
               try {
                 return targetRequire(spec);

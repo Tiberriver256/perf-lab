@@ -3104,6 +3104,10 @@ export function createWorkspaceModuleLoader({
       const stubRes = resolveStubOrAsset(spec, activeStubs);
       if (stubRes.hit) return stubRes.value;
 
+      if (spec === "process" || spec === "node:process") {
+        return getSharedRawCtx(root).process;
+      }
+
       if (spec.startsWith("node:") || NODE_BUILTINS.has(spec)) {
         return hostRequire(spec);
       }
@@ -3374,6 +3378,10 @@ export function createWorkspaceModuleLoader({
         }
         const stubRes = resolveStubOrAsset(spec, activeStubs);
         if (stubRes.hit) return stubRes.value;
+
+        if (spec === "process" || spec === "node:process") {
+          return ctx.process;
+        }
 
         if (spec.startsWith("node:") || NODE_BUILTINS.has(spec)) {
           return hostRequire(spec);
