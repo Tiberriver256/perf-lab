@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -375,7 +376,7 @@ function hasDynamicLayoutHint(openingEl, classText, sf) {
 
 function scanCodeFile(file, relFile, text, findings) {
   const isJsx = JSX_EXT_RE.test(file);
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(file));
+  const sf = getCachedSourceFile(file, text, getScriptKind(file));
 
   // --- Rule 2 prep: collect top-level static modal-like imports ---
   const modalImports = new Map(); // localName -> { moduleSpec, line, gatedUsages, ungatedUsages, firstFn }

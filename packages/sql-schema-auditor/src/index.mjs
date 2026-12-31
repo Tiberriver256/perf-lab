@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -823,7 +824,7 @@ export function analyzeSqlSchema({ rootDir, include = [], ignoreDirs = [] } = {}
     const text = fs.readFileSync(codeFile, "utf8");
     const scriptKind =
       codeFile.endsWith(".tsx") || codeFile.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    const sf = ts.createSourceFile(codeFile, text, ts.ScriptTarget.Latest, true, scriptKind);
+    const sf = getCachedSourceFile(codeFile, text, scriptKind);
     parsedCode.push({ relFile: path.relative(resolvedRoot, codeFile), sf });
 
     // Also discover inline DDL in TS/JS string/template literals

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 import {
   collectBindingNames,
   collectLoopVariantVars,
@@ -573,7 +574,7 @@ export function analyzeQuadraticScans({ rootDir, include = [], ignoreDirs = [] }
     const text = fs.readFileSync(file, "utf8");
     const scriptKind =
       file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind);
+    const sf = getCachedSourceFile(file, text, scriptKind);
     const relFile = path.relative(resolvedRoot, file);
     analyzeFile(relFile, sf, findings);
   }

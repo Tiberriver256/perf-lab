@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -113,7 +114,7 @@ function parseModuleEdges(filePath) {
       : filePath.endsWith(".ts")
         ? ts.ScriptKind.TS
         : ts.ScriptKind.JS;
-  const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, kind);
+  const sf = getCachedSourceFile(filePath, text, kind);
 
   const staticImports = [];
   const dynamicImports = [];

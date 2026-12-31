@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -118,11 +119,9 @@ export function analyzeTanstackQueries(options) {
       )
     )
       continue;
-    const sf = ts.createSourceFile(
+    const sf = getCachedSourceFile(
       file,
       text,
-      ts.ScriptTarget.Latest,
-      true,
       file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
     );
     parsed.push({ relFile: path.relative(rootDir, file), sf, text });

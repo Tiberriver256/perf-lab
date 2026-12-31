@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -382,10 +382,28 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
 
   if (loops.length === 0) return;
 
+  // Build byteOffset -> instruction index map ONCE per function (avoid O(L * I) scans)
+  const offsetToIdx = new Map();
+  for (let i = 0; i < instructions.length; i++) {
+    offsetToIdx.set(instructions[i].byteOffset, i);
+  }
+
   // 3. Per-loop rules
   for (const loop of loops) {
+    let startIdx = offsetToIdx.get(loop.start);
+    if (startIdx === undefined) {
+      // Binary search for first instruction with byteOffset >= loop.start
+      let lo = 0;
+      let hi = loop.jumpIdx;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (instructions[mid].byteOffset < loop.start) lo = mid + 1;
+        else hi = mid;
+      }
+      startIdx = lo;
+    }
     const loopInsts = [];
-    for (let i = 0; i < instructions.length; i++) {
+    for (let i = startIdx; i <= loop.jumpIdx && i < instructions.length; i++) {
       const bo = instructions[i].byteOffset;
       if (bo >= loop.start && bo <= loop.end) {
         loopInsts.push({ inst: instructions[i], idx: i });
@@ -481,10 +499,6 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     // Rule: bytecode-loop-heavy-alloc (>= 3 distinct alloc instructions in tight loop < 250 bytes)
     // Ignore allocations whose CFG paths all exit the loop (Return/Throw/break) without ever
     // reaching the JumpLoop back-edge (they execute at most once per call, never per iteration).
-    const offsetToIdx = new Map();
-    for (let i = 0; i < instructions.length; i++) {
-      offsetToIdx.set(instructions[i].byteOffset, i);
-    }
     const canReachLoopBackEdge = (startIdx) => {
       const visited = new Set([startIdx]);
       const queue = [startIdx];
@@ -646,11 +660,7 @@ export function parseIgnitionBytecode(stdout, sourceMap = {}) {
   };
 }
 
-/**
- * Scan JS/MJS/CJS/TS/TSX files via a single batched `node --no-lazy --print-bytecode`
- * worker process with ZERO execution of target code.
- */
-export function analyzeV8Bytecode(options = {}) {
+function collectBytecodeManifest(options = {}) {
   const rootDir = path.resolve(options.rootDir ?? process.cwd());
   const include = options.include && options.include.length > 0 ? options.include : ["."];
   const ignoreDirs = new Set([...DEFAULT_IGNORE_DIRS, ...(options.ignoreDirs ?? [])]);
@@ -666,18 +676,8 @@ export function analyzeV8Bytecode(options = {}) {
     }
   }
 
-  if (files.length === 0) {
-    return {
-      filesScanned: 0,
-      functionsCompiled: 0,
-      findings: [],
-      summary: { totalFindings: 0, byRule: {}, bySeverity: {} },
-    };
-  }
-
   const manifest = [];
   const sourceMap = new Map();
-
   for (const absPath of files) {
     let raw;
     try {
@@ -685,10 +685,29 @@ export function analyzeV8Bytecode(options = {}) {
     } catch {
       continue;
     }
+    // Skip files that have no loop or eval/with constructs (cannot trigger any bytecode rule)
+    if (!/\b(?:for|while|do|eval|with)\b/.test(raw)) continue;
     const relPath = path.relative(rootDir, absPath) || path.basename(absPath);
     const prepared = prepareSourceForV8(raw, relPath);
     manifest.push({ relPath, code: prepared.code });
     sourceMap.set(relPath, prepared);
+  }
+  return { filesScanned: files.length, manifest, sourceMap };
+}
+
+/**
+ * Scan JS/MJS/CJS/TS/TSX files via a single batched `node --no-lazy --print-bytecode`
+ * worker process with ZERO execution of target code.
+ */
+export function analyzeV8Bytecode(options = {}) {
+  const { filesScanned, manifest, sourceMap } = collectBytecodeManifest(options);
+  if (manifest.length === 0) {
+    return {
+      filesScanned,
+      functionsCompiled: 0,
+      findings: [],
+      summary: { totalFindings: 0, byRule: {}, bySeverity: {} },
+    };
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v8-bytecode-scanner-"));
@@ -707,7 +726,75 @@ export function analyzeV8Bytecode(options = {}) {
     const stdout = proc.stdout ?? "";
     const parsed = parseIgnitionBytecode(stdout, sourceMap);
     return {
-      filesScanned: manifest.length,
+      filesScanned,
+      functionsCompiled: parsed.functionsCompiled,
+      findings: parsed.findings,
+      summary: parsed.summary,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function runWorkerShardAsync(manifestPath) {
+  return new Promise((resolve) => {
+    const child = spawn(
+      process.execPath,
+      ["--no-lazy", "--print-bytecode", WORKER_PATH, manifestPath],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const chunks = [];
+    child.stdout.on("data", (chunk) => chunks.push(chunk));
+    child.on("error", () => resolve(""));
+    child.on("close", () => resolve(Buffer.concat(chunks).toString("utf8")));
+  });
+}
+
+/**
+ * Parallel async variant of `analyzeV8Bytecode` that shards files by byte size
+ * across up to `concurrency` (default min(4, cpus)) `node --no-lazy --print-bytecode`
+ * worker processes simultaneously.
+ */
+export async function analyzeV8BytecodeAsync(options = {}) {
+  const { filesScanned, manifest, sourceMap } = collectBytecodeManifest(options);
+  if (manifest.length === 0) {
+    return {
+      filesScanned,
+      functionsCompiled: 0,
+      findings: [],
+      summary: { totalFindings: 0, byRule: {}, bySeverity: {} },
+    };
+  }
+
+  const maxWorkers = Math.max(1, Math.min(options.concurrency ?? 4, os.cpus()?.length || 2));
+  const shardCount = manifest.length >= 4 ? Math.min(maxWorkers, manifest.length) : 1;
+
+  // Greedy LPT byte-size balancing so huge files don't bottleneck a single worker
+  const sorted = [...manifest].sort((a, b) => b.code.length - a.code.length);
+  const shards = Array.from({ length: shardCount }, () => ({ bytes: 0, items: [] }));
+  for (const item of sorted) {
+    let minShard = shards[0];
+    for (let i = 1; i < shards.length; i++) {
+      if (shards[i].bytes < minShard.bytes) minShard = shards[i];
+    }
+    minShard.items.push(item);
+    minShard.bytes += item.code.length;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v8-bytecode-scanner-"));
+  try {
+    const paths = shards
+      .filter((s) => s.items.length > 0)
+      .map((s, idx) => {
+        const p = path.join(tmpDir, `manifest-${idx}.json`);
+        fs.writeFileSync(p, JSON.stringify(s.items), "utf8");
+        return p;
+      });
+    const stdouts = await Promise.all(paths.map((p) => runWorkerShardAsync(p)));
+    const combined = stdouts.join("\n");
+    const parsed = parseIgnitionBytecode(combined, sourceMap);
+    return {
+      filesScanned,
       functionsCompiled: parsed.functionsCompiled,
       findings: parsed.findings,
       summary: parsed.summary,

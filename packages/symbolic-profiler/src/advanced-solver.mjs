@@ -489,9 +489,20 @@ export function solveDateConstraint(expr, frozenNowMs = Date.now()) {
   let hiInc = true;
   const excluded = new Set();
 
+  const DATE_OPS = ["<=", ">=", "===", "!==", "==", "!=", "<", ">"];
   for (const clause of clauses) {
-    const m = clause.trim().match(/^(.+?)\s*(<=|>=|===|==|!==|!=|<|>)\s*(.+)$/);
-    if (!m) {
+    const trimmed = clause.trim();
+    let op = null;
+    let opIdx = -1;
+    for (const candidate of DATE_OPS) {
+      const idx = trimmed.indexOf(candidate);
+      if (idx > 0 && idx + candidate.length < trimmed.length) {
+        op = candidate;
+        opIdx = idx;
+        break;
+      }
+    }
+    if (!op) {
       return {
         sat: false,
         variable,
@@ -499,9 +510,8 @@ export function solveDateConstraint(expr, frozenNowMs = Date.now()) {
         reason: `Unsupported date expression: ${clause}`,
       };
     }
-    const lhs = m[1].trim();
-    const op = m[2];
-    const rhs = m[3].trim();
+    const lhs = trimmed.slice(0, opIdx).trim();
+    const rhs = trimmed.slice(opIdx + op.length).trim();
 
     let vName = null;
     let effOp = op;

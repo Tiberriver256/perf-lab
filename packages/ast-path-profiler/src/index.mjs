@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -230,8 +231,7 @@ function hasExportModifier(node) {
 
 function detectSink(sf, node) {
   if (ts.isNewExpression(node)) {
-    const exprText = node.expression.getText(sf);
-    if (exprText === "RegExp") {
+    if (ts.isIdentifier(node.expression) && node.expression.text === "RegExp") {
       return { category: "CPU", sinkName: "new RegExp", snippet: node.getText(sf).slice(0, 100) };
     }
     return null;
@@ -242,26 +242,40 @@ function detectSink(sf, node) {
 
   if (ts.isPropertyAccessExpression(expr)) {
     const prop = expr.name.text;
-    const recvText = expr.expression.getText(sf);
-    const fullText = node.getText(sf);
 
-    if (recvText === "JSON" && (prop === "parse" || prop === "stringify")) {
-      return { category: "CPU", sinkName: `JSON.${prop}`, snippet: fullText.slice(0, 100) };
+    if (prop === "parse" || prop === "stringify") {
+      const recvText = expr.expression.getText(sf);
+      if (recvText === "JSON") {
+        return {
+          category: "CPU",
+          sinkName: `JSON.${prop}`,
+          snippet: node.getText(sf).slice(0, 100),
+        };
+      }
+      return null;
+    }
+    if (prop === "createHash" || prop === "createHmac") {
+      const recvText = expr.expression.getText(sf);
+      if (recvText === "crypto" || recvText.endsWith("crypto")) {
+        return { category: "CPU", sinkName: prop, snippet: node.getText(sf).slice(0, 100) };
+      }
+      return null;
     }
     if (
-      (prop === "createHash" || prop === "createHmac") &&
-      (recvText === "crypto" || recvText.endsWith("crypto"))
+      prop === "build" ||
+      prop === "transform" ||
+      prop === "buildSync" ||
+      prop === "transformSync"
     ) {
-      return { category: "CPU", sinkName: prop, snippet: fullText.slice(0, 100) };
-    }
-    if (
-      (prop === "build" ||
-        prop === "transform" ||
-        prop === "buildSync" ||
-        prop === "transformSync") &&
-      recvText.toLowerCase().includes("esbuild")
-    ) {
-      return { category: "CPU", sinkName: `esbuild.${prop}`, snippet: fullText.slice(0, 100) };
+      const recvText = expr.expression.getText(sf);
+      if (recvText.toLowerCase().includes("esbuild")) {
+        return {
+          category: "CPU",
+          sinkName: `esbuild.${prop}`,
+          snippet: node.getText(sf).slice(0, 100),
+        };
+      }
+      return null;
     }
     if (
       prop === "gzipSync" ||
@@ -270,10 +284,11 @@ function detectSink(sf, node) {
       prop === "inflateSync" ||
       prop === "brotliCompressSync"
     ) {
-      return { category: "CPU", sinkName: prop, snippet: fullText.slice(0, 100) };
+      return { category: "CPU", sinkName: prop, snippet: node.getText(sf).slice(0, 100) };
     }
 
     if (DB_TERMINAL_METHODS.has(prop)) {
+      const recvText = expr.expression.getText(sf);
       const looksLikeDb =
         /\b(db|tx|sqlite|stmt|statement|database|conn|connection|drizzle|query)\b/i.test(
           recvText,
@@ -282,31 +297,53 @@ function detectSink(sf, node) {
           recvText,
         );
       if (looksLikeDb && !/^Promise\b/.test(recvText)) {
-        return { category: "SQLITE", sinkName: `sqlite.${prop}`, snippet: fullText.slice(0, 120) };
+        return {
+          category: "SQLITE",
+          sinkName: `sqlite.${prop}`,
+          snippet: node.getText(sf).slice(0, 120),
+        };
       }
     }
     if (DB_DIRECT_METHODS.has(prop)) {
+      const recvText = expr.expression.getText(sf);
       if (
         /^(this\.)?(db|tx|sqlite|database|conn|connection|client|storeDb|_db)$/.test(recvText) ||
         /\.(db|tx|sqlite|database)$/.test(recvText)
       ) {
-        return { category: "SQLITE", sinkName: `db.${prop}`, snippet: fullText.slice(0, 120) };
+        return {
+          category: "SQLITE",
+          sinkName: `db.${prop}`,
+          snippet: node.getText(sf).slice(0, 120),
+        };
       }
     }
-    if (prop === "exec" && /^(this\.)?(sqlite|db|database|conn)$/.test(recvText)) {
-      return { category: "SQLITE", sinkName: "sqlite.exec", snippet: fullText.slice(0, 120) };
+    if (prop === "exec") {
+      const recvText = expr.expression.getText(sf);
+      if (/^(this\.)?(sqlite|db|database|conn)$/.test(recvText)) {
+        return {
+          category: "SQLITE",
+          sinkName: "sqlite.exec",
+          snippet: node.getText(sf).slice(0, 120),
+        };
+      }
     }
 
     if (FS_SINKS.has(prop)) {
+      const recvText = expr.expression.getText(sf);
       const looksLikeFs =
         /^(fs|fsp|fsPromises|promises|nodeFs|fs\.promises)$/.test(recvText) ||
         /\bfs\b/i.test(recvText);
       if (looksLikeFs) {
-        return { category: "IO_FS", sinkName: `fs.${prop}`, snippet: fullText.slice(0, 100) };
+        return {
+          category: "IO_FS",
+          sinkName: `fs.${prop}`,
+          snippet: node.getText(sf).slice(0, 100),
+        };
       }
     }
 
     if (SUBPROCESS_SINKS.has(prop)) {
+      const recvText = expr.expression.getText(sf);
       if (
         prop === "exec" &&
         !/\b(child_process|childProcess|cp|proc|shell|git|cmd)\b/i.test(recvText)
@@ -316,21 +353,24 @@ function detectSink(sf, node) {
         return {
           category: "IO_SUBPROCESS",
           sinkName: `${recvText.slice(0, 20)}.${prop}`,
-          snippet: fullText.slice(0, 100),
+          snippet: node.getText(sf).slice(0, 100),
         };
       }
     }
   } else if (ts.isIdentifier(expr)) {
     const name = expr.text;
-    const fullText = node.getText(sf);
     if (name === "createHash" || name === "createHmac") {
-      return { category: "CPU", sinkName: name, snippet: fullText.slice(0, 100) };
+      return { category: "CPU", sinkName: name, snippet: node.getText(sf).slice(0, 100) };
     }
     if (FS_SINKS.has(name)) {
-      return { category: "IO_FS", sinkName: name, snippet: fullText.slice(0, 100) };
+      return { category: "IO_FS", sinkName: name, snippet: node.getText(sf).slice(0, 100) };
     }
     if (SUBPROCESS_SINKS.has(name)) {
-      return { category: "IO_SUBPROCESS", sinkName: name, snippet: fullText.slice(0, 100) };
+      return {
+        category: "IO_SUBPROCESS",
+        sinkName: name,
+        snippet: node.getText(sf).slice(0, 100),
+      };
     }
   }
 
@@ -404,7 +444,7 @@ export function analyzeRepo(options) {
       : f.endsWith(".ts")
         ? ts.ScriptKind.TS
         : ts.ScriptKind.JS;
-    sourceFiles.set(f, ts.createSourceFile(f, text, ts.ScriptTarget.Latest, true, kind));
+    sourceFiles.set(f, getCachedSourceFile(f, text, kind));
   }
 
   const functions = new Map();

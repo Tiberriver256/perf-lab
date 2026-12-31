@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -630,7 +631,7 @@ function analyzeFnDuplicatePathOps(fnNode, fnName, relFile, sf, findings) {
 }
 
 function scanCodeFile(file, relFile, text, findings) {
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(file));
+  const sf = getCachedSourceFile(file, text, getScriptKind(file));
   const cpInfo = collectChildProcessImports(sf);
 
   function walk(node, ctx) {

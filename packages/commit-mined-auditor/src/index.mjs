@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 import {
   collectBindingNames,
   collectLoopVariantVars,
@@ -406,13 +407,7 @@ function hasForOfLoopCarriedState(forOfNode) {
 }
 
 function analyzeCodeFile(sourceText, filePath, relPath) {
-  const sf = ts.createSourceFile(
-    filePath,
-    sourceText,
-    ts.ScriptTarget.ES2022,
-    true,
-    scriptKindForFile(filePath),
-  );
+  const sf = getCachedSourceFile(filePath, sourceText, scriptKindForFile(filePath));
   const findings = [];
   const smallConstArrays = collectSmallConstArrays(sf);
   const push = (rule, severity, node, message, fix) => {

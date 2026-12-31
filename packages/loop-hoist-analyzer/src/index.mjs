@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 import {
   MUTATING_METHODS,
   collectBindingNames,
@@ -1007,7 +1008,7 @@ export function analyzeLoopHoist(options = {}) {
       continue;
     }
 
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(file));
+    const sf = getCachedSourceFile(file, text, getScriptKind(file));
     const relFile = path.relative(rootDir, file);
     const reportedNodes = new Set();
     const pureSameFileFns = collectPureSameFileFunctions(sf);

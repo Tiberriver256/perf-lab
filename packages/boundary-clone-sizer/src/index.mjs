@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -65,11 +66,9 @@ export function analyzeBoundaryClones(options) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(structuredClone|postMessage|sendSync|process\.send|base64|JSON\.stringify)/.test(text))
       continue;
-    const sf = ts.createSourceFile(
+    const sf = getCachedSourceFile(
       file,
       text,
-      ts.ScriptTarget.Latest,
-      true,
       file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
     );
     const relFile = path.relative(rootDir, file);

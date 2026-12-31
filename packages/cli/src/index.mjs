@@ -27,12 +27,13 @@ import { analyzeSubprocessRedundancy } from "../../subprocess-redundancy/src/ind
 import { detectRepoRoot, scanDirectory } from "../../symbolic-profiler/src/index.mjs";
 import { analyzeTanstackQueries } from "../../tanstack-query-auditor/src/index.mjs";
 import { analyzeUiMountAndMotion } from "../../ui-mount-and-motion/src/index.mjs";
-import { analyzeV8Bytecode } from "../../v8-bytecode-scanner/src/index.mjs";
+import { analyzeV8Bytecode, analyzeV8BytecodeAsync } from "../../v8-bytecode-scanner/src/index.mjs";
 import { runCargoSidecarScan } from "./cargo-bridge.mjs";
 import { detectLanguageEcosystems, runDotnetSidecarScan } from "./dotnet-bridge.mjs";
 import { runPythonSidecarScan } from "./python-bridge.mjs";
 import { runRustSidecarScan } from "./rust-bridge.mjs";
 import { ANALYZER_REGISTRY } from "./registry.mjs";
+import { withSourceFileCache } from "./source-cache.mjs";
 
 export { ANALYZER_REGISTRY };
 
@@ -408,6 +409,10 @@ function fingerprint(f) {
  * deduplicated, severity-ranked report enriched with source snippets, fix hints, and hotspot rankings.
  */
 export function runPerfLabScan(options) {
+  return withSourceFileCache(() => runPerfLabScanImpl(options));
+}
+
+function runPerfLabScanImpl(options) {
   fileLinesCache.clear();
   const rootDir = path.resolve(options.rootDir);
   const profile = detectRepoProfile(rootDir);
@@ -1469,12 +1474,85 @@ export async function runFullPerfLabScan(options) {
     (!groupFilter || groupFilter === "symbolic") &&
     (!only || only.has("symbolic-profiler"));
 
+  const shouldRunParallelV8 =
+    runStatic &&
+    enableJsTs &&
+    !skip.has("v8-bytecode") &&
+    (!groupFilter || groupFilter === "v8") &&
+    (!only || only.has("v8-bytecode"));
+
   let report;
   if (runStatic) {
+    // Run parallel sharded V8 bytecode compilation concurrently with AST static analyzers
+    const v8StartMs = performance.now();
+    const v8Promise = shouldRunParallelV8
+      ? analyzeV8BytecodeAsync({ rootDir, include }).then((res) => ({
+          res,
+          ms: +(performance.now() - v8StartMs).toFixed(0),
+        }))
+      : null;
+
     report = runPerfLabScan({
       ...options,
+      skip: shouldRunParallelV8 ? [...skip, "v8-bytecode"] : [...skip],
       onProgress: options.onStaticProgress,
     });
+
+    if (v8Promise) {
+      const { res: v8Res, ms: v8Ms } = await v8Promise;
+      const minSevRank = SEVERITY_RANK[options.minSeverity ?? "low"] ?? 0;
+      const baselineSet = new Set(options.baselineFingerprints ?? []);
+      const seenFp = new Set(report.findings.map((f) => f.fingerprint));
+      let v8Added = 0;
+      let v8Baselined = 0;
+      for (const f of v8Res.findings) {
+        if (
+          /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|fixtures|benchmarks?)\/)/i.test(
+            f.file ?? "",
+          )
+        ) {
+          continue;
+        }
+        const severity = normalizeSeverity(f.severity, f.score);
+        if (SEVERITY_RANK[severity] < minSevRank) continue;
+        const finding = {
+          tool: "v8-bytecode",
+          rule: f.rule,
+          severity,
+          score: Math.min(95, f.score ?? 80),
+          file: f.file,
+          line: f.line,
+          fn: f.fn,
+          message: f.message ?? f.detail ?? f.rule,
+        };
+        const fp = fingerprint(finding);
+        if (seenFp.has(fp)) continue;
+        if (baselineSet.has(fp)) {
+          v8Baselined++;
+          continue;
+        }
+        seenFp.add(fp);
+        report.findings.push({
+          ...finding,
+          fingerprint: fp,
+          codeLine: readSourceLine(rootDir, f.file, f.line),
+          fix: f.fix ?? getFixHint("v8-bytecode", f.rule),
+        });
+        v8Added++;
+      }
+      report.runs.push({ id: "v8-bytecode", group: "v8", status: "ok", ms: v8Ms, count: v8Added });
+      report.findings.sort(
+        (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || b.score - a.score,
+      );
+      const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
+      for (const f of report.findings) bySeverity[f.severity]++;
+      report.summary = {
+        totalFindings: report.findings.length,
+        baselinedCount: report.summary.baselinedCount + v8Baselined,
+        bySeverity,
+        totalMs: report.summary.totalMs,
+      };
+    }
     options.onStaticDone?.(report);
   } else {
     report = {

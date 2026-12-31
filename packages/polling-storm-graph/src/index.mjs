@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -66,11 +67,9 @@ export function analyzePollingStorms(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (!/(setInterval|refetchInterval|fs\.watch|\bwatch\()/.test(text)) continue;
-    const sf = ts.createSourceFile(
+    const sf = getCachedSourceFile(
       file,
       text,
-      ts.ScriptTarget.Latest,
-      true,
       file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
     );
     const relFile = path.relative(rootDir, file);
