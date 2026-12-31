@@ -31,7 +31,7 @@ function collectFiles(dir, ignoreDirs, out = []) {
       if (ignoreDirs.has(entry.name)) continue;
       collectFiles(full, ignoreDirs, out);
     } else if (entry.isFile()) {
-      if (!/\.(ts|tsx|mts|cts|js|jsx|mjs)$/.test(entry.name)) continue;
+      if (!/\.(tsx|jsx)$/.test(entry.name)) continue;
       if (/\.(test|spec|d|stories)\./.test(entry.name)) continue;
       if (/smoke|fixture|fake-|mock/i.test(entry.name)) continue;
       out.push(full);

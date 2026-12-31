@@ -1478,14 +1478,16 @@ export function formatText(report, limit = 25) {
   }
 
   const shownCount = Math.min(limit, report.findings.length);
+  if (shownCount === 0) return lines.join("\n");
   const truncNote =
     report.findings.length > shownCount
-      ? ` of ${report.findings.length} (use --limit <n> or --format json for all)`
+      ? ` of ${report.findings.length} (use --format json for all)`
       : "";
   lines.push("", `Top ${shownCount}${truncNote} Findings:`);
   for (const [i, f] of report.findings.slice(0, limit).entries()) {
+    const fnSuffix = f.fn ? ` (${f.fn})` : "";
     lines.push(
-      `[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line} (${f.fn})`,
+      `[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line}${fnSuffix}`,
     );
     lines.push(`    Issue: ${f.message}`);
     if (f.codeLine) lines.push(`    Code:  ${f.codeLine}`);

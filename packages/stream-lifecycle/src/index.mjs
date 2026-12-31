@@ -616,8 +616,29 @@ function checkFetchLifecycle(decl, fnBody, fnName, relFile, sf, findings) {
       }
     }
 
+    const parentBlock = ifNode.parent;
+    let consumedBeforeBranch = false;
+    if (parentBlock && ts.isBlock(parentBlock)) {
+      const idx = parentBlock.statements.indexOf(ifNode);
+      if (idx > 0) {
+        const priorText = parentBlock.statements
+          .slice(0, idx)
+          .map((s) => s.getText(sf))
+          .join("\n");
+        const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (
+          new RegExp(
+            `\\b${escapedVar}\\.(?:text|json|arrayBuffer|bytes|blob|formData)\\s*\\(|\\b${escapedVar}\\.body\\??\\.cancel\\s*\\(`,
+          ).test(priorText)
+        ) {
+          consumedBeforeBranch = true;
+        }
+      }
+    }
+
     if (
       branchHasEarlyExit(branchNode) &&
+      !consumedBeforeBranch &&
       !usage.consumed &&
       !usage.cancelled &&
       !usage.escaped &&

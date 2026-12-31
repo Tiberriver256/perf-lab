@@ -365,7 +365,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (isSortLocaleCompare || hasOptionsArg) {
             push(
               "intl-hot-alloc",
-              ctx.inSort ? "high" : "medium",
+              hasOptionsArg && ctx.inSort ? "high" : "medium",
               node,
               `\`${meth}(...)\` called inside ${ctx.inSort ? "a sort comparator (O(N log N) ICU lookups)" : "a loop"}${hasOptionsArg ? " with locale/options" : ""}.`,
               meth === "localeCompare"
