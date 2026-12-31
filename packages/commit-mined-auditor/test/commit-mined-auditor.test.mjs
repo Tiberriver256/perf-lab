@@ -1619,3 +1619,143 @@ export function findOptionFast(attrs: { options: { id: string }[] }[], targetId:
     },
   );
 });
+
+test("Rules 71-75: outline-mined sync KDF, Sequelize N+1 in loop, Promise.all ORM map, ProseMirror descendants, unmounted createRoot", () => {
+  withTempRepo(
+    {
+      "outline-bad.ts": `
+import crypto from "node:crypto";
+import { createRoot } from "react-dom/client";
+import { Plugin } from "prosemirror-state";
+import { Decoration, DecorationSet } from "prosemirror-view";
+
+export function mountWidget() {
+  const btn = document.createElement("button");
+  createRoot(btn).render(null);
+  return btn;
+}
+
+export function hashSession(secret: string, salt: string) {
+  return crypto.scryptSync(secret, salt, 64).toString("hex");
+}
+
+export async function removeGroupMembers(groupUsers: { userId: string }[], User: any) {
+  const users = [];
+  for (const gu of groupUsers) {
+    const user = await User.findByPk(gu.userId);
+    if (user) users.push(user);
+  }
+  return users;
+}
+
+export async function loadCollections(ids: string[], Collection: any) {
+  return await Promise.all(
+    ids.map((id) => Collection.findByPk(id)),
+  );
+}
+
+export function createPlaceholderPlugin() {
+  return new Plugin({
+    props: {
+      decorations(state: any) {
+        const decos: any[] = [];
+        state.doc.descendants((node: any, pos: number) => {
+          if (node.isTextblock) decos.push(Decoration.node(pos, pos + node.nodeSize, {}));
+        });
+        return DecorationSet.create(state.doc, decos);
+      },
+    },
+  });
+}
+
+export function createUnguardedApplyPlugin() {
+  return new Plugin({
+    state: {
+      init: () => DecorationSet.empty,
+      apply(_tr: any, _prev: any, _old: any, newState: any) {
+        const decos: any[] = [];
+        newState.doc.descendants((node: any, pos: number) => {
+          decos.push(Decoration.node(pos, pos + node.nodeSize, {}));
+        });
+        return DecorationSet.create(newState.doc, decos);
+      },
+    },
+  });
+}
+`,
+      "outline-good.ts": `
+import crypto from "node:crypto";
+import { createRoot } from "react-dom/client";
+import { Op } from "sequelize";
+import { Plugin } from "prosemirror-state";
+import { Decoration, DecorationSet } from "prosemirror-view";
+
+export function mountWidgetClean() {
+  const btn = document.createElement("button");
+  const root = createRoot(btn);
+  root.render(null);
+  return () => root.unmount();
+}
+
+export function hashSessionFast(secret: string, salt: string) {
+  return crypto.createHmac("sha256", secret).update(salt).digest("hex");
+}
+
+export async function removeGroupMembersBatched(
+  groupUsers: { userId: string }[],
+  User: any,
+) {
+  const ids = groupUsers.map((gu) => gu.userId);
+  return await User.findAll({ where: { id: { [Op.in]: ids } } });
+}
+
+export async function loadCollectionsInChunks(chunks: string[][], Collection: any) {
+  return await Promise.all(
+    chunks.map((chunk) => Collection.findAll({ where: { id: { [Op.in]: chunk } } })),
+  );
+}
+
+export function createCachedPlugin() {
+  return new Plugin({
+    state: {
+      init: () => DecorationSet.empty,
+      apply(tr: any, prev: any, _old: any, newState: any) {
+        if (!tr.docChanged) return prev.map(tr.mapping, tr.doc);
+        const decos: any[] = [];
+        newState.doc.descendants((node: any, pos: number) => {
+          decos.push(Decoration.node(pos, pos + node.nodeSize, {}));
+        });
+        return DecorationSet.create(newState.doc, decos);
+      },
+    },
+    props: {
+      decorations(state: any) {
+        return this.getState(state);
+      },
+    },
+  });
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("outline-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("outline-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("sync-kdf-in-runtime"), true);
+      assert.equal(rules.has("sequelize-n-plus-one-in-loop"), true);
+      assert.equal(rules.has("promise-all-orm-query-in-map"), true);
+      assert.equal(rules.has("prosemirror-doc-descendants-on-every-tx"), true);
+      assert.equal(rules.has("unmounted-react-create-root"), true);
+      assert.equal(
+        badFindings.filter((f) => f.rule === "prosemirror-doc-descendants-on-every-tx").length,
+        2,
+      );
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

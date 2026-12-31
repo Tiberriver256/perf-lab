@@ -5045,6 +5045,441 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanReduceEarlyMatch(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 71: sync-kdf-in-runtime (outline/outline #14901 18760ab6)
+  // Flags `crypto.scryptSync(...)` / `crypto.pbkdf2Sync(...)` inside runtime
+  // functions, which block the Node.js event loop for ~30-150ms per call.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("scryptSync") || sourceText.includes("pbkdf2Sync")) {
+    const SYNC_KDF_NAMES = new Set(["scryptSync", "pbkdf2Sync"]);
+    const scanSyncKdf = (n, inFn) => {
+      if (!n) return;
+      const isFn =
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n);
+      const nextInFn = inFn || isFn;
+      if (nextInFn && ts.isCallExpression(n)) {
+        let calleeName = null;
+        if (ts.isIdentifier(n.expression) && SYNC_KDF_NAMES.has(n.expression.text)) {
+          calleeName = n.expression.text;
+        } else if (
+          ts.isPropertyAccessExpression(n.expression) &&
+          SYNC_KDF_NAMES.has(n.expression.name.text)
+        ) {
+          calleeName = n.expression.name.text;
+        }
+        if (calleeName) {
+          push(
+            "sync-kdf-in-runtime",
+            "high",
+            n,
+            `Synchronous key derivation \`${calleeName}(...)\` blocks the Node.js event loop and stalls all concurrent requests.`,
+            `Use async \`crypto.${calleeName.replace(/Sync$/, "")}\` (offloaded to the libuv threadpool) for password hashing, or \`crypto.createHmac("sha256", key)\` for session/token MACs.`,
+          );
+        }
+      }
+      ts.forEachChild(n, (c) => scanSyncKdf(c, nextInFn));
+    };
+    scanSyncKdf(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 72: sequelize-n-plus-one-in-loop (outline/outline #14903, #15147)
+  // Flags `await Model.findByPk/findOne/findAll/findOrCreate(...)` inside a
+  // `for` loop, executing one DB round-trip (or savepoint) per iteration.
+  // -------------------------------------------------------------------------
+  const SEQUELIZE_QUERY_METHODS = new Set([
+    "findByPk",
+    "findByPkWithCtx",
+    "findOne",
+    "findOneWithCtx",
+    "findAll",
+    "findOrCreate",
+    "findOrCreateWithCtx",
+    "findAndCountAll",
+    "count",
+  ]);
+  const NON_ORM_PASCAL_GLOBALS = new Set([
+    "Object",
+    "Array",
+    "Promise",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Math",
+    "JSON",
+    "Date",
+    "RegExp",
+    "Number",
+    "String",
+    "Boolean",
+    "Symbol",
+    "BigInt",
+    "Buffer",
+    "Reflect",
+    "Proxy",
+    "URL",
+    "Error",
+    "Intl",
+    "Function",
+    "Atomics",
+    "SharedArrayBuffer",
+    "DataView",
+    "WebAssembly",
+  ]);
+  const getSequelizeModelCallInfo = (callNode) => {
+    if (!ts.isCallExpression(callNode) || !ts.isPropertyAccessExpression(callNode.expression)) {
+      return null;
+    }
+    const method = callNode.expression.name.text;
+    if (!SEQUELIZE_QUERY_METHODS.has(method)) return null;
+    let recv = callNode.expression.expression;
+    // Unwrap `Model.unscoped()` / `Model.scope(...)`
+    while (
+      ts.isCallExpression(recv) &&
+      ts.isPropertyAccessExpression(recv.expression) &&
+      (recv.expression.name.text === "unscoped" || recv.expression.name.text === "scope")
+    ) {
+      recv = recv.expression.expression;
+    }
+    if (!ts.isIdentifier(recv)) return null;
+    const model = recv.text;
+    if (!/^[A-Z][A-Za-z0-9_]*$/.test(model) || NON_ORM_PASCAL_GLOBALS.has(model)) return null;
+    // For `.count(...)`, require an options object with `where` so non-ORM `Counter.count()` never matches.
+    if (method === "count") {
+      const arg0 = callNode.arguments[0];
+      if (!arg0 || !hasPropertyNamed(arg0, new Set(["where"]))) return null;
+    }
+    return { model, method };
+  };
+  const isOrmQueryBatchedOrPaginated = (callNode) => {
+    const text = callNode.getText(sf);
+    return /\bOp\.in\b|\bOp\.notIn\b|\boffset\s*:|\bcursor\s*:|\bbatchLimit\s*:/.test(text);
+  };
+
+  if (
+    /\.(?:findByPk|findByPkWithCtx|findOne|findOneWithCtx|findAll|findOrCreate|findOrCreateWithCtx|findAndCountAll|count)\s*\(/.test(
+      sourceText,
+    )
+  ) {
+    const isForLoop = (n) =>
+      ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n);
+    const isSmallLiteralForOf = (n) =>
+      ts.isForOfStatement(n) &&
+      ts.isArrayLiteralExpression(n.expression) &&
+      n.expression.elements.length <= 3;
+
+    const scanSequelizeInLoop = (n, enclosingLoop) => {
+      if (!n) return;
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+      ) {
+        ts.forEachChild(n, (c) => scanSequelizeInLoop(c, null));
+        return;
+      }
+      if (isForLoop(n)) {
+        if (!isSmallLiteralForOf(n) && n.statement) {
+          scanSequelizeInLoop(n.statement, n);
+        }
+        return;
+      }
+      if (enclosingLoop && ts.isAwaitExpression(n) && ts.isCallExpression(n.expression)) {
+        const directInfo = getSequelizeModelCallInfo(n.expression);
+        if (directInfo && !isOrmQueryBatchedOrPaginated(n.expression)) {
+          push(
+            "sequelize-n-plus-one-in-loop",
+            "high",
+            n,
+            `ORM N+1 query \`await ${directInfo.model}.${directInfo.method}(...)\` inside a loop executes one DB round-trip per iteration.`,
+            "Batch lookups before the loop with `findAll({ where: { id: { [Op.in]: ids } } })` and index results in a `Map` (or `bulkCreate` for writes).",
+          );
+          return;
+        }
+        // Also catch `await Promise.all([Model.findByPk(...), ...])` inside a loop
+        if (
+          ts.isPropertyAccessExpression(n.expression.expression) &&
+          ts.isIdentifier(n.expression.expression.expression) &&
+          n.expression.expression.expression.text === "Promise" &&
+          (n.expression.expression.name.text === "all" ||
+            n.expression.expression.name.text === "allSettled") &&
+          n.expression.arguments.length === 1 &&
+          ts.isArrayLiteralExpression(n.expression.arguments[0])
+        ) {
+          for (const el of n.expression.arguments[0].elements) {
+            if (ts.isCallExpression(el)) {
+              const info = getSequelizeModelCallInfo(el);
+              if (info && !isOrmQueryBatchedOrPaginated(el)) {
+                push(
+                  "sequelize-n-plus-one-in-loop",
+                  "high",
+                  el,
+                  `ORM N+1 query \`${info.model}.${info.method}(...)\` inside a loop executes one DB round-trip per iteration.`,
+                  "Batch lookups before the loop with `findAll({ where: { id: { [Op.in]: ids } } })` and index results in a `Map`.",
+                );
+                break;
+              }
+            }
+          }
+          return;
+        }
+      }
+      ts.forEachChild(n, (c) => scanSequelizeInLoop(c, enclosingLoop));
+    };
+    scanSequelizeInLoop(sf, null);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 73: promise-all-orm-query-in-map (outline/outline #14613 8893cb26)
+  // Flags `Promise.all(ids.map(async (id) => Model.findByPk(id)))` which fires
+  // N concurrent static-model ORM queries instead of one batched `Op.in` query.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("Promise.all") &&
+    /\.(?:findByPk|findByPkWithCtx|findOne|findOneWithCtx|findAll|findOrCreate|findOrCreateWithCtx|findAndCountAll|count)\s*\(/.test(
+      sourceText,
+    )
+  ) {
+    const scanPromiseAllOrmMap = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Promise" &&
+        (n.expression.name.text === "all" || n.expression.name.text === "allSettled") &&
+        n.arguments.length === 1
+      ) {
+        const arg0 = n.arguments[0];
+        if (
+          ts.isCallExpression(arg0) &&
+          ts.isPropertyAccessExpression(arg0.expression) &&
+          arg0.expression.name.text === "map" &&
+          arg0.arguments.length >= 1
+        ) {
+          const targetArr = arg0.expression.expression;
+          if (ts.isArrayLiteralExpression(targetArr) && targetArr.elements.length <= 3) {
+            ts.forEachChild(n, scanPromiseAllOrmMap);
+            return;
+          }
+          const cb = arg0.arguments[0];
+          if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+            let reported = false;
+            const walkCb = (c) => {
+              if (!c || reported) return;
+              if (
+                c !== cb &&
+                (ts.isArrowFunction(c) || ts.isFunctionExpression(c) || ts.isFunctionDeclaration(c))
+              ) {
+                return;
+              }
+              if (ts.isCallExpression(c)) {
+                const info = getSequelizeModelCallInfo(c);
+                if (info && !isOrmQueryBatchedOrPaginated(c)) {
+                  reported = true;
+                  push(
+                    "promise-all-orm-query-in-map",
+                    "high",
+                    c,
+                    `\`Promise.${n.expression.name.text}(...map(...))\` fires one concurrent \`${info.model}.${info.method}(...)\` query per item, multiplying DB round-trips and risking connection pool exhaustion.`,
+                    "Batch keys into a single `findAll({ where: { id: { [Op.in]: ids } } })` query and index results in a `Map`.",
+                  );
+                  return;
+                }
+              }
+              ts.forEachChild(c, walkCb);
+            };
+            walkCb(cb.body);
+          }
+        }
+      }
+      ts.forEachChild(n, scanPromiseAllOrmMap);
+    };
+    scanPromiseAllOrmMap(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 74: prosemirror-doc-descendants-on-every-tx (outline/outline #14983)
+  // Flags ProseMirror Plugin `props.decorations(state)` calling `.descendants()`
+  // on every view update, or `state.apply(tr, ...)` calling `.descendants()`
+  // without guarding `tr.docChanged`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("descendants") && sourceText.includes("Plugin")) {
+    const findProp = (objLit, propName) => {
+      if (!objLit || !ts.isObjectLiteralExpression(objLit)) return null;
+      for (const prop of objLit.properties) {
+        if (
+          (ts.isPropertyAssignment(prop) || ts.isMethodDeclaration(prop)) &&
+          ((ts.isIdentifier(prop.name) && prop.name.text === propName) ||
+            (ts.isStringLiteral(prop.name) && prop.name.text === propName))
+        ) {
+          return prop;
+        }
+      }
+      return null;
+    };
+    const getPropFnBody = (prop) => {
+      if (!prop) return null;
+      if (ts.isMethodDeclaration(prop)) return prop.body ?? null;
+      if (
+        ts.isPropertyAssignment(prop) &&
+        (ts.isArrowFunction(prop.initializer) || ts.isFunctionExpression(prop.initializer))
+      ) {
+        return prop.initializer.body;
+      }
+      return null;
+    };
+    const findDescendantsCall = (root) => {
+      let hit = null;
+      const walk = (c) => {
+        if (!c || hit) return;
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          c.expression.name.text === "descendants"
+        ) {
+          hit = c;
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(root);
+      return hit;
+    };
+    const mentionsDocChanged = (root) => {
+      let found = false;
+      const walk = (c) => {
+        if (!c || found) return;
+        if (ts.isIdentifier(c) && c.text === "docChanged") {
+          found = true;
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(root);
+      return found;
+    };
+    const checkPluginSpecObj = (specObj) => {
+      if (!specObj || !ts.isObjectLiteralExpression(specObj)) return;
+      const propsProp = findProp(specObj, "props");
+      if (propsProp && ts.isPropertyAssignment(propsProp)) {
+        const decProp = findProp(propsProp.initializer, "decorations");
+        const decBody = getPropFnBody(decProp);
+        const descHit = decBody ? findDescendantsCall(decBody) : null;
+        if (descHit) {
+          push(
+            "prosemirror-doc-descendants-on-every-tx",
+            "high",
+            descHit,
+            "ProseMirror `props.decorations` walks the full document via `.descendants(...)` on every transaction (including cursor moves and selection changes).",
+            "Cache the `DecorationSet` in `Plugin` `state` (`init`/`apply`), map it with `set.map(tr.mapping, tr.doc)`, and recompute only when `tr.docChanged` is true.",
+          );
+        }
+      }
+      const stateProp = findProp(specObj, "state");
+      if (stateProp && ts.isPropertyAssignment(stateProp)) {
+        const applyProp = findProp(stateProp.initializer, "apply");
+        const applyBody = getPropFnBody(applyProp);
+        const descHit = applyBody ? findDescendantsCall(applyBody) : null;
+        if (descHit && !mentionsDocChanged(applyBody)) {
+          push(
+            "prosemirror-doc-descendants-on-every-tx",
+            "high",
+            descHit,
+            "ProseMirror `state.apply` walks the full document via `.descendants(...)` without checking `tr.docChanged`, re-scanning the entire document on every selection or meta transaction.",
+            "Guard the `.descendants(...)` rebuild behind `if (!tr.docChanged) return prevState;` (or map the existing `DecorationSet` via `prevState.map(tr.mapping, tr.doc)`).",
+          );
+        }
+      }
+    };
+    const scanProseMirrorPlugins = (n, inPluginClass) => {
+      if (!n) return;
+      if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
+        const extendsPlugin = Boolean(
+          n.heritageClauses?.some((hc) =>
+            hc.types.some((t) => /\bPlugin\b/.test(t.expression.getText(sf))),
+          ),
+        );
+        ts.forEachChild(n, (c) => scanProseMirrorPlugins(c, extendsPlugin));
+        return;
+      }
+      if (
+        ts.isNewExpression(n) &&
+        /\bPlugin$/.test(n.expression.getText(sf)) &&
+        n.arguments &&
+        n.arguments.length >= 1
+      ) {
+        checkPluginSpecObj(n.arguments[0]);
+      } else if (
+        inPluginClass &&
+        ts.isCallExpression(n) &&
+        n.expression.kind === ts.SyntaxKind.SuperKeyword &&
+        n.arguments.length >= 1
+      ) {
+        checkPluginSpecObj(n.arguments[0]);
+      }
+      ts.forEachChild(n, (c) => scanProseMirrorPlugins(c, inPluginClass));
+    };
+    scanProseMirrorPlugins(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 75: unmounted-react-create-root (outline/outline BlockMenu.tsx:33)
+  // Flags `createRoot(el).render(...)` inside a function/method/getter where
+  // the returned React 18 Root is discarded so `.unmount()` can never be called,
+  // leaking a React fiber root and detached DOM subtree on every invocation.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("createRoot") &&
+    sourceText.includes(".render(") &&
+    !/(?:^|\/)(?:main|index|entry|client)\.[jt]sx?$/i.test(relPath)
+  ) {
+    const isDomRootLookup = (arg) => {
+      if (!arg) return false;
+      const t = arg.getText(sf);
+      return /\bdocument\.(?:getElementById|querySelector)\s*\(/.test(t);
+    };
+    const scanUnmountedCreateRoot = (n, inFn) => {
+      if (!n) return;
+      const isFn =
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n) ||
+        ts.isGetAccessorDeclaration(n);
+      const nextInFn = inFn || isFn;
+      if (
+        nextInFn &&
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "render" &&
+        ts.isCallExpression(n.expression.expression)
+      ) {
+        const inner = n.expression.expression;
+        const isCreateRootCall =
+          (ts.isIdentifier(inner.expression) && inner.expression.text === "createRoot") ||
+          (ts.isPropertyAccessExpression(inner.expression) &&
+            inner.expression.name.text === "createRoot");
+        if (isCreateRootCall && !isDomRootLookup(inner.arguments[0])) {
+          push(
+            "unmounted-react-create-root",
+            "high",
+            n,
+            "Chaining `createRoot(el).render(...)` discards the React 18 `Root` handle so `root.unmount()` can never be called, leaking a React fiber tree and detached DOM node on every mount.",
+            "Store `const root = createRoot(el)` and call `root.unmount()` in the teardown/destroy lifecycle hook.",
+          );
+        }
+      }
+      ts.forEachChild(n, (c) => scanUnmountedCreateRoot(c, nextInFn));
+    };
+    scanUnmountedCreateRoot(sf, false);
+  }
+
   return findings;
 }
 
