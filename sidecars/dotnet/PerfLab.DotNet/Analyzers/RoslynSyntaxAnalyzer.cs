@@ -407,6 +407,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckSystemsMethodBody(body, ctx);
             CheckAdvancedMethodBody(body, ctx);
             CheckQuadraticMethodBody(body);
+            CheckLoggingAndResourceMethodBody(body, ctx);
             Visit(body);
         }
         else if (exprBody != null)
@@ -935,6 +936,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
                 CheckEnterpriseObjectCreation(node, simpleType);
                 CheckMilestoneObjectCreation(node, simpleType);
                 CheckAdvancedObjectCreation(node, simpleType);
+                CheckLoggingAndResourceObjectCreation(node, simpleType);
             }
         }
 
@@ -1140,6 +1142,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckAdvancedInvocation(node, ma, methodName);
             // Waves 10–12 Quadratic Scans, Preallocation & Pipeline Rules (113–120)
             CheckQuadraticInvocation(node, ma, methodName);
+            // Wave 13 Logging, EF Core Batching, IO/SQL Handles & Allocation Rules (121–128)
+            CheckLoggingAndResourceInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

@@ -352,6 +352,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor LoggerInterpolatedString = new(
+        id: "PLAB043",
+        title: "Avoid interpolated strings in ILogger logging calls",
+        messageFormat: "Passing an interpolated string to {0} allocates eagerly even when logging is disabled; use structured templates or LoggerMessage",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor GuidToStringReplaceHyphen = new(
+        id: "PLAB044",
+        title: "Use Guid.ToString(\"N\") instead of ToString().Replace(\"-\", \"\")",
+        messageFormat: "Guid.ToString().Replace(\"-\", \"\") allocates two strings; use Guid.ToString(\"N\") directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StopwatchAllocInLoop = new(
+        id: "PLAB045",
+        title: "Avoid allocating Stopwatch inside a loop",
+        messageFormat: "Allocating Stopwatch inside a loop creates heap garbage per iteration; use Stopwatch.GetTimestamp() and Stopwatch.GetElapsedTime()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StringSplitInlineArrayAlloc = new(
+        id: "PLAB046",
+        title: "Avoid inline separator array allocations in string Split/Trim/IndexOfAny",
+        messageFormat: "Passing a newly allocated separator array to string.{0} allocates on every call; hoist to a static readonly array or SearchValues",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor DoubleCollectionMaterialize = new(
+        id: "PLAB047",
+        title: "Avoid chained double collection materialization",
+        messageFormat: "Chaining .{0}().{1}() materializes the sequence twice; call .{1}() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor EnumerableRepeatMaterialize = new(
+        id: "PLAB048",
+        title: "Avoid Enumerable.Repeat().ToArray() or .ToList()",
+        messageFormat: "Enumerable.Repeat().{0}() allocates a repeat iterator and resizes a buffer; allocate an array directly and use Array.Fill",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -394,7 +442,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         LinqExceptOrIntersectAny,
         TaskDelayZero,
         LinearFindInLoop,
-        NestedQuadraticLinqAny);
+        NestedQuadraticLinqAny,
+        LoggerInterpolatedString,
+        GuidToStringReplaceHyphen,
+        StopwatchAllocInLoop,
+        StringSplitInlineArrayAlloc,
+        DoubleCollectionMaterialize,
+        EnumerableRepeatMaterialize);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -436,7 +490,9 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 GcType: c.GetTypeByMetadataName("System.GC"),
                 EventArgs: c.GetTypeByMetadataName("System.EventArgs"),
                 ArrayType: c.GetTypeByMetadataName("System.Array"),
-                TimeSpan: c.GetTypeByMetadataName("System.TimeSpan"));
+                TimeSpan: c.GetTypeByMetadataName("System.TimeSpan"),
+                GuidType: c.GetTypeByMetadataName("System.Guid"),
+                StopwatchType: c.GetTypeByMetadataName("System.Diagnostics.Stopwatch"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
@@ -479,7 +535,9 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? GcType,
         INamedTypeSymbol? EventArgs,
         INamedTypeSymbol? ArrayType,
-        INamedTypeSymbol? TimeSpan)
+        INamedTypeSymbol? TimeSpan,
+        INamedTypeSymbol? GuidType,
+        INamedTypeSymbol? StopwatchType)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -513,6 +571,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? EventArgs { get; } = EventArgs;
         public INamedTypeSymbol? ArrayType { get; } = ArrayType;
         public INamedTypeSymbol? TimeSpan { get; } = TimeSpan;
+        public INamedTypeSymbol? GuidType { get; } = GuidType;
+        public INamedTypeSymbol? StopwatchType { get; } = StopwatchType;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -644,6 +704,15 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         if (SymbolEqualityComparer.Default.Equals(type, s.Thread) && IsInsideLoop(creation))
         {
             ctx.ReportDiagnostic(Diagnostic.Create(NewThreadInLoop, creation.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB045: new Stopwatch() inside a loop
+        if (SymbolEqualityComparer.Default.Equals(type, s.StopwatchType)
+            && IsInsideLoop(creation)
+            && creation.Parent is not IReturnOperation)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StopwatchAllocInLoop, creation.Syntax.GetLocation()));
         }
     }
 
@@ -1082,7 +1151,106 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && ContainsInnerEnumerableAny(outerAnon.Body, s))
         {
             ctx.ReportDiagnostic(Diagnostic.Create(NestedQuadraticLinqAny, inv.Syntax.GetLocation(), method.Name));
+            return;
         }
+
+        // PLAB043: ILogger.Log*($"...") interpolated string logging
+        if (method.Name is "LogTrace" or "LogDebug" or "LogInformation" or "LogWarning" or "LogError" or "LogCritical"
+            && (containingType.Name.IndexOf("Logger", StringComparison.OrdinalIgnoreCase) >= 0
+                || (inv.Instance?.Type?.Name.IndexOf("Logger", StringComparison.OrdinalIgnoreCase) >= 0)))
+        {
+            foreach (var arg in inv.Arguments)
+            {
+                if (UnwrapConversion(arg.Value) is IInterpolatedStringOperation interp
+                    && HasInterpolationPart(interp))
+                {
+                    ctx.ReportDiagnostic(Diagnostic.Create(LoggerInterpolatedString, inv.Syntax.GetLocation(), method.Name));
+                    return;
+                }
+            }
+        }
+
+        // PLAB044: Guid.ToString().Replace("-", "")
+        if (method.Name == "Replace"
+            && containingType.SpecialType == SpecialType.System_String
+            && inv.Arguments.Length == 2
+            && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: "-" }
+            && inv.Arguments[1].Value.ConstantValue is { HasValue: true, Value: "" }
+            && inv.Instance != null
+            && UnwrapConversion(inv.Instance) is IInvocationOperation guidToStrInv
+            && guidToStrInv.TargetMethod.Name == "ToString"
+            && guidToStrInv.Instance?.Type is INamedTypeSymbol guidInstType
+            && SymbolEqualityComparer.Default.Equals(guidInstType, s.GuidType))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(GuidToStringReplaceHyphen, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB045: Stopwatch.StartNew() inside a loop
+        if (method.IsStatic
+            && method.Name == "StartNew"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.StopwatchType)
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StopwatchAllocInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB046: string.Split/Trim/TrimStart/TrimEnd/IndexOfAny/LastIndexOfAny with inline new char[]/string[]
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name is "Split" or "Trim" or "TrimStart" or "TrimEnd" or "IndexOfAny" or "LastIndexOfAny"
+            && inv.Arguments.Length >= 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IArrayCreationOperation arrCreate
+            && arrCreate.Initializer != null
+            && arrCreate.Initializer.ElementValues.Length > 0
+            && !arrCreate.IsImplicit)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StringSplitInlineArrayAlloc, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB047: Chained double materialization (.ToList().ToArray(), .ToArray().ToList(), .ToList().ToList(), .ToArray().ToArray())
+        if ((SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+                && method.Name is "ToList" or "ToArray"
+                && inv.Arguments.Length == 1
+                && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation prevMatExt
+                && (SymbolEqualityComparer.Default.Equals(prevMatExt.TargetMethod.ContainingType, s.Enumerable)
+                    || SymbolEqualityComparer.Default.Equals(prevMatExt.TargetMethod.ContainingType?.OriginalDefinition, s.ListGeneric))
+                && prevMatExt.TargetMethod.Name is "ToList" or "ToArray")
+            || (SymbolEqualityComparer.Default.Equals(containingType.OriginalDefinition, s.ListGeneric)
+                && method.Name == "ToArray"
+                && inv.Arguments.Length == 0
+                && inv.Instance != null
+                && UnwrapConversion(inv.Instance) is IInvocationOperation prevMatInst
+                && SymbolEqualityComparer.Default.Equals(prevMatInst.TargetMethod.ContainingType, s.Enumerable)
+                && prevMatInst.TargetMethod.Name == "ToList"))
+        {
+            var prevName = inv.Instance != null && UnwrapConversion(inv.Instance) is IInvocationOperation instOp
+                ? instOp.TargetMethod.Name
+                : ((IInvocationOperation)UnwrapConversion(inv.Arguments[0].Value)).TargetMethod.Name;
+            ctx.ReportDiagnostic(Diagnostic.Create(DoubleCollectionMaterialize, inv.Syntax.GetLocation(), prevName, method.Name));
+            return;
+        }
+
+        // PLAB048: Enumerable.Repeat(...).ToArray() / .ToList()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "ToArray" or "ToList"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation repInv
+            && SymbolEqualityComparer.Default.Equals(repInv.TargetMethod.ContainingType, s.Enumerable)
+            && repInv.TargetMethod.Name == "Repeat")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(EnumerableRepeatMaterialize, inv.Syntax.GetLocation(), method.Name));
+        }
+    }
+
+    private static bool HasInterpolationPart(IInterpolatedStringOperation interp)
+    {
+        foreach (var part in interp.Parts)
+        {
+            if (part is IInterpolationOperation) return true;
+        }
+        return false;
     }
 
     private static bool ContainsInnerEnumerableAny(IOperation op, WellKnownSymbols s)

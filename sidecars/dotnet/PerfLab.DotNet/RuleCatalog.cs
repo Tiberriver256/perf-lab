@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 120 .NET sidecar performance rules (105 Roslyn AST, 13 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 128 .NET sidecar performance rules (113 Roslyn AST, 13 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -142,6 +142,16 @@ public static class RuleCatalog
         new("cs-dictionary-keys-values-materialize-in-loop", "dotnet-roslyn", "collections", "high", "Materializing Dictionary.Keys/Values.ToList()/ToArray() inside a loop copies all entries per iteration"),
         new("cs-linq-where-where-chain", "dotnet-roslyn", "linq", "medium", "Inline .Where(p1).Where(p2) chains two Where iterators instead of combining predicates"),
         new("cs-task-delay-zero", "dotnet-roslyn", "async", "medium", "Task.Delay(0) / Task.Delay(TimeSpan.Zero) instead of Task.CompletedTask or Task.Yield()"),
+
+        // Wave 13 Logging, EF Core Batching, IO/SQL Handles & Allocation rules (8 -> 128 total)
+        new("cs-logger-interpolated-string", "dotnet-roslyn", "logging", "medium", "Interpolated string in ILogger.Log*() allocates eagerly and fragments structured templates"),
+        new("cs-ef-add-or-remove-in-loop", "dotnet-roslyn", "efcore", "high", "EF Core Add/Update/Remove inside a loop triggers O(N^2) ChangeTracker.DetectChanges()"),
+        new("cs-stream-or-reader-without-dispose", "dotnet-roslyn", "disposables", "critical", "FileStream/StreamReader/Writer/GZip/SqlConnection/SqlCommand without using/Dispose leaks native handles"),
+        new("cs-string-split-inline-array-alloc", "dotnet-roslyn", "strings", "medium", "Inline new[] separator array passed to Split/Trim/IndexOfAny allocates per call"),
+        new("cs-guid-newguid-tostring-replace", "dotnet-roslyn", "strings", "medium", "Guid.ToString().Replace(\"-\", \"\") allocates two strings instead of Guid.ToString(\"N\")"),
+        new("cs-double-collection-materialize", "dotnet-roslyn", "linq", "medium", "Chained .ToList().ToArray()/.ToArray().ToList()/.ToList().ToList() materializes twice"),
+        new("cs-stopwatch-alloc-in-loop", "dotnet-roslyn", "allocations", "medium", "Stopwatch.StartNew() / new Stopwatch() inside a loop allocates per iteration"),
+        new("cs-enumerable-repeat-materialize", "dotnet-roslyn", "allocations", "medium", "Enumerable.Repeat().ToArray()/ToList() allocates iterator instead of new T[n] + Array.Fill"),
 
         // ECMA-335 IL bytecode rules (13)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),

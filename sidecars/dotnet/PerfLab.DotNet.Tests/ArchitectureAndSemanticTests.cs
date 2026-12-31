@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(120, RuleCatalog.All.Count);
-        Assert.Equal(120, RuleCatalog.ById.Count);
-        Assert.Equal(105, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(128, RuleCatalog.All.Count);
+        Assert.Equal(128, RuleCatalog.ById.Count);
+        Assert.Equal(113, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
         Assert.Equal(13, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(120, roundTrip!.Count);
+        Assert.Equal(128, roundTrip!.Count);
     }
 
     [Fact]
@@ -582,6 +582,86 @@ public class ArchitectureAndSemanticTests
                     if (set.Contains(x)) found++;
                 }
                 return text + nested + found + filtered.Count();
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave13_PLAB043_Through_PLAB048()
+    {
+        var bad = """
+        using System;
+        using System.Collections.Generic;
+        using System.Diagnostics;
+        using System.Linq;
+
+        public interface ISimpleLogger
+        {
+            void LogInformation(string message, params object[] args);
+        }
+
+        public class Wave13SemanticBad
+        {
+            public string Run(ISimpleLogger logger, IEnumerable<int> xs, string csv)
+            {
+                logger.LogInformation($"Items: {csv}");
+                var id = Guid.NewGuid().ToString().Replace("-", "");
+                var parts = csv.Split(new[] { ',', ';' });
+                var doubled = xs.Where(x => x > 0).ToList().ToArray();
+                var filled = Enumerable.Repeat((byte)0, 16).ToArray();
+                long ticks = 0;
+                for (int i = 0; i < 5; i++)
+                {
+                    var sw = Stopwatch.StartNew();
+                    ticks += sw.ElapsedTicks;
+                }
+                return id + parts.Length + doubled.Length + filled.Length + ticks;
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB043", ids);
+        Assert.Contains("PLAB044", ids);
+        Assert.Contains("PLAB045", ids);
+        Assert.Contains("PLAB046", ids);
+        Assert.Contains("PLAB047", ids);
+        Assert.Contains("PLAB048", ids);
+
+        var good = """
+        using System;
+        using System.Collections.Generic;
+        using System.Diagnostics;
+        using System.Linq;
+
+        public interface ISimpleLogger
+        {
+            void LogInformation(string message, params object[] args);
+        }
+
+        public class Wave13SemanticGood
+        {
+            private static readonly char[] Seps = [',', ';'];
+
+            public string Run(ISimpleLogger logger, IEnumerable<int> xs, string csv)
+            {
+                logger.LogInformation("Items: {Csv}", csv);
+                var id = Guid.NewGuid().ToString("N");
+                var parts = csv.Split(Seps);
+                var single = xs.Where(x => x > 0).ToArray();
+                var filled = new byte[16];
+                double ms = 0;
+                for (int i = 0; i < 5; i++)
+                {
+                    var start = Stopwatch.GetTimestamp();
+                    ms += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                }
+                return id + parts.Length + single.Length + filled.Length + ms;
             }
         }
         """;
