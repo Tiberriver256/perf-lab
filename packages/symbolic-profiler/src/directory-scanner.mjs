@@ -191,6 +191,59 @@ function collectPublicClassMethods(classNode, className, sf) {
   return methods;
 }
 
+function unwrapObjectLiteral(expr) {
+  let cur = unwrapInitializer(expr);
+  if (cur && ts.isCallExpression(cur) && cur.arguments.length === 1) {
+    const callee = cur.expression;
+    const isFreezeWrapper =
+      (ts.isIdentifier(callee) && (callee.text === "freeze" || callee.text === "seal")) ||
+      (ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "Object" &&
+        (callee.name.text === "freeze" || callee.name.text === "seal"));
+    if (isFreezeWrapper) {
+      cur = unwrapInitializer(cur.arguments[0]);
+    }
+  }
+  return cur && ts.isObjectLiteralExpression(cur) ? cur : null;
+}
+
+function collectObjectLiteralMethods(objNode, objName) {
+  const methods = [];
+  for (const prop of objNode.properties) {
+    if (ts.isMethodDeclaration(prop) && prop.body) {
+      const methodName = ts.isIdentifier(prop.name)
+        ? prop.name.text
+        : ts.isStringLiteral(prop.name)
+          ? prop.name.text
+          : null;
+      if (!methodName || methodName.startsWith("_")) continue;
+      if (isTinyGetterMethod(prop)) continue;
+      methods.push({
+        exportName: `${objName}.${methodName}`,
+        node: prop,
+        isAsync: hasModifier(prop, ts.SyntaxKind.AsyncKeyword),
+      });
+    } else if (ts.isPropertyAssignment(prop)) {
+      const methodName = ts.isIdentifier(prop.name)
+        ? prop.name.text
+        : ts.isStringLiteral(prop.name)
+          ? prop.name.text
+          : null;
+      if (!methodName || methodName.startsWith("_")) continue;
+      const init = unwrapInitializer(prop.initializer);
+      if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+        methods.push({
+          exportName: `${objName}.${methodName}`,
+          node: init,
+          isAsync: hasModifier(init, ts.SyntaxKind.AsyncKeyword),
+        });
+      }
+    }
+  }
+  return methods;
+}
+
 function getFunctionBody(node) {
   if (!node) return null;
   if (ts.isVariableDeclaration(node) && node.initializer) {
@@ -320,6 +373,7 @@ export function discoverExportedFunctions(file, sourceText) {
   const seenNames = new Set();
   const localFunctions = new Map();
   const localClasses = new Map();
+  const localObjects = new Map();
   const prototypeMethods = new Map();
   const cjsExports = [];
 
@@ -432,6 +486,17 @@ export function discoverExportedFunctions(file, sourceText) {
           } else {
             localFunctions.set(decl.name.text, { node: decl, isAsync });
           }
+        } else {
+          const objLit = unwrapObjectLiteral(init);
+          if (objLit) {
+            if (isExport) {
+              for (const m of collectObjectLiteralMethods(objLit, decl.name.text)) {
+                addExport(m.exportName, m.node, m.isAsync);
+              }
+            } else {
+              localObjects.set(decl.name.text, objLit);
+            }
+          }
         }
       }
       continue;
@@ -451,10 +516,24 @@ export function discoverExportedFunctions(file, sourceText) {
           for (const m of collectPublicClassMethods(localClass, "default", sf)) {
             addExport(m.exportName, m.node, m.isAsync);
           }
+          continue;
+        }
+        const localObj = localObjects.get(expr.text);
+        if (localObj) {
+          for (const m of collectObjectLiteralMethods(localObj, "default")) {
+            addExport(m.exportName, m.node, m.isAsync);
+          }
         }
       } else if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
         const isAsync = hasModifier(expr, ts.SyntaxKind.AsyncKeyword);
         addExport("default", expr, isAsync, expr.name?.text ?? "default");
+      } else {
+        const objLit = unwrapObjectLiteral(expr);
+        if (objLit) {
+          for (const m of collectObjectLiteralMethods(objLit, "default")) {
+            addExport(m.exportName, m.node, m.isAsync);
+          }
+        }
       }
       continue;
     }
@@ -478,6 +557,13 @@ export function discoverExportedFunctions(file, sourceText) {
         const localClass = localClasses.get(localName);
         if (localClass) {
           for (const m of collectPublicClassMethods(localClass, exportedName, sf)) {
+            addExport(m.exportName, m.node, m.isAsync);
+          }
+          continue;
+        }
+        const localObj = localObjects.get(localName);
+        if (localObj) {
+          for (const m of collectObjectLiteralMethods(localObj, exportedName)) {
             addExport(m.exportName, m.node, m.isAsync);
           }
         }

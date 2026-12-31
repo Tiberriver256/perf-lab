@@ -551,16 +551,31 @@ function extractExportParamSignature(sourceText, exportName) {
     const [className, methodName] = exportName.split(".");
     const clsRe = new RegExp(`\\bclass\\s+${escapeRe(className)}\\b`);
     const clsMatch = clsRe.exec(sourceText);
-    if (!clsMatch) return null;
-    const sub = sourceText.slice(clsMatch.index);
-    for (const target of ["constructor", methodName]) {
-      const mRe = new RegExp(`\\b${escapeRe(target)}\\s*(?:<[^>]*>\\s*)?\\(`);
-      const mMatch = mRe.exec(sub);
-      if (mMatch) {
-        const parenIdx = mMatch.index + mMatch[0].length - 1;
-        const slice = extractBalancedParenSlice(sub, parenIdx);
-        if (slice) parts.push(slice);
+    if (clsMatch) {
+      const sub = sourceText.slice(clsMatch.index);
+      for (const target of ["constructor", methodName]) {
+        const mRe = new RegExp(`\\b${escapeRe(target)}\\s*(?:<[^>]*>\\s*)?\\(`);
+        const mMatch = mRe.exec(sub);
+        if (mMatch) {
+          const parenIdx = mMatch.index + mMatch[0].length - 1;
+          const slice = extractBalancedParenSlice(sub, parenIdx);
+          if (slice) parts.push(slice);
+        }
       }
+      return parts.length > 0 ? parts.join(" ") : null;
+    }
+    const objRe = new RegExp(`\\b(?:const|let|var)\\s+${escapeRe(className)}\\b`);
+    const objMatch = objRe.exec(sourceText);
+    if (!objMatch) return null;
+    const sub = sourceText.slice(objMatch.index);
+    const mRe = new RegExp(
+      `\\b${escapeRe(methodName)}\\s*(?::\\s*(?:async\\s+)?(?:function\\s*)?)?(?:<[^>]*>\\s*)?\\(`,
+    );
+    const mMatch = mRe.exec(sub);
+    if (mMatch) {
+      const parenIdx = mMatch.index + mMatch[0].length - 1;
+      const slice = extractBalancedParenSlice(sub, parenIdx);
+      if (slice) parts.push(slice);
     }
     return parts.length > 0 ? parts.join(" ") : null;
   }
@@ -1001,10 +1016,19 @@ async function prepareAndSearchTarget({
     const methodName = exportName.slice(dotIdx + 1);
     const InstClass = resolveExportBinding(inst.exports, className);
     const RawClass = resolveExportBinding(raw, className);
-    if (typeof InstClass !== "function" || typeof RawClass !== "function") {
-      throw new Error(`Exported class "${className}" not found in ${resolvedFilename}`);
-    }
     if (
+      InstClass &&
+      RawClass &&
+      typeof InstClass === "object" &&
+      typeof RawClass === "object" &&
+      typeof InstClass[methodName] === "function" &&
+      typeof RawClass[methodName] === "function"
+    ) {
+      instFn = InstClass[methodName].bind(InstClass);
+      rawFn = RawClass[methodName].bind(RawClass);
+    } else if (typeof InstClass !== "function" || typeof RawClass !== "function") {
+      throw new Error(`Exported class "${className}" not found in ${resolvedFilename}`);
+    } else if (
       Object.prototype.hasOwnProperty.call(InstClass, methodName) &&
       Object.prototype.hasOwnProperty.call(RawClass, methodName) &&
       typeof InstClass[methodName] === "function" &&

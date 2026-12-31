@@ -620,6 +620,68 @@ function unwrapReactComponentCall(expr, sf, seenNames = new Set()) {
   return { fnNode: null, propsTypeNode: null, refIdentifier: null };
 }
 
+function unwrapObjectLiteralExpr(expr) {
+  let cur = expr;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isNonNullExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  if (cur && ts.isCallExpression(cur) && cur.arguments.length === 1) {
+    const callee = cur.expression;
+    const isFreezeWrapper =
+      (ts.isIdentifier(callee) && (callee.text === "freeze" || callee.text === "seal")) ||
+      (ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "Object" &&
+        (callee.name.text === "freeze" || callee.name.text === "seal"));
+    if (isFreezeWrapper) {
+      cur = cur.arguments[0];
+      while (
+        cur &&
+        (ts.isParenthesizedExpression(cur) ||
+          ts.isAsExpression(cur) ||
+          ts.isSatisfiesExpression(cur))
+      ) {
+        cur = cur.expression;
+      }
+    }
+  }
+  return cur && ts.isObjectLiteralExpression(cur) ? cur : null;
+}
+
+function findObjectLiteralMember(objLit, memberName) {
+  for (const prop of objLit.properties) {
+    if (
+      ts.isMethodDeclaration(prop) &&
+      prop.body &&
+      getPropertyNameText(prop.name) === memberName
+    ) {
+      return prop;
+    }
+    if (ts.isPropertyAssignment(prop) && getPropertyNameText(prop.name) === memberName) {
+      let init = prop.initializer;
+      while (
+        init &&
+        (ts.isParenthesizedExpression(init) ||
+          ts.isAsExpression(init) ||
+          ts.isSatisfiesExpression(init))
+      ) {
+        init = init.expression;
+      }
+      if (init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init))) {
+        return init;
+      }
+    }
+  }
+  return null;
+}
+
 function findTargetFunctionInfo(sf, exportName, seenNames = new Set()) {
   if (seenNames.has(exportName)) return { fnNode: null, propsTypeNode: null };
   seenNames.add(exportName);
@@ -631,13 +693,15 @@ function findTargetFunctionInfo(sf, exportName, seenNames = new Set()) {
     let defaultExportIdent = null;
     if (className === "default") {
       for (const stmt of sf.statements) {
-        if (
-          ts.isExportAssignment(stmt) &&
-          !stmt.isExportEquals &&
-          ts.isIdentifier(stmt.expression)
-        ) {
-          defaultExportIdent = stmt.expression.text;
-          break;
+        if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+          if (ts.isIdentifier(stmt.expression)) {
+            defaultExportIdent = stmt.expression.text;
+            break;
+          }
+          const objLit = unwrapObjectLiteralExpr(stmt.expression);
+          if (objLit) {
+            return { fnNode: findObjectLiteralMember(objLit, memberName), propsTypeNode: null };
+          }
         }
       }
     }
@@ -660,11 +724,16 @@ function findTargetFunctionInfo(sf, exportName, seenNames = new Set()) {
             ts.isIdentifier(decl.name) &&
             (decl.name.text === className ||
               (defaultExportIdent && decl.name.text === defaultExportIdent)) &&
-            decl.initializer &&
-            ts.isClassExpression(decl.initializer)
+            decl.initializer
           ) {
-            classNode = decl.initializer;
-            break;
+            if (ts.isClassExpression(decl.initializer)) {
+              classNode = decl.initializer;
+              break;
+            }
+            const objLit = unwrapObjectLiteralExpr(decl.initializer);
+            if (objLit) {
+              return { fnNode: findObjectLiteralMember(objLit, memberName), propsTypeNode: null };
+            }
           }
         }
       }
