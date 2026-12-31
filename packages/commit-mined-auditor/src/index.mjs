@@ -1284,7 +1284,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const varName = lastAssignMatch[1];
           const rhs = lastAssignMatch[2];
           // Ignore accumulators that reference `varName` on the RHS (e.g. `lastEnd = Math.max(lastEnd, ...)`)
-          if (!new RegExp(`\\b${varName}\\b`).test(rhs)) {
+          // or loops that also build a forward accumulator string/array (e.g. `pattern += str`, `out.push(...)`).
+          const buildsForwardAccumulator = /\b\w+\s*\+=|\.\s*push\s*\(/.test(bodyText);
+          if (!new RegExp(`\\b${varName}\\b`).test(rhs) && !buildsForwardAccumulator) {
             push(
               "forward-scan-for-last-match",
               "medium",
@@ -1606,7 +1608,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const lifecycleAlreadyReachable = ts.isMethodDeclaration(node)
           ? /\b(?:#?closed|#?disposed|#?stopped|#?destroyed)\b/.test(sourceText)
           : /\b(?:#?closed|#?disposed|#?stopped|#?destroyed)\b/.test(beforeInterval);
-        if (!hasCloseGuard && lifecycleAlreadyReachable) {
+        const isUnrefd =
+          directIntervalNode.parent &&
+          ts.isPropertyAccessExpression(directIntervalNode.parent) &&
+          directIntervalNode.parent.name.text === "unref";
+        if (!hasCloseGuard && lifecycleAlreadyReachable && !isUnrefd) {
           push(
             "async-start-timer-leak",
             "high",
@@ -3808,7 +3814,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ) {
         const objArg = n.expression.expression.arguments[0];
         const rootId = getRootIdentifier(objArg);
-        if (rootId && !loopLocals.has(rootId)) {
+        const cbArg = n.arguments[0];
+        // Skip prefix/pattern predicates (`.startsWith`, `.endsWith`, `.includes`, `.test`) which cannot be replaced with O(1) Map.get
+        const isPatternPredicate =
+          cbArg && /\.(?:startsWith|endsWith|includes|test)\s*\(/.test(cbArg.getText(sf));
+        if (rootId && !loopLocals.has(rootId) && !isPatternPredicate) {
           const objMethod = n.expression.expression.expression.name.text;
           const scanMethod = n.expression.name.text;
           push(
@@ -4834,16 +4844,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
       return false;
     };
-    const scanDangerousHtml = (n, inFn) => {
+    const scanDangerousHtml = (n, inFn, inClassMethod) => {
       if (!n) return;
+      const nextInClassMethod = inClassMethod || ts.isMethodDeclaration(n);
       const nextInFn =
-        inFn ||
-        ts.isFunctionDeclaration(n) ||
-        ts.isFunctionExpression(n) ||
-        ts.isArrowFunction(n) ||
-        ts.isMethodDeclaration(n);
+        inFn || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n);
       if (
         inFn &&
+        !inClassMethod &&
         ts.isJsxAttribute(n) &&
         ts.isIdentifier(n.name) &&
         n.name.text === "dangerouslySetInnerHTML" &&
@@ -4890,9 +4898,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
         }
       }
-      ts.forEachChild(n, (c) => scanDangerousHtml(c, nextInFn));
+      ts.forEachChild(n, (c) => scanDangerousHtml(c, nextInFn, nextInClassMethod));
     };
-    scanDangerousHtml(sf, false);
+    scanDangerousHtml(sf, false, false);
   }
 
   // Rule 63: math-sqrt-in-distance-compare (tldraw #11884 62803c4f, #11829 3f504f35)
@@ -10742,7 +10750,27 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               rootId = recv.expression.text;
             }
             const recvText = recv.getText(sf);
+            // Skip cold warning/logging/error formatting calls (`console.warn(...)`, `throw new Error(...)`)
+            let inColdLogOrThrow = false;
+            let pCur = n.parent;
+            while (pCur && pCur !== handler) {
+              if (ts.isThrowStatement(pCur)) {
+                inColdLogOrThrow = true;
+                break;
+              }
+              if (
+                ts.isCallExpression(pCur) &&
+                ts.isPropertyAccessExpression(pCur.expression) &&
+                ts.isIdentifier(pCur.expression.expression) &&
+                pCur.expression.expression.text === "console"
+              ) {
+                inColdLogOrThrow = true;
+                break;
+              }
+              pCur = pCur.parent;
+            }
             if (
+              !inColdLogOrThrow &&
               rootId &&
               outerBindings.has(rootId) &&
               !innerBindings.has(rootId) &&
@@ -14491,6 +14519,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 const aliases = curAliases.get(`${pName}[${kText}]`) ?? new Set();
                 const isWrapCall =
                   ts.isCallExpression(rhs) &&
+                  /\b(?:wrap|proxy|decorate|patch|instrument|intercept|memoize|bind)\w*$/i.test(
+                    rhs.expression.getText(sf),
+                  ) &&
                   rhs.arguments.some((arg) => exprReferencesElement(arg, pName, kText, aliases));
                 const isWrapFn =
                   (ts.isArrowFunction(rhs) || ts.isFunctionExpression(rhs)) &&
@@ -16518,6 +16549,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.arguments.length >= 1 &&
         (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
       ) {
+        // Skip filtering a tiny inline array literal (e.g. `(['provider', 'hooks'] as const).filter(...)`)
+        let filterRecv = node.expression.expression;
+        while (ts.isParenthesizedExpression(filterRecv) || ts.isAsExpression(filterRecv)) {
+          filterRecv = filterRecv.expression;
+        }
+        if (ts.isArrayLiteralExpression(filterRecv) && filterRecv.elements.length <= 8) {
+          ts.forEachChild(node, scanFilterIncludes);
+          return;
+        }
         const cb = node.arguments[0];
         const param = cb.parameters[0];
         const paramName = param && ts.isIdentifier(param.name) ? param.name.text : null;
@@ -20963,13 +21003,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isArrowFunction(node) ||
         ts.isMethodDeclaration(node);
       if (isFn && node.body) {
-        const bodyText = node.body.getText(sf);
-        if (
-          /\bcreateElement\s*\(/.test(bodyText) &&
-          /\.append(?:Child)?\s*\(/.test(bodyText) &&
-          /\.getBoundingClientRect\s*\(/.test(bodyText) &&
-          /\.remove(?:Child)?\s*\(/.test(bodyText)
-        ) {
+        // Collect only direct (non-nested-function) calls so separate drag-start / drag-move / drag-end
+        // event handlers in a React hook don't false-positive as a synchronous DOM measurement probe.
+        let hasCreate = false;
+        let hasAppend = false;
+        let hasMeasure = false;
+        let hasRemove = false;
+        const walkOwn = (n) => {
+          if (n !== node.body && ts.isFunctionLike(n)) return;
+          if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+            const m = n.expression.name.text;
+            if (m === "createElement") hasCreate = true;
+            else if (m === "append" || m === "appendChild") hasAppend = true;
+            else if (m === "getBoundingClientRect") hasMeasure = true;
+            else if (m === "remove" || m === "removeChild") hasRemove = true;
+          }
+          ts.forEachChild(n, walkOwn);
+        };
+        walkOwn(node.body);
+        if (hasCreate && hasAppend && hasMeasure && hasRemove) {
           push(
             "resize-observer-dom-probe-thrash",
             "high",
@@ -21963,6 +22015,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const prev = clonedVarPos.get(name);
           if (prev === undefined || pos < prev) clonedVarPos.set(name, pos);
         };
+        const isProcessEnvSpread = (objLit) =>
+          objLit.properties.some(
+            (p) => ts.isSpreadAssignment(p) && /process\.env\b/.test(p.expression.getText(sf)),
+          );
         const findClones = (n) => {
           if (n !== node.body && ts.isFunctionLike(n)) return;
           if (
@@ -21970,7 +22026,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ts.isIdentifier(n.name) &&
             n.initializer &&
             ts.isObjectLiteralExpression(n.initializer) &&
-            n.initializer.properties.some((p) => ts.isSpreadAssignment(p))
+            n.initializer.properties.some((p) => ts.isSpreadAssignment(p)) &&
+            !isProcessEnvSpread(n.initializer)
           ) {
             recordClone(n.name.text, n.getStart(sf), n.initializer);
           }
@@ -21980,7 +22037,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) &&
             ts.isIdentifier(n.left) &&
             ts.isObjectLiteralExpression(n.right) &&
-            n.right.properties.some((p) => ts.isSpreadAssignment(p))
+            n.right.properties.some((p) => ts.isSpreadAssignment(p)) &&
+            !isProcessEnvSpread(n.right)
           ) {
             recordClone(n.left.text, n.getStart(sf), n.right);
           }
@@ -21988,6 +22046,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         };
         findClones(node.body);
         if (clonedVarPos.size > 0) {
+          // Report at most once per cloned object variable per function to avoid 20x spam on consecutive `delete ret.<flag>` lines
+          const reportedCloneVars = new Set();
           const findDeletes = (n, inLoop = false) => {
             if (n !== node.body && ts.isFunctionLike(n)) return;
             const nextInLoop = inLoop || isLoopStatement(n) || isLoopHofCall(n);
@@ -21997,8 +22057,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 ts.isPropertyAccessExpression(n.expression)) &&
               ts.isIdentifier(n.expression.expression) &&
               clonedVarPos.has(n.expression.expression.text) &&
+              !reportedCloneVars.has(n.expression.expression.text) &&
               n.getStart(sf) > clonedVarPos.get(n.expression.expression.text)
             ) {
+              reportedCloneVars.add(n.expression.expression.text);
               push(
                 "v8-delete-on-cloned-object-dict-mode",
                 inLoop ? "medium" : "low",
@@ -22014,8 +22076,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               n.arguments.length >= 2 &&
               ts.isIdentifier(n.arguments[0]) &&
               clonedVarPos.has(n.arguments[0].text) &&
+              !reportedCloneVars.has(n.arguments[0].text) &&
               n.getStart(sf) > clonedVarPos.get(n.arguments[0].text)
             ) {
+              reportedCloneVars.add(n.arguments[0].text);
               push(
                 "v8-delete-on-cloned-object-dict-mode",
                 inLoop ? "medium" : "low",
@@ -23963,7 +24027,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags `Uint8Array.from(atob(...), c => c.charCodeAt(0))` or
   // `const b = atob(...); Uint8Array.from(b, c => c.charCodeAt(0))`.
   // -------------------------------------------------------------------------
-  if (sourceText.includes("atob(") && sourceText.includes("Uint8Array.from(")) {
+  if (
+    sourceText.includes("atob(") &&
+    sourceText.includes("Uint8Array.from(") &&
+    !/\b(?:Buffer|capturedBuffer)\.from\s*\(/.test(sourceText)
+  ) {
     const scanAtobUint8From = (node) => {
       if (
         ts.isCallExpression(node) &&
@@ -25695,7 +25763,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           (/\bset[A-Z]\w*\s*\(/.test(text) || /\b(?:applyPan|applyZoom|scrubAt)\s*\(/.test(text)) &&
           !text.includes("requestAnimationFrame") &&
           !text.includes("rafRef") &&
-          !text.includes("rafId")
+          !text.includes("rafId") &&
+          !/\b\w*(?:Throttle|Throttled|RAF|Raf)\w*\s*\(/.test(text)
         ) {
           push(
             "pointermove-unthrottled-setstate",

@@ -111,7 +111,11 @@ export function analyzePollingStorms(options) {
           for (const [k, v] of localFns) {
             if (bodyText.includes(`${k}(`)) bodyText += " " + v;
           }
-          if (SINK_RE.test(bodyText) && !GUARD_RE.test(bodyText)) {
+          if (
+            SINK_RE.test(bodyText) &&
+            !GUARD_RE.test(bodyText) &&
+            !/\bclearInterval\s*\(/.test(bodyText)
+          ) {
             const ms =
               intervalArg && ts.isNumericLiteral(intervalArg) ? Number(intervalArg.text) : null;
             findings.push({

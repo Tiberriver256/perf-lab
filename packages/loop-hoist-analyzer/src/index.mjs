@@ -390,7 +390,14 @@ function isExpressionInvariant(expr, variantVars, sf) {
       invariant = false;
       return;
     } else if (ts.isCallExpression(n)) {
-      if (isStatefulCall(n, sf)) {
+      const innerInfo = getCalleeInfo(n, sf);
+      // An arbitrary nested call (e.g. `readVarString(payload)`) may advance cursor/state;
+      // only known-pure builtins are guaranteed loop-invariant inside an outer call's arguments.
+      if (
+        !innerInfo ||
+        isStatefulCall(n, sf) ||
+        !KNOWN_PURE_HOISTABLE_BUILTINS.has(innerInfo.full)
+      ) {
         invariant = false;
         return;
       }
@@ -801,6 +808,20 @@ function checkInvariantCallExpr(
   // Never hoist calls that allocate a fresh mutable object/array when the result escapes
   // (hoisting would share a single mutable container across all iterations).
   if (MUTABLE_ALLOC_BUILTINS.has(info.full) && isResultEscaping(callExpr)) return;
+
+  // Never hoist Object.keys/values/entries when the loop awaits a method call on the same object
+  // (e.g. `await lazy[key].load()` mutating `lazy` between iterations).
+  if (
+    (info.full === "Object.keys" ||
+      info.full === "Object.values" ||
+      info.full === "Object.entries") &&
+    callExpr.arguments.length >= 1
+  ) {
+    const argRoot = getRootIdentifier(callExpr.arguments[0]);
+    if (argRoot && new RegExp(`\\bawait\\s+[^;\\n]*\\b${argRoot}\\b`).test(loopNode.getText(sf))) {
+      return;
+    }
+  }
 
   // Never hoist copy/clone helpers (e.g. `copyNameToModulesMap(x)`, `cloneDeep(x)`):
   // they are called inside a loop specifically to give each iteration a fresh mutable copy.

@@ -1399,3 +1399,151 @@ export function findActiveHeading(entries: Array<{ top: number; id: string }>, h
     },
   );
 });
+
+test("Blind Batch 5 FPs (tRPC, Vite, Outline, Excalidraw)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-batch5-fp-repro",
+        dependencies: { react: "^19.0.0" },
+      }),
+      // tRPC: sync Map.get in same block, process.env delete, Object.keys().find with startsWith, console.warn(path.join), small literal filter
+      "src/trpc.ts": `export function resolveRef(ctx: { typeToRef: Map<string, string> }, type: string, convert: (t: string) => void) {
+  const existingRef = ctx.typeToRef.get(type);
+  if (existingRef) return existingRef;
+  convert(type);
+  return ctx.typeToRef.get(type);
+}
+export function cleanGitEnv() {
+  const env = { ...process.env };
+  for (const name of ["GIT_DIR", "GIT_WORK_TREE"]) {
+    delete env[name];
+  }
+  return env;
+}
+export async function resolveLazy(lazy: Record<string, { load(): Promise<void> }>, path: string) {
+  let proc: unknown = null;
+  while (!proc) {
+    const key = Object.keys(lazy).find((k) => path === k || path.startsWith(k + "."));
+    if (!key) return null;
+    await lazy[key].load();
+    proc = key;
+  }
+  return proc;
+}
+export function makeHandle(path: string[], queryFn: (c: any) => any) {
+  return (context: any) => {
+    console.warn(\`not hydrated: "\${path.join(".")}"\`);
+    return queryFn(context);
+  };
+}
+export function pickTransforms(selected: string[]) {
+  return (["provider", "hooks"] as const).filter((name) => selected.includes(name));
+}
+`,
+      // Vite: forward accumulator with lastIsGlob, mergeConfig in loop, Buffer.from fallback for atob
+      "src/vite.ts": `export function buildGlobPattern(ast: { quasis: Array<{ value: { raw: string } }>; expressions: unknown[] }) {
+  let pattern = "";
+  let lastIsGlob = false;
+  for (let i = 0; i < ast.quasis.length; i++) {
+    const str = ast.quasis[i].value.raw;
+    if (str) { pattern += str; lastIsGlob = false; }
+    if (ast.expressions[i] && !lastIsGlob) { pattern += "*"; lastIsGlob = true; }
+  }
+  return pattern;
+}
+export function mergeEnvs(environments: Record<string, any>, names: string[], mergeConfig: (a: any, b: any) => any) {
+  for (const name of names) {
+    environments[name] = mergeConfig(environments[name], { mode: "dev" });
+  }
+}
+export function makeBase64Decoder(capturedBuffer: any, textDecoder: TextDecoder) {
+  if (capturedBuffer && typeof capturedBuffer.from === "function") {
+    return (b64: string) => capturedBuffer.from(b64, "base64").toString("utf-8");
+  }
+  return (b64: string) => textDecoder.decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+}
+`,
+      // Outline: DB migration sequential DDL, SET LOCAL + query in transaction, stateful readVarString inside JSON.parse,
+      // WHERE id = ..., class render() dangerouslySetInnerHTML, setInterval().unref()
+      "src/migrations/001-add-index.js": `export async function up(queryInterface) {
+  await queryInterface.sequelize.query('CREATE EXTENSION IF NOT EXISTS "btree_gin";');
+  await queryInterface.sequelize.query('CREATE INDEX CONCURRENTLY idx ON documents(teamId);');
+  await queryInterface.sequelize.query('DROP INDEX CONCURRENTLY old_idx;');
+}
+`,
+      "src/outline.tsx": `import { readVarString } from "lib0/decoding";
+export async function updateInTx(sequelize: any, Document: any, transaction: any) {
+  await sequelize.query("SET LOCAL statement_timeout = '30s';", { transaction });
+  return await Document.findOne({ transaction });
+}
+export function decodeAwareness(payload: any, count: number) {
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    out.push(JSON.parse(readVarString(payload)));
+  }
+  return out;
+}
+export class EmailTemplate {
+  protected render(body: string) {
+    return <div dangerouslySetInnerHTML={{ __html: body }} />;
+  }
+}
+export async function bootServer(init: () => Promise<void>, checkUpdates: () => void) {
+  let stopped = false;
+  await init();
+  setInterval(checkUpdates, 60_000).unref();
+  return () => { stopped = true; void stopped; };
+}
+`,
+      // Excalidraw: withBatchedUpdatesThrottled, separate drag handlers in hook, self-clearing setInterval
+      "src/excalidraw.tsx": `export function setupPan(withBatchedUpdatesThrottled: any, setState: (v: number) => void) {
+  const onPointerMove = withBatchedUpdatesThrottled((e: PointerEvent) => {
+    setState(e.clientX);
+  });
+  return onPointerMove;
+}
+export function useTopPicksDnD(dropZoneRef: { current: HTMLElement | null }) {
+  let ghost: HTMLElement | null = null;
+  const onDown = () => {
+    ghost = document.createElement("div");
+    document.body.appendChild(ghost);
+  };
+  const onMove = () => {
+    dropZoneRef.current?.getBoundingClientRect();
+  };
+  const onUp = () => {
+    ghost?.remove();
+  };
+  return { onDown, onMove, onUp };
+}
+export function watchDeps(ABORT: boolean, fetchStatus: () => void) {
+  const watcher = setInterval(() => {
+    fetchStatus();
+    if (ABORT) clearInterval(watcher);
+  }, 100);
+  return watcher;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: [
+          "loopback-detours",
+          "waterfalls",
+          "loop-hoist",
+          "sql-schema",
+          "polling-storms",
+          "commit-mined",
+        ],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 5 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

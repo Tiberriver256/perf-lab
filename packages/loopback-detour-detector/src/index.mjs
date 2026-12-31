@@ -132,7 +132,7 @@ export function analyzeLoopbackDetours(options) {
           if (!ts.isVariableStatement(stmt) && !ts.isExpressionStatement(stmt)) continue;
           const stmtText = stmt.getText(sf);
           const m = stmtText.match(
-            /((?:sdk|services|ctx|client|api)\.[a-zA-Z0-9_.]+\.get\([^)]{1,60}\))/,
+            /\bawait\s+((?:sdk|services|ctx|client|api)\.[a-zA-Z0-9_.]+\.get\([^)]{1,60}\))/,
           );
           if (m) {
             const key = m[1].replace(/\s+/g, " ");

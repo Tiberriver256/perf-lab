@@ -486,7 +486,8 @@ function auditSqlQuery(sqlText, relFile, line, fnName, schemaMap, findings, fnSe
       const isLeadingWildcard = leadingWildcardCols.has(colName);
       const isIndexed =
         !isLeadingWildcard &&
-        (BUILTIN_ROWID_COLS.has(colName) ||
+        (colName === "id" ||
+          BUILTIN_ROWID_COLS.has(colName) ||
           tableSchema.primaryKeys.has(colName) ||
           tableSchema.indexedLeadingCols.has(colName));
 

@@ -451,6 +451,8 @@ export function analyzeAsyncWaterfalls(options) {
       file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
     );
     const relFile = path.relative(rootDir, file);
+    // DB migration files intentionally execute ordered DDL/extension/index steps sequentially
+    if (/(?:^|\/)migrations?\//i.test(relFile.replaceAll("\\", "/"))) continue;
     const localFsMetaFns = collectLocalFsMetaOnlyFns(sf);
 
     function visit(node, fnName) {
@@ -496,7 +498,16 @@ export function analyzeAsyncWaterfalls(options) {
           const eligible = independentRoots.filter(
             (info) => info.isIoBoundary && (includeMutating || !info.isMutating),
           );
-          if (eligible.length >= minIndependentAwaits) {
+          // Skip ordered SQL session setup / DDL statements or statements sharing an explicit `transaction`
+          const hasOrderedDbBarrier = run.some((info) => {
+            const t = info.stmt.getText(sf);
+            return (
+              /\b(?:SET\s+LOCAL|CREATE\s+EXTENSION|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|ALTER\s+TABLE)\b/i.test(
+                t,
+              ) || /\btransaction\b/.test(t)
+            );
+          });
+          if (eligible.length >= minIndependentAwaits && !hasOrderedDbBarrier) {
             const anyMut = eligible.some((e) => e.isMutating);
             const isLocalFsMetaPair =
               eligible.length === 2 &&
