@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 112 .NET sidecar performance rules (97 Roslyn AST, 13 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 120 .NET sidecar performance rules (105 Roslyn AST, 13 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -132,6 +132,16 @@ public static class RuleCatalog
         new("cs-gc-collect-in-prod", "dotnet-roslyn", "gc", "high", "Explicit GC.Collect() causes stop-the-world pauses and degrades GC ergonomics"),
         new("cs-new-thread-in-loop", "dotnet-roslyn", "concurrency", "critical", "Spawning new Thread() inside a loop creates unbounded OS threads"),
         new("cs-enum-tostring-tolower-alloc", "dotnet-roslyn", "strings", "medium", "x.ToString().ToLower*()/ToUpper*() inside a loop allocates two transient strings per iteration"),
+
+        // Waves 10–12 Quadratic Scans, Preallocation & Pipeline rules (8 -> 120 total)
+        new("cs-linq-nested-quadratic-scan", "dotnet-roslyn", "linq", "critical", "Nested .Where/.Any/.All with inner .Any/.Contains performs O(N*M) quadratic scan"),
+        new("cs-list-find-or-first-in-loop", "dotnet-roslyn", "collections", "high", "List.Find/Exists or Array.IndexOf/Find inside a loop performs O(N*M) linear scan"),
+        new("cs-encoding-getstring-memorystream-toarray", "dotnet-roslyn", "streams", "high", "Encoding.GetString(memoryStream.ToArray()) copies full buffer into throwaway byte[]"),
+        new("cs-list-uninitialized-capacity-before-loop", "dotnet-roslyn", "allocations", "medium", "new List<T>() without initial capacity before unconditional loop triggers growth copies"),
+        new("cs-linq-except-any", "dotnet-roslyn", "linq", "medium", ".Except().Any() or .Intersect().Any() allocates hash set and iterator for membership check"),
+        new("cs-dictionary-keys-values-materialize-in-loop", "dotnet-roslyn", "collections", "high", "Materializing Dictionary.Keys/Values.ToList()/ToArray() inside a loop copies all entries per iteration"),
+        new("cs-linq-where-where-chain", "dotnet-roslyn", "linq", "medium", "Inline .Where(p1).Where(p2) chains two Where iterators instead of combining predicates"),
+        new("cs-task-delay-zero", "dotnet-roslyn", "async", "medium", "Task.Delay(0) / Task.Delay(TimeSpan.Zero) instead of Task.CompletedTask or Task.Yield()"),
 
         // ECMA-335 IL bytecode rules (13)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),

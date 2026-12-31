@@ -70,9 +70,12 @@ public static class PathFilters
         System.Collections.Frozen.FrozenSet.ToFrozenSet(
         [
             ".git",
+            ".github",
             ".vs",
             ".vscode",
             ".idea",
+            ".claude",
+            ".cursor",
             "bin",
             "obj",
             "node_modules",
@@ -152,6 +155,8 @@ public static class PathFilters
         || seg.EndsWith(".Test".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.EndsWith(".Testing".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.Contains(".Testing.".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".TestKit".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Contains(".Examples.".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.Contains(".DeviceTests.".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.EndsWith(".Docs".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.Contains(".Docs.".AsSpan(), StringComparison.OrdinalIgnoreCase)

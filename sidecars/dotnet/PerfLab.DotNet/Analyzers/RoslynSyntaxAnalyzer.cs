@@ -406,6 +406,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckEnterpriseMethodBody(body, ctx);
             CheckSystemsMethodBody(body, ctx);
             CheckAdvancedMethodBody(body, ctx);
+            CheckQuadraticMethodBody(body);
             Visit(body);
         }
         else if (exprBody != null)
@@ -1137,6 +1138,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckMilestoneInvocation(node, ma, methodName);
             // Waves 8 & 9 Advanced Crypto / GC / Concurrency Rules
             CheckAdvancedInvocation(node, ma, methodName);
+            // Waves 10–12 Quadratic Scans, Preallocation & Pipeline Rules (113–120)
+            CheckQuadraticInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

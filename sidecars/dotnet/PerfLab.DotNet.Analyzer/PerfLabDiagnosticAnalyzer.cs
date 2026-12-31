@@ -304,6 +304,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ChainedWhereInline = new(
+        id: "PLAB037",
+        title: "Avoid chaining inline .Where().Where() iterators",
+        messageFormat: "Chaining .Where(p1).Where(p2) inline allocates two Where iterators; combine into a single predicate",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor EncodingGetStringMemoryStreamToArray = new(
+        id: "PLAB038",
+        title: "Avoid Encoding.GetString(memoryStream.ToArray()) buffer copy",
+        messageFormat: "Encoding.GetString(MemoryStream.ToArray()) copies the stream buffer solely to decode a string; use TryGetBuffer()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor LinqExceptOrIntersectAny = new(
+        id: "PLAB039",
+        title: "Avoid .Except().Any() or .Intersect().Any() for set membership checks",
+        messageFormat: ".{0}().Any() allocates an internal hash set and LINQ iterator; use HashSet<T>.Overlaps/IsSubsetOf",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TaskDelayZero = new(
+        id: "PLAB040",
+        title: "Avoid Task.Delay(0) or Task.Delay(TimeSpan.Zero)",
+        messageFormat: "Task.Delay(0) / Task.Delay(TimeSpan.Zero) is redundant; use Task.CompletedTask or Task.Yield()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor LinearFindInLoop = new(
+        id: "PLAB041",
+        title: "Avoid O(N*M) List.Find/Exists or Array.IndexOf/Find inside a loop",
+        messageFormat: "Calling {0}() inside a loop performs an O(N*M) linear scan; pre-index into a Dictionary or HashSet",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor NestedQuadraticLinqAny = new(
+        id: "PLAB042",
+        title: "Avoid nested O(N*M) LINQ Where/Any/All containing inner Any",
+        messageFormat: "Nested LINQ {0} containing inner Any performs an O(N*M) quadratic scan; pre-build a HashSet or Dictionary",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -340,7 +388,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         GcCollectInProd,
         ToStringThenToLowerInLoop,
         StringFormatToStringArg,
-        AsyncVoidNonEventHandler);
+        AsyncVoidNonEventHandler,
+        ChainedWhereInline,
+        EncodingGetStringMemoryStreamToArray,
+        LinqExceptOrIntersectAny,
+        TaskDelayZero,
+        LinearFindInLoop,
+        NestedQuadraticLinqAny);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -380,7 +434,9 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 Random: c.GetTypeByMetadataName("System.Random"),
                 LambdaExpression: c.GetTypeByMetadataName("System.Linq.Expressions.LambdaExpression"),
                 GcType: c.GetTypeByMetadataName("System.GC"),
-                EventArgs: c.GetTypeByMetadataName("System.EventArgs"));
+                EventArgs: c.GetTypeByMetadataName("System.EventArgs"),
+                ArrayType: c.GetTypeByMetadataName("System.Array"),
+                TimeSpan: c.GetTypeByMetadataName("System.TimeSpan"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
@@ -421,7 +477,9 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? Random,
         INamedTypeSymbol? LambdaExpression,
         INamedTypeSymbol? GcType,
-        INamedTypeSymbol? EventArgs)
+        INamedTypeSymbol? EventArgs,
+        INamedTypeSymbol? ArrayType,
+        INamedTypeSymbol? TimeSpan)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -453,6 +511,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? LambdaExpression { get; } = LambdaExpression;
         public INamedTypeSymbol? GcType { get; } = GcType;
         public INamedTypeSymbol? EventArgs { get; } = EventArgs;
+        public INamedTypeSymbol? ArrayType { get; } = ArrayType;
+        public INamedTypeSymbol? TimeSpan { get; } = TimeSpan;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -939,6 +999,105 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 }
             }
         }
+
+        // PLAB037: seq.Where(p1).Where(p2) inline chain
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "Where"
+            && inv.Arguments.Length == 2
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation prevWhereInv
+            && SymbolEqualityComparer.Default.Equals(prevWhereInv.TargetMethod.ContainingType, s.Enumerable)
+            && prevWhereInv.TargetMethod.Name == "Where")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ChainedWhereInline, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB038: Encoding.GetString(memoryStream.ToArray())
+        if (method.Name == "GetString"
+            && inv.Arguments.Length == 1
+            && DerivesFrom(containingType, s.Encoding)
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation msToArrInv
+            && msToArrInv.TargetMethod.Name == "ToArray"
+            && msToArrInv.Instance?.Type is INamedTypeSymbol msInstType
+            && DerivesFrom(msInstType, s.MemoryStream))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(EncodingGetStringMemoryStreamToArray, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB039: seq.Except(other).Any() / seq.Intersect(other).Any()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "Any"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation setOpInv
+            && SymbolEqualityComparer.Default.Equals(setOpInv.TargetMethod.ContainingType, s.Enumerable)
+            && setOpInv.TargetMethod.Name is "Except" or "Intersect")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(LinqExceptOrIntersectAny, inv.Syntax.GetLocation(), setOpInv.TargetMethod.Name));
+            return;
+        }
+
+        // PLAB040: Task.Delay(0) or Task.Delay(TimeSpan.Zero)
+        if (method.IsStatic
+            && method.Name == "Delay"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.TaskType)
+            && inv.Arguments.Length >= 1)
+        {
+            var delayArg = UnwrapConversion(inv.Arguments[0].Value);
+            var isZeroInt = delayArg.ConstantValue is { HasValue: true, Value: 0 };
+            var isZeroTimeSpan = delayArg is IFieldReferenceOperation { Field.Name: "Zero" } fr
+                && SymbolEqualityComparer.Default.Equals(fr.Field.ContainingType, s.TimeSpan);
+            if (isZeroInt || isZeroTimeSpan)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(TaskDelayZero, inv.Syntax.GetLocation()));
+                return;
+            }
+        }
+
+        // PLAB041: List<T>.Find/FindIndex/Exists or Array.IndexOf/Find inside a loop
+        if (IsInsideLoop(inv))
+        {
+            if (method.Name is "Find" or "FindIndex" or "Exists"
+                && inv.Instance?.Type is INamedTypeSymbol listInstType
+                && SymbolEqualityComparer.Default.Equals(listInstType.OriginalDefinition, s.ListGeneric))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(LinearFindInLoop, inv.Syntax.GetLocation(), $"List.{method.Name}"));
+                return;
+            }
+
+            if (method.IsStatic
+                && method.Name is "IndexOf" or "Find" or "FindIndex" or "Exists"
+                && SymbolEqualityComparer.Default.Equals(containingType, s.ArrayType))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(LinearFindInLoop, inv.Syntax.GetLocation(), $"Array.{method.Name}"));
+                return;
+            }
+        }
+
+        // PLAB042: Nested .Where/.Any/.All containing inner .Any()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "Where" or "Any" or "All"
+            && inv.Arguments.Length == 2
+            && UnwrapConversion(inv.Arguments[1].Value) is IDelegateCreationOperation { Target: IAnonymousFunctionOperation outerAnon }
+            && ContainsInnerEnumerableAny(outerAnon.Body, s))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(NestedQuadraticLinqAny, inv.Syntax.GetLocation(), method.Name));
+        }
+    }
+
+    private static bool ContainsInnerEnumerableAny(IOperation op, WellKnownSymbols s)
+    {
+        foreach (var child in op.Descendants())
+        {
+            if (child is IInvocationOperation innerInv
+                && SymbolEqualityComparer.Default.Equals(innerInv.TargetMethod.ContainingType, s.Enumerable)
+                && innerInv.TargetMethod.Name == "Any"
+                && innerInv.Arguments.Length == 2)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void AnalyzeMethodSymbol(SymbolAnalysisContext ctx, WellKnownSymbols s)
