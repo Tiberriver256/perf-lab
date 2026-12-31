@@ -281,6 +281,14 @@ internal sealed partial class UnifiedPerfSyntaxWalker
         {
             var loopNode = node.Ancestors().FirstOrDefault(a =>
                 a is ForStatementSyntax or ForEachStatementSyntax or WhileStatementSyntax or DoStatementSyntax);
+            if (loopNode is ForEachStatementSyntax fe && fe.AwaitKeyword.IsKind(SyntaxKind.AwaitKeyword))
+            {
+                return;
+            }
+            if (loopNode is WhileStatementSyntax { Condition: var cond } && cond.DescendantNodesAndSelf().OfType<AwaitExpressionSyntax>().Any())
+            {
+                return;
+            }
             if (loopNode is WhileStatementSyntax or DoStatementSyntax
                 && (SyntaxNodeHelpers.ExpressionContainsIdentifier(loopNode, "Delay")
                     || SyntaxNodeHelpers.ExpressionContainsIdentifier(loopNode, "WaitForNextTickAsync")

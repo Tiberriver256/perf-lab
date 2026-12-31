@@ -23,3 +23,9 @@ PLAB015 | Performance | Warning | PerfLabDiagnosticAnalyzer
 PLAB016 | Performance | Warning | PerfLabDiagnosticAnalyzer
 PLAB017 | Performance | Warning | PerfLabDiagnosticAnalyzer
 PLAB018 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB019 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB020 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB021 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB022 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB023 | Performance | Warning | PerfLabDiagnosticAnalyzer
+PLAB024 | Performance | Warning | PerfLabDiagnosticAnalyzer

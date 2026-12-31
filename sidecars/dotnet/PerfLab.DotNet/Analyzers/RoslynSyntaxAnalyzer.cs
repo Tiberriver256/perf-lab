@@ -70,9 +70,10 @@ public static class RoslynSyntaxAnalyzer
         var suppressions = SuppressionMap.Parse(sourceText);
         var hasWpfUsing = sourceText.AsSpan().Contains("System.Windows.Media".AsSpan(), StringComparison.Ordinal);
         var hasDapperUsing = sourceText.AsSpan().Contains("using Dapper".AsSpan(), StringComparison.Ordinal);
+        var hasGdiUsing = sourceText.AsSpan().Contains("System.Drawing".AsSpan(), StringComparison.Ordinal);
         var tree = CSharpSyntaxTree.ParseText(sourceText, ParseOptions, path: relPath);
         var root = tree.GetCompilationUnitRoot();
-        var walker = new UnifiedPerfSyntaxWalker(relPath, suppressions, hasWpfUsing, hasDapperUsing);
+        var walker = new UnifiedPerfSyntaxWalker(relPath, suppressions, hasWpfUsing, hasDapperUsing, hasGdiUsing);
         walker.Visit(root);
         return walker.Findings;
     }
@@ -86,13 +87,20 @@ public static class RoslynSyntaxAnalyzer
 /// - UI/WPF/MAUI/Blazor (8 rules) in RoslynUiAndBlazorRulesAnalyzer.cs
 /// - Waves 2-3 .NET Core / Graphics / Infra (8 rules) in RoslynPerfPatternsAnalyzer.cs
 /// - Wave 4 Enterprise .NET Core / Data / Concurrency (8 rules) in RoslynEnterpriseRulesAnalyzer.cs
+/// - Wave 5 Systems / WinForms / MSBuild / NuGet / Aspire (8 rules) in RoslynSystemsAndDesktopRulesAnalyzer.cs
 /// </summary>
-internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, SuppressionMap suppressions, bool fileHasWpfUsing, bool fileHasDapperUsing) : CSharpSyntaxWalker
+internal sealed partial class UnifiedPerfSyntaxWalker(
+    string relPath,
+    SuppressionMap suppressions,
+    bool fileHasWpfUsing,
+    bool fileHasDapperUsing,
+    bool fileHasGdiUsing) : CSharpSyntaxWalker
 {
     public List<Finding> Findings { get; } = new();
 
     private bool FileHasWpfUsing => fileHasWpfUsing;
     private bool FileHasDapperUsing => fileHasDapperUsing;
+    private bool FileHasGdiUsing => fileHasGdiUsing;
     private readonly Stack<string> _typeStack = new();
     private readonly Stack<TypeContext> _typeCtxStack = new();
     private readonly Stack<MethodContext> _methodStack = new();
@@ -106,6 +114,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
     {
         public HashSet<string> StaticMembers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> ConcurrentDictMembers { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> DictMembers { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> HashSetMembers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> StringBuilderMembers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> LinearListMembers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> DbContextMembers { get; } = new(StringComparer.Ordinal);
@@ -135,6 +145,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
         public HashSet<string> DbContextLocals { get; } = new(StringComparer.Ordinal);
         public HashSet<string> ObservableCollectionLocals { get; } = new(StringComparer.Ordinal);
         public HashSet<string> SemaphoreLocals { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> InMemoryStreamOrReaderLocals { get; } = new(StringComparer.Ordinal);
     }
 
     private string CurrentFn
@@ -182,6 +193,15 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
         return clean is "SemaphoreSlim" or "System.Threading.SemaphoreSlim" or "Semaphore" or "System.Threading.Semaphore";
     }
 
+    private static bool IsHashSetType(string t)
+    {
+        var clean = t.TrimEnd('?');
+        return clean.StartsWith("HashSet<", StringComparison.Ordinal)
+            || clean.StartsWith("ISet<", StringComparison.Ordinal)
+            || clean.Contains(".HashSet<", StringComparison.Ordinal)
+            || clean.Contains(".ISet<", StringComparison.Ordinal);
+    }
+
     private static TypeContext BuildTypeContext(TypeDeclarationSyntax node)
     {
         var tc = new TypeContext();
@@ -196,6 +216,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
                     var name = v.Identifier.Text;
                     if (isStatic) tc.StaticMembers.Add(name);
                     if (SyntaxNodeHelpers.IsConcurrentDictType(typeStr)) tc.ConcurrentDictMembers.Add(name);
+                    else if (SyntaxNodeHelpers.IsDictionaryType(typeStr)) tc.DictMembers.Add(name);
+                    else if (IsHashSetType(typeStr)) tc.HashSetMembers.Add(name);
                     else if (SyntaxNodeHelpers.IsStringBuilderType(typeStr)) tc.StringBuilderMembers.Add(name);
                     else if (SyntaxNodeHelpers.IsDbContextType(typeStr)) tc.DbContextMembers.Add(name);
                     else if (IsObservableCollectionType(typeStr)) tc.ObservableCollectionMembers.Add(name);
@@ -212,6 +234,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
                 var name = prop.Identifier.Text;
                 if (prop.Modifiers.Any(SyntaxKind.StaticKeyword)) tc.StaticMembers.Add(name);
                 if (SyntaxNodeHelpers.IsConcurrentDictType(typeStr)) tc.ConcurrentDictMembers.Add(name);
+                else if (SyntaxNodeHelpers.IsDictionaryType(typeStr)) tc.DictMembers.Add(name);
+                else if (IsHashSetType(typeStr)) tc.HashSetMembers.Add(name);
                 else if (SyntaxNodeHelpers.IsStringBuilderType(typeStr)) tc.StringBuilderMembers.Add(name);
                 else if (SyntaxNodeHelpers.IsDbContextType(typeStr)) tc.DbContextMembers.Add(name);
                 else if (IsObservableCollectionType(typeStr)) tc.ObservableCollectionMembers.Add(name);
@@ -380,6 +404,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             CheckUiEventArgsBeforeNullConditional(body);
             CheckPerfPatternsMethodBody(body, ctx);
             CheckEnterpriseMethodBody(body, ctx);
+            CheckSystemsMethodBody(body, ctx);
             Visit(body);
         }
         else if (exprBody != null)
@@ -464,6 +489,14 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             || clean == "System.Threading.Tasks.ValueTask" || clean.StartsWith("System.Threading.Tasks.ValueTask<", StringComparison.Ordinal))
         {
             ctx.ValueTaskLocals.Add(name);
+            return;
+        }
+
+        if (clean is "StringReader" or "System.IO.StringReader"
+            or "MemoryStream" or "System.IO.MemoryStream"
+            or "UnmanagedMemoryStream" or "System.IO.UnmanagedMemoryStream")
+        {
+            ctx.InMemoryStreamOrReaderLocals.Add(name);
             return;
         }
 
@@ -793,7 +826,17 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
     public override void VisitIfStatement(IfStatementSyntax node)
     {
         CheckDeepIfStatement(node);
+        CheckSystemsIfStatement(node);
         base.VisitIfStatement(node);
+    }
+
+    public override void VisitElementAccessExpression(ElementAccessExpressionSyntax node)
+    {
+        if (!IsCold(node))
+        {
+            CheckSystemsElementAccess(node);
+        }
+        base.VisitElementAccessExpression(node);
     }
 
     public override void VisitExpressionStatement(ExpressionStatementSyntax node)
@@ -1083,6 +1126,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             CheckPerfPatternsInvocation(node, ma, methodName);
             // Wave 4 Enterprise .NET Core / Data / Concurrency Rules
             CheckEnterpriseInvocation(node, ma, methodName);
+            // Wave 5 Systems / WinForms / MSBuild / NuGet / Aspire Rules
+            CheckSystemsInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

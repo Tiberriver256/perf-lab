@@ -232,7 +232,11 @@ internal sealed partial class UnifiedPerfSyntaxWalker
                     call.Expression is MemberAccessExpressionSyntax cma
                     && cma.Name.Identifier.Text is "Dispose" or "DisposeAsync"
                     && SyntaxNodeHelpers.TryGetSimpleIdentifier(cma.Expression, out var recv)
-                    && recv == varName);
+                    && recv == varName)
+                    || body.DescendantNodes().OfType<ConditionalAccessExpressionSyntax>().Any(ca =>
+                        SyntaxNodeHelpers.TryGetSimpleIdentifier(ca.Expression, out var recv)
+                        && recv == varName
+                        && ca.WhenNotNull is InvocationExpressionSyntax { Expression: MemberBindingExpressionSyntax { Name.Identifier.Text: "Dispose" or "DisposeAsync" } });
 
                 var passedAsArg = body.DescendantNodes().OfType<ArgumentSyntax>().Any(a =>
                     SyntaxNodeHelpers.TryGetSimpleIdentifier(a.Expression, out var argId) && argId == varName);

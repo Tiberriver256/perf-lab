@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(84, RuleCatalog.All.Count);
-        Assert.Equal(84, RuleCatalog.ById.Count);
-        Assert.Equal(73, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(92, RuleCatalog.All.Count);
+        Assert.Equal(92, RuleCatalog.ById.Count);
+        Assert.Equal(81, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
         Assert.Equal(9, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(84, roundTrip!.Count);
+        Assert.Equal(92, roundTrip!.Count);
     }
 
     [Fact]
@@ -303,6 +303,74 @@ public class ArchitectureAndSemanticTests
                     sb.Append(item);
                 }
                 return price + first + joined + sb.ToString();
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave5Rules_PLAB019_Through_PLAB024()
+    {
+        var bad = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Threading.Tasks;
+
+        public class Wave5SemanticBad
+        {
+            public async Task<string> RunAsync(byte[] bytes, HashSet<string> set, Dictionary<string, int> dict, StreamReader reader, IEnumerable<int> seq)
+            {
+                var hex = BitConverter.ToString(bytes).Replace("-", "");
+                var t = await Task.Run(async () => await Task.FromResult(1));
+                if (!set.Contains("a"))
+                {
+                    set.Add("a");
+                }
+                if (dict.ContainsKey("a"))
+                {
+                    dict.Remove("a");
+                }
+                var body = reader.ReadToEnd();
+                var n = seq.ToArray().Length + seq.ToList().Count;
+                return hex + t + body + n;
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB019", ids);
+        Assert.Contains("PLAB020", ids);
+        Assert.Contains("PLAB021", ids);
+        Assert.Contains("PLAB022", ids);
+        Assert.Contains("PLAB023", ids);
+        Assert.Contains("PLAB024", ids);
+
+        var good = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Threading.Tasks;
+
+        public class Wave5SemanticGood
+        {
+            public async Task<string> RunAsync(byte[] bytes, HashSet<string> set, Dictionary<string, int> dict, StreamReader reader, IEnumerable<int> seq)
+            {
+                var hex = Convert.ToHexString(bytes);
+                var t = await Task.Run(() => Task.FromResult(1));
+                if (set.Add("a")) { }
+                dict.Remove("a");
+                using var sr = new StringReader("hello");
+                var mem = sr.ReadToEnd();
+                var body = await reader.ReadToEndAsync();
+                var n = seq.Count();
+                return hex + t + mem + body + n;
             }
         }
         """;

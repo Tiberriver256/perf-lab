@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 84 .NET sidecar performance rules (73 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 92 .NET sidecar performance rules (81 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -102,6 +102,16 @@ public static class RuleCatalog
         new("cs-httpclient-readasstring-then-deserialize", "dotnet-roslyn", "serialization", "high", "ReadAsStringAsync() solely for JSON deserialization allocates intermediate UTF-16 string"),
         new("cs-activator-createinstance-in-loop", "dotnet-roslyn", "reflection", "high", "Activator.CreateInstance() inside a loop repeats reflection constructor lookup"),
         new("cs-ef-tolist-before-count-or-any", "dotnet-roslyn", "efcore", "critical", "Materializing .ToListAsync() solely for .Count/.Any()/.First() transfers all rows"),
+
+        // Wave 5 Systems, WinForms/GDI+, MSBuild, NuGet & Aspire rules (8)
+        new("cs-bitconverter-hex-alloc", "dotnet-roslyn", "strings", "medium", "BitConverter.ToString().Replace(\"-\", \"\") allocates multiple intermediate strings"),
+        new("cs-string-split-single-element", "dotnet-roslyn", "strings", "medium", "string.Split()[0]/.First()/.Last() allocates full array for a single segment"),
+        new("cs-task-run-async-passthrough", "dotnet-roslyn", "async", "medium", "Task.Run(async () => await ...) creates a redundant nested async state machine"),
+        new("cs-gdi-resource-without-dispose", "dotnet-roslyn", "winforms", "critical", "GDI+ Brush/Pen/Font/Region/Bitmap without using/Dispose leaks native handles"),
+        new("cs-hashset-contains-then-mutate", "dotnet-roslyn", "collections", "medium", "HashSet Contains() before Add()/Remove() performs a redundant second hash lookup"),
+        new("cs-dict-containskey-then-remove", "dotnet-roslyn", "collections", "medium", "Dictionary ContainsKey() before Remove() performs a redundant second hash lookup"),
+        new("cs-sync-stream-read-in-async", "dotnet-roslyn", "io", "high", "Blocking ReadToEnd()/CopyTo() inside an async method stalls a thread-pool worker"),
+        new("cs-string-replace-chain-in-loop", "dotnet-roslyn", "strings", "medium", "3+ chained string.Replace() calls inside a loop allocate multiple copies per iteration"),
 
         // ECMA-335 IL bytecode rules (9)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),

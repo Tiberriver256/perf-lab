@@ -160,6 +160,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor BitConverterHexAlloc = new(
+        id: "PLAB019",
+        title: "Avoid BitConverter.ToString().Replace(\"-\", \"\") hex formatting",
+        messageFormat: "BitConverter.ToString().Replace(\"-\", ...) allocates intermediate hyphenated strings; use Convert.ToHexString()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TaskRunAsyncPassthrough = new(
+        id: "PLAB020",
+        title: "Avoid async/await passthrough lambda in Task.Run",
+        messageFormat: "Task.Run(async () => await ...) creates an unnecessary nested async state machine; pass a non-async lambda returning the Task",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor HashSetDoubleLookup = new(
+        id: "PLAB021",
+        title: "Avoid HashSet Contains before Add or Remove",
+        messageFormat: "Checking HashSet.Contains() before {0}() hashes and probes the set twice; use the bool return value of {0}()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor DictionaryContainsKeyThenRemove = new(
+        id: "PLAB022",
+        title: "Avoid Dictionary ContainsKey before Remove",
+        messageFormat: "Checking Dictionary.ContainsKey() before Remove() hashes and probes the dictionary twice; call Remove() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SyncStreamReadInAsync = new(
+        id: "PLAB023",
+        title: "Avoid blocking Stream/TextReader I/O inside async methods",
+        messageFormat: "Blocking {0}() inside an async method stalls a thread-pool worker; use {0}Async()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor MaterializeJustForCount = new(
+        id: "PLAB024",
+        title: "Avoid ToArray().Length or ToList().Count solely to count elements",
+        messageFormat: "Calling .{0}().{1} allocates a full collection just to count elements; use .Count() instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -178,7 +226,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         ActivatorCreateInstanceInLoop,
         StringBuilderInLoop,
         StringJoinMaterialized,
-        OrderByThenFirst);
+        OrderByThenFirst,
+        BitConverterHexAlloc,
+        TaskRunAsyncPassthrough,
+        HashSetDoubleLookup,
+        DictionaryContainsKeyThenRemove,
+        SyncStreamReadInAsync,
+        MaterializeJustForCount);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -207,12 +261,20 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 Enumerable: c.GetTypeByMetadataName("System.Linq.Enumerable"),
                 Thread: c.GetTypeByMetadataName("System.Threading.Thread"),
                 CultureInfo: c.GetTypeByMetadataName("System.Globalization.CultureInfo"),
-                Activator: c.GetTypeByMetadataName("System.Activator"));
+                Activator: c.GetTypeByMetadataName("System.Activator"),
+                BitConverter: c.GetTypeByMetadataName("System.BitConverter"),
+                TaskType: c.GetTypeByMetadataName("System.Threading.Tasks.Task"),
+                HashSetGeneric: c.GetTypeByMetadataName("System.Collections.Generic.HashSet`1"),
+                DictGeneric: c.GetTypeByMetadataName("System.Collections.Generic.Dictionary`2"),
+                Stream: c.GetTypeByMetadataName("System.IO.Stream"),
+                TextReader: c.GetTypeByMetadataName("System.IO.TextReader"),
+                StringReader: c.GetTypeByMetadataName("System.IO.StringReader"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeInvocation(ctx, symbols), OperationKind.Invocation);
             compilationCtx.RegisterOperationAction(ctx => AnalyzePropertyReference(ctx, symbols), OperationKind.PropertyReference);
+            compilationCtx.RegisterOperationAction(ctx => AnalyzeConditional(ctx, symbols), OperationKind.Conditional);
         });
     }
 
@@ -235,7 +297,14 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? Enumerable,
         INamedTypeSymbol? Thread,
         INamedTypeSymbol? CultureInfo,
-        INamedTypeSymbol? Activator)
+        INamedTypeSymbol? Activator,
+        INamedTypeSymbol? BitConverter,
+        INamedTypeSymbol? TaskType,
+        INamedTypeSymbol? HashSetGeneric,
+        INamedTypeSymbol? DictGeneric,
+        INamedTypeSymbol? Stream,
+        INamedTypeSymbol? TextReader,
+        INamedTypeSymbol? StringReader)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -256,6 +325,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? Thread { get; } = Thread;
         public INamedTypeSymbol? CultureInfo { get; } = CultureInfo;
         public INamedTypeSymbol? Activator { get; } = Activator;
+        public INamedTypeSymbol? BitConverter { get; } = BitConverter;
+        public INamedTypeSymbol? TaskType { get; } = TaskType;
+        public INamedTypeSymbol? HashSetGeneric { get; } = HashSetGeneric;
+        public INamedTypeSymbol? DictGeneric { get; } = DictGeneric;
+        public INamedTypeSymbol? Stream { get; } = Stream;
+        public INamedTypeSymbol? TextReader { get; } = TextReader;
+        public INamedTypeSymbol? StringReader { get; } = StringReader;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -376,14 +452,28 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
     private static void AnalyzePropertyReference(OperationAnalysisContext ctx, WellKnownSymbols s)
     {
         var prop = (IPropertyReferenceOperation)ctx.Operation;
-        if (prop.Property.Name != "Now" || prop.Instance != null) return;
 
-        var containing = prop.Property.ContainingType;
-        if ((SymbolEqualityComparer.Default.Equals(containing, s.DateTime)
-            || SymbolEqualityComparer.Default.Equals(containing, s.DateTimeOffset))
-            && IsInsideLoop(prop))
+        // PLAB012: DateTime.Now / DateTimeOffset.Now inside a loop
+        if (prop.Property.Name == "Now" && prop.Instance == null)
         {
-            ctx.ReportDiagnostic(Diagnostic.Create(DateTimeNowInLoop, prop.Syntax.GetLocation(), containing.Name));
+            var containing = prop.Property.ContainingType;
+            if ((SymbolEqualityComparer.Default.Equals(containing, s.DateTime)
+                || SymbolEqualityComparer.Default.Equals(containing, s.DateTimeOffset))
+                && IsInsideLoop(prop))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(DateTimeNowInLoop, prop.Syntax.GetLocation(), containing.Name));
+            }
+            return;
+        }
+
+        // PLAB024: seq.ToArray().Length or seq.ToList().Count
+        if (prop.Instance != null
+            && prop.Property.Name is "Length" or "Count"
+            && UnwrapConversion(prop.Instance) is IInvocationOperation matInv
+            && SymbolEqualityComparer.Default.Equals(matInv.TargetMethod.ContainingType, s.Enumerable)
+            && matInv.TargetMethod.Name is "ToArray" or "ToList")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(MaterializeJustForCount, prop.Syntax.GetLocation(), matInv.TargetMethod.Name, prop.Property.Name));
         }
     }
 
@@ -542,8 +632,126 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 && orderInv.TargetMethod.Name is "OrderBy" or "OrderByDescending")
             {
                 ctx.ReportDiagnostic(Diagnostic.Create(OrderByThenFirst, inv.Syntax.GetLocation(), orderInv.TargetMethod.Name, method.Name));
+                return;
             }
         }
+
+        // PLAB019: BitConverter.ToString(...).Replace("-", ...)
+        if (method.Name == "Replace"
+            && containingType.SpecialType == SpecialType.System_String
+            && inv.Arguments.Length >= 2
+            && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: "-" }
+            && inv.Instance != null
+            && UnwrapConversion(inv.Instance) is IInvocationOperation bcInv
+            && bcInv.TargetMethod.Name == "ToString"
+            && SymbolEqualityComparer.Default.Equals(bcInv.TargetMethod.ContainingType, s.BitConverter))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(BitConverterHexAlloc, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB020: Task.Run(async () => await ...)
+        if (method.IsStatic
+            && method.Name == "Run"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.TaskType)
+            && inv.Arguments.Length >= 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IDelegateCreationOperation { Target: IAnonymousFunctionOperation { Symbol.IsAsync: true } anonFn }
+            && IsSingleAwaitPassthroughOperation(anonFn.Body))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(TaskRunAsyncPassthrough, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB023: Blocking TextReader.ReadToEnd() / Stream.CopyTo() inside an async method (excluding StringReader/MemoryStream)
+        if (ctx.ContainingSymbol is IMethodSymbol { IsAsync: true }
+            && inv.Instance?.Type is INamedTypeSymbol instType)
+        {
+            if (method.Name == "ReadToEnd"
+                && DerivesFrom(instType, s.TextReader)
+                && !DerivesFrom(instType, s.StringReader))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(SyncStreamReadInAsync, inv.Syntax.GetLocation(), method.Name));
+                return;
+            }
+
+            if (method.Name == "CopyTo"
+                && DerivesFrom(instType, s.Stream)
+                && !DerivesFrom(instType, s.MemoryStream))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(SyncStreamReadInAsync, inv.Syntax.GetLocation(), method.Name));
+            }
+        }
+    }
+
+    private static void AnalyzeConditional(OperationAnalysisContext ctx, WellKnownSymbols s)
+    {
+        var condOp = (IConditionalOperation)ctx.Operation;
+        var isNegated = false;
+        var cond = UnwrapConversion(condOp.Condition);
+        if (cond is IUnaryOperation { OperatorKind: UnaryOperatorKind.Not } notOp)
+        {
+            isNegated = true;
+            cond = UnwrapConversion(notOp.Operand);
+        }
+
+        if (cond is not IInvocationOperation condInv
+            || condInv.Instance == null
+            || condInv.Arguments.Length != 1)
+        {
+            return;
+        }
+
+        var instType = condInv.Instance.Type as INamedTypeSymbol;
+        if (instType == null) return;
+
+        var firstInv = GetFirstInvocationInBranch(condOp.WhenTrue);
+        if (firstInv == null || firstInv.Instance == null || firstInv.Arguments.Length != 1) return;
+        if (firstInv.Instance.Syntax.ToString() != condInv.Instance.Syntax.ToString()) return;
+        if (firstInv.Arguments[0].Value.Syntax.ToString() != condInv.Arguments[0].Value.Syntax.ToString()) return;
+
+        // PLAB021: HashSet<T> Contains before Add/Remove
+        if (condInv.TargetMethod.Name == "Contains"
+            && SymbolEqualityComparer.Default.Equals(instType.OriginalDefinition, s.HashSetGeneric))
+        {
+            var expected = isNegated ? "Add" : "Remove";
+            if (firstInv.TargetMethod.Name == expected)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(HashSetDoubleLookup, condOp.Syntax.GetLocation(), expected));
+            }
+            return;
+        }
+
+        // PLAB022: Dictionary<K,V> ContainsKey before Remove
+        if (!isNegated
+            && condInv.TargetMethod.Name == "ContainsKey"
+            && SymbolEqualityComparer.Default.Equals(instType.OriginalDefinition, s.DictGeneric)
+            && firstInv.TargetMethod.Name == "Remove")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(DictionaryContainsKeyThenRemove, condOp.Syntax.GetLocation()));
+        }
+    }
+
+    private static IInvocationOperation? GetFirstInvocationInBranch(IOperation branch)
+    {
+        var cur = branch;
+        if (cur is IBlockOperation { Operations.Length: > 0 } block)
+        {
+            cur = block.Operations[0];
+        }
+        if (cur is IExpressionStatementOperation exprStmt)
+        {
+            cur = exprStmt.Operation;
+        }
+        return UnwrapConversion(cur) as IInvocationOperation;
+    }
+
+    private static bool IsSingleAwaitPassthroughOperation(IBlockOperation body)
+    {
+        if (body.Operations.Length != 1) return false;
+        var single = body.Operations[0];
+        if (single is IReturnOperation { ReturnedValue: IAwaitOperation }) return true;
+        if (single is IExpressionStatementOperation { Operation: IAwaitOperation }) return true;
+        return false;
     }
 
     private static IOperation UnwrapConversion(IOperation op)
