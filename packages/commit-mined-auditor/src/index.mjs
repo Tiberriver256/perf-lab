@@ -21654,6 +21654,357 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanInsertSpliceInLoop(sf, false);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 295: per-request-cloud-sdk-client-instantiation (Unscoped W1 Pi #3 & #4:
+  // packages/ai/src/api/google-vertex.ts:382, bedrock-converse-stream.ts:279)
+  // Flags constructing stateful cloud auth/transport SDK clients (`new GoogleGenAI`,
+  // `new BedrockRuntimeClient`, `new S3Client`, `new AnthropicVertex`) inside a
+  // per-request/stream function without caching or `.destroy()`, busting OAuth2/H2
+  // caches and leaking HTTP/2 sessions on every turn.
+  // -------------------------------------------------------------------------
+  if (
+    /\bnew\s+(?:GoogleGenAI|BedrockRuntimeClient|AnthropicVertex|S3Client)\s*\(/.test(sourceText)
+  ) {
+    const scanPerReqCloudClient = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const fnName =
+          ts.isFunctionDeclaration(node) && node.name
+            ? node.name.text
+            : ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)
+              ? node.name.text
+              : "";
+        const bodyText = node.body.getText(sf);
+        const m = bodyText.match(
+          /\bnew\s+(GoogleGenAI|BedrockRuntimeClient|AnthropicVertex|S3Client)\s*\(/,
+        );
+        if (
+          m &&
+          !/constructor|init|singleton|pool|cache/i.test(fnName) &&
+          !/\.get\s*\(|\.has\s*\(|cached\w*|\?\?=|\.destroy\s*\(/i.test(bodyText)
+        ) {
+          push(
+            "per-request-cloud-sdk-client-instantiation",
+            "high",
+            node,
+            `Constructing \`new ${m[1]}(...)\` per request without caching or \`.destroy()\` busts OAuth2/credential caches, loses HTTP/2 connection pooling, and leaks client sessions.`,
+            `Memoize \`${m[1]}\` instances by \`(region, project, authKey)\` at module/service scope (and call \`.destroy()\` on eviction).`,
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanPerReqCloudClient);
+    };
+    scanPerReqCloudClient(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 296: undo-stack-structured-clone-on-push (Unscoped W1 Pi #1:
+  // packages/tui/src/undo-stack.ts:18)
+  // Flags `this.stack.push(structuredClone(state))` in undo/history stacks,
+  // which duplicates immutable strings/Maps up to N times (multi-GB OOM).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("structuredClone(") && sourceText.includes(".push(")) {
+    const scanUndoClone = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "push" &&
+        node.arguments.length === 1 &&
+        ts.isCallExpression(node.arguments[0]) &&
+        ts.isIdentifier(node.arguments[0].expression) &&
+        node.arguments[0].expression.text === "structuredClone"
+      ) {
+        const recvText = node.expression.expression.getText(sf);
+        if (/(?:stack|undo|history|snapshots)/i.test(recvText)) {
+          push(
+            "undo-stack-structured-clone-on-push",
+            "high",
+            node,
+            `\`${recvText}.push(structuredClone(...))\` deep-clones all immutable strings/buffers on every history snapshot, causing multi-GB heap OOM on large pastes/documents.`,
+            "Use structural sharing (shallow-clone only mutated containers/Maps while sharing immutable string values) instead of `structuredClone`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUndoClone);
+    };
+    scanUndoClone(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 297: split-empty-filter-join-char-strip (Unscoped W1 Pi #1:
+  // packages/tui/src/components/editor.ts:1233-1236)
+  // Flags `str.split("").filter(...).join("")` character filtering, which
+  // allocates an N-element string array + filtered array (~100MB spike on paste).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".split(") &&
+    sourceText.includes(".filter(") &&
+    sourceText.includes(".join(")
+  ) {
+    const scanSplitFilterJoin = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "join" &&
+        node.arguments.length === 1 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text === ""
+      ) {
+        const text = node.getText(sf);
+        if (/\.split\s*\(\s*["']{2}\s*\)\s*\.filter\s*\(/.test(text)) {
+          push(
+            "split-empty-filter-join-char-strip",
+            "high",
+            node,
+            '`str.split("").filter(...).join("")` allocates two N-element arrays and N single-character strings just to strip characters.',
+            "Replace with a single regex `.replace(...)` (e.g. `str.replace(/[\\x00-\\x09\\x0b-\\x1f]/g, '')`) or chunked index loop.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSplitFilterJoin);
+    };
+    scanSplitFilterJoin(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 298: stream-data-quadratic-buffer-bytelength (Unscoped W1 BB #9:
+  // plugins/mcp-gateway/src/stdio/host-runtime.ts:375)
+  // Flags `.on("data", ...)` handlers that accumulate `pending + chunk` and
+  // call `Buffer.byteLength(text)` on the growing accumulated string every chunk,
+  // causing O(N^2) UTF-8 scanning and V8 ConsString flattening.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Buffer.byteLength(") && sourceText.includes(".on(")) {
+    const scanQuadraticByteLength = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "on" &&
+        node.arguments.length >= 2 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text === "data"
+      ) {
+        const cbText = node.arguments[1].getText(sf);
+        const m = cbText.match(
+          /(?:let|const)\s+(\w+)\s*=\s*\w+\s*\+\s*\w+[\s\S]*?Buffer\.byteLength\s*\(\s*\1\s*\)/,
+        );
+        if (m) {
+          push(
+            "stream-data-quadratic-buffer-bytelength",
+            "high",
+            node,
+            `Calling \`Buffer.byteLength(${m[1]})\` on the accumulated stream string inside \`on("data")\` flattens V8 ConsStrings and scans UTF-8 bytes from offset 0 on every chunk (O(N^2)).`,
+            "Track `pendingBytes += Buffer.byteLength(chunk)` incrementally per incoming chunk instead of rescanning the accumulated buffer.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanQuadraticByteLength);
+    };
+    scanQuadraticByteLength(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 299: mutation-observer-subtree-sync-layout-read (Unscoped W1 BB #6:
+  // apps/app/src/components/ui/scroll-position-keeper.ts:335-343)
+  // Flags `new MutationObserver(...)` observed with `{ subtree: true }` whose
+  // callback synchronously calls `.getBoundingClientRect()`, forcing full
+  // synchronous layout on every DOM/token mutation.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("MutationObserver") &&
+    sourceText.includes("getBoundingClientRect(") &&
+    sourceText.includes("subtree")
+  ) {
+    const scanMoLayoutRead = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /new\s+MutationObserver\s*\(/.test(bodyText) &&
+          /getBoundingClientRect\s*\(/.test(bodyText) &&
+          !/requestAnimationFrame/.test(bodyText)
+        ) {
+          push(
+            "mutation-observer-subtree-sync-layout-read",
+            "high",
+            node,
+            "Calling `getBoundingClientRect()` synchronously inside a `MutationObserver` callback forces a synchronous layout calculation in the microtask after every DOM mutation.",
+            "Use `ResizeObserver` (reading `entry.contentRect`) or coalesce geometry reads into a single `requestAnimationFrame`.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanMoLayoutRead);
+    };
+    scanMoLayoutRead(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 300: svg-data-uri-encodeuricomponent-on-image (Unscoped W1 Kinloom #6:
+  // packages/ui/src/components/wallPrint/wallPrintExport.ts:285)
+  // Flags `` `data:image/svg+xml...${encodeURIComponent(svg)}` `` which expands
+  // large SVGs 2-3x into giant UTF-16 strings and triggers Chromium tab OOM.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("data:image/svg+xml") && sourceText.includes("encodeURIComponent(")) {
+    const scanSvgDataUri = (node) => {
+      if (ts.isTemplateExpression(node)) {
+        const text = node.getText(sf);
+        if (/data:image\/svg\+xml[^`]*\$\{\s*encodeURIComponent\s*\(/.test(text)) {
+          push(
+            "svg-data-uri-encodeuricomponent-on-image",
+            "high",
+            node,
+            "Building a `data:image/svg+xml` URL with `encodeURIComponent(svg)` expands large SVGs 2–3x into giant UTF-16 strings and can crash browser tabs with OOM.",
+            "Create a Blob URL via `URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }))` and revoke it after `img.onload`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSvgDataUri);
+    };
+    scanSvgDataUri(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 301: inverted-etag-disables-ttl-cache (Unscoped W1 Kinloom #7:
+  // packages/server/src/http/ogContentResolvers.ts:292)
+  // Flags `if (!hasValidator && cached.expiresAtMs ... && Date.now() < ...)`
+  // where standard ETag/Last-Modified headers permanently disable the TTL fast path.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("hasValidator") && sourceText.includes("expiresAt")) {
+    const scanInvertedEtagTtl = (node) => {
+      if (ts.isIfStatement(node)) {
+        const condText = node.expression.getText(sf);
+        if (
+          /!\s*hasValidator\b/.test(condText) &&
+          /expiresAt\w*/.test(condText) &&
+          /Date\.now\(\)/.test(condText)
+        ) {
+          push(
+            "inverted-etag-disables-ttl-cache",
+            "high",
+            node,
+            "Gating the in-memory TTL fast path on `!hasValidator` makes TTL caching dead code whenever upstream static assets return standard `ETag` or `Last-Modified` headers.",
+            "Honor a short fresh-TTL window even when an `ETag` is present, and only send conditional `If-None-Match` revalidation after the TTL expires.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanInvertedEtagTtl);
+    };
+    scanInvertedEtagTtl(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 302: unchunked-d1-batch-from-array-map (Unscoped W1 Kinloom #9:
+  // packages/server/src/plugins/weeklyDigest/store.ts:925-937)
+  // Flags `db.batch([...header, ...items.map(...)])` / `db.batch(items.map(...))`
+  // sending an unbounded runtime array in a single D1/SQLite batch without chunking.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".batch(") && sourceText.includes(".map(")) {
+    const scanUnchunkedBatch = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+      if (
+        !nextInLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "batch" &&
+        node.arguments.length === 1
+      ) {
+        const argText = node.arguments[0].getText(sf);
+        const parentText =
+          node.parent?.parent?.parent?.getText(sf) ?? node.parent?.parent?.getText(sf) ?? "";
+        const isInlineMap = /\.map\s*\(/.test(argText);
+        const isSpreadMapVar =
+          ts.isIdentifier(node.arguments[0]) &&
+          new RegExp(
+            `const\\s+${node.arguments[0].text}\\b[\\s\\S]*?\\.\\.\\.\\w+\\.map\\s*\\(`,
+          ).test(parentText);
+        if (
+          (isInlineMap || isSpreadMapVar) &&
+          !/\.slice\s*\(|chunk|BATCH_LIMIT/i.test(parentText)
+        ) {
+          push(
+            "unchunked-d1-batch-from-array-map",
+            "high",
+            node,
+            "Passing an unbounded `.map(...)` statement array directly to `db.batch(...)` without chunking risks D1/SQLite batch size limits and timeouts.",
+            "Chunk statements into bounded batches (e.g., 50 statements) or use a single set-based `INSERT ... SELECT ... FROM json_each(?)`.",
+          );
+        }
+      }
+      ts.forEachChild(node, (child) => scanUnchunkedBatch(child, nextInLoop));
+    };
+    scanUnchunkedBatch(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 303: unbounded-history-table-json-blob-scan (Unscoped W1 Kinloom #10:
+  // packages/worker/src/adapters/d1/entityReadStore.ts:1176)
+  // Flags `SELECT before_json, after_json FROM revisions` (or audit/history
+  // tables) without `LIMIT`, risking 128 MB Worker OOM as history grows.
+  // -------------------------------------------------------------------------
+  if (/(?:before_json|after_json)/i.test(sourceText) && /\bFROM\s+revisions\b/i.test(sourceText)) {
+    const scanUnboundedHistoryScan = (node) => {
+      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        const sql = node.text;
+        if (
+          /\bSELECT\b[\s\S]*?\b(?:before_json|after_json)\b[\s\S]*?\bFROM\s+(?:revisions|audit_log|history)\b/i.test(
+            sql,
+          ) &&
+          !/\bLIMIT\b/i.test(sql) &&
+          !/\b(?:entity_id|revision_id|id)\s*=\s*\?/i.test(sql)
+        ) {
+          push(
+            "unbounded-history-table-json-blob-scan",
+            "high",
+            node,
+            "Unbounded `SELECT before_json, after_json FROM revisions` without `LIMIT` or ID filter loads the entire append-only revision history into memory, risking 128 MiB Worker OOM.",
+            "Use an indexed projection table, `json_extract(...)` filtering, or cursor-paginated `WHERE revision_id > ? LIMIT ?` scans.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnboundedHistoryScan);
+    };
+    scanUnboundedHistoryScan(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 304: compute-and-discard-strict-schema-clone (Unscoped W1 Pi #6:
+  // packages/ai/src/api/constrained-sampling.ts:251-263)
+  // Flags `try { makeStrictJsonSchema(...); return true; } catch` predicates
+  // that deep-clone and rewrite a full JSON Schema only to discard it.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("makeStrictJsonSchema(") && sourceText.includes("return true")) {
+    const scanComputeDiscardSchema = (node) => {
+      if (ts.isTryStatement(node)) {
+        const tryText = node.tryBlock.getText(sf);
+        if (
+          /(?:^|[\s;{])makeStrictJsonSchema\s*\(/.test(tryText) &&
+          !/=\s*makeStrictJsonSchema\s*\(/.test(tryText) &&
+          /\breturn\s+true\b/.test(tryText)
+        ) {
+          push(
+            "compute-and-discard-strict-schema-clone",
+            "high",
+            node,
+            "`try { makeStrictJsonSchema(...); return true; }` deep-clones and recursively rewrites the entire JSON Schema only to discard the result, forcing callers to recompute it on the next line.",
+            "Memoize `makeStrictJsonSchema` in a `WeakMap` or return `{ ok: true, schema }` so callers reuse the transformed schema directly.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanComputeDiscardSchema);
+    };
+    scanComputeDiscardSchema(sf);
+  }
+
   return findings;
 }
 

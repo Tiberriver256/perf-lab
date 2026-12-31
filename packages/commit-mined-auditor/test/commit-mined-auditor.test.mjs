@@ -6826,3 +6826,131 @@ export function aggregatePlacesGood(numPeople: number, events: Array<{ pIdx: num
     },
   );
 });
+
+test("Unscoped Wave 1 rules (295-304): full-codebase high-impact cliffs", () => {
+  withTempRepo(
+    {
+      "w1-bad.ts": `
+export async function streamVertex(GoogleGenAI: any, project: string) {
+  const client = new GoogleGenAI({ vertexai: true, project });
+  return client.generate();
+}
+
+export class UndoStack {
+  stack: unknown[] = [];
+  push(state: unknown) {
+    this.stack.push(structuredClone(state));
+  }
+}
+
+export function cleanPaste(text: string) {
+  return text.split("").filter((c) => c === "\\n" || c.charCodeAt(0) >= 32).join("");
+}
+
+export function attachStdio(stdout: any, maxBytes: number) {
+  let pending = "";
+  stdout.on("data", (chunk: string) => {
+    const text = pending + chunk;
+    if (Buffer.byteLength(text) > maxBytes) pending = "";
+    else pending = text;
+  });
+}
+
+export function watchTimeline(content: HTMLElement) {
+  const mo = new MutationObserver(() => {
+    void content.getBoundingClientRect().height;
+  });
+  mo.observe(content, { subtree: true, childList: true });
+  return mo;
+}
+
+export function renderSvgImg(svg: string) {
+  return \`data:image/svg+xml;charset=utf-8,\${encodeURIComponent(svg)}\`;
+}
+
+export function checkReadingsCache(cached: any) {
+  const hasValidator = cached.etag !== null;
+  if (!hasValidator && cached.expiresAtMs !== null && Date.now() < cached.expiresAtMs) {
+    return cached.data;
+  }
+  return null;
+}
+
+export async function insertDeliveries(db: any, runStmt: any, recipients: string[]) {
+  const statements = [runStmt, ...recipients.map((email) => ({ sql: "INSERT INTO d VALUES (?)", params: [email] }))];
+  await db.batch(statements);
+}
+
+export function loadLegacyRevisions(db: any) {
+  return db.prepare("SELECT before_json, after_json FROM revisions WHERE entity_type = 'media'").all();
+}
+
+export function supportsStrict(tool: any, makeStrictJsonSchema: any) {
+  try {
+    makeStrictJsonSchema(tool.parameters);
+    return true;
+  } catch {
+    return false;
+  }
+}
+`,
+      "w1-good.ts": `
+const clientCache = new Map<string, any>();
+export async function streamVertexGood(GoogleGenAI: any, project: string) {
+  let client = clientCache.get(project);
+  if (!client) {
+    if (clientCache.size >= 16) clientCache.clear();
+    client = new GoogleGenAI({ vertexai: true, project });
+    clientCache.set(project, client);
+  }
+  return client.generate();
+}
+
+export function cleanPasteGood(text: string) {
+  return text.replace(/[\\x00-\\x09\\x0b-\\x1f]/g, "");
+}
+
+export function renderSvgImgGood(svg: string) {
+  return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+}
+
+export async function insertDeliveriesGood(db: any, recipients: string[]) {
+  for (let i = 0; i < recipients.length; i += 50) {
+    const chunk = recipients.slice(i, i + 50);
+    await db.batch(chunk.map((email) => ({ sql: "INSERT INTO d VALUES (?)", params: [email] })));
+  }
+}
+
+export function loadLegacyRevisionsGood(db: any, cursor: number) {
+  return db.prepare("SELECT before_json, after_json FROM revisions WHERE revision_id > ? LIMIT 100").all(cursor);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("w1-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("w1-good."));
+      for (const expected of [
+        "per-request-cloud-sdk-client-instantiation",
+        "undo-stack-structured-clone-on-push",
+        "split-empty-filter-join-char-strip",
+        "stream-data-quadratic-buffer-bytelength",
+        "mutation-observer-subtree-sync-layout-read",
+        "svg-data-uri-encodeuricomponent-on-image",
+        "inverted-etag-disables-ttl-cache",
+        "unchunked-d1-batch-from-array-map",
+        "unbounded-history-table-json-blob-scan",
+        "compute-and-discard-strict-schema-clone",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed w1-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
