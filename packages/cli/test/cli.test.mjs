@@ -91,7 +91,7 @@ test("runFullPerfLabScan combines static + symbolic profiling, surfaces superlin
         let count = 0;
         for (let i = 0; i < items.length; i++) {
           for (let j = i + 1; j < items.length; j++) {
-            if (items[i].tag === items[j].tag) count++;
+            if (\`\${items[i].id}:\${items[i].tag}\`.includes(items[j].tag)) count++;
           }
         }
         return count;
