@@ -387,5 +387,55 @@ ALL_RULES: list[RuleMeta] = [
         tier=2,
         description="Z3-verified interior slice bounds proof for wrapping_sub FIR/convolution loop calling slice.get(n.wrapping_sub(k)) every tap",
     ),
+    # --- Escalation Round 2: Per-pixel Rayon LUTs, separable 2D stencils, rem_euclid/Z3 wrap mod, stereo resampler fusion, DSP scratch allocs ---
+    RuleMeta(
+        id="rust-r2-par-chunks-per-pixel-transcendental",
+        tool=AST_TOOL,
+        severity="high",
+        score=91,
+        tier=1,
+        description="Per-pixel par_chunks_mut(4) scheduling millions of tiny Rayon items with per-channel powf/log2/round onto u8 pixels",
+    ),
+    RuleMeta(
+        id="rust-r2-2d-stencil-bilinear-samples",
+        tool=AST_TOOL,
+        severity="critical",
+        score=93,
+        tier=1,
+        description="Pixel loop issuing >= 4 offset bilinear .sample() calls on a regular 2D grid instead of separable 1D passes with hoisted tap tables",
+    ),
+    RuleMeta(
+        id="rust-r2-rem-euclid-or-mod-in-pixel-loop",
+        tool=AST_TOOL,
+        severity="high",
+        score=90,
+        tier=1,
+        description="Signed integer division .rem_euclid() inside deeply nested 2D spatial resampling loop instead of border peeling or bitmasking",
+    ),
+    RuleMeta(
+        id="rust-r2-duplicate-resampler-phase-call",
+        tool=AST_TOOL,
+        severity="high",
+        score=88,
+        tier=1,
+        description="Adjacent stereo resampling calls passing identical position to left and right channels instead of a fused sample_stereo pass",
+    ),
+    RuleMeta(
+        id="rust-r2-per-block-vec-alloc-in-dsp",
+        tool=AST_TOOL,
+        severity="critical",
+        score=92,
+        tier=1,
+        description="Per-block scratch Vec allocation in &mut self streaming DSP method or per-call trig window Vec allocation",
+    ),
+    RuleMeta(
+        id="rust-z3-redundant-wrap-mod-after-euclid",
+        tool=SYMBOLIC_TOOL,
+        severity="high",
+        score=90,
+        tier=1,
+        description="Z3-proven redundant modulo `(x + 1) % w` when `0 <= x < w` is already established by `rem_euclid(w)` or `% w`",
+    ),
 ]
+
 

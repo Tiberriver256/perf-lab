@@ -182,6 +182,153 @@ class TestEscalationRustRules(unittest.TestCase):
         """
         self.assertNotIn("rust-z3-bounds-checked-fir-loop", self._rules(good_windows))
 
+    def test_r2_par_chunks_per_pixel_transcendental(self) -> None:
+        bad = """
+        fn print_frame(rgba: &mut [u8], frame: &[f32]) {
+            rgba.par_chunks_mut(4).zip(frame.par_iter()).for_each(|(out, &v)| {
+                let s = v.powf(1.0 / 2.4);
+                out[0] = (s * 255.0).round() as u8;
+            });
+        }
+        """
+        self.assertIn("rust-r2-par-chunks-per-pixel-transcendental", self._rules(bad))
+
+        good_rows = """
+        fn print_frame(rgba: &mut [u8], width: usize, lut: &[u8; 512]) {
+            rgba.par_chunks_mut(width * 4).for_each(|row| {
+                for px in row.chunks_exact_mut(4) {
+                    px[0] = lut[0];
+                }
+            });
+        }
+        """
+        self.assertNotIn("rust-r2-par-chunks-per-pixel-transcendental", self._rules(good_rows))
+
+    def test_r2_2d_stencil_bilinear_samples(self) -> None:
+        bad = """
+        fn add_upsampled(dst: &mut [f32], coarse: &Img, w: usize, h: usize, du: f32, dv: f32) {
+            for y in 0..h {
+                for x in 0..w {
+                    let (u, v) = (x as f32 * du, y as f32 * dv);
+                    let s = coarse.sample(u - du, v)
+                        + coarse.sample(u + du, v)
+                        + coarse.sample(u, v - dv)
+                        + coarse.sample(u, v + dv);
+                    dst[y * w + x] += s;
+                }
+            }
+        }
+        """
+        self.assertIn("rust-r2-2d-stencil-bilinear-samples", self._rules(bad))
+
+        good_single = """
+        fn copy_img(dst: &mut [f32], coarse: &Img, w: usize, h: usize, du: f32, dv: f32) {
+            for y in 0..h {
+                for x in 0..w {
+                    dst[y * w + x] = coarse.sample(x as f32 * du, y as f32 * dv);
+                }
+            }
+        }
+        """
+        self.assertNotIn("rust-r2-2d-stencil-bilinear-samples", self._rules(good_single))
+
+    def test_r2_rem_euclid_in_nested_loop_and_z3_wrap_mod(self) -> None:
+        bad_downsample = """
+        fn downsample(src: &[f32], w: usize, h: usize, out: &mut [f32]) {
+            for y in 0..h / 2 {
+                for x in 0..w / 2 {
+                    let mut sum = 0.0;
+                    for dy in -1i64..=2 {
+                        for dx in -1i64..=2 {
+                            let sx = (x as i64 * 2 + dx).rem_euclid(w as i64) as usize;
+                            sum += src[sx];
+                        }
+                    }
+                    out[y * (w / 2) + x] = sum;
+                }
+            }
+        }
+        """
+        self.assertIn("rust-r2-rem-euclid-or-mod-in-pixel-loop", self._rules(bad_downsample))
+
+        bad_bilinear = """
+        fn bilinear(x0: f32, w: i32) -> (i32, i32) {
+            let xi = (x0 as i32).rem_euclid(w);
+            let xi1 = (xi + 1) % w;
+            (xi, xi1)
+        }
+        """
+        self.assertIn("rust-z3-redundant-wrap-mod-after-euclid", self._rules(bad_bilinear))
+
+        good_bilinear = """
+        fn bilinear(x0: f32, w: i32) -> (i32, i32) {
+            let xi = (x0 as i32).rem_euclid(w);
+            let xi1 = if xi + 1 == w { 0 } else { xi + 1 };
+            (xi, xi1)
+        }
+        """
+        self.assertNotIn("rust-z3-redundant-wrap-mod-after-euclid", self._rules(good_bilinear))
+
+    def test_r2_duplicate_resampler_phase_call(self) -> None:
+        bad = """
+        fn frame(&self, resampler: &SincResampler, position: f64) -> (f32, Option<f32>) {
+            (
+                read_sample(resampler, self.left, position),
+                self.right.map(|right| read_sample(resampler, right, position)),
+            )
+        }
+        """
+        self.assertIn("rust-r2-duplicate-resampler-phase-call", self._rules(bad))
+
+        good = """
+        fn frame(&self, resampler: &SincResampler, position: f64) -> (f32, Option<f32>) {
+            match self.right {
+                Some(right) => {
+                    let (l, r) = resampler.sample_stereo(self.left, right, position);
+                    (l, Some(r))
+                }
+                None => (resampler.sample(self.left, position), None),
+            }
+        }
+        """
+        self.assertNotIn("rust-r2-duplicate-resampler-phase-call", self._rules(good))
+
+    def test_r2_per_block_vec_alloc_in_dsp(self) -> None:
+        bad_render = """
+        impl Mixer {
+            fn render(&mut self, len: usize, out: &mut [f32]) {
+                let mut raw_l = vec![0.; len];
+                let mut raw_r = vec![0.; len];
+                self.mix(&mut raw_l, &mut raw_r);
+                out[0] = raw_l[0] + raw_r[0];
+            }
+        }
+        """
+        self.assertIn("rust-r2-per-block-vec-alloc-in-dsp", self._rules(bad_render))
+
+        bad_window = """
+        fn hann_window(samples: &[f32]) -> Vec<f32> {
+            let mut out = Vec::with_capacity(samples.len());
+            for i in 0..samples.len() {
+                let m = 0.5 * (1.0 - cosf((2.0 * PI * i as f32) / (samples.len() as f32)));
+                out.push(m * samples[i]);
+            }
+            out
+        }
+        """
+        self.assertIn("rust-r2-per-block-vec-alloc-in-dsp", self._rules(bad_window))
+
+        good_reused = """
+        impl Mixer {
+            fn render(&mut self, len: usize, out: &mut [f32]) {
+                self.raw_l.resize(len, 0.0);
+                self.raw_r.resize(len, 0.0);
+                out[0] = self.raw_l[0] + self.raw_r[0];
+            }
+        }
+        """
+        self.assertNotIn("rust-r2-per-block-vec-alloc-in-dsp", self._rules(good_reused))
+
 
 if __name__ == "__main__":
     unittest.main()

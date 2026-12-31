@@ -1,8 +1,0 @@
-Metadata-Version: 2.4
-Name: perf-lab-rust
-Version: 0.1.0
-Summary: Tree-sitter Rust AST + Z3 symbolic performance analyzer sidecar for perf-lab
-Requires-Python: >=3.10
-Requires-Dist: tree-sitter>=0.21
-Requires-Dist: tree-sitter-rust>=0.21
-Requires-Dist: z3-solver>=4.12

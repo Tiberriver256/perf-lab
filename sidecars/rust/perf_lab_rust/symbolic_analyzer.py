@@ -118,6 +118,21 @@ def _prove_fir_interior_in_bounds_z3() -> bool:
     return s.check() == z3.unsat
 
 
+REM_EUCLID_BIND_RE = re.compile(
+    r"\blet\s+([a-zA-Z_]\w*)\s*=\s*[^;\n]+\.rem_euclid\s*\(\s*([a-zA-Z_]\w*)\s*\)"
+)
+
+
+def _prove_wrap_plus_one_mod_z3() -> bool:
+    """Uses Z3 to formally prove: for all w >= 1 and 0 <= x < w,
+    `(x + 1) % w == If(x + 1 == w, 0, x + 1)` — eliminating hardware integer division."""
+    w, x = z3.Ints("w x")
+    s = z3.Solver()
+    s.add(w >= 1, x >= 0, x < w)
+    s.add((x + 1) % w != z3.If(x + 1 == w, 0, x + 1))
+    return s.check() == z3.unsat
+
+
 def _prove_lock_order_cycle_z3(edges: list[tuple[str, str, int, str]]) -> tuple[str, str, int, str] | None:
     """Uses Z3 strict partial-order satisfiability to prove a static lock-order inversion cycle.
 
@@ -195,7 +210,8 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
     has_vec = b"vec![" in source
     has_for = b"for " in source
     has_lock = b".read()" in source or b".write()" in source or b".lock()" in source
-    if not has_vec and not has_for and not has_lock:
+    has_euclid = b".rem_euclid(" in source and b"%" in source
+    if not has_vec and not has_for and not has_lock and not has_euclid:
         return []
 
     parser = _get_parser()
@@ -246,6 +262,42 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 cur_fn = _node_text(name_node, source)
+            if has_euclid and not in_cold:
+                fbody = node.child_by_field_name("body")
+                if fbody is not None:
+                    fraw = source[fbody.start_byte : fbody.end_byte]
+                    if b".rem_euclid(" in fraw and b"%" in fraw:
+                        ftxt = fraw.decode("utf-8", errors="replace")
+                        for m_eu in REM_EUCLID_BIND_RE.finditer(ftxt):
+                            x_var, w_var = m_eu.group(1), m_eu.group(2)
+                            if re.search(
+                                rf"\(\s*{re.escape(x_var)}\s*\+\s*1\s*\)\s*%\s*{re.escape(w_var)}\b",
+                                ftxt,
+                            ):
+                                if _prove_wrap_plus_one_mod_z3():
+                                    line = node.start_point[0] + 1
+                                    if ("wrap_mod", cur_fn, w_var) not in seen:
+                                        seen.add(("wrap_mod", cur_fn, w_var))
+                                        findings.append(
+                                            Finding(
+                                                tool=SYMBOLIC_TOOL,
+                                                rule="rust-z3-redundant-wrap-mod-after-euclid",
+                                                severity="high",
+                                                score=90,
+                                                file=rel_path,
+                                                line=line,
+                                                fn=cur_fn,
+                                                message=(
+                                                    f"Z3 proved `({x_var} + 1) % {w_var}` in `{cur_fn}` is strictly equivalent to "
+                                                    f"`if {x_var} + 1 == {w_var} {{ 0 }} else {{ {x_var} + 1 }}` because `0 <= {x_var} < {w_var}`"
+                                                ),
+                                                fix=(
+                                                    f"Replace `({x_var} + 1) % {w_var}` with a branch/cmov wrap (and specialize power-of-two "
+                                                    f"`{w_var}` with `& ({w_var} - 1)`) to eliminate hardware integer division."
+                                                ),
+                                            )
+                                        )
+                                    break
 
         if nt in LOOP_NODES:
             next_bounds = dict(bounds)
@@ -400,7 +452,7 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
         for ch in node.children:
             walk(ch, cur_fn, loop_depth, bounds, dyn_stack, next_cold)
 
-    if has_vec or has_for:
+    if has_vec or has_for or has_euclid:
         walk(tree.root_node, "<module>", 0, {}, [], False)
     return findings
 

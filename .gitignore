@@ -12,3 +12,4 @@ sidecars/cargo/*.ll
 sidecars/cargo/*.o
 __pycache__/
 *.py[cod]
+*.egg-info/
