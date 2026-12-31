@@ -6799,6 +6799,430 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanDiscardedMap(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 89: uncleared-performance-measure (grafana/grafana #140201 af9902d8)
+  // Flags `performance.measure(...)` called inside a function/method/callback
+  // when the file never calls `clearMeasures(...)`. Every `performance.measure`
+  // appends an entry to the browser PerformanceTimeline buffer that is never
+  // GC'd until cleared, causing unbounded memory growth until the tab OOMs.
+  // -------------------------------------------------------------------------
+  if (/\bperformance\.measure\s*\(/.test(sourceText) && !/\bclearMeasures\b/.test(sourceText)) {
+    const scanPerfMeasure = (n, inFunction) => {
+      const nextInFn =
+        inFunction ||
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n);
+      if (
+        inFunction &&
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "performance" &&
+        n.expression.name.text === "measure"
+      ) {
+        push(
+          "uncleared-performance-measure",
+          "high",
+          n,
+          "`performance.measure(...)` inside a function without `performance.clearMeasures(...)` accumulates PerformanceTimeline entries indefinitely until the tab OOMs.",
+          "Call `performance.clearMeasures(name)` immediately after reading `.duration` (and `performance.clearMarks(...)` for temporary marks).",
+        );
+      }
+      ts.forEachChild(n, (c) => scanPerfMeasure(c, nextInFn));
+    };
+    scanPerfMeasure(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 90: hoc-call-in-react-render (grafana/grafana #139596 a065cbd3)
+  // Flags calling a React Higher-Order Component factory (`React.memo`, `memo`,
+  // `React.forwardRef`, `forwardRef`, `withErrorBoundary`, `withTheme`,
+  // `withTheme2`, `withRouter`) directly in a PascalCase React component render
+  // body. Creating a new component type on every render forces React to unmount
+  // and remount the entire subtree, losing state and re-running all effects.
+  // -------------------------------------------------------------------------
+  if (
+    /\b(?:memo|forwardRef|withErrorBoundary|withTheme2?|withRouter)\s*\(/.test(sourceText) &&
+    (relPath.endsWith(".tsx") || relPath.endsWith(".jsx"))
+  ) {
+    const HOC_FACTORIES = new Set([
+      "memo",
+      "forwardRef",
+      "withErrorBoundary",
+      "withTheme",
+      "withTheme2",
+      "withRouter",
+    ]);
+
+    const isHocCall = (node) => {
+      if (!ts.isCallExpression(node)) return null;
+      if (ts.isIdentifier(node.expression) && HOC_FACTORIES.has(node.expression.text)) {
+        return node.expression.text;
+      }
+      if (
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "React" &&
+        (node.expression.name.text === "memo" || node.expression.name.text === "forwardRef")
+      ) {
+        return `React.${node.expression.name.text}`;
+      }
+      return null;
+    };
+
+    const containsJsx = (node) => {
+      let found = false;
+      const walk = (c) => {
+        if (!c || found) return;
+        if (ts.isJsxElement(c) || ts.isJsxSelfClosingElement(c) || ts.isJsxFragment(c)) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return found;
+    };
+
+    const checkComponentRenderBody = (body) => {
+      if (!body) return;
+      const walkRender = (c) => {
+        if (!c) return;
+        // Stop descending into nested functions/arrows/classes (e.g. useMemo callbacks, event handlers, helper factories)
+        if (
+          c !== body &&
+          (ts.isFunctionDeclaration(c) ||
+            ts.isFunctionExpression(c) ||
+            ts.isArrowFunction(c) ||
+            ts.isClassDeclaration(c) ||
+            ts.isClassExpression(c))
+        ) {
+          return;
+        }
+        const hocName = isHocCall(c);
+        if (hocName) {
+          push(
+            "hoc-call-in-react-render",
+            "high",
+            c,
+            `Calling HOC factory \`${hocName}(...)\` directly inside a React component render body creates a new component identity every render, remounting the entire subtree.`,
+            "Move the HOC call to module scope (or registration time) so the wrapped component type stays stable across renders.",
+          );
+          return;
+        }
+        ts.forEachChild(c, walkRender);
+      };
+      walkRender(body);
+    };
+
+    const scanComponents = (n) => {
+      if (
+        ts.isFunctionDeclaration(n) &&
+        n.name &&
+        /^[A-Z][A-Za-z0-9]*$/.test(n.name.text) &&
+        n.body &&
+        containsJsx(n.body)
+      ) {
+        checkComponentRenderBody(n.body);
+      } else if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        /^[A-Z][A-Za-z0-9]*$/.test(n.name.text) &&
+        n.initializer
+      ) {
+        let fn = n.initializer;
+        // Only unwrap memo(...) / React.memo(...) / forwardRef(...) / React.forwardRef(...)
+        // at declaration level — never unwrap useMemo(() => memo(...))!
+        if (
+          ts.isCallExpression(fn) &&
+          fn.arguments.length >= 1 &&
+          (ts.isArrowFunction(fn.arguments[0]) || ts.isFunctionExpression(fn.arguments[0]))
+        ) {
+          const callee = fn.expression;
+          const isReactWrapper =
+            (ts.isIdentifier(callee) && (callee.text === "memo" || callee.text === "forwardRef")) ||
+            (ts.isPropertyAccessExpression(callee) &&
+              ts.isIdentifier(callee.expression) &&
+              callee.expression.text === "React" &&
+              (callee.name.text === "memo" || callee.name.text === "forwardRef"));
+          if (isReactWrapper) {
+            fn = fn.arguments[0];
+          }
+        }
+        if ((ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && containsJsx(fn.body)) {
+          checkComponentRenderBody(fn.body);
+        }
+      }
+      ts.forEachChild(n, scanComponents);
+    };
+    scanComponents(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 91: rhf-watch-from-form-context (grafana/grafana #136964 01812638a)
+  // Flags destructuring `watch` from `useFormContext()` (react-hook-form) and
+  // calling `watch(...)` in the render body. Calling `watch()` from
+  // `useFormContext()` subscribes at the FormProvider root and re-renders the
+  // entire form on every watched field change; use `useWatch({ control, name })`
+  // to isolate re-renders to the reading component.
+  // -------------------------------------------------------------------------
+  if (
+    /\buseFormContext\b/.test(sourceText) &&
+    /\bwatch\b/.test(sourceText) &&
+    /['"]react-hook-form['"]/.test(sourceText)
+  ) {
+    const scanFormContextWatch = (n) => {
+      if (
+        (ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) &&
+        n.body &&
+        ts.isBlock(n.body)
+      ) {
+        const watchNames = new Set();
+        const formObjNames = new Set();
+        for (const stmt of n.body.statements) {
+          if (!ts.isVariableStatement(stmt)) continue;
+          for (const decl of stmt.declarationList.declarations) {
+            if (!decl.initializer || !ts.isCallExpression(decl.initializer)) continue;
+            const callee = decl.initializer.expression;
+            const isUseFormCtx =
+              (ts.isIdentifier(callee) && callee.text === "useFormContext") ||
+              (ts.isPropertyAccessExpression(callee) && callee.name.text === "useFormContext");
+            if (!isUseFormCtx) continue;
+            if (ts.isObjectBindingPattern(decl.name)) {
+              for (const el of decl.name.elements) {
+                const propName = el.propertyName
+                  ? ts.isIdentifier(el.propertyName)
+                    ? el.propertyName.text
+                    : null
+                  : ts.isIdentifier(el.name)
+                    ? el.name.text
+                    : null;
+                if (propName === "watch" && ts.isIdentifier(el.name)) {
+                  watchNames.add(el.name.text);
+                }
+              }
+            } else if (ts.isIdentifier(decl.name)) {
+              formObjNames.add(decl.name.text);
+            }
+          }
+        }
+
+        if (watchNames.size > 0 || formObjNames.size > 0) {
+          let reported = false;
+          const walkRenderBody = (c) => {
+            if (!c || reported) return;
+            // Do not descend into nested functions (useEffect/useCallback/event handlers)
+            if (
+              c !== n.body &&
+              (ts.isFunctionDeclaration(c) || ts.isFunctionExpression(c) || ts.isArrowFunction(c))
+            ) {
+              return;
+            }
+            if (ts.isCallExpression(c)) {
+              const isWatchCall =
+                (ts.isIdentifier(c.expression) && watchNames.has(c.expression.text)) ||
+                (ts.isPropertyAccessExpression(c.expression) &&
+                  ts.isIdentifier(c.expression.expression) &&
+                  formObjNames.has(c.expression.expression.text) &&
+                  c.expression.name.text === "watch");
+              if (isWatchCall) {
+                // Skip callback subscription overload: watch((data, info) => ...)
+                const firstArg = c.arguments[0];
+                if (
+                  firstArg &&
+                  (ts.isArrowFunction(firstArg) || ts.isFunctionExpression(firstArg))
+                ) {
+                  return;
+                }
+                reported = true;
+                push(
+                  "rhf-watch-from-form-context",
+                  "high",
+                  c,
+                  "Calling `watch()` from `useFormContext()` in render subscribes at the form root and re-renders the entire form on every change.",
+                  "Replace with `useWatch({ control, name })` from `react-hook-form` so only this component re-renders.",
+                );
+                return;
+              }
+            }
+            ts.forEachChild(c, walkRenderBody);
+          };
+          walkRenderBody(n.body);
+        }
+      }
+      ts.forEachChild(n, scanFormContextWatch);
+    };
+    scanFormContextWatch(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 92: sort-comparator-linear-scan (grafana/grafana #137611 7708ab649)
+  // Flags linear array scans (`.includes()`, `.indexOf()`, `.lastIndexOf()`,
+  // `.find()`, `.findIndex()`) on an outer array using a comparator parameter
+  // inside `.sort((a, b) => ...)` / `.toSorted((a, b) => ...)`. Turns
+  // O(N log N) sorting into O(N * M * log N).
+  // -------------------------------------------------------------------------
+  if (/\.(?:sort|toSorted)\s*\(/.test(sourceText)) {
+    const LINEAR_SCAN_METHODS = new Set([
+      "includes",
+      "indexOf",
+      "lastIndexOf",
+      "find",
+      "findIndex",
+    ]);
+
+    const collectSortParamNames = (fn) => {
+      const names = new Set();
+      for (const p of fn.parameters) {
+        if (ts.isIdentifier(p.name)) names.add(p.name.text);
+        else if (ts.isObjectBindingPattern(p.name) || ts.isArrayBindingPattern(p.name)) {
+          for (const el of p.name.elements) {
+            if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) names.add(el.name.text);
+          }
+        }
+      }
+      return names;
+    };
+
+    const refsAnyParam = (node, paramNames) => {
+      let used = false;
+      const walk = (c) => {
+        if (!c || used) return;
+        if (ts.isIdentifier(c) && paramNames.has(c.text)) {
+          if (
+            !(ts.isPropertyAccessExpression(c.parent) && c.parent.name === c) &&
+            !(ts.isPropertyAssignment(c.parent) && c.parent.name === c)
+          ) {
+            used = true;
+            return;
+          }
+        }
+        ts.forEachChild(c, walk);
+      };
+      walk(node);
+      return used;
+    };
+
+    const unwrapExpr = (expr) => {
+      let cur = expr;
+      while (cur) {
+        if (
+          ts.isAsExpression(cur) ||
+          ts.isSatisfiesExpression(cur) ||
+          ts.isParenthesizedExpression(cur) ||
+          ts.isTypeAssertionExpression(cur)
+        ) {
+          cur = cur.expression;
+        } else if (
+          ts.isCallExpression(cur) &&
+          ts.isPropertyAccessExpression(cur.expression) &&
+          ts.isIdentifier(cur.expression.expression) &&
+          cur.expression.expression.text === "Object" &&
+          cur.expression.name.text === "freeze" &&
+          cur.arguments.length >= 1
+        ) {
+          cur = cur.arguments[0];
+        } else {
+          break;
+        }
+      }
+      return cur;
+    };
+
+    // Collect const identifiers bound to small static array literals (<= 12 elements)
+    // so tiny constant priority/phase tables (e.g. `const PHASES = ['a', 'b', 'c'] as const`)
+    // are not flagged as unbounded O(N * M * log N) scans.
+    const smallStaticArrays = new Set();
+    const collectSmallArrays = (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        const inner = unwrapExpr(node.initializer);
+        if (ts.isArrayLiteralExpression(inner) && inner.elements.length <= 12) {
+          smallStaticArrays.add(node.name.text);
+        }
+      }
+      ts.forEachChild(node, collectSmallArrays);
+    };
+    collectSmallArrays(sf);
+
+    const isTinyStaticLiteral = (expr) => {
+      const inner = unwrapExpr(expr);
+      if (
+        ts.isStringLiteral(inner) ||
+        ts.isNoSubstitutionTemplateLiteral(inner) ||
+        ts.isTemplateExpression(inner)
+      ) {
+        return true;
+      }
+      if (ts.isArrayLiteralExpression(inner) && inner.elements.length <= 12) {
+        return true;
+      }
+      if (ts.isIdentifier(inner)) {
+        if (smallStaticArrays.has(inner.text)) return true;
+        // Upper-snake-case imported constant order/phase tables (e.g. LAYER_ORDER, PHASES)
+        // are small static enums, not unbounded user-data arrays.
+        if (/^[A-Z][A-Z0-9_]{2,}$/.test(inner.text)) return true;
+      }
+      return false;
+    };
+
+    const scanSortLinearScan = (n) => {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        (n.expression.name.text === "sort" || n.expression.name.text === "toSorted") &&
+        n.arguments.length >= 1
+      ) {
+        const cb = n.arguments[0];
+        if ((ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && cb.parameters.length >= 2) {
+          const paramNames = collectSortParamNames(cb);
+          if (paramNames.size > 0) {
+            let reported = false;
+            const walkBody = (c) => {
+              if (!c || reported) return;
+              if (
+                c !== cb &&
+                (ts.isArrowFunction(c) || ts.isFunctionExpression(c) || ts.isFunctionDeclaration(c))
+              ) {
+                return;
+              }
+              if (
+                ts.isCallExpression(c) &&
+                ts.isPropertyAccessExpression(c.expression) &&
+                LINEAR_SCAN_METHODS.has(c.expression.name.text) &&
+                c.arguments.length >= 1
+              ) {
+                const receiver = c.expression.expression;
+                const method = c.expression.name.text;
+                const arg0 = c.arguments[0];
+                if (
+                  !isTinyStaticLiteral(receiver) &&
+                  !refsAnyParam(receiver, paramNames) &&
+                  refsAnyParam(arg0, paramNames)
+                ) {
+                  reported = true;
+                  push(
+                    "sort-comparator-linear-scan",
+                    "high",
+                    c,
+                    `\`${receiver.getText(sf)}.${method}(...)\` inside \`.${n.expression.name.text}()\` comparator performs an O(M) linear scan on every comparison, turning sorting into O(N * M * log N).`,
+                    "Pre-index the lookup array into a `Set` or `Map<key, index>` in O(M) before calling `.sort()`.",
+                  );
+                  return;
+                }
+              }
+              ts.forEachChild(c, walkBody);
+            };
+            walkBody(cb.body);
+          }
+        }
+      }
+      ts.forEachChild(n, scanSortLinearScan);
+    };
+    scanSortLinearScan(sf);
+  }
+
   return findings;
 }
 

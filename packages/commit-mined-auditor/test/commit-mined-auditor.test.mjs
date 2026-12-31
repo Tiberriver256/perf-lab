@@ -2200,3 +2200,115 @@ export function createLineParserGood() {
     },
   );
 });
+
+test("grafana-mined rules (Rules 89-92): uncleared-performance-measure, hoc-call-in-react-render, rhf-watch-from-form-context, sort-comparator-linear-scan", () => {
+  withTempRepo(
+    {
+      "grafana-bad.tsx": `
+import React from "react";
+import { useFormContext } from "react-hook-form";
+import { withErrorBoundary } from "@grafana/ui";
+
+export function recordDashboardLoad(startMark: string) {
+  const m = performance.measure("dashboard_load", startMark);
+  return m.duration;
+}
+
+export function ExtensionSlot({ Inner, ...props }: { Inner: React.ComponentType<any> }) {
+  const Wrapped = withErrorBoundary(Inner, { title: "Error" });
+  return <Wrapped {...props} />;
+}
+
+export function AnnotationsStep() {
+  const { watch } = useFormContext();
+  const annotations = watch("annotations");
+  return <div>{String(annotations)}</div>;
+}
+
+export function sortDataSources(
+  items: Array<{ uid: string; name: string }>,
+  favoriteUids: string[],
+) {
+  return [...items].sort((a, b) => {
+    const aFav = favoriteUids.includes(a.uid) ? 0 : 1;
+    const bFav = favoriteUids.includes(b.uid) ? 0 : 1;
+    return aFav - bFav;
+  });
+}
+`,
+      "grafana-good.tsx": `
+import React from "react";
+import { useFormContext, useWatch } from "react-hook-form";
+import { withErrorBoundary } from "@grafana/ui";
+
+export function recordDashboardLoadGood(startMark: string) {
+  const m = performance.measure("dashboard_load", startMark);
+  performance.clearMeasures("dashboard_load");
+  return m.duration;
+}
+
+const BaseInner = (props: { label: string }) => <span>{props.label}</span>;
+const WrappedInner = withErrorBoundary(BaseInner, { title: "Error" });
+
+export function ExtensionSlotGood(props: { label: string }) {
+  return <WrappedInner {...props} />;
+}
+
+export function MemoizedWrapperGood(props: { label: string }) {
+  const Wrapper = React.useMemo(
+    () => React.memo(({ text }: { text: string }) => <div>{text}</div>),
+    [],
+  );
+  return <Wrapper text={props.label} />;
+}
+
+const STAGE_ORDER = ["init", "run", "done"] as const;
+
+export function sortByStageGood(items: Array<{ stage: string }>) {
+  return [...items].sort(
+    (a, b) => STAGE_ORDER.indexOf(a.stage as any) - STAGE_ORDER.indexOf(b.stage as any),
+  );
+}
+
+export function AnnotationsStepGood() {
+  const { control } = useFormContext();
+  const annotations = useWatch({ control, name: "annotations" });
+  return <div>{String(annotations)}</div>;
+}
+
+export function sortDataSourcesGood(
+  items: Array<{ uid: string; name: string }>,
+  favoriteUids: string[],
+) {
+  const favSet = new Set(favoriteUids);
+  return [...items].sort((a, b) => {
+    const aFav = favSet.has(a.uid) ? 0 : 1;
+    const bFav = favSet.has(b.uid) ? 0 : 1;
+    return aFav - bFav;
+  });
+}
+
+export function sortByStaticOrderGood(items: Array<{ kind: string }>) {
+  return [...items].sort(
+    (a, b) => ["error", "warn", "info"].indexOf(a.kind) - ["error", "warn", "info"].indexOf(b.kind),
+  );
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("grafana-bad.tsx"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("grafana-good.tsx"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("uncleared-performance-measure"), true);
+      assert.equal(rules.has("hoc-call-in-react-render"), true);
+      assert.equal(rules.has("rhf-watch-from-form-context"), true);
+      assert.equal(rules.has("sort-comparator-linear-scan"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
