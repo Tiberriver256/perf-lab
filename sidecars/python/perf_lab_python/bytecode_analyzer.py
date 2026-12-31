@@ -578,6 +578,42 @@ def _walk_code_object(
                             )
                         break
 
+        # Rule 23 (bytecode, Escalation Round 2): `.count(...)` inside a natural loop (O(N^2))
+        elif op in {"LOAD_METHOD", "LOAD_ATTR"} and ins.argval == "count":
+            if idx >= 1 and instructions[idx - 1].opname in {"LOAD_FAST", "LOAD_NAME"}:
+                recv = str(instructions[idx - 1].argval)
+                if recv not in str_locals:
+                    if any(
+                        instructions[k].opname.startswith("CALL")
+                        for k in range(idx + 1, min(len(instructions), idx + 5))
+                    ):
+                        emit(
+                            rule="pybc-list-count-in-loop",
+                            severity="high",
+                            score=86,
+                            line=cur_line,
+                            message=f"CPython bytecode invokes `{recv}.count(...)` inside a natural loop (O(N^2) linear scan).",
+                            fix=f"Precompute `collections.Counter({recv})` or a `set` before the loop.",
+                        )
+
+        # Rule 24 (bytecode, Escalation Round 2): `del seq[0]` inside a natural loop (O(N^2) list shift)
+        elif op == "DELETE_SUBSCR" and idx >= 2:
+            if (
+                instructions[idx - 1].opname == "LOAD_CONST"
+                and type(instructions[idx - 1].argval) is int
+                and instructions[idx - 1].argval == 0
+                and instructions[idx - 2].opname in {"LOAD_FAST", "LOAD_NAME"}
+                and str(instructions[idx - 2].argval) not in outer_set_or_dict_locals
+            ):
+                emit(
+                    rule="pybc-front-slice-delete-in-loop",
+                    severity="critical",
+                    score=90,
+                    line=cur_line,
+                    message=f"CPython bytecode executes `del {instructions[idx - 2].argval}[0]` inside a natural loop (O(N^2) element shift).",
+                    fix="Use `collections.deque.popleft()` or an index cursor instead of deleting index 0.",
+                )
+
     # Recursively inspect nested compiled code objects (functions, methods, classes)
     for const in code.co_consts:
         if isinstance(const, types.CodeType):

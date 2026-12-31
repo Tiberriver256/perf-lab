@@ -95,6 +95,16 @@ from .ast_escalation_r1_rules import (
     check_r1_if,
     check_r1_while,
 )
+from .ast_escalation_r2_rules import (
+    check_r2_assign,
+    check_r2_call,
+    check_r2_comprehension,
+    check_r2_delete,
+    check_r2_expr,
+    check_r2_func,
+    check_r2_loop_body,
+    check_r2_subscript,
+)
 
 
 @dataclass(slots=True)
@@ -417,6 +427,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
 
         check_data_science_func(self, node)
         check_wave3_func(self, node)
+        check_r2_func(self, node)
         self.generic_visit(node)
 
         if is_async:
@@ -481,6 +492,10 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave3_boolop(self, node)
         self.generic_visit(node)
 
+    def visit_Delete(self, node: ast.Delete) -> None:
+        check_r2_delete(self, node)
+        self.generic_visit(node)
+
     def visit_For(self, node: ast.For) -> None:
         self.visit(node.iter)
         check_core_for(self, node)
@@ -491,6 +506,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave7_9_loop_body(self, node)
         check_wave13_15_for(self, node)
         check_r1_for(self, node)
+        check_r2_loop_body(self, node)
         added_vars: list[str] = []
         added_range_vars: list[str] = []
         is_range_iter = (
@@ -526,6 +542,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave7_9_loop_body(self, node)
         check_wave13_15_for(self, node)
         check_r1_for(self, node)
+        check_r2_loop_body(self, node)
         added_vars: list[str] = []
         if isinstance(node.target, ast.Name) and node.target.id not in self.active_loop_vars:
             self.active_loop_vars.add(node.target.id)
@@ -544,6 +561,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave1_loop_body(self, node)
         check_wave7_9_loop_body(self, node)
         check_r1_while(self, node)
+        check_r2_loop_body(self, node)
         self.loop_depth += 1
         for stmt in node.body:
             self.visit(stmt)
@@ -566,6 +584,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave3_assign(self, node)
         check_wave4_6_assign(self, node)
         check_wave10_12_assign(self, node)
+        check_r2_assign(self, node)
         self._assign_target_stack.append(target_names)
         try:
             self.generic_visit(node)
@@ -595,6 +614,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
 
     def visit_Expr(self, node: ast.Expr) -> None:
         check_async_io_expr(self, node)
+        check_r2_expr(self, node)
         self.generic_visit(node)
 
     def visit_Await(self, node: ast.Await) -> None:
@@ -617,6 +637,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave3_subscript(self, node)
         check_wave10_12_subscript(self, node)
         check_wave16_18_subscript(self, node)
+        check_r2_subscript(self, node)
         self.generic_visit(node)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
@@ -624,6 +645,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave7_9_comprehension(self, node)
         check_wave16_18_comprehension(self, node)
         check_r1_comprehension(self, node)
+        check_r2_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_SetComp(self, node: ast.SetComp) -> None:
@@ -631,6 +653,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave7_9_comprehension(self, node)
         check_wave16_18_comprehension(self, node)
         check_r1_comprehension(self, node)
+        check_r2_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
@@ -638,6 +661,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave7_9_comprehension(self, node)
         check_wave16_18_comprehension(self, node)
         check_r1_comprehension(self, node)
+        check_r2_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
@@ -645,6 +669,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave7_9_comprehension(self, node)
         check_wave16_18_comprehension(self, node)
         check_r1_comprehension(self, node)
+        check_r2_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -661,6 +686,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave13_15_call(self, node)
         check_wave16_18_call(self, node)
         check_r1_call(self, node)
+        check_r2_call(self, node)
         self.generic_visit(node)
 
 

@@ -145,7 +145,18 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-hashlib-concat-bytes", AST_TOOL, "allocations", "high", "Concatenating byte buffers (a + b) inside hashlib.<alg>() copies the full payload; use incremental .update()"),
     RuleDescriptor("py-truthy-listcomp-in-cond", AST_TOOL, "allocations", "high", "Using a list comprehension directly as a boolean condition materializes all matches instead of short-circuiting with any()"),
     RuleDescriptor("py-name-dedup-restart-counter", AST_TOOL, "algorithms", "high", "Resetting collision counter n = 1/2 before a while membership probe inside an outer loop causes O(K^2) linear probing"),
-    # CPython Bytecode CFG Natural-Loop rules (22)
+    # Escalation Round 2 AST rules (10) — Django, SQLAlchemy, Mypy, Pandas
+    RuleDescriptor("py-reduce-logical-and-or", AST_TOOL, "algorithms", "high", "functools.reduce(lambda a, b: a and/or b, ...) never short-circuits and calls a Python lambda per element; use all()/any()"),
+    RuleDescriptor("py-list-count-in-loop", AST_TOOL, "collections", "high", "Calling seq.count(x) inside a loop or comprehension scans linearly every iteration (O(N^2)); precompute Counter/set"),
+    RuleDescriptor("py-list-materialize-before-slice", AST_TOOL, "allocations", "high", "list(iter)[:k] / tuple(iter)[:k] materializes the entire iterable solely to keep k elements; use itertools.islice()"),
+    RuleDescriptor("py-str-split-slice-without-maxsplit", AST_TOOL, "strings", "high", "s.split()[:k] without maxsplit tokenizes the entire string solely for the first k tokens; pass maxsplit=k"),
+    RuleDescriptor("py-dict-get-eager-call-default", AST_TOOL, "allocations", "high", "d.get(k, call(...)) inside a loop eagerly evaluates call(...) on every cache hit; guard with 'if k in d'"),
+    RuleDescriptor("py-write-only-visited-set", AST_TOOL, "algorithms", "critical", "Graph/BFS visited/seen set populated in a loop but never read causes redundant exponential/quadratic re-expansion"),
+    RuleDescriptor("py-front-slice-delete-in-loop", AST_TOOL, "collections", "critical", "Deleting from the front of a list (del seq[0] / del seq[:k] / seq[:k] = []) inside a loop shifts all elements O(N^2)"),
+    RuleDescriptor("py-nested-loop-del-by-index", AST_TOOL, "collections", "high", "del list_var[idx] inside nested loops shifts tail elements O(N) per match (O(N^2)-O(N^3)); use a set/Counter"),
+    RuleDescriptor("py-noop-regex-sub-identity", AST_TOOL, "regex", "high", "Calling regex .sub(...) as a standalone statement discards the allocated output string; use .finditer()"),
+    RuleDescriptor("py-loop-invariant-collection-clear-rebuild", AST_TOOL, "collections", "high", "Clearing an outer container with .clear() and repopulating it inside a loop rebuilds O(N^2); update incrementally"),
+    # CPython Bytecode CFG Natural-Loop rules (24)
     RuleDescriptor("pybc-closure-or-func-alloc-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython MAKE_FUNCTION inside a natural loop allocates a function/closure object per iteration"),
     RuleDescriptor("pybc-class-def-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython LOAD_BUILD_CLASS inside a natural loop dynamically creates a class per iteration"),
     RuleDescriptor("pybc-import-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython IMPORT_NAME inside a natural loop repeats module import lookup per iteration"),
@@ -168,6 +179,8 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("pybc-star-unpack-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode LIST_EXTEND rebuilding outer list [*acc, ...] inside a natural loop (O(N^2))"),
     RuleDescriptor("pybc-dir-membership-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode calling dir(obj) followed by CONTAINS_OP inside a natural loop (O(A log A))"),
     RuleDescriptor("pybc-set-construct-in-loop-membership", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode calling set()/frozenset() immediately before CONTAINS_OP inside a natural loop (O(N*M))"),
+    RuleDescriptor("pybc-list-count-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking .count(...) inside a natural loop (O(N^2) linear scan)"),
+    RuleDescriptor("pybc-front-slice-delete-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython bytecode executing DELETE_SUBSCR at index 0 inside a natural loop (O(N^2) list shift)"),
     # Symbolic CPU & tracemalloc Allocation Scaling rules (2)
     RuleDescriptor("py-symbolic-superlinear-cpu", SYMBOLIC_TOOL, "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),
     RuleDescriptor("py-symbolic-superlinear-alloc", SYMBOLIC_TOOL, "scaling", "critical", "Measured tracemalloc heap allocation scaling exponent alpha_alloc >= 1.75 (superlinear)"),
