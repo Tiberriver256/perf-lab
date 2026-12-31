@@ -1,0 +1,1074 @@
+namespace rustprof
+
+test "analyze_build_health scores clean optimized workspace at 100" {
+  let cargo_toml = """
+[workspace]
+members = ["app"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+"""
+  let cargo_cfg = """
+[build]
+rustc-wrapper = "sccache"
+
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent { crate_name: "app", category: CAT_COMPILE, operation: "compile", rss_kb: 256_000, duration_us: 1_200_000, cpu_us: 2_400_000 },
+  ]
+  let rep = analyze_build_health("/ws/clean", cargo_toml, cargo_cfg, events, .None)
+  assert rep.workspace_dir == "/ws/clean"
+  assert rep.health_score == 100
+  assert rep.critical_count == 0
+  assert rep.high_count == 0
+  assert rep.medium_count == 0
+  assert rep.info_count == 0
+  assert rep.checks.is_empty()
+
+  let txt = render_doctor_report(rep, false)
+  assert txt.contains("100/100")
+  assert txt.contains("No issues detected.")
+}
+
+test "analyze_build_health catches unoptimized config, OOM, misplaced deps, duplicates, bottleneck, churn, and lock wait" {
+  let cargo_toml = """
+[package]
+name = "demo"
+version = "0.1.0"
+"""
+  let cargo_cfg = ""
+
+  let events: Vec<TraceEvent> = [
+    TraceEvent { process: "rustc", crate_name: "mega_crate", category: CAT_COMPILE, operation: "compile", rss_kb: 2_500_000, duration_us: 8_000_000, cpu_us: 16_000_000, ts_us: 0 },
+    TraceEvent { process: "rustc", crate_name: "mid_crate", category: CAT_COMPILE, operation: "compile", rss_kb: 1_200_000, duration_us: 4_000_000, cpu_us: 8_000_000, ts_us: 8_000_000 },
+    TraceEvent { process: "rustc", crate_name: "churny", category: CAT_COMPILE, operation: "compile", rss_kb: 100_000, duration_us: 500_000, ts_us: 12_000_000 },
+    TraceEvent { process: "rustc", crate_name: "churny", category: CAT_COMPILE, operation: "compile", rss_kb: 100_000, duration_us: 500_000, ts_us: 12_500_000 },
+    TraceEvent { process: "rustc", crate_name: "churny", category: CAT_COMPILE, operation: "compile", rss_kb: 100_000, duration_us: 500_000, ts_us: 13_000_000 },
+    TraceEvent { process: "rustc", crate_name: "___", category: CAT_COMPILE, operation: "compile", rss_kb: 10_000, duration_us: 1_000 },
+    TraceEvent { process: "rustc", crate_name: "___", category: CAT_COMPILE, operation: "compile", rss_kb: 10_000, duration_us: 1_000 },
+    TraceEvent { process: "rustc", crate_name: "___", category: CAT_COMPILE, operation: "compile", rss_kb: 10_000, duration_us: 1_000 },
+    TraceEvent { process: "cargo", crate_name: "", category: CAT_PROCESS, operation: "lock_wait", duration_us: 3_500_000 },
+  ]
+
+  let audit = CargoAuditReport {
+    workspace_crates: 4,
+    resolved_packages: 250,
+    findings: [
+      DepFinding {
+        severity: "HIGH",
+        kind: "TEST_ONLY_DEP",
+        workspace_crate: "solidcraft-mcp",
+        dependency: "solidcraft-viewport-gpu",
+        exclusive_crates: 42,
+        exclusive_time_us: 12_000_000,
+        prod_refs: 0,
+        test_refs: 3,
+      },
+    ],
+    duplicates: [
+      DuplicateCrate { name: "windows-sys", version_count: 4, versions: ["0.42.0", "0.45.0", "0.48.0", "0.52.0"] },
+    ],
+    bottlenecks: [
+      BottleneckCrate { name: "syn", version: "2.0.90", kind: "proc-macro", downstream_crates: 145 },
+    ],
+  }
+
+  let rep = analyze_build_health("/ws/heavy", cargo_toml, cargo_cfg, events, .Some(audit))
+  assert rep.critical_count == 1
+  assert rep.high_count == 4
+  assert rep.medium_count == 4
+  assert rep.info_count == 1
+  assert rep.health_score == 8
+
+  // Verify sorting: CRITICAL first, then HIGH, then MEDIUM, then INFO
+  assert rep.checks[0].severity == "CRITICAL"
+  assert rep.checks[0].id == "HIGH_PEAK_RSS"
+  assert rep.checks[0].evidence.contains("mega_crate")
+  assert rep.checks[rep.checks.len() - 1].severity == "INFO"
+  assert rep.checks[rep.checks.len() - 1].id == "NO_SCCACHE"
+
+  let txt = render_doctor_report(rep, false)
+  assert txt.contains("PATH TO 80% FASTER BUILD")
+  assert txt.contains("LINKER_DEFAULT_LD")
+  assert txt.contains("DEV_PROFILE_DEBUGINFO")
+  assert txt.contains("NO_SCCACHE")
+  assert txt.contains("MISPLACED_TEST_ONLY_DEP")
+  assert txt.contains("solidcraft-mcp -> solidcraft-viewport-gpu")
+  assert txt.contains("DUPLICATE_CRATE_VERSIONS")
+  assert txt.contains("windows-sys (4x)")
+  assert txt.contains("SERIALIZATION_BOTTLENECK")
+  assert txt.contains("HIGH_PEAK_RSS")
+  assert txt.contains("mid_crate")
+  assert txt.contains("REBUILD_CHURN")
+  assert txt.contains("churny")
+  assert !txt.contains("`___`")
+  assert txt.contains("CARGO_LOCK_WAIT")
+  assert txt.contains("CARGO_TARGET_DIR")
+}
+
+test "metadata-only cargo_check crate emits MONOLITH_FRONTEND_BOTTLENECK and never recommends opt-level" {
+  let cargo_toml = """
+[package]
+name = "kernel"
+version = "0.1.0"
+
+[features]
+default = ["full"]
+kernel-stub = []
+"""
+  let cargo_cfg = """
+[build]
+rustc-wrapper = "sccache"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "solid_kernel",
+      stage: "cargo_check",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 18_000_000,
+      cpu_us: 17_800_000,
+      details: "emit=meta opt=2 dbg=1 incr=0",
+    },
+    TraceEvent {
+      process: "rustc",
+      crate_name: "leaf_crate",
+      stage: "cargo_check",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 18_000_000,
+      duration_us: 2_000_000,
+      cpu_us: 2_000_000,
+      details: "emit=meta opt=0 dbg=0 incr=1",
+    },
+  ]
+
+  let rep = analyze_build_health("/ws/meta", cargo_toml, cargo_cfg, events, .None)
+  let found_monolith = false
+  let found_dev_opt = false
+  let found_stub_bypass = false
+  let found_threads = false
+  for ch in rep.checks {
+    if ch.id == "MONOLITH_FRONTEND_BOTTLENECK" {
+      found_monolith = true
+      assert ch.severity == "CRITICAL"
+      assert ch.fix_snippet.contains("--no-default-features --features kernel-stub")
+      assert ch.fix_snippet.contains("RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"-Z threads=2\"")
+      assert ch.fix_snippet.contains("CARGO_INCREMENTAL=1")
+      assert !ch.fix_snippet.contains("opt-level = 1")
+      assert !ch.fix_snippet.contains("opt-level = 0")
+    }
+    if ch.id == "DEV_OPT_LEVEL_BURNING_TIME" {
+      found_dev_opt = true
+    }
+    if ch.id == "FEATURE_GATE_BYPASS" {
+      found_stub_bypass = true
+      assert ch.action_cmd == "cargo check --no-default-features --features kernel-stub"
+    }
+    if ch.id == "PARALLEL_FRONTEND_THREADS" {
+      found_threads = true
+      assert ch.fix_snippet.contains("RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"-Z threads=2\"")
+    }
+  }
+  assert found_monolith
+  assert !found_dev_opt
+  assert found_stub_bypass
+  assert found_threads
+}
+
+test "codegen crate with opt>=2 emits DEV_OPT_LEVEL_BURNING_TIME with exact opt-level=0 snippet" {
+  let cargo_toml = """
+[profile.dev]
+debug = "line-tables-only"
+"""
+  let cargo_cfg = """
+[build]
+rustc-wrapper = "sccache"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "heavy_math",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 10_000_000,
+      cpu_us: 30_000_000,
+      details: "emit=codegen opt=2 dbg=2 incr=0",
+    },
+  ]
+
+  let rep = analyze_build_health("/ws/codegen", cargo_toml, cargo_cfg, events, .None)
+  let found = false
+  for ch in rep.checks {
+    if ch.id == "DEV_OPT_LEVEL_BURNING_TIME" {
+      found = true
+      assert ch.fix_snippet.contains("[profile.dev.package.heavy-math]")
+      assert ch.fix_snippet.contains("opt-level = 0")
+    }
+  }
+  assert found
+}
+
+test "Cargo.toml quick-checks detect PHANTOM_BUILD_DEPS and EXCLUDED_LOCAL_OPT_TRAP" {
+  let root_toml = """
+[workspace]
+members = ["crates/math"]
+exclude = ["vendor/local_fork"]
+
+[profile.dev.package."*"]
+opt-level = 2
+"""
+  let member_toml = """
+[package]
+name = "math"
+version = "0.1.0"
+
+[build-dependencies]
+syn = "2.0"
+serde = "1.0"
+"""
+  let p_some = build_phantom_build_deps_check("crates/math", member_toml, false)
+  assert p_some is .Some(_)
+  if p_some is .Some(chk) {
+    assert chk.id == "PHANTOM_BUILD_DEPS"
+    assert chk.evidence.contains("crates/math/Cargo.toml")
+    assert chk.evidence.contains("syn")
+    assert chk.evidence.contains("serde")
+  }
+  let p_none = build_phantom_build_deps_check("crates/math", member_toml, true)
+  assert p_none is .None
+
+  let rep = analyze_build_health("/ws/trap", root_toml, "", [], .None)
+  let found_trap = false
+  for ch in rep.checks {
+    if ch.id == "EXCLUDED_LOCAL_OPT_TRAP" {
+      found_trap = true
+      assert ch.severity == "HIGH"
+    }
+  }
+  assert found_trap
+}
+
+test "waterfall action plan sorts by wall saved and caps diminishing-remainder savings <= 95%" {
+  let cargo_toml = """
+[workspace]
+members = ["app"]
+exclude = ["ext/pkg"]
+
+[features]
+kernel-stub = []
+
+[profile.dev.package."*"]
+opt-level = 2
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "big_front",
+      stage: "cargo_check",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 30_000_000,
+      cpu_us: 29_500_000,
+      details: "emit=meta opt=2 dbg=1 incr=0",
+    },
+    TraceEvent {
+      process: "rustc",
+      crate_name: "big_cg",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 30_000_000,
+      duration_us: 10_000_000,
+      cpu_us: 25_000_000,
+      details: "emit=codegen opt=3 dbg=2 incr=0",
+    },
+  ]
+
+  let rep = analyze_build_health("/ws/waterfall", cargo_toml, "", events, .None)
+  assert rep.build_wall_us == 40_000_000
+  assert rep.critical_path_us == 40_000_000
+  assert rep.projected_savings_pct > 0
+  assert rep.projected_savings_pct <= 95
+  assert rep.projected_wall_us < rep.build_wall_us
+  assert rep.action_plan.len() >= 3
+
+  // Verify ranks are strictly monotonic and descending by saved us
+  for i in 1..rep.action_plan.len() {
+    assert rep.action_plan[i].rank == rep.action_plan[i - 1].rank + 1
+    assert rep.action_plan[i].est_wall_saved_us <= rep.action_plan[i - 1].est_wall_saved_us
+  }
+
+  let txt = render_doctor_report(rep, false)
+  assert txt.contains("PATH TO 80% FASTER BUILD")
+  assert txt.contains("Baseline wall time  : 40.00s")
+  assert txt.contains("#1 [")
+  assert txt.contains("Est. savings: -")
+}
+
+test "render_doctor_json round-trips DoctorReport cleanly" {
+  let rep = analyze_build_health("/ws/json", "", "", [], .None)
+  let json_str = render_doctor_json(rep)
+  assert json_str.contains("\"LINKER_DEFAULT_LD\"")
+  assert json_str.contains("\"DEV_PROFILE_DEBUGINFO\"")
+  assert json_str.contains("\"NO_SCCACHE\"")
+
+  let decoded = try std.json.decode<DoctorReport>(json_str)
+  assert decoded is .Ok(_)
+  if decoded is .Ok(d) {
+    assert d == rep
+  }
+}
+
+test "run_doctor_on_workspace handles missing config files gracefully" {
+  let rep = provide { std.sys.MemFs() } { run_doctor_on_workspace("/nonexistent", [], .None, CiAuditReport {}, .None) }
+  assert rep.workspace_dir == "/nonexistent"
+  assert rep.high_count == 1
+  assert rep.medium_count == 1
+  assert rep.info_count == 1
+  assert rep.health_score == 82
+}
+
+test "doctor rules populate exact risk, effort, and risk_note metadata and safe projection" {
+  let cargo_toml = """
+[workspace]
+members = ["app"]
+exclude = ["ext/pkg"]
+
+[features]
+kernel-stub = []
+
+[profile.dev.package."*"]
+opt-level = 2
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "big_front",
+      stage: "cargo_check",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 30_000_000,
+      cpu_us: 29_500_000,
+      rss_kb: 2_500_000,
+      details: "emit=meta opt=2 dbg=1 incr=0",
+    },
+    TraceEvent {
+      process: "rustc",
+      crate_name: "big_cg",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 30_000_000,
+      duration_us: 10_000_000,
+      cpu_us: 25_000_000,
+      details: "emit=codegen opt=3 dbg=2 incr=0",
+    },
+    TraceEvent { process: "cargo", crate_name: "", category: CAT_PROCESS, operation: "lock_wait", duration_us: 2_000_000 },
+  ]
+  let audit = CargoAuditReport {
+    workspace_crates: 2,
+    resolved_packages: 150,
+    findings: [
+      DepFinding {
+        severity: "HIGH",
+        kind: "TEST_ONLY_DEP",
+        workspace_crate: "app",
+        dependency: "test_gpu",
+        exclusive_crates: 12,
+        exclusive_time_us: 4_000_000,
+        prod_refs: 0,
+        test_refs: 2,
+      },
+      DepFinding {
+        severity: "HIGH",
+        kind: "PHANTOM_BUILD_DEPS",
+        workspace_crate: "app",
+        dependency: "syn",
+        manifest_path: "/ws/risk/app/Cargo.toml",
+        recommendation: "No build.rs found",
+      },
+    ],
+    duplicates: [
+      DuplicateCrate { name: "win", version_count: 3, versions: ["0.1", "0.2", "0.3"] },
+    ],
+    bottlenecks: [
+      BottleneckCrate { name: "syn", version: "2.0", kind: "proc-macro", downstream_crates: 120 },
+    ],
+  }
+
+  let rep = analyze_build_health("/ws/risk", cargo_toml, "", events, .Some(audit))
+  let checked_count: u64 = 0
+  for ch in rep.checks {
+    match ch.id {
+      "LINKER_DEFAULT_LD" => {
+        assert ch.risk == "SAFE"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "Drop-in faster linker; identical runtime behavior."
+        checked_count += 1
+      },
+      "NO_SCCACHE" => {
+        assert ch.risk == "SAFE"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "Local disk compiler cache only (no remote cache server required); zero code or runtime changes."
+        checked_count += 1
+      },
+      "DEV_PROFILE_DEBUGINFO" => {
+        assert ch.risk == "SAFE"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "Keeps file/line backtraces; only removes local variable inspection in gdb/lldb."
+        checked_count += 1
+      },
+      "CARGO_LOCK_WAIT" => {
+        assert ch.risk == "SAFE"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "Isolates target dirs per worktree; uses extra disk space."
+        checked_count += 1
+      },
+      "MISPLACED_TEST_ONLY_DEP" => {
+        assert ch.risk == "LOW"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "0 prod refs found; verify with cargo check --lib and cargo test."
+        checked_count += 1
+      },
+      "DEV_OPT_LEVEL_BURNING_TIME" => {
+        assert ch.risk == "LOW"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "Dev profile only (release unaffected); lowers dev runtime speed for heavy math/test crates."
+        checked_count += 1
+      },
+      "EXCLUDED_LOCAL_OPT_TRAP" => {
+        assert ch.risk == "LOW"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "Dev profile only (release unaffected); lowers dev runtime speed for heavy math/test crates."
+        checked_count += 1
+      },
+      "PHANTOM_BUILD_DEPS" => {
+        assert ch.risk == "MEDIUM"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "Cuts cold targeted builds, but check if build-deps intentionally aligned features in a shared target dir."
+        checked_count += 1
+      },
+      "FEATURE_GATE_BYPASS" => {
+        assert ch.risk == "MEDIUM"
+        assert ch.effort == "LOW"
+        assert ch.risk_note == "Fastest dev loop, but skips stubbed subsystem code; run full features before merging."
+        checked_count += 1
+      },
+      "PARALLEL_FRONTEND_THREADS" => {
+        assert ch.risk == "MEDIUM"
+        assert ch.effort == "TRIVIAL"
+        assert ch.risk_note == "Uses unstable -Z threads via RUSTC_BOOTSTRAP=1; rare ICE risk and slightly higher peak RAM."
+        checked_count += 1
+      },
+      "DUPLICATE_CRATE_VERSIONS" => {
+        assert ch.risk == "LOW"
+        assert ch.effort == "MEDIUM"
+        assert ch.risk_note == "Requires Cargo.lock update or feature alignment; verify no semver breakage."
+        checked_count += 1
+      },
+      "MONOLITH_FRONTEND_BOTTLENECK" => {
+        assert ch.risk == "HIGH"
+        assert ch.effort == "HIGH"
+        assert ch.risk_note == "Architectural crate splitting or macro refactoring; high code churn."
+        checked_count += 1
+      },
+      "HIGH_PEAK_RSS" => {
+        assert ch.risk == "HIGH"
+        assert ch.effort == "HIGH"
+        assert ch.risk_note == "Architectural crate splitting or macro refactoring; high code churn."
+        checked_count += 1
+      },
+      "SERIALIZATION_BOTTLENECK" => {
+        assert ch.risk == "HIGH"
+        assert ch.effort == "HIGH"
+        assert ch.risk_note == "Architectural crate splitting or macro refactoring; high code churn."
+        checked_count += 1
+      },
+      _ => {},
+    }
+  }
+  assert checked_count >= 13
+
+  assert rep.safe_projected_wall_us > 0
+  assert rep.safe_projected_wall_us < rep.build_wall_us
+  assert rep.safe_projected_wall_us >= rep.projected_wall_us
+  assert rep.safe_projected_savings_pct > 0
+  assert rep.safe_projected_savings_pct <= rep.projected_savings_pct
+
+  let txt = render_doctor_report(rep, false)
+  assert txt.contains("Safe/Low-Risk Projected :")
+  assert txt.contains("All Levers Projected    :")
+  assert txt.contains("[RISK: SAFE | EFFORT: TRIVIAL]")
+  assert txt.contains("Risk: Enables Cargo incremental compilation for dev checks; cuts warm single-crate rebuilds to <3s with zero runtime impact.")
+  assert txt.contains("[Risk: HIGH | Effort: HIGH]")
+}
+
+test "filter_doctor_report_by_max_risk filters checks and rebuilds action plan and projections" {
+  let cargo_toml = """
+[workspace]
+members = ["app"]
+
+[features]
+kernel-stub = []
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "big_front",
+      stage: "cargo_check",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 30_000_000,
+      cpu_us: 29_500_000,
+      rss_kb: 2_500_000,
+      details: "emit=meta opt=2 dbg=1 incr=0",
+    },
+  ]
+  let rep = analyze_build_health("/ws/filter", cargo_toml, "", events, .None)
+
+  let rep_all = filter_doctor_report_by_max_risk(rep, "")
+  assert rep_all.checks.len() == rep.checks.len()
+  let rep_high = filter_doctor_report_by_max_risk(rep, "high")
+  assert rep_high.checks.len() == rep.checks.len()
+
+  let rep_med = filter_doctor_report_by_max_risk(rep, "medium")
+  assert rep_med.checks.len() < rep.checks.len()
+  for ch in rep_med.checks {
+    assert ch.risk != "HIGH"
+  }
+
+  let rep_low = filter_doctor_report_by_max_risk(rep, "low")
+  for ch in rep_low.checks {
+    assert ch.risk == "SAFE" || ch.risk == "LOW"
+  }
+  assert rep_low.projected_wall_us == rep.safe_projected_wall_us
+  assert rep_low.projected_savings_pct == rep.safe_projected_savings_pct
+
+  let rep_safe = filter_doctor_report_by_max_risk(rep, "safe")
+  assert !rep_safe.checks.is_empty()
+  for ch in rep_safe.checks {
+    assert ch.risk == "SAFE"
+  }
+  for step in rep_safe.action_plan {
+    assert step.risk == "SAFE"
+  }
+  assert rep_safe.projected_wall_us >= rep_low.projected_wall_us
+}
+
+test "PROC_MACRO_OPT_TRAP fires on Cargo.toml opt-level>=2 without build-override and estimates 20% wall fallback" {
+  let cargo_toml = """
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+"""
+  let cargo_cfg = """
+[build]
+rustc-wrapper = "sccache"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "app",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 20_000_000,
+      details: "emit=codegen opt=1",
+    },
+  ]
+  let rep = analyze_build_health("/ws/pm-toml", cargo_toml, cargo_cfg, events, .None)
+  let found = false
+  for ch in rep.checks {
+    if ch.id == "PROC_MACRO_OPT_TRAP" {
+      found = true
+      assert ch.severity == "HIGH"
+      assert ch.category == "codegen"
+      assert ch.risk == "SAFE"
+      assert ch.effort == "TRIVIAL"
+      assert ch.risk_note == "Only affects dev build-scripts and proc-macros; cuts syn/serde_derive compile time 2x-4x with zero runtime impact."
+      assert ch.est_wall_saved_us == 4_000_000
+      assert ch.est_savings_pct == 20
+      assert ch.fix_snippet.contains("[profile.dev-fast]")
+      assert ch.fix_snippet.contains("opt-level = 0")
+      assert ch.fix_snippet.contains("debug = false")
+    }
+  }
+  assert found
+
+  // Cargo precedence: [profile.dev.package."*"] overrides [profile.dev.build-override],
+  // so build-override alone MUST STILL trigger PROC_MACRO_OPT_TRAP.
+  let override_only_toml = """
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.build-override]
+opt-level = 0
+debug = false
+"""
+  let rep_still_trapped = analyze_build_health("/ws/pm-still", override_only_toml, cargo_cfg, events, .None)
+  let still_found = false
+  for ch in rep_still_trapped.checks {
+    if ch.id == "PROC_MACRO_OPT_TRAP" {
+      still_found = true
+    }
+  }
+  assert still_found
+
+  // Suppressed when [profile.dev-fast] is defined
+  let fixed_toml = """
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev-fast]
+inherits = "dev"
+[profile.dev-fast.package."*"]
+opt-level = 0
+debug = false
+"""
+  let rep_fixed = analyze_build_health("/ws/pm-fixed", fixed_toml, cargo_cfg, events, .None)
+  for ch in rep_fixed.checks {
+    assert ch.id != "PROC_MACRO_OPT_TRAP"
+  }
+}
+
+test "PROC_MACRO_OPT_TRAP fires on trace proc-macro/build-script opt>=2 >5s and estimates 60% savings" {
+  let cargo_toml = """
+[profile.dev]
+debug = "line-tables-only"
+"""
+  let cargo_cfg = """
+[build]
+rustc-wrapper = "sccache"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "serde_derive",
+      stage: "proc-macro",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 4_000_000,
+      details: "emit=codegen opt=2",
+    },
+    TraceEvent {
+      process: "rustc",
+      crate_name: "build_script_build",
+      stage: "build-script",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 4_000_000,
+      duration_us: 6_000_000,
+      details: "emit=codegen opt=3",
+    },
+    TraceEvent {
+      process: "rustc",
+      crate_name: "app",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 10_000_000,
+      duration_us: 10_000_000,
+      details: "emit=codegen opt=0",
+    },
+  ]
+  let rep = analyze_build_health("/ws/pm-trace", cargo_toml, cargo_cfg, events, .None)
+  let found = false
+  for ch in rep.checks {
+    if ch.id == "PROC_MACRO_OPT_TRAP" {
+      found = true
+      assert ch.severity == "HIGH"
+      assert ch.risk == "SAFE"
+      assert ch.effort == "TRIVIAL"
+      // 60% of (4s + 6s) = 6s out of 20s wall = 30%
+      assert ch.est_wall_saved_us == 6_000_000
+      assert ch.est_savings_pct == 30
+    }
+  }
+  assert found
+}
+
+test "doc_has_fast_linker recognizes active lld/mold variants and ignores comments" {
+  assert doc_has_fast_linker("rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]")
+  assert doc_has_fast_linker("rustflags = [\"-C\", \"linker-flavor=lld\"]")
+  assert doc_has_fast_linker("rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]")
+  assert doc_has_fast_linker("linker = \"ld.lld\"")
+  assert doc_has_fast_linker("linker = \"rust-lld\"")
+  assert doc_has_fast_linker("linker = \"ld64.lld\"")
+  assert doc_has_fast_linker("linker = \"lld-link\"")
+  assert !doc_has_fast_linker("# rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]")
+  assert !doc_has_fast_linker("[alias]\nxtask = \"run --package xtask --\"\n[env]\nRUST_MIN_STACK = \"8388608\"")
+  assert !doc_has_fast_linker("linker = \"clang\" # could use lld later")
+}
+
+test "INCREMENTAL_DISABLED_DEV fires on >10s dev build without -C incremental= and is suppressed when present" {
+  let cargo_toml = """
+[profile.dev]
+debug = "line-tables-only"
+"""
+  let cargo_cfg = """
+[build]
+rustc-wrapper = "sccache"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+"""
+  let events_no_incr: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "app_core",
+      stage: "cargo_check",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 12_000_000,
+      details: "emit=meta opt=0",
+    },
+    TraceEvent {
+      process: "rustc",
+      crate_name: "app_bin",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 12_000_000,
+      duration_us: 8_000_000,
+      details: "emit=lib opt=0",
+    },
+  ]
+  let rep = analyze_build_health("/ws/incr-off", cargo_toml, cargo_cfg, events_no_incr, .None)
+  let found = false
+  for ch in rep.checks {
+    if ch.id == "INCREMENTAL_DISABLED_DEV" {
+      found = true
+      assert ch.severity == "MEDIUM"
+      assert ch.category == "caching"
+      assert ch.risk == "SAFE"
+      assert ch.effort == "TRIVIAL"
+      assert ch.risk_note == "Enables Cargo incremental compilation for dev checks; cuts warm single-crate rebuilds to <3s with zero runtime impact."
+      assert ch.est_wall_saved_us == 14_000_000
+      assert ch.est_savings_pct == 70
+      assert ch.fix_snippet.contains("CARGO_INCREMENTAL=1 cargo check")
+      assert ch.fix_snippet.contains("incremental = true")
+    }
+  }
+  assert found
+
+  let events_with_incr: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "app_core",
+      stage: "cargo_check",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 12_000_000,
+      details: "emit=meta -C incremental=/tmp/target/debug/incremental",
+    },
+    TraceEvent {
+      process: "rustc",
+      crate_name: "app_bin",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 12_000_000,
+      duration_us: 8_000_000,
+      details: "emit=lib opt=0",
+    },
+  ]
+  let rep_ok = analyze_build_health("/ws/incr-on", cargo_toml, cargo_cfg, events_with_incr, .None)
+  for ch in rep_ok.checks {
+    assert ch.id != "INCREMENTAL_DISABLED_DEV"
+  }
+}
+
+test "INCREMENTAL_DISABLED_DEV fires when [profile.dev] sets incremental = false" {
+  let toml_false = """
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+"""
+  let cargo_cfg = """
+[build]
+rustc-wrapper = "sccache"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+"""
+  let rep = analyze_build_health("/ws/incr-toml", toml_false, cargo_cfg, [], .None)
+  let found = false
+  for ch in rep.checks {
+    if ch.id == "INCREMENTAL_DISABLED_DEV" {
+      found = true
+      assert ch.severity == "MEDIUM"
+      assert ch.category == "caching"
+      assert ch.risk == "SAFE"
+      assert ch.effort == "TRIVIAL"
+      assert ch.fix_snippet.contains("[profile.dev]")
+      assert ch.fix_snippet.contains("incremental = true")
+    }
+  }
+  assert found
+
+  let toml_true = """
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+"""
+  let rep_true = analyze_build_health("/ws/incr-toml-true", toml_true, cargo_cfg, [], .None)
+  for ch in rep_true.checks {
+    assert ch.id != "INCREMENTAL_DISABLED_DEV"
+  }
+}
+
+test "HEAVY_DERIVE_BLOAT surfaces from cargo_audit with exact risk/effort metadata and wall savings" {
+  let cargo_toml = """
+[profile.dev]
+debug = "line-tables-only"
+"""
+  let cargo_cfg = """
+[build]
+rustc-wrapper = "sccache"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+"""
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      process: "rustc",
+      crate_name: "big_schema_crate",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 0,
+      duration_us: 10_000_000,
+      details: "emit=codegen opt=0",
+    },
+    TraceEvent {
+      process: "rustc",
+      crate_name: "other_crate",
+      stage: "cargo_compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      ts_us: 10_000_000,
+      duration_us: 10_000_000,
+      details: "emit=codegen opt=0",
+    },
+  ]
+  let audit_matched = CargoAuditReport {
+    workspace_crates: 2,
+    resolved_packages: 50,
+    findings: [
+      DepFinding {
+        severity: "HIGH",
+        kind: "HEAVY_DERIVE_BLOAT",
+        workspace_crate: "big-schema-crate",
+        dependency: "250 JsonSchema, 300 Serialize, 300 Deserialize",
+        dep_ident: "JsonSchema",
+        exclusive_crates: 250,
+        subtree_crates: 850,
+        recommendation: "Crate `big-schema-crate` has 850 heavy derives (250 JsonSchema, 300 Serialize, 300 Deserialize).",
+        manifest_path: "/ws/derive/crates/big-schema-crate/Cargo.toml",
+      },
+    ],
+  }
+  let rep = provide { std.sys.MemFs() } { run_doctor_on_workspace("/ws/derive", events, .Some(audit_matched), CiAuditReport {}, .None) }
+  let found = false
+  for ch in rep.checks {
+    if ch.id == "HEAVY_DERIVE_BLOAT" {
+      found = true
+      assert ch.severity == "HIGH"
+      assert ch.category == "macros"
+      assert ch.risk == "MEDIUM"
+      assert ch.effort == "MEDIUM"
+      assert ch.risk_note == "Feature-gating JsonSchema derives cuts frontend time and peak RSS dramatically; keep json-schema enabled for CLI/MCP schema commands."
+      assert ch.fix_snippet.contains("#[cfg_attr(feature = \"json-schema\", derive(schemars::JsonSchema))]")
+      // 30% of matched crate's 10s = 3s out of 20s wall = 15%
+      assert ch.est_wall_saved_us == 3_000_000
+      assert ch.est_savings_pct == 15
+    }
+  }
+  assert found
+
+  // Unmatched crate falls back to 25% of effective_wall_us (25% of 20s = 5s)
+  let audit_unmatched = CargoAuditReport {
+    workspace_crates: 2,
+    resolved_packages: 50,
+    findings: [
+      DepFinding {
+        severity: "MEDIUM",
+        kind: "HEAVY_DERIVE_BLOAT",
+        workspace_crate: "unmatched-crate",
+        dependency: "100 JsonSchema, 250 Serialize, 250 Deserialize",
+        dep_ident: "serde_derive",
+        exclusive_crates: 100,
+        subtree_crates: 600,
+        recommendation: "Crate `unmatched-crate` has 600 heavy derives.",
+        manifest_path: "/ws/derive/crates/unmatched-crate/Cargo.toml",
+      },
+    ],
+  }
+  let rep_fb = analyze_build_health("/ws/derive", cargo_toml, cargo_cfg, events, .Some(audit_unmatched))
+  let found_fb = false
+  for ch in rep_fb.checks {
+    if ch.id == "HEAVY_DERIVE_BLOAT" {
+      found_fb = true
+      assert ch.severity == "HIGH"
+      assert ch.category == "macros"
+      assert ch.risk == "MEDIUM"
+      assert ch.effort == "MEDIUM"
+      assert ch.est_wall_saved_us == 5_000_000
+      assert ch.est_savings_pct == 25
+    }
+  }
+  assert found_fb
+}
+
+test "doctor_config strips TOML comments and handles single-quoted syn and s/z opt-levels" {
+  let commented_cfg = """
+[build]
+# rustc-wrapper = "sccache"
+"""
+  assert !doc_has_sccache(commented_cfg)
+
+  let single_quote_s = """
+[profile.dev.package.'*']
+opt-level = 's'
+"""
+  assert doc_has_proc_macro_opt_trap_toml(single_quote_s)
+
+  let single_quote_syn_override = """
+[profile.dev.package.'*']
+opt-level = 's'
+[profile.dev.package.'syn']
+opt-level = 0 # fast syn
+"""
+  assert !doc_has_proc_macro_opt_trap_toml(single_quote_syn_override)
+}
+
+test "render_audit_json_output and render_run_json_output include all top-level sections" {
+  let audit_j = render_audit_json_output(AuditJsonOutput {
+    doctor: DoctorReport { workspace_dir: "." },
+    cargo_audit: .Some(CargoAuditReport { workspace_crates: 3 }),
+    ci_audit: CiAuditReport { workspace_dir: ".", gha_files_scanned: 1 },
+  })
+  assert audit_j.contains("\"doctor\"")
+  assert audit_j.contains("\"cargo_audit\"")
+  assert audit_j.contains("\"ci_audit\"")
+
+  let run_j = render_run_json_output(RunJsonOutput {
+    summary: RunSummary { total_events: 2 },
+    critical_path: CriticalPathReport {},
+    doctor: DoctorReport { workspace_dir: "." },
+    cargo_audit: .None,
+    ci_audit: CiAuditReport { workspace_dir: "." },
+  })
+  assert run_j.contains("\"summary\"")
+  assert run_j.contains("\"critical_path\"")
+  assert run_j.contains("\"doctor\"")
+  assert run_j.contains("\"ci_audit\"")
+}
+
+test "MONOLITH_FRONTEND_BOTTLENECK does not hardcode kernel-stub when absent from Cargo.toml" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1_000_000,
+      pid: 1,
+      process: "rustc",
+      crate_name: "my_monolith",
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "cargo_check",
+      duration_us: 20_000_000,
+      details: "emit=meta",
+    },
+  ]
+  let rep = analyze_build_health(".", "[package]\nname = \"my_monolith\"\n", "", events, .None)
+  let found_mono = false
+  for ch in rep.checks {
+    if ch.id == "MONOLITH_FRONTEND_BOTTLENECK" {
+      found_mono = true
+      assert !ch.action_cmd.contains("kernel-stub")
+      assert !ch.fix_snippet.contains("kernel-stub")
+      assert ch.action_cmd.contains("<minimal-feature>")
+    }
+  }
+  assert found_mono
+}
+
+test "doctor_config rejects disabled rustc-wrapper, bare dev-fast, and alias/env linker strings" {
+  assert !doc_has_sccache("[build]\nrustc-wrapper = \"\"\n")
+  assert !doc_has_sccache("[build]\nrustc-wrapper = ''\n")
+  assert doc_has_sccache("[build]\nrustc-wrapper = \"sccache\"\n")
+
+  let bare_dev_fast = """
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev-fast]
+inherits = "dev"
+"""
+  assert doc_has_proc_macro_opt_trap_toml(bare_dev_fast)
+
+  let proper_dev_fast = """
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev-fast]
+inherits = "dev"
+
+[profile.dev-fast.package."*"]
+opt-level = 0
+"""
+  assert !doc_has_proc_macro_opt_trap_toml(proper_dev_fast)
+
+  let alias_cfg = """
+[alias]
+check-lld = "check --workspace"
+[env]
+MY_NOTE = "use mold someday"
+"""
+  assert !doc_has_fast_linker(alias_cfg)
+
+  let multiline_rf = """
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+  "-C",
+  "link-arg=-fuse-ld=mold",
+]
+"""
+  assert doc_has_fast_linker(multiline_rf)
+}

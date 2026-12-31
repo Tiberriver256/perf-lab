@@ -1,0 +1,641 @@
+namespace rustprof
+
+// Core Build Doctor rule passes and workspace runner.
+
+priv fn doc_eval_monolith_frontend(m: DoctorTraceMetrics, mut checks: Vec<DoctorCheck>) {
+  for (ident, cp_dur) in m.cp_dur_by_ident.entries() {
+    let is_meta_opt: Option<bool> = try m.cp_meta_by_ident.get(ident)
+    let is_meta_crate_opt: Option<bool> = try m.crate_meta_by_ident.get(ident)
+    let is_meta = (is_meta_opt ?? false) || (is_meta_crate_opt ?? false)
+    if !is_meta || m.cp_denom_us == 0 {
+      continue
+    }
+    let cp_pct = (cp_dur * 100) / m.cp_denom_us
+    if cp_pct <= 20 {
+      continue
+    }
+    let cname_opt: Option<str> = try m.crate_name_by_ident.get(ident)
+    let cname = cname_opt ?? ident.clone()
+    let pkg = doc_pkg_dash(cname)
+    let det_opt: Option<str> = try m.cp_details_by_ident.get(ident)
+    let det = det_opt ?? ""
+    let sev = if cp_pct >= 35 { "CRITICAL" } else { "HIGH" }
+    let est_save = (cp_dur * 45) / 100
+    let est_pct = if m.effective_wall_us > 0 { (est_save * 100) / m.effective_wall_us } else { 0 }
+    let stub_cmd = if !m.stub_feat.is_empty() {
+      "cargo check --no-default-features --features ${m.stub_feat}"
+    } else {
+      "cargo check -p ${pkg} --no-default-features --features <minimal-feature>"
+    }
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# `opt-level` does NOT speed up `cargo check` / `emit=meta` (single-threaded frontend).\n")
+    fix_b.push_str("# Cut frontend time for `${pkg}` with these levers instead:\n")
+    fix_b.push_str("# (a) Feature-gate / stub heavy subtrees:\n")
+    fix_b.push_str("${stub_cmd}\n")
+    fix_b.push_str("# (b) Parallel rustc frontend (nightly / bootstrap):\n")
+    fix_b.push_str("RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"-Z threads=2\" cargo check -p ${pkg}\n")
+    fix_b.push_str("# (c) Enable incremental & compiler cache:\n")
+    fix_b.push_str("CARGO_INCREMENTAL=1 RUSTC_WRAPPER=sccache cargo check -p ${pkg}")
+    let det_note = if !det.is_empty() { " [details: ${doc_trim_details(det, 100)}]" } else { "" }
+    checks.push(DoctorCheck {
+      severity: sev,
+      category: "frontend",
+      id: "MONOLITH_FRONTEND_BOTTLENECK",
+      title: "Metadata-only frontend bottleneck: `${cname}` (${cp_pct}% of critical path, ${format_duration_us(cp_dur)})",
+      evidence: "Crate `${cname}` is `emit=meta` / `cargo_check` and consumes ${format_duration_us(cp_dur)} (${cp_pct}% of ${format_duration_us(m.cp_denom_us)} critical path)${det_note}.",
+      impact: "Changing `opt-level` has NO effect on metadata-only `cargo check`; single-threaded name resolution, macro expansion, typechecking, and borrow checking dominate wall time.",
+      fix_snippet: bytes_to_str(fix_b),
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: stub_cmd,
+      risk: "HIGH",
+      effort: "HIGH",
+      risk_note: "Architectural crate splitting or macro refactoring; high code churn.",
+    })
+  }
+}
+
+priv fn doc_eval_dev_opt_codegen(m: DoctorTraceMetrics, mut checks: Vec<DoctorCheck>) {
+  for (ident, ev) in m.crate_max_opt_ev.entries() {
+    let cname_opt: Option<str> = try m.crate_name_by_ident.get(ident)
+    let cname = cname_opt ?? ev.crate_name.clone()
+    let pkg = doc_pkg_dash(cname)
+    let opt_lvl = doc_parse_opt_level(ev.details)
+    let cp_dur_opt: Option<u64> = try m.cp_dur_by_ident.get(ident)
+    let cp_dur = cp_dur_opt ?? 0
+    let anchor_dur = if cp_dur > 0 { cp_dur } else { ev.duration_us }
+    let est_save = (anchor_dur * 50) / 100
+    let est_pct = if m.effective_wall_us > 0 { (est_save * 100) / m.effective_wall_us } else { 0 }
+    let sev = if anchor_dur >= 5_000_000 || est_pct >= 10 { "HIGH" } else { "MEDIUM" }
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# Add to ${m.toml_display}:\n")
+    fix_b.push_str("[profile.dev.package.${pkg}]\n")
+    fix_b.push_str("opt-level = 0")
+    checks.push(DoctorCheck {
+      severity: sev,
+      category: "codegen",
+      id: "DEV_OPT_LEVEL_BURNING_TIME",
+      title: "High dev optimization (opt-level=${opt_lvl}) burning codegen time on `${cname}` (${format_duration_us(anchor_dur)})",
+      evidence: "Crate `${cname}` compiled with codegen (`emit=codegen`/`cargo_compile`) at `opt=${opt_lvl}` for ${format_duration_us(anchor_dur)}.",
+      impact: "LLVM optimization passes at opt-level>=2 sharply increase dev compile time and peak RSS.",
+      fix_snippet: bytes_to_str(fix_b),
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: "[profile.dev.package.${pkg}] opt-level = 0",
+      risk: "LOW",
+      effort: "TRIVIAL",
+      risk_note: "Dev profile only (release unaffected); lowers dev runtime speed for heavy math/test crates.",
+    })
+  }
+}
+
+priv fn doc_eval_parallel_frontend_threads(m: DoctorTraceMetrics, mut checks: Vec<DoctorCheck>) {
+  if m.effective_wall_us == 0 {
+    return
+  }
+  for (ident, c_dur) in m.crate_time_by_ident.entries() {
+    let wall_pct = (c_dur * 100) / m.effective_wall_us
+    if wall_pct <= 30 {
+      continue
+    }
+    let c_cpu_opt: Option<u64> = try m.crate_cpu_by_ident.get(ident)
+    let c_cpu = c_cpu_opt ?? 0
+    let single_core_bound = if c_cpu > 0 {
+      (c_cpu * 100) >= (c_dur * 75) && (c_cpu * 100) <= (c_dur * 135)
+    } else {
+      true
+    }
+    if single_core_bound {
+      let cname_opt: Option<str> = try m.crate_name_by_ident.get(ident)
+      let cname = cname_opt ?? ident.clone()
+      let est_save = (c_dur * 30) / 100
+      let est_pct = (est_save * 100) / m.effective_wall_us
+      let cpu_note = if c_cpu > 0 { " (~${(c_cpu * 100) / c_dur}% single-core CPU)" } else { "" }
+      let cmd = "RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"-Z threads=2\" cargo check"
+      checks.push(DoctorCheck {
+        severity: "HIGH",
+        category: "parallelism",
+        id: "PARALLEL_FRONTEND_THREADS",
+        title: "Single-threaded crate `${cname}` dominates ${wall_pct}% of wall time",
+        evidence: "`${cname}` took ${format_duration_us(c_dur)} (${wall_pct}% of ${format_duration_us(m.effective_wall_us)} wall)${cpu_note}.",
+        impact: "One crate serializes the build tail on a single CPU core; parallel frontend threads cut typecheck/borrowck latency.",
+        fix_snippet: "# Enable rustc parallel frontend:\n${cmd}",
+        est_wall_saved_us: est_save,
+        est_savings_pct: est_pct,
+        action_cmd: cmd,
+        risk: "MEDIUM",
+        effort: "TRIVIAL",
+        risk_note: "Uses unstable -Z threads via RUSTC_BOOTSTRAP=1; rare ICE risk and slightly higher peak RAM.",
+      })
+      break
+    }
+  }
+}
+
+priv fn doc_eval_profile_traps(cargo_toml_text: str, m: DoctorTraceMetrics, mut checks: Vec<DoctorCheck>) {
+  if doc_has_excluded_local_opt_trap(cargo_toml_text) {
+    let est_save = if m.effective_wall_us > 0 { (m.effective_wall_us * 25) / 100 } else { 0 }
+    let est_pct: u64 = if m.effective_wall_us > 0 { 25 } else { 0 }
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# In ${m.toml_display}, override opt-level for excluded local crates or remove them from `exclude`:\n")
+    fix_b.push_str("[profile.dev.package.\"<excluded-crate>\"]\n")
+    fix_b.push_str("opt-level = 0")
+    checks.push(DoctorCheck {
+      severity: "HIGH",
+      category: "profile",
+      id: "EXCLUDED_LOCAL_OPT_TRAP",
+      title: "Root Cargo.toml combines `exclude = [...]` with `[profile.dev.package.\"*\"] opt-level >= 2`",
+      evidence: "Found non-empty `exclude = [...]` and `[profile.dev.package.\"*\"] opt-level >= 2` in ${m.toml_display}.",
+      impact: "Excluded local crates are treated as external packages and compiled at opt-level>=2 during dev builds, inflating codegen time.",
+      fix_snippet: bytes_to_str(fix_b),
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: "[profile.dev.package.\"<excluded-crate>\"] opt-level = 0",
+      risk: "LOW",
+      effort: "TRIVIAL",
+      risk_note: "Dev profile only (release unaffected); lowers dev runtime speed for heavy math/test crates.",
+    })
+  }
+
+  let toml_proc_macro_trap = doc_has_proc_macro_opt_trap_toml(cargo_toml_text)
+  let trace_proc_macro_trap = m.proc_macro_build_opt_ge2_dur_us > 5_000_000
+  if toml_proc_macro_trap || trace_proc_macro_trap {
+    let est_save = if m.proc_macro_build_dur_us > 0 {
+      (m.proc_macro_build_dur_us * 60) / 100
+    } else if m.effective_wall_us > 0 {
+      (m.effective_wall_us * 20) / 100
+    } else {
+      0
+    }
+    let est_pct = if m.effective_wall_us > 0 { (est_save * 100) / m.effective_wall_us } else { 0 }
+    let ev_msg = if toml_proc_macro_trap && trace_proc_macro_trap {
+      "Found `[profile.dev.package.\"*\"] opt-level >= 2` without `[profile.dev-fast.package.\"*\"] opt-level = 0` or `[profile.dev.package.syn] opt-level = 0` in ${m.toml_display}, and recorded ${m.proc_macro_build_opt_ge2_count} proc-macro/build-script spans at opt>=2 totaling ${format_duration_us(m.proc_macro_build_opt_ge2_dur_us)}."
+    } else if toml_proc_macro_trap && m.proc_macro_build_dur_us > 0 {
+      "Found `[profile.dev.package.\"*\"] opt-level >= 2` without `[profile.dev-fast.package.\"*\"] opt-level = 0` or `[profile.dev.package.syn] opt-level = 0` in ${m.toml_display} (${m.proc_macro_build_count} proc-macro/build-script spans totaling ${format_duration_us(m.proc_macro_build_dur_us)})."
+    } else if toml_proc_macro_trap {
+      "Found `[profile.dev.package.\"*\"] opt-level >= 2` without `[profile.dev-fast.package.\"*\"] opt-level = 0` or `[profile.dev.package.syn] opt-level = 0` in ${m.toml_display}."
+    } else {
+      "Trace shows ${m.proc_macro_build_opt_ge2_count} proc-macro/build-script compile spans at opt>=2 totaling ${format_duration_us(m.proc_macro_build_opt_ge2_dur_us)}."
+    }
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# Note: [profile.dev.package.\"*\"] overrides [profile.dev.build-override] in Cargo.\n")
+    fix_b.push_str("# Add a dedicated fast dev profile to ${m.toml_display}:\n")
+    fix_b.push_str("[profile.dev-fast]\n")
+    fix_b.push_str("inherits = \"dev\"\n")
+    fix_b.push_str("[profile.dev-fast.package.\"*\"]\n")
+    fix_b.push_str("opt-level = 0\n")
+    fix_b.push_str("debug = false\n")
+    fix_b.push_str("# Also keep [profile.dev.build-override] opt-level = 0 for local build scripts.")
+    checks.push(DoctorCheck {
+      severity: "HIGH",
+      category: "codegen",
+      id: "PROC_MACRO_OPT_TRAP",
+      title: "Dev build-scripts and proc-macros compiled with opt-level >= 2 (add [profile.dev-fast] or syn opt-level = 0)",
+      evidence: ev_msg,
+      impact: "Compiling proc-macros (like syn/serde_derive) and build scripts with LLVM opt>=2 sharply slows dev builds with zero runtime benefit.",
+      fix_snippet: bytes_to_str(fix_b),
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: "Add [profile.dev-fast] with package.\"*\" opt-level = 0",
+      risk: "SAFE",
+      effort: "TRIVIAL",
+      risk_note: "Only affects dev build-scripts and proc-macros; cuts syn/serde_derive compile time 2x-4x with zero runtime impact.",
+    })
+  }
+
+  let toml_incr_disabled = doc_has_incremental_disabled_dev_toml(cargo_toml_text)
+  let trace_incr_disabled = (m.effective_wall_us > 10_000_000) && (m.emit_meta_or_lib_count > 0) && !m.has_incremental_flag
+  if toml_incr_disabled || trace_incr_disabled {
+    let est_save = if m.effective_wall_us > 0 { (m.effective_wall_us * 70) / 100 } else { 0 }
+    let est_pct: u64 = if m.effective_wall_us > 0 { 70 } else { 0 }
+    let ev_msg = if toml_incr_disabled && trace_incr_disabled {
+      "Found `[profile.dev] incremental = false` in ${m.toml_display}, and recorded a ${format_duration_us(m.effective_wall_us)} dev check/build across ${m.emit_meta_or_lib_count} emit=meta/lib invocations with zero `-C incremental=` flags."
+    } else if toml_incr_disabled {
+      "Found `[profile.dev] incremental = false` in ${m.toml_display}."
+    } else {
+      "Recorded a ${format_duration_us(m.effective_wall_us)} dev check/build across ${m.emit_meta_or_lib_count} emit=meta/lib invocations with zero `-C incremental=` flags."
+    }
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# Enable incremental compilation for the current check/build:\n")
+    fix_b.push_str("CARGO_INCREMENTAL=1 cargo check\n")
+    fix_b.push_str("# Or persist in ${m.toml_display}:\n")
+    fix_b.push_str("[profile.dev]\n")
+    fix_b.push_str("incremental = true")
+    checks.push(DoctorCheck {
+      severity: "MEDIUM",
+      category: "caching",
+      id: "INCREMENTAL_DISABLED_DEV",
+      title: "Incremental compilation disabled for dev checks/builds",
+      evidence: ev_msg,
+      impact: "Without incremental compilation, iterative single-crate edits re-run full typecheck/codegen instead of reusing cached dep-graph artifacts (~70% warm-rebuild savings).",
+      fix_snippet: bytes_to_str(fix_b),
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: "CARGO_INCREMENTAL=1 cargo check",
+      risk: "SAFE",
+      effort: "TRIVIAL",
+      risk_note: "Enables Cargo incremental compilation for dev checks; cuts warm single-crate rebuilds to <3s with zero runtime impact.",
+    })
+  }
+}
+
+priv fn doc_eval_toolchain_rules(
+  cargo_toml_text: str,
+  cargo_config_text: str,
+  m: DoctorTraceMetrics,
+  mut checks: Vec<DoctorCheck>,
+) {
+  if !m.stub_feat.is_empty() {
+    let est_save = if m.effective_wall_us > 0 { (m.effective_wall_us * 35) / 100 } else { 0 }
+    let est_pct: u64 = if m.effective_wall_us > 0 { 35 } else { 0 }
+    let cmd = "cargo check --no-default-features --features ${m.stub_feat}"
+    checks.push(DoctorCheck {
+      severity: "HIGH",
+      category: "features",
+      id: "FEATURE_GATE_BYPASS",
+      title: "Fast stub feature `${m.stub_feat}` available in Cargo.toml",
+      evidence: "Detected optional feature `${m.stub_feat}` under [features] in ${m.toml_display}.",
+      impact: "Bypassing heavy default features cuts frontend and transitive compile time dramatically during iteration.",
+      fix_snippet: "# Run check/build with the lightweight stub feature:\n${cmd}",
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: cmd,
+      risk: "MEDIUM",
+      effort: "LOW",
+      risk_note: "Fastest dev loop, but skips stubbed subsystem code; run full features before merging.",
+    })
+  }
+
+  if !doc_has_fast_linker(cargo_config_text) {
+    let ev_msg = if cargo_config_text.trim().is_empty() {
+      "Checked ${m.cfg_display} (missing); builds default to system GNU ld."
+    } else {
+      "Checked ${m.cfg_display}; no mold, lld, rust-lld, or -C link-arg=-fuse-ld= configured."
+    }
+    let est_save = if m.effective_wall_us > 0 { (m.effective_wall_us * 12) / 100 } else { 0 }
+    let est_pct: u64 = if m.effective_wall_us > 0 { 12 } else { 0 }
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# Add to ${m.cfg_display}\n")
+    fix_b.push_str("[target.x86_64-unknown-linux-gnu]\n")
+    fix_b.push_str("linker = \"clang\"\n")
+    fix_b.push_str("rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]\n")
+    fix_b.push_str("# Or with mold (fastest): rustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]")
+    checks.push(DoctorCheck {
+      severity: "HIGH",
+      category: "linker",
+      id: "LINKER_DEFAULT_LD",
+      title: "Default system linker detected (no mold/lld configured)",
+      evidence: ev_msg,
+      impact: "Linking large binaries and test executables is 3x-10x slower and consumes extra peak RAM.",
+      fix_snippet: bytes_to_str(fix_b),
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: "RUSTFLAGS=\"-C link-arg=-fuse-ld=lld\" cargo check",
+      risk: "SAFE",
+      effort: "TRIVIAL",
+      risk_note: "Drop-in faster linker; identical runtime behavior.",
+    })
+  }
+
+  if !doc_has_dev_profile_tuning(cargo_toml_text) {
+    let trace_note = if m.real_compiles > 0 {
+      " This trace wrote ${format_bytes(m.total_write_bytes)} to disk across ${m.real_compiles} rustc invocations (peak RSS ${format_rss_kb(m.max_rss_kb)})."
+    } else {
+      ""
+    }
+    let est_save = if m.effective_wall_us > 0 { (m.effective_wall_us * 15) / 100 } else { 0 }
+    let est_pct: u64 = if m.effective_wall_us > 0 { 15 } else { 0 }
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# Add to ${m.toml_display}\n")
+    fix_b.push_str("[profile.dev]\n")
+    fix_b.push_str("debug = \"line-tables-only\"\n\n")
+    fix_b.push_str("[profile.dev.package.\"*\"]\n")
+    fix_b.push_str("debug = false")
+    checks.push(DoctorCheck {
+      severity: "MEDIUM",
+      category: "profile",
+      id: "DEV_PROFILE_DEBUGINFO",
+      title: "Dev profile has default full debuginfo for workspace and dependencies",
+      evidence: "Checked ${m.toml_display}; no [profile.dev], [profile.dev.package.\"*\"], debug =, or split-debuginfo setting.${trace_note}",
+      impact: "Full DWARF debuginfo inflates artifact disk I/O, link time, and peak rustc/linker RSS.",
+      fix_snippet: bytes_to_str(fix_b),
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: "[profile.dev] debug = \"line-tables-only\"",
+      risk: "SAFE",
+      effort: "TRIVIAL",
+      risk_note: "Keeps file/line backtraces; only removes local variable inspection in gdb/lldb.",
+    })
+  }
+
+  if !doc_has_sccache(cargo_config_text) {
+    let trace_note = if m.real_compiles > 0 {
+      " (${m.real_compiles} rustc invocations in this trace would benefit across branches/worktrees)."
+    } else {
+      ""
+    }
+    let est_save = if m.effective_wall_us > 0 { (m.effective_wall_us * 20) / 100 } else { 0 }
+    let est_pct: u64 = if m.effective_wall_us > 0 { 20 } else { 0 }
+    checks.push(DoctorCheck {
+      severity: "INFO",
+      category: "cache",
+      id: "NO_SCCACHE",
+      title: "No local disk rustc compiler cache (sccache) configured",
+      evidence: "Checked ${m.cfg_display}; no rustc-wrapper or sccache setting found${trace_note}",
+      impact: "Clean builds and new git worktrees recompile unchanged third-party dependencies from scratch.",
+      fix_snippet: "# Add to ${m.cfg_display}\n[build]\nrustc-wrapper = \"sccache\"",
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: "RUSTC_WRAPPER=sccache cargo check",
+      risk: "SAFE",
+      effort: "TRIVIAL",
+      risk_note: "Local disk compiler cache only (no remote cache server required); zero code or runtime changes.",
+    })
+  }
+}
+
+priv fn doc_eval_high_peak_rss(m: DoctorTraceMetrics, mut checks: Vec<DoctorCheck>) {
+  for (cname, ev) in m.peak_ev_by_crate.entries() {
+    let rss_kb = ev.rss_kb
+    let is_crit = rss_kb > 2_097_152
+    let sev = if is_crit { "CRITICAL" } else { "HIGH" }
+    let threshold_label = if is_crit { "2 GiB" } else { "1 GiB" }
+    let stage_str = if ev.stage.is_empty() { "compile" } else { ev.stage.clone() }
+    let short_target = if ev.target.is_empty() { "(unknown target)" } else { doc_strip_ws_prefix(ev.target, m.workspace_dir) }
+    let is_meta = doc_is_meta_only(ev.stage, ev.details)
+    let ev_b = std.bytes.Bytes.new()
+    ev_b.push_str("Crate `${cname}` [${stage_str}] reached ${format_rss_kb(rss_kb)} peak RSS (exceeds ${threshold_label}) in ${format_duration_us(ev.duration_us)} wall")
+    if ev.cpu_us > 0 {
+      ev_b.push_str(" (${format_duration_us(ev.cpu_us)} CPU)")
+    }
+    if !ev.target.is_empty() {
+      ev_b.push_str(" compiling `${short_target}`")
+    }
+    if ev.read_bytes > 0 || ev.write_bytes > 0 {
+      ev_b.push_str("; disk R/W ${format_bytes(ev.read_bytes)} / ${format_bytes(ev.write_bytes)}")
+    }
+    ev_b.push_byte('.')
+
+    let pkg_name = doc_pkg_dash(cname)
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# Measured span: ${cname} [${stage_str}] -> ${short_target}\n")
+    fix_b.push_str("#   Peak RSS: ${format_rss_kb(rss_kb)} | Wall: ${format_duration_us(ev.duration_us)} | CPU: ${format_duration_us(ev.cpu_us)}\n")
+    if !ev.details.trim().is_empty() {
+      fix_b.push_str("#   Flags: ${doc_trim_details(ev.details, 180)}\n")
+    }
+    if is_meta {
+      fix_b.push_str("\n# 1) Metadata-only crate: split heavy modules or stub optional features (opt-level does not apply to `emit=meta`).\n")
+      fix_b.push_str("# 2) Profile frontend passes consuming ${format_rss_kb(rss_kb)}:\n")
+      fix_b.push_str("cargo +nightly rustc -p ${pkg_name} -- -Z time-passes")
+    } else {
+      fix_b.push_str("\n# 1) Reduce debuginfo/codegen memory for this crate in ${m.toml_display}:\n")
+      fix_b.push_str("[profile.dev.package.${pkg_name}]\n")
+      fix_b.push_str("debug = false\n\n")
+      fix_b.push_str("# 2) Profile which rustc/MIR/LLVM pass allocated ${format_rss_kb(rss_kb)}:\n")
+      fix_b.push_str("cargo +nightly rustc -p ${pkg_name} -- -Z time-passes -Z time-llvm-passes")
+    }
+
+    checks.push(DoctorCheck {
+      severity: sev,
+      category: "memory",
+      id: "HIGH_PEAK_RSS",
+      title: "High peak rustc RSS for `${cname}` (${format_rss_kb(rss_kb)}, ${format_duration_us(ev.duration_us)})",
+      evidence: bytes_to_str(ev_b),
+      impact: "Parallel rustc invocations at this memory footprint risk OOM kills or heavy swap thrashing.",
+      fix_snippet: bytes_to_str(fix_b),
+      risk: "HIGH",
+      effort: "HIGH",
+      risk_note: "Architectural crate splitting or macro refactoring; high code churn.",
+    })
+  }
+}
+
+priv fn doc_eval_rebuild_churn(m: DoctorTraceMetrics, mut checks: Vec<DoctorCheck>) {
+  for (cname, evs) in m.churn_events_by_crate.entries() {
+    let count = evs.len()
+    if count < 3 {
+      continue
+    }
+    let total_us: u64 = 0
+    let max_us: u64 = 0
+    let peak_kb: u64 = 0
+    for e in evs {
+      total_us += e.duration_us
+      max_us = max_u64(max_us, e.duration_us)
+      peak_kb = max_u64(peak_kb, e.rss_kb)
+    }
+    let wasted_us = saturating_sub(total_us, max_us)
+    let est_save = if m.effective_wall_us > 0 && wasted_us > m.effective_wall_us {
+      (m.effective_wall_us * 25) / 100
+    } else {
+      wasted_us
+    }
+    let est_pct = if m.effective_wall_us > 0 { (est_save * 100) / m.effective_wall_us } else { 0 }
+
+    let fix_b = std.bytes.Bytes.new()
+    fix_b.push_str("# Recorded rustc invocations for `${cname}` (${count}x, total ${format_duration_us(total_us)}, wasted ~${format_duration_us(wasted_us)}):\n")
+    let show_n = if count < 6 { count } else { 6 }
+    for idx in 0..show_n {
+      let e = evs[idx]
+      let st = if e.stage.is_empty() { "compile" } else { e.stage.clone() }
+      let tgt = if e.target.is_empty() { "-" } else { doc_strip_ws_prefix(e.target, m.workspace_dir) }
+      fix_b.push_str("# ${idx + 1}) [${st}] ${format_duration_us(e.duration_us)} | RSS ${format_rss_kb(e.rss_kb)} | ${tgt}\n")
+      if !e.details.trim().is_empty() {
+        fix_b.push_str("#    flags: ${doc_trim_details(e.details, 160)}\n")
+      }
+    }
+    if count > show_n {
+      fix_b.push_str("# ... and ${count - show_n} more invocations\n")
+    }
+    let cmd = "cargo tree -e features -i ${cname}"
+    fix_b.push_str("\n# Inspect which workspace crates unify different feature sets for `${cname}`:\n")
+    fix_b.push_str(cmd)
+
+    checks.push(DoctorCheck {
+      severity: "MEDIUM",
+      category: "churn",
+      id: "REBUILD_CHURN",
+      title: "Crate `${cname}` compiled ${count} times (${format_duration_us(total_us)} total, ~${format_duration_us(wasted_us)} redundant)",
+      evidence: "`${cname}` had ${count} real rustc compile spans totaling ${format_duration_us(total_us)} (peak RSS ${format_rss_kb(peak_kb)}).",
+      impact: "Repeated compilation wastes ~${format_duration_us(wasted_us)} of CPU time, usually from feature-unification splits or host-vs-target dual builds.",
+      fix_snippet: bytes_to_str(fix_b),
+      est_wall_saved_us: est_save,
+      est_savings_pct: est_pct,
+      action_cmd: cmd,
+      risk: "LOW",
+      effort: "MEDIUM",
+      risk_note: "Requires Cargo.lock update or feature alignment; verify no semver breakage.",
+    })
+  }
+}
+
+priv fn doc_eval_runtime_health_rules(m: DoctorTraceMetrics, mut checks: Vec<DoctorCheck>) {
+  doc_eval_high_peak_rss(m, mut checks)
+  doc_eval_rebuild_churn(m, mut checks)
+  if m.lock_wait_count > 0 {
+    let dur_note = if m.lock_wait_us > 0 { " (${format_duration_us(m.lock_wait_us)} total wait)" } else { "" }
+    let est_pct = if m.effective_wall_us > 0 { (m.lock_wait_us * 100) / m.effective_wall_us } else { 0 }
+    checks.push(DoctorCheck {
+      severity: "MEDIUM",
+      category: "parallelism",
+      id: "CARGO_LOCK_WAIT",
+      title: "Cargo lock contention detected (${m.lock_wait_count} wait events)",
+      evidence: "Observed ${m.lock_wait_count} `lock_wait` events${dur_note}.",
+      impact: "Concurrent Cargo invocations block on the shared target directory lock, stalling agents or parallel shells.",
+      fix_snippet: "# Give each worktree or agent its own CARGO_TARGET_DIR:\nexport CARGO_TARGET_DIR=\"target/$$(basename \"$$PWD\")\"",
+      est_wall_saved_us: m.lock_wait_us,
+      est_savings_pct: est_pct,
+      action_cmd: "export CARGO_TARGET_DIR=\"target/$$(basename \"$$PWD\")\"",
+      risk: "SAFE",
+      effort: "TRIVIAL",
+      risk_note: "Isolates target dirs per worktree; uses extra disk space.",
+    })
+  }
+}
+
+priv fn ci_findings_to_doctor_checks(ci_rep: CiAuditReport) -> Vec<DoctorCheck> {
+  let out: Vec<DoctorCheck> = []
+  for f in ci_rep.findings {
+    let sev = if f.severity == "HIGH" { "HIGH" } else if f.severity == "MED" { "MEDIUM" } else { "INFO" }
+    out.push(DoctorCheck {
+      severity: sev,
+      category: "ci-cache",
+      id: f.check_id.clone(),
+      title: f.title.clone(),
+      evidence: f.detail.clone(),
+      impact: "Avoids cold dependency rebuilds on ephemeral ${f.provider} runners using built-in platform caching.",
+      fix_snippet: f.fix.clone(),
+      est_wall_saved_us: 0,
+      est_savings_pct: 0,
+      action_cmd: "Update ${f.file_path} with built-in ${f.provider} Cargo cache",
+      risk: "SAFE",
+      effort: "TRIVIAL",
+      risk_note: "Uses built-in CI platform cache only (no external remote cache servers).",
+    })
+  }
+  out
+}
+
+priv fn analyze_workspace_manifests(
+  workspace_dir: str,
+  cargo_toml_text: str,
+  cargo_config_text: str,
+  extra_checks: Vec<DoctorCheck>,
+  events: Vec<TraceEvent>,
+  audit: Option<CargoAuditReport>,
+  cp_opt: Option<CriticalPathReport>,
+) -> DoctorReport {
+  let checks: Vec<DoctorCheck> = []
+  let cp = if cp_opt is .Some(pre) { pre } else { compute_critical_path(events) }
+  let m = doc_collect_trace_metrics(workspace_dir, cargo_toml_text, events, cp)
+
+  for extra in extra_checks {
+    checks.push(extra.clone())
+  }
+
+  doc_eval_monolith_frontend(m, mut checks)
+  doc_eval_dev_opt_codegen(m, mut checks)
+  doc_eval_parallel_frontend_threads(m, mut checks)
+  doc_eval_profile_traps(cargo_toml_text, m, mut checks)
+  doc_eval_toolchain_rules(cargo_toml_text, cargo_config_text, m, mut checks)
+  doc_eval_audit_bridge_rules(workspace_dir, audit, m, mut checks)
+  doc_eval_runtime_health_rules(m, mut checks)
+
+  doc_sort_checks(mut checks)
+
+  let (action_plan, projected_wall_us, projected_savings_pct) = doc_build_action_plan(checks, m.effective_wall_us)
+  let (safe_projected_wall_us, safe_projected_savings_pct) = doc_compute_safe_projection(checks, m.effective_wall_us)
+  let (crit_c, high_c, med_c, info_c, score) = doc_compute_counts_and_score(checks)
+
+  DoctorReport {
+    workspace_dir: workspace_dir.clone(),
+    health_score: score,
+    critical_count: crit_c,
+    high_count: high_c,
+    medium_count: med_c,
+    info_count: info_c,
+    checks: checks,
+    build_wall_us: m.effective_wall_us,
+    critical_path_us: m.critical_path_us,
+    projected_wall_us: projected_wall_us,
+    projected_savings_pct: projected_savings_pct,
+    safe_projected_wall_us: safe_projected_wall_us,
+    safe_projected_savings_pct: safe_projected_savings_pct,
+    action_plan: move action_plan,
+  }
+}
+
+pub fn analyze_build_health(
+  workspace_dir: str,
+  cargo_toml_text: str,
+  cargo_config_text: str,
+  events: Vec<TraceEvent>,
+  audit: Option<CargoAuditReport>,
+) -> DoctorReport {
+  analyze_workspace_manifests(workspace_dir, cargo_toml_text, cargo_config_text, [], events, audit, .None)
+}
+
+pub fn build_phantom_build_deps_check(member_rel: str, member_toml: str, has_build_rs: bool) -> Option<DoctorCheck> {
+  if has_build_rs {
+    return .None
+  }
+  let bdeps = doc_parse_build_deps(member_toml)
+  if bdeps.is_empty() {
+    return .None
+  }
+  let list_str = join_strs(bdeps, ", ")
+  let manifest_path = if member_rel.is_empty() { "Cargo.toml" } else { "${member_rel}/Cargo.toml" }
+  .Some(DoctorCheck {
+    severity: "HIGH",
+    category: "dependencies",
+    id: "PHANTOM_BUILD_DEPS",
+    title: "Phantom [build-dependencies] with no build.rs in `${manifest_path}`",
+    evidence: "`${manifest_path}` declares [build-dependencies] (${list_str}), but `${member_rel}/build.rs` does not exist.",
+    impact: "Cargo still compiles proc-macros/build deps (such as syn/serde) even though no build script runs.",
+    fix_snippet: "# Remove the unused [build-dependencies] section from ${manifest_path}:\n#   ${list_str}",
+    est_wall_saved_us: 3_000_000,
+    est_savings_pct: 0,
+    action_cmd: "Remove unused [build-dependencies] from ${manifest_path}",
+    risk: "MEDIUM",
+    effort: "TRIVIAL",
+    risk_note: "Cuts cold targeted builds, but check if build-deps intentionally aligned features in a shared target dir.",
+  })
+}
+
+pub fn run_doctor_on_workspace(
+  workspace_dir: str,
+  events: Vec<TraceEvent>,
+  audit: Option<CargoAuditReport>,
+  ci_rep: CiAuditReport,
+  cp_opt: Option<CriticalPathReport>,
+) -> DoctorReport needs { std.sys.Fs } {
+  let base = if workspace_dir.is_empty() { "." } else { workspace_dir }
+  let toml_opt: Option<str> = try std.sys.Fs.read_text("${base}/Cargo.toml")
+  let cfg_opt: Option<str> = try std.sys.Fs.read_text("${base}/.cargo/config.toml")
+  let root_toml = toml_opt ?? ""
+
+  let extra_checks: Vec<DoctorCheck> = []
+  // Only scan member manifests directly when CargoAuditReport is unavailable;
+  // otherwise cargo_audit_analysis is the single source of truth for PHANTOM_BUILD_DEPS.
+  if audit is .None {
+    let members = doc_parse_workspace_members(root_toml)
+    for m in members {
+      if m.contains("*") {
+        continue
+      }
+      let m_toml_opt: Option<str> = try std.sys.Fs.read_text("${base}/${m}/Cargo.toml")
+      if m_toml_opt is .Some(m_toml) {
+        let build_rs_opt: Option<str> = try std.sys.Fs.read_text("${base}/${m}/build.rs")
+        if build_phantom_build_deps_check(m, m_toml, build_rs_opt is .Some(_)) is .Some(chk) {
+          extra_checks.push(move chk)
+        }
+      }
+    }
+  }
+
+  for ci_chk in ci_findings_to_doctor_checks(ci_rep) {
+    extra_checks.push(ci_chk.clone())
+  }
+
+  analyze_workspace_manifests(base, root_toml, cfg_opt ?? "", extra_checks, events, audit, cp_opt)
+}

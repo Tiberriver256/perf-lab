@@ -1,0 +1,303 @@
+namespace rustprof
+
+test "cli zero args runs default everything" {
+  let res = parse_cli_args([], false)
+  assert res is .Ok(_)
+  if res is .Ok(act) {
+    match act {
+      .Run(req) => {
+        assert req.dir == "."
+        assert req.trace_path == "rustprof-trace.jsonl"
+        assert req.html_path == "rustprof-report.html"
+        assert req.format == "table"
+        assert req.max_risk == "high"
+        assert !req.syscalls
+        assert !req.no_color
+        assert req.cargo_args.len() == 1 && req.cargo_args[0] == "check"
+      },
+      _ => assert false,
+    }
+  }
+}
+
+test "cli run parses flags, equals syntax, and cargo args after double dash" {
+  let res = parse_cli_args(["-o", "out.jsonl", "--html=off", "--max-risk=low", "--", "build", "--release"], false)
+  assert res is .Ok(_)
+  if res is .Ok(act) {
+    match act {
+      .Run(req) => {
+        assert req.trace_path == "out.jsonl"
+        assert req.html_path == ""
+        assert req.max_risk == "low"
+        assert req.cargo_args.len() == 2 && req.cargo_args[0] == "build" && req.cargo_args[1] == "--release"
+      },
+      _ => assert false,
+    }
+  }
+}
+
+test "cli run treats direct cargo verb without double dash as cargo args" {
+  let res = parse_cli_args(["build", "-p", "my-crate"], false)
+  assert res is .Ok(_)
+  if res is .Ok(act) {
+    match act {
+      .Run(req) => {
+        assert req.cargo_args.len() == 3 && req.cargo_args[0] == "build" && req.cargo_args[2] == "my-crate"
+      },
+      _ => assert false,
+    }
+  }
+}
+
+test "cli run auto-inspects positional trace jsonl with empty output_path and trailing flags" {
+  let res = parse_cli_args(["trace.jsonl", "--format=json", "--view", "critical-path"], false)
+  assert res is .Ok(_)
+  if res is .Ok(act) {
+    match act {
+      .Inspect(req) => {
+        assert req.trace_path == "trace.jsonl"
+        assert req.view == "critical-path"
+        assert req.format == "json"
+        assert req.output_path == ""
+      },
+      _ => assert false,
+    }
+  }
+}
+
+test "cli run rejects run-only flags before positional trace jsonl" {
+  let res = parse_cli_args(["--syscalls", "trace.jsonl"], false)
+  assert res is .Err(_)
+  if res is .Err(msg) {
+    assert msg.contains("rustprof inspect")
+  }
+}
+
+test "cli run accepts positional directory" {
+  let res = parse_cli_args(["/tmp/myrepo", "--syscalls"], false)
+  assert res is .Ok(_)
+  if res is .Ok(act) {
+    match act {
+      .Run(req) => {
+        assert req.dir == "/tmp/myrepo"
+        assert req.syscalls
+      },
+      _ => assert false,
+    }
+  }
+}
+
+test "cli wrap mode env bypasses flag parsing" {
+  let res = parse_cli_args(["/usr/bin/rustc", "--crate-name", "foo", "--emit=metadata"], true)
+  assert res is .Ok(_)
+  if res is .Ok(act) {
+    match act {
+      .Wrap { rustc_bin, rustc_args } => {
+        assert rustc_bin == "/usr/bin/rustc"
+        assert rustc_args.len() == 3
+      },
+      _ => assert false,
+    }
+  }
+}
+
+test "cli inspect subcommand parses all options and rejects conflicting html+format" {
+  let res = parse_cli_args(["inspect", "b.jsonl", "--view", "events", "-c", "syn", "--min-ms", "50", "--format", "csv", "--no-color"], false)
+  assert res is .Ok(_)
+  if res is .Ok(act) {
+    match act {
+      .Inspect(req) => {
+        assert req.trace_path == "b.jsonl"
+        assert req.view == "events"
+        assert req.crate_filter == "syn"
+        assert req.min_ms == 50
+        assert req.format == "csv"
+        assert req.no_color
+      },
+      _ => assert false,
+    }
+  }
+
+  let bad = parse_cli_args(["inspect", "b.jsonl", "--format", "json", "-o", "dash.html"], false)
+  assert bad is .Err(_)
+}
+
+test "cli diff subcommand validates positional args, html off, and options" {
+  let bad = parse_cli_args(["diff", "only_one.jsonl"], false)
+  assert bad is .Err(_)
+
+  let ok = parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--html", "d.html", "--threshold=10", "--top", "0", "--format", "markdown"], false)
+  assert ok is .Ok(_)
+  if ok is .Ok(act) {
+    match act {
+      .Diff(req) => {
+        assert req.before_path == "a.jsonl"
+        assert req.after_path == "b.jsonl"
+        assert req.html_path == "d.html"
+        assert req.threshold_pct == 10
+        assert req.top_n == 0
+        assert req.format == "markdown"
+      },
+      _ => assert false,
+    }
+  }
+
+  let off = parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--html", "off"], false)
+  assert off is .Ok(_)
+  if off is .Ok(act) {
+    match act {
+      .Diff(req) => assert req.html_path == "",
+      _ => assert false,
+    }
+  }
+}
+
+test "cli audit subcommand parses all options" {
+  let res = parse_cli_args(["audit", "./repo", "--trace", "t.jsonl", "--max-risk", "safe", "--top", "5", "--format=json"], false)
+  assert res is .Ok(_)
+  if res is .Ok(act) {
+    match act {
+      .Audit(req) => {
+        assert req.dir == "./repo"
+        assert req.trace_path == "t.jsonl"
+        assert req.max_risk == "safe"
+        assert req.top_n == 5
+        assert req.format == "json"
+      },
+      _ => assert false,
+    }
+  }
+}
+
+test "cli legacy subcommand gives poka-yoke migration hint and typo suggestions work" {
+  let res = parse_cli_args(["doctor"], false)
+  assert res is .Err(_)
+  if res is .Err(msg) {
+    assert msg.contains("rustprof audit")
+  }
+
+  let typo = parse_cli_args(["inspec"], false)
+  assert typo is .Err(_)
+  if typo is .Err(msg) {
+    assert msg.contains("rustprof inspect")
+  }
+}
+
+test "cli help and version work and usage ends with newline" {
+  assert parse_cli_args(["--help"], false) is .Ok(.Help)
+  assert parse_cli_args(["-V"], false) is .Ok(.Version)
+  let h = usage_text()
+  assert h.ends_with("\n")
+  assert h.contains("DEFAULT COMMAND")
+  assert h.contains("inspect")
+  assert h.contains("diff")
+  assert h.contains("audit")
+}
+
+test "cli_args rejects positional dir before .jsonl and empty --flag= values" {
+  let r1 = parse_cli_args(["/tmp/repo", "trace.jsonl"], false)
+  assert r1 is .Err(_)
+  if r1 is .Err(msg) {
+    assert msg.contains("cannot be combined with trace file")
+  }
+  let r2 = parse_cli_args(["--html="], false)
+  assert r2 is .Err(_)
+  if r2 is .Err(msg) {
+    assert msg.contains("missing value for --html")
+  }
+  let r3 = parse_cli_args(["--dir="], false)
+  assert r3 is .Err(_)
+}
+
+test "cli_args normalizes --html=none and --html=false in run and diff" {
+  let r1 = parse_cli_args(["--html=none"], false)
+  assert r1 is .Ok(.Run(_))
+  if r1 is .Ok(.Run(req)) {
+    assert req.html_path == ""
+  }
+  let r2 = parse_cli_args(["--html=false"], false)
+  assert r2 is .Ok(.Run(_))
+  if r2 is .Ok(.Run(req)) {
+    assert req.html_path == ""
+  }
+  let r3 = parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--html=none"], false)
+  assert r3 is .Ok(.Diff(_))
+  if r3 is .Ok(.Diff(req)) {
+    assert req.html_path == ""
+  }
+  let r4 = parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--html=false"], false)
+  assert r4 is .Ok(.Diff(_))
+  if r4 is .Ok(.Diff(req)) {
+    assert req.html_path == ""
+  }
+}
+
+test "cli_args rejects inspect and diff HTML output conflicts" {
+  let r1 = parse_cli_args(["inspect", "a.jsonl", "--view", "events", "-o", "dash.html"], false)
+  assert r1 is .Err(_)
+  let r2 = parse_cli_args(["inspect", "a.jsonl", "--view", "flamegraph", "-o", "out.html"], false)
+  assert r2 is .Err(_)
+  if r2 is .Err(msg) {
+    assert msg.contains(".svg")
+  }
+  let r3 = parse_cli_args(["inspect", "a.jsonl", "--format", "table", "-o", "dash.html"], false)
+  assert r3 is .Err(_)
+  let r4 = parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--format", "json", "-o", "out.html"], false)
+  assert r4 is .Err(_)
+  let r5 = parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--html", "out.html", "--format", "html"], false)
+  assert r5 is .Err(_)
+}
+
+test "cli_args parses audit --metadata and rejects unknown flags or missing values" {
+  let r1 = parse_cli_args(["audit", "--metadata", "meta.json", "--top", "5"], false)
+  assert r1 is .Ok(.Audit(_))
+  if r1 is .Ok(.Audit(req)) {
+    assert req.metadata_path == "meta.json"
+    assert req.top_n == 5
+  }
+  assert parse_cli_args(["--bogus"], false) is .Err(_)
+  assert parse_cli_args(["--dir"], false) is .Err(_)
+  assert parse_cli_args(["inspect", "--bogus"], false) is .Err(_)
+  assert parse_cli_args(["inspect", "--view"], false) is .Err(_)
+  assert parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--bogus"], false) is .Err(_)
+  assert parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--top"], false) is .Err(_)
+  assert parse_cli_args(["audit", "--bogus"], false) is .Err(_)
+  assert parse_cli_args(["audit", "--trace"], false) is .Err(_)
+}
+
+test "cli_args auto-selects HTML format for diff -o .html and allows --html=off with --format=html" {
+  let r1 = parse_cli_args(["diff", "a.jsonl", "b.jsonl", "-o", "out.html"], false)
+  assert r1 is .Ok(.Diff(_))
+  if r1 is .Ok(.Diff(req)) {
+    assert req.format == "html"
+    assert req.output_path == "out.html"
+  }
+  let r2 = parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--html=off", "--format=html"], false)
+  assert r2 is .Ok(.Diff(_))
+  if r2 is .Ok(.Diff(req)) {
+    assert req.html_path == ""
+    assert req.format == "html"
+  }
+  let r3 = parse_cli_args(["inspect", "a.jsonl", "--view=all", "-o", "dash.html"], false)
+  assert r3 is .Ok(.Inspect(_))
+}
+
+test "cli_args rejects CSV on non-CSV inspect views and rejects invalid enum/int flag values" {
+  let c1 = parse_cli_args(["inspect", "a.jsonl", "--view", "all", "--format", "csv"], false)
+  assert c1 is .Err(_)
+  if c1 is .Err(msg) {
+    assert msg.contains("--view events")
+  }
+  assert parse_cli_args(["inspect", "a.jsonl", "--view", "critical-path", "--format", "csv"], false) is .Err(_)
+  assert parse_cli_args(["inspect", "a.jsonl", "--view", "doctor", "--format", "csv"], false) is .Err(_)
+  assert parse_cli_args(["inspect", "a.jsonl", "--view", "events", "--format", "csv"], false) is .Ok(.Inspect(_))
+  assert parse_cli_args(["inspect", "a.jsonl", "--view", "summary", "--format", "csv"], false) is .Ok(.Inspect(_))
+
+  assert parse_cli_args(["--max-risk=bogus"], false) is .Err(_)
+  assert parse_cli_args(["audit", "--format=csv"], false) is .Err(_)
+  assert parse_cli_args(["audit", "--top=abc"], false) is .Err(_)
+  assert parse_cli_args(["diff", "a.jsonl", "b.jsonl", "--threshold=abc"], false) is .Err(_)
+  assert parse_cli_args(["inspect", "--min-ms=abc"], false) is .Err(_)
+  assert parse_cli_args(["inspect", "--view=bogus"], false) is .Err(_)
+  assert parse_cli_args(["inspect", "--metric=bogus"], false) is .Err(_)
+}

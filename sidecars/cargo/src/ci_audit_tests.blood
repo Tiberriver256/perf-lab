@@ -1,0 +1,181 @@
+namespace rustprof
+
+test "ci_audit detects missing GitHub Actions cache and incremental" {
+  let yml = """
+name: CI
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo check --workspace
+"""
+  let findings = audit_github_actions_yaml(".github/workflows/ci.yml", yml)
+  assert findings.len() == 2
+  assert findings[0].check_id == "CI_GHA_NO_RUST_CACHE"
+  assert findings[0].severity == "HIGH"
+  assert findings[1].check_id == "CI_INCREMENTAL_NOT_DISABLED"
+}
+
+test "ci_audit accepts well-configured Swatinem/rust-cache workflow" {
+  let yml = """
+name: CI
+on: [push]
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace
+"""
+  let findings = audit_github_actions_yaml(".github/workflows/ci.yml", yml)
+  assert findings.is_empty()
+}
+
+test "ci_audit ignores commented-out cache step in GitHub Actions" {
+  let yml = """
+name: CI
+jobs:
+  build:
+    steps:
+      # - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace
+"""
+  let findings = audit_github_actions_yaml(".github/workflows/ci.yml", yml)
+  assert findings.len() == 2
+  assert findings[0].check_id == "CI_GHA_NO_RUST_CACHE"
+}
+
+test "ci_audit detects weak actions/cache key and cached incremental dir" {
+  let yml = """
+name: CI
+jobs:
+  build:
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: target/debug/incremental
+          key: rust-static
+      - run: cargo test
+"""
+  let findings = audit_github_actions_yaml(".github/workflows/ci.yml", yml)
+  let saw_weak = false
+  let saw_incr_dir = false
+  for f in findings {
+    if f.check_id == "CI_GHA_CACHE_KEY_WEAK" {
+      saw_weak = true
+    }
+    if f.check_id == "CI_CACHING_INCREMENTAL_DIR" {
+      saw_incr_dir = true
+    }
+  }
+  assert saw_weak
+  assert saw_incr_dir
+}
+
+test "ci_audit detects missing Azure DevOps Cache@2" {
+  let yml = """
+trigger:
+  - main
+pool:
+  vmImage: ubuntu-latest
+steps:
+  - script: cargo check --workspace
+"""
+  let findings = audit_azure_devops_yaml("azure-pipelines.yml", yml)
+  assert findings.len() == 2
+  assert findings[0].check_id == "CI_AZDO_NO_RUST_CACHE"
+  assert findings[0].provider == "azure-devops"
+  assert findings[1].check_id == "CI_INCREMENTAL_NOT_DISABLED"
+}
+
+test "ci_audit checks Azure DevOps name/value CARGO_INCREMENTAL value accurately" {
+  let yml_bad = """
+variables:
+  - name: CARGO_INCREMENTAL
+    value: 1
+steps:
+  - task: Cache@2
+    inputs:
+      key: 'cargo | "$(Agent.OS)" | Cargo.lock'
+      restoreKeys: |
+        cargo | "$(Agent.OS)"
+      path: $(CARGO_HOME)
+  - script: cargo build --release
+"""
+  let f_bad = audit_azure_devops_yaml("azure-pipelines.yml", yml_bad)
+  assert f_bad.len() == 1
+  assert f_bad[0].check_id == "CI_INCREMENTAL_NOT_DISABLED"
+
+  let yml_ok = """
+variables:
+  - name: CARGO_INCREMENTAL
+    value: 0
+steps:
+  - task: Cache@2
+    inputs:
+      key: 'cargo | "$(Agent.OS)" | Cargo.lock'
+      restoreKeys: |
+        cargo | "$(Agent.OS)"
+      path: $(CARGO_HOME)
+  - script: cargo build --release
+"""
+  let f_ok = audit_azure_devops_yaml("azure-pipelines.yml", yml_ok)
+  assert f_ok.is_empty()
+}
+
+test "ci_audit ignores non-Rust workflows" {
+  let yml = """
+name: Docs
+jobs:
+  lint:
+    steps:
+      - run: npm test
+"""
+  let gha = audit_github_actions_yaml(".github/workflows/docs.yml", yml)
+  let azdo = audit_azure_devops_yaml("azure-pipelines.yml", yml)
+  assert gha.is_empty()
+  assert azdo.is_empty()
+}
+
+test "ci_audit renders neutral message when zero Rust pipelines are found" {
+  let empty_rep = CiAuditReport {
+    workspace_dir: ".",
+    gha_files_scanned: 0,
+    azdo_files_scanned: 0,
+    rust_pipelines_found: 0,
+    findings: [],
+  }
+  let text = render_ci_audit_report(empty_rep, false)
+  assert text.contains("No GitHub Actions or Azure DevOps Rust pipelines found")
+  assert !text.contains("OK: All detected")
+}
+
+test "ci_audit renders terminal and JSON reports" {
+  let report = CiAuditReport {
+    workspace_dir: ".",
+    gha_files_scanned: 1,
+    azdo_files_scanned: 1,
+    rust_pipelines_found: 2,
+    findings: audit_azure_devops_yaml("azure-pipelines.yml", "steps:\n  - script: cargo check\n"),
+  }
+  let text = render_ci_audit_report(report, false)
+  assert text.contains("CI_AZDO_NO_RUST_CACHE")
+  assert text.contains("Cache@2")
+  let js = std.json.encode<CiAuditReport>(report)
+  assert js.contains("CI_AZDO_NO_RUST_CACHE")
+}
+
+test "ci_audit detects Azure DevOps CARGO_INCREMENTAL when value precedes name and handles escaped YAML quotes" {
+  let yml_rev = "variables:\n  - value: 0\n    name: CARGO_INCREMENTAL\nsteps:\n  - task: Cache@2\n    inputs:\n      key: cargo | Cargo.lock\n      restoreKeys: cargo\n      path: ~/.cargo\n  - task: Cache@2\n    inputs:\n      key: target | Cargo.lock\n      restoreKeys: target\n      path: target\n  - script: cargo check\n"
+  let findings_rev = audit_azure_devops_yaml("azure-pipelines.yml", yml_rev)
+  assert findings_rev.is_empty()
+
+  let yml_esc = "env:\n  NOTE: \"ok \\\"quoted\\\" # not a comment\"\n  CARGO_INCREMENTAL: \"0\" # real comment\nsteps:\n  - uses: Swatinem/rust-cache@v2\n  - run: cargo check\n"
+  let findings_esc = audit_github_actions_yaml(".github/workflows/ci.yml", yml_esc)
+  assert findings_esc.is_empty()
+}

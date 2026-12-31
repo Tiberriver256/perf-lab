@@ -1,0 +1,536 @@
+namespace rustprof
+
+// Thin CLI orchestration layer: delegates all domain work to dedicated modules.
+
+@derive(std.Json)
+pub struct RunJsonOutput {
+  pub summary: RunSummary,
+  pub critical_path: CriticalPathReport,
+  pub doctor: DoctorReport,
+  pub cargo_audit: Option<CargoAuditReport> = .None,
+  pub ci_audit: CiAuditReport,
+}
+
+@derive(std.Json)
+pub struct AuditJsonOutput {
+  pub doctor: DoctorReport,
+  pub cargo_audit: Option<CargoAuditReport> = .None,
+  pub ci_audit: CiAuditReport,
+}
+
+pub fn render_run_json_output(out: RunJsonOutput) -> str {
+  let pretty = format_pretty_json(std.json.encode<RunJsonOutput>(out))
+  "${pretty}\n"
+}
+
+pub fn render_audit_json_output(out: AuditJsonOutput) -> str {
+  let pretty = format_pretty_json(std.json.encode<AuditJsonOutput>(out))
+  "${pretty}\n"
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+  let _r = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
+}
+
+priv fn read_trace_file(path: str) -> Result<Vec<TraceEvent>, str> needs { std.sys.Fs } {
+  let text_res: Option<str> = try std.sys.Fs.read_text(path)
+  if text_res is .Some(text) {
+    return .Ok(decode_trace_jsonl(text))
+  }
+  .Err("failed to read trace file: ${path}")
+}
+
+priv fn write_output_file(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+  let res = try std.sys.write_text(path, content)
+  if res is .Ok(_) {
+    return .Ok(())
+  }
+  .Err("failed to write file: ${path}")
+}
+
+pub fn load_metadata_file_audit(
+  metadata_path: str,
+  trace_evs: Vec<TraceEvent>,
+  crates_opt: Option<Vec<CrateStats>>,
+  crate_filter: str,
+  scan_sources: bool,
+) -> Result<CargoAuditReport, str> needs { std.sys.Fs } {
+  let f_opt: Option<str> = try std.sys.Fs.read_text(metadata_path)
+  if f_opt is .Some(txt) {
+    let parsed = parse_cargo_metadata(txt)
+    return match move parsed {
+      .Ok(meta) => {
+        let rep = analyze_cargo_metadata(meta, crate_filter, scan_sources, trace_evs, crates_opt)
+        .Ok(move rep)
+      },
+      .Err(err) => .Err("failed to parse metadata file '${metadata_path}': ${err}"),
+    }
+  }
+  .Err("failed to read metadata file: ${metadata_path}")
+}
+
+priv fn load_audit_result(
+  manifest_dir: str,
+  metadata_path: str,
+  trace_evs: Vec<TraceEvent>,
+  crates_opt: Option<Vec<CrateStats>>,
+  crate_filter: str,
+  scan_sources: bool,
+) -> Result<Option<CargoAuditReport>, str> needs { std.sys.Fs, std.sys.Process } {
+  if !metadata_path.is_empty() {
+    let rep = load_metadata_file_audit(metadata_path, trace_evs, crates_opt, crate_filter, scan_sources)?
+    return .Ok(.Some(move rep))
+  }
+  if !manifest_dir.is_empty() {
+    let json_res = run_cargo_metadata_cmd(manifest_dir)
+    return match move json_res {
+      .Ok(meta_json) => {
+        let parsed = parse_cargo_metadata(meta_json)
+        match move parsed {
+          .Ok(meta) => {
+            let rep = analyze_cargo_metadata(meta, crate_filter, scan_sources, trace_evs, crates_opt)
+            .Ok(.Some(move rep))
+          },
+          .Err(err) => .Err("failed to parse `cargo metadata` output: ${err}"),
+        }
+      },
+      .Err(err) => .Err("failed to run `cargo metadata` in '${manifest_dir}': ${err}"),
+    }
+  }
+  .Ok(.None)
+}
+
+priv struct WorkspaceDiagnostics {
+  pub audit: Option<CargoAuditReport> = .None,
+  pub ci: CiAuditReport = CiAuditReport {},
+  pub doctor: DoctorReport = DoctorReport {},
+}
+
+priv fn collect_workspace_diagnostics_strict(
+  ws: str,
+  metadata_path: str,
+  events: Vec<TraceEvent>,
+  crates_opt: Option<Vec<CrateStats>>,
+  crate_filter: str,
+  cp_opt: Option<CriticalPathReport>,
+) -> Result<WorkspaceDiagnostics, str> needs { std.sys.Fs, std.sys.Process } {
+  let audit_opt = load_audit_result(ws, metadata_path, events, crates_opt, crate_filter, true)?
+  let ci_rep = run_ci_audit_on_workspace(ws)
+  let doc_rep = run_doctor_on_workspace(ws, events, audit_opt, ci_rep, cp_opt)
+  .Ok(WorkspaceDiagnostics {
+    audit: audit_opt,
+    ci: ci_rep,
+    doctor: doc_rep,
+  })
+}
+
+priv fn collect_workspace_diagnostics_best_effort(
+  ws: str,
+  events: Vec<TraceEvent>,
+  crates_opt: Option<Vec<CrateStats>>,
+  crate_filter: str,
+  cp_opt: Option<CriticalPathReport>,
+) -> WorkspaceDiagnostics needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+  let audit_res = load_audit_result(ws, "", events, crates_opt, crate_filter, true)
+  let audit_opt: Option<CargoAuditReport> = match move audit_res {
+    .Ok(opt) => opt,
+    .Err(msg) => {
+      std.sys.Stdio.eprintln("rustprof: warning: ${msg}")
+      .None
+    },
+  }
+  let ci_rep = run_ci_audit_on_workspace(ws)
+  let doc_rep = run_doctor_on_workspace(ws, events, audit_opt, ci_rep, cp_opt)
+  WorkspaceDiagnostics {
+    audit: audit_opt,
+    ci: ci_rep,
+    doctor: doc_rep,
+  }
+}
+
+priv fn has_cargo_manifest(ws: str) -> bool needs { std.sys.Fs } {
+  let exists_opt: Option<bool> = try std.sys.Fs.exists("${ws}/Cargo.toml")
+  exists_opt ?? false
+}
+
+priv fn merge_syscalls_if_enabled(trace_path: str, syscalls: bool) needs { std.sys.Fs } {
+  if !syscalls {
+    return
+  }
+  let strace_file = "${trace_path}.strace"
+  let exists_opt: Option<bool> = try std.sys.Fs.exists(strace_file)
+  if !(exists_opt ?? false) {
+    return
+  }
+  let s_res: Option<str> = try std.sys.Fs.read_text(strace_file)
+  if s_res is .Some(s_text) {
+    let sys_events = parse_strace_log(s_text)
+    for ev in sys_events {
+      let _a = try append_event_jsonl(trace_path, ev)
+    }
+  }
+}
+
+priv fn write_dashboard_if_requested(
+  html_path: str,
+  events: Vec<TraceEvent>,
+  summary: RunSummary,
+  crates: Vec<CrateStats>,
+  cp: CriticalPathReport,
+  audit_opt: Option<CargoAuditReport>,
+  doc_rep: DoctorReport,
+) -> Result<(), str> needs { std.sys.Fs } {
+  if html_path.is_empty() {
+    return .Ok(())
+  }
+  let cp_json = render_critical_path_json(cp)
+  let audit_json = if audit_opt is .Some(a) { render_cargo_audit_json(a) } else { "" }
+  let doc_json = render_doctor_json(doc_rep)
+  let html = render_html_dashboard(
+    "rustprof Build Dashboard",
+    events,
+    audit_json,
+    doc_json,
+    cp_json,
+    .Some(summary.clone()),
+    .Some(crates.clone()),
+  )
+  write_output_file(html_path, html)
+}
+
+priv fn exec_run(req: RunRequest) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+  let ws = if req.dir.is_empty() { "." } else { req.dir }
+  if !has_cargo_manifest(ws) {
+    std.sys.Stdio.eprintln("rustprof: no Cargo.toml found in '${ws}' (run inside a Rust workspace, pass --dir <path>, or pass a .jsonl trace)")
+    return 2
+  }
+
+  let rec_opts = RecordOptions {
+    enable_syscalls: req.syscalls,
+    enable_time_passes: false,
+  }
+  let code = run_cargo_record(req.cargo_args, req.trace_path, rec_opts, ws)
+  merge_syscalls_if_enabled(req.trace_path, req.syscalls)
+
+  let loaded = read_trace_file(req.trace_path)
+  if loaded is .Err(msg) {
+    std.sys.Stdio.eprintln("rustprof: ${msg}")
+    return if code != 0 { code } else { 1 }
+  }
+  let html_failed = false
+  if loaded is .Ok(events) {
+    let summary = summarize_events(events)
+    let agg = aggregate_by_crate(events)
+    let crates = sort_crates_by_metric(mut agg, "time")
+    let cp = compute_critical_path(events)
+    let diag = collect_workspace_diagnostics_best_effort(ws, events, .Some(crates.clone()), "", .Some(cp.clone()))
+    let audit_opt = diag.audit
+    let ci_rep = diag.ci
+    let doc_rep = filter_doctor_report_by_max_risk(diag.doctor, req.max_risk)
+
+    let dash_res = write_dashboard_if_requested(req.html_path, events, summary, crates, cp, audit_opt, doc_rep)
+    if dash_res is .Err(msg) {
+      std.sys.Stdio.eprintln("rustprof: ${msg}")
+      html_failed = true
+    }
+
+    if req.format == "json" {
+      let envelope = RunJsonOutput {
+        summary: summary,
+        critical_path: cp,
+        doctor: doc_rep,
+        cargo_audit: audit_opt,
+        ci_audit: ci_rep,
+      }
+      write_stdout(render_run_json_output(envelope))
+    } else {
+      let use_color = !req.no_color
+      write_stdout("\n")
+      write_stdout(render_summary_report(summary, crates, use_color))
+      if cp.build_wall_us > 0 {
+        write_stdout("\n")
+        write_stdout(render_critical_path_report(cp, use_color))
+      }
+      write_stdout("\n")
+      write_stdout(render_doctor_report(doc_rep, use_color))
+      write_stdout("\nTrace: ${req.trace_path} (${events.len()} events)\n")
+      if !req.html_path.is_empty() && !html_failed {
+        write_stdout("HTML:  ${req.html_path}\n")
+      }
+    }
+  }
+  if code != 0 {
+    code
+  } else if html_failed {
+    1
+  } else {
+    0
+  }
+}
+
+priv fn exec_inspect(req: InspectRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+  let loaded = read_trace_file(req.trace_path)
+  if loaded is .Err(msg) {
+    std.sys.Stdio.eprintln("rustprof: ${msg}")
+    return 1
+  }
+  if loaded is .Ok(raw_events) {
+    let filter = FilterSpec {
+      pid: 0,
+      process: "",
+      crate_name: req.crate_filter.clone(),
+      category: "",
+      operation: "",
+      target_contains: "",
+      result_filter: "",
+      min_duration_us: req.min_ms * 1000,
+      min_bytes: 0,
+      limit: 0,
+    }
+    let events = filter_events(raw_events, filter)
+    let use_color = !req.no_color
+
+    if req.view == "flamegraph" {
+      let svg_path = if req.output_path.is_empty() { "rustprof-flamegraph.svg" } else { req.output_path }
+      let folded = build_folded_stacks(events, req.metric)
+      let svg = render_flamegraph_svg(folded, "rustprof flamegraph (${req.metric})", req.metric)
+      let wr = write_output_file(svg_path, svg)
+      if wr is .Err(msg) {
+        std.sys.Stdio.eprintln("rustprof: ${msg}")
+        return 1
+      }
+      write_stdout("Wrote flamegraph SVG to ${svg_path}\n")
+      return 0
+    }
+
+    if !req.output_path.is_empty() && req.output_path.lower().ends_with(".html") {
+      let summary = summarize_events(events)
+      let agg = aggregate_by_crate(events)
+      let crates = sort_crates_by_metric(mut agg, req.metric)
+      let cp = compute_critical_path(events)
+      let (audit_opt, doc_rep) = if has_cargo_manifest(".") {
+        let diag = collect_workspace_diagnostics_best_effort(".", events, .Some(crates.clone()), req.crate_filter, .Some(cp.clone()))
+        (diag.audit, diag.doctor)
+      } else {
+        let no_audit: Option<CargoAuditReport> = .None
+        (no_audit, analyze_build_health(".", "", "", events, .None))
+      }
+      let wr = write_dashboard_if_requested(req.output_path, events, summary, crates, cp, audit_opt, doc_rep)
+      if wr is .Err(msg) {
+        std.sys.Stdio.eprintln("rustprof: ${msg}")
+        return 1
+      }
+      write_stdout("Wrote interactive HTML dashboard to ${req.output_path}\n")
+      return 0
+    }
+
+    let out = match req.view {
+      "events" => match req.format {
+        "json" => encode_trace_jsonl(events),
+        "csv" => render_events_csv(events),
+        _ => render_procmon_event_table(events, use_color),
+      },
+      "critical-path" => {
+        let cp = compute_critical_path(events)
+        if req.format == "json" { render_critical_path_json(cp) } else { render_critical_path_report(cp, use_color) }
+      },
+      "doctor" => {
+        let doc_rep = if has_cargo_manifest(".") {
+          let diag = collect_workspace_diagnostics_best_effort(".", events, .None, req.crate_filter, .None)
+          diag.doctor
+        } else {
+          analyze_build_health(".", "", "", events, .None)
+        }
+        if req.format == "json" { render_doctor_json(doc_rep) } else { render_doctor_report(doc_rep, use_color) }
+      },
+      "summary" => {
+        let summary = summarize_events(events)
+        let agg = aggregate_by_crate(events)
+        let crates = sort_crates_by_metric(mut agg, req.metric)
+        match req.format {
+          "json" => render_summary_json(summary),
+          "csv" => render_events_csv(events),
+          _ => render_summary_report(summary, crates, use_color),
+        }
+      },
+      _ => {
+        let summary = summarize_events(events)
+        let agg = aggregate_by_crate(events)
+        let crates = sort_crates_by_metric(mut agg, req.metric)
+        let cp = compute_critical_path(events)
+        if req.format == "json" {
+          render_summary_json(summary)
+        } else {
+          let buf = std.bytes.Bytes.new()
+          buf.push_str(render_summary_report(summary, crates, use_color))
+          if cp.build_wall_us > 0 {
+            buf.push_str("\n")
+            buf.push_str(render_critical_path_report(cp, use_color))
+          }
+          bytes_to_str(buf)
+        }
+      },
+    }
+
+    if !req.output_path.is_empty() {
+      let wr = write_output_file(req.output_path, out)
+      if wr is .Err(msg) {
+        std.sys.Stdio.eprintln("rustprof: ${msg}")
+        return 1
+      }
+      write_stdout("Wrote inspect output to ${req.output_path}\n")
+    } else {
+      write_stdout(out)
+    }
+  }
+  0
+}
+
+priv fn exec_diff(req: DiffRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+  let b_res = read_trace_file(req.before_path)
+  if b_res is .Err(msg) {
+    std.sys.Stdio.eprintln("rustprof: ${msg}")
+    return 1
+  }
+  let a_res = read_trace_file(req.after_path)
+  if a_res is .Err(msg) {
+    std.sys.Stdio.eprintln("rustprof: ${msg}")
+    return 1
+  }
+  if b_res is .Ok(before_events) && a_res is .Ok(after_events) {
+    let diff = compute_diff(before_events, after_events, req.threshold_pct)
+    let opts = DiffRenderOpts {
+      use_color: !req.no_color,
+      top_n: if req.top_n == 0 { 10000 } else { req.top_n },
+      show_all: req.top_n == 0,
+    }
+    let eff_title = if req.title.is_empty() { "rustprof Build Diff" } else { req.title }
+    let cached_html = if !req.html_path.is_empty() || req.format == "html" {
+      render_diff_html(diff, eff_title, req.before_path, req.after_path)
+    } else {
+      ""
+    }
+    if !req.html_path.is_empty() {
+      let wh = write_output_file(req.html_path, cached_html)
+      if wh is .Err(msg) {
+        std.sys.Stdio.eprintln("rustprof: ${msg}")
+        return 1
+      }
+    }
+    let out = match req.format {
+      "json" => render_diff_json(diff),
+      "markdown" => render_diff_markdown(diff, opts),
+      "html" => cached_html.clone(),
+      _ => render_diff_report(diff, opts),
+    }
+    if !req.output_path.is_empty() {
+      let wo = write_output_file(req.output_path, out)
+      if wo is .Err(msg) {
+        std.sys.Stdio.eprintln("rustprof: ${msg}")
+        return 1
+      }
+      write_stdout("Wrote diff report to ${req.output_path}\n")
+    } else {
+      write_stdout(out)
+    }
+    if !req.html_path.is_empty() && req.format == "table" {
+      write_stdout("Wrote interactive HTML diff to ${req.html_path}\n")
+    }
+    return if diff.regression_count > 0 { 2 } else { 0 }
+  }
+  1
+}
+
+priv fn exec_audit(req: AuditRequest) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+  let ws = if req.dir.is_empty() { "." } else { req.dir }
+  if req.metadata_path.is_empty() && !has_cargo_manifest(ws) {
+    std.sys.Stdio.eprintln("rustprof: no Cargo.toml found in '${ws}' (run inside a Rust workspace, pass a directory, or pass --metadata <file>)")
+    return 2
+  }
+  let trace_evs: Vec<TraceEvent> = []
+  if !req.trace_path.is_empty() {
+    let tr = read_trace_file(req.trace_path)
+    match move tr {
+      .Ok(evs) => { trace_evs = evs },
+      .Err(msg) => {
+        std.sys.Stdio.eprintln("rustprof: ${msg}")
+        return 1
+      },
+    }
+  }
+  let diag = if !req.metadata_path.is_empty() {
+    let strict_res = collect_workspace_diagnostics_strict(ws, req.metadata_path, trace_evs, .None, req.crate_filter, .None)
+    match move strict_res {
+      .Ok(d) => d,
+      .Err(msg) => {
+        std.sys.Stdio.eprintln("rustprof: ${msg}")
+        return 1
+      },
+    }
+  } else {
+    collect_workspace_diagnostics_best_effort(ws, trace_evs, .None, req.crate_filter, .None)
+  }
+  let audit_opt = diag.audit
+  let ci_rep = diag.ci
+  let doc_rep = filter_doctor_report_by_max_risk(diag.doctor, req.max_risk)
+
+  if req.format == "json" {
+    let envelope = AuditJsonOutput {
+      doctor: doc_rep,
+      cargo_audit: audit_opt,
+      ci_audit: ci_rep,
+    }
+    write_stdout(render_audit_json_output(envelope))
+    return 0
+  }
+
+  let use_color = !req.no_color
+  write_stdout(render_doctor_report(doc_rep, use_color))
+  if audit_opt is .Some(a) {
+    write_stdout("\n")
+    write_stdout(render_cargo_audit_report(a, req.top_n))
+  }
+  if ci_rep.findings.is_empty() {
+    write_stdout("\n")
+    write_stdout(render_ci_audit_report(ci_rep, use_color))
+  } else {
+    write_stdout("\nCI Audit: scanned ${ci_rep.gha_files_scanned} GitHub Actions, ${ci_rep.azdo_files_scanned} Azure DevOps (${ci_rep.rust_pipelines_found} Rust pipelines, ${ci_rep.findings.len()} findings included in Doctor above)\n")
+  }
+  0
+}
+
+priv fn dispatch_action(move action: CliAction) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+  match move action {
+    .Help => {
+      write_stdout(usage_text())
+      0
+    },
+    .Version => {
+      write_stdout("rustprof 0.2.0 (Poka-yoke Rust build profiler & CI cache auditor, built in Blood)\n")
+      0
+    },
+    .Wrap { rustc_bin, rustc_args } => {
+      let trace_path = std.sys.Env.var("RUSTPROF_TRACE_FILE") ?? "rustprof-trace.jsonl"
+      run_rustc_wrapper(rustc_bin, rustc_args, trace_path)
+    },
+    .Run(req) => exec_run(req),
+    .Inspect(req) => exec_inspect(req),
+    .Diff(req) => exec_diff(req),
+    .Audit(req) => exec_audit(req),
+  }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+  let args = std.os.args()
+  let wrap_env = std.sys.Env.var("RUSTPROF_WRAP_MODE") ?? ""
+  let is_wrap = wrap_env == "1"
+  let parsed = parse_cli_args(args, is_wrap)
+  match move parsed {
+    .Ok(action) => dispatch_action(move action),
+    .Err(msg) => {
+      std.sys.Stdio.eprintln("rustprof: ${msg}")
+      std.sys.Stdio.eprintln("Run `rustprof --help` for usage.")
+      2
+    },
+  }
+}

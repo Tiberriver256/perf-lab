@@ -1,0 +1,183 @@
+namespace rustprof
+
+test "classify_syscall_category maps disk memory net process and fallback" {
+  assert classify_syscall_category("openat") == CAT_DISK
+  assert classify_syscall_category("read") == CAT_DISK
+  assert classify_syscall_category("write") == CAT_DISK
+  assert classify_syscall_category("statx") == CAT_DISK
+  assert classify_syscall_category("copy_file_range") == CAT_DISK
+
+  assert classify_syscall_category("mmap") == CAT_MEMORY
+  assert classify_syscall_category("munmap") == CAT_MEMORY
+  assert classify_syscall_category("brk") == CAT_MEMORY
+  assert classify_syscall_category("mprotect") == CAT_MEMORY
+
+  assert classify_syscall_category("socket") == CAT_NET
+  assert classify_syscall_category("connect") == CAT_NET
+  assert classify_syscall_category("sendto") == CAT_NET
+  assert classify_syscall_category("recvfrom") == CAT_NET
+  assert classify_syscall_category("epoll_wait") == CAT_NET
+
+  assert classify_syscall_category("clone") == CAT_PROCESS
+  assert classify_syscall_category("clone3") == CAT_PROCESS
+  assert classify_syscall_category("execve") == CAT_PROCESS
+  assert classify_syscall_category("exit_group") == CAT_PROCESS
+
+  assert classify_syscall_category("futex") == CAT_SYSCALL
+  assert classify_syscall_category("getpid") == CAT_SYSCALL
+}
+
+test "parse_strace_line parses file openat read write and ENOENT" {
+  let open_line = "12345 12:34:56.789012 openat(AT_FDCWD, \"/home/user/src/main.rs\", O_RDONLY|O_CLOEXEC) = 3 <0.000042>"
+  let .Some(open_ev) = parse_strace_line(open_line) else {
+    assert false
+    return
+  }
+  assert open_ev.pid == 12345
+  assert open_ev.category == CAT_DISK
+  assert open_ev.operation == "openat"
+  assert open_ev.target == "/home/user/src/main.rs"
+  assert open_ev.result == "OK"
+  assert open_ev.duration_us == 42
+  assert open_ev.bytes == 0
+  assert open_ev.syscalls == 1
+
+  let read_line = "12345 12:34:56.789100 read(3, \"fn main()...\", 8192) = 4096 <0.000015>"
+  let .Some(read_ev) = parse_strace_line(read_line) else {
+    assert false
+    return
+  }
+  assert read_ev.category == CAT_DISK
+  assert read_ev.operation == "read"
+  assert read_ev.bytes == 4096
+  assert read_ev.read_bytes == 4096
+  assert read_ev.write_bytes == 0
+  assert read_ev.duration_us == 15
+
+  let write_line = "12345 12:34:56.789150 write(4, \"hello\", 5) = 5 <0.000009>"
+  let .Some(write_ev) = parse_strace_line(write_line) else {
+    assert false
+    return
+  }
+  assert write_ev.category == CAT_DISK
+  assert write_ev.operation == "write"
+  assert write_ev.bytes == 5
+  assert write_ev.read_bytes == 0
+  assert write_ev.write_bytes == 5
+  assert write_ev.duration_us == 9
+
+  let err_line = "12345 12:34:56.789180 openat(AT_FDCWD, \"/tmp/missing.rs\", O_RDONLY) = -1 ENOENT (No such file or directory) <0.000021>"
+  let .Some(err_ev) = parse_strace_line(err_line) else {
+    assert false
+    return
+  }
+  assert err_ev.category == CAT_DISK
+  assert err_ev.operation == "openat"
+  assert err_ev.target == "/tmp/missing.rs"
+  assert err_ev.result == "ENOENT"
+  assert err_ev.duration_us == 21
+}
+
+test "parse_strace_line parses memory mmap and brk" {
+  let mmap_line = "12345 12:34:56.789200 mmap(NULL, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f1234560000 <0.000008>"
+  let .Some(mmap_ev) = parse_strace_line(mmap_line) else {
+    assert false
+    return
+  }
+  assert mmap_ev.category == CAT_MEMORY
+  assert mmap_ev.operation == "mmap"
+  assert mmap_ev.bytes == 65536
+  assert mmap_ev.target.contains("65536")
+  assert mmap_ev.target.contains("MAP_PRIVATE|MAP_ANONYMOUS")
+  assert mmap_ev.result == "OK"
+  assert mmap_ev.duration_us == 8
+
+  let brk_line = "12345 12:34:56.789210 brk(NULL) = 0x55a1b2c3d000 <0.000004>"
+  let .Some(brk_ev) = parse_strace_line(brk_line) else {
+    assert false
+    return
+  }
+  assert brk_ev.category == CAT_MEMORY
+  assert brk_ev.operation == "brk"
+  assert brk_ev.target == "NULL"
+  assert brk_ev.bytes == 0
+  assert brk_ev.result == "OK"
+  assert brk_ev.duration_us == 4
+}
+
+test "parse_strace_line parses network connect sendto and recvfrom" {
+  let conn_line = "12345 12:34:56.789300 connect(4, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr(\"104.16.1.1\")}, 16) = -1 EINPROGRESS (Operation now in progress) <0.000120>"
+  let .Some(conn_ev) = parse_strace_line(conn_line) else {
+    assert false
+    return
+  }
+  assert conn_ev.category == CAT_NET
+  assert conn_ev.operation == "connect"
+  assert conn_ev.target == "104.16.1.1:443"
+  assert conn_ev.result == "EINPROGRESS"
+  assert conn_ev.duration_us == 120
+
+  let send_line = "12345 12:34:56.789400 sendto(4, \"GET /\", 5, MSG_NOSIGNAL, NULL, 0) = 5 <0.000030>"
+  let .Some(send_ev) = parse_strace_line(send_line) else {
+    assert false
+    return
+  }
+  assert send_ev.category == CAT_NET
+  assert send_ev.operation == "sendto"
+  assert send_ev.bytes == 5
+  assert send_ev.result == "OK"
+  assert send_ev.duration_us == 30
+
+  let recv_line = "12345 12:34:56.789500 recvfrom(4, \"HTTP/1.1 200\", 4096, 0, NULL, NULL) = 128 <0.000250>"
+  let .Some(recv_ev) = parse_strace_line(recv_line) else {
+    assert false
+    return
+  }
+  assert recv_ev.category == CAT_NET
+  assert recv_ev.operation == "recvfrom"
+  assert recv_ev.bytes == 128
+  assert recv_ev.result == "OK"
+  assert recv_ev.duration_us == 250
+}
+
+test "parse_strace_line parses process execve and clone" {
+  let exec_line = "23456 12:34:56.790000 execve(\"/usr/bin/rustc\", [\"rustc\", \"--crate-name\", \"demo\"], 0x7ffd1234) = 0 <0.001234>"
+  let .Some(exec_ev) = parse_strace_line(exec_line) else {
+    assert false
+    return
+  }
+  assert exec_ev.pid == 23456
+  assert exec_ev.category == CAT_PROCESS
+  assert exec_ev.operation == "execve"
+  assert exec_ev.target == "/usr/bin/rustc"
+  assert exec_ev.result == "OK"
+  assert exec_ev.duration_us == 1234
+
+  let clone_line = "23456 12:34:56.791000 clone(child_stack=NULL, flags=CLONE_VM|SIGCHLD) = 23457 <0.000080>"
+  let .Some(clone_ev) = parse_strace_line(clone_line) else {
+    assert false
+    return
+  }
+  assert clone_ev.category == CAT_PROCESS
+  assert clone_ev.operation == "clone"
+  assert clone_ev.result == "OK"
+  assert clone_ev.duration_us == 80
+}
+
+test "parse_strace_line ignores blank unfinished resumed signal and malformed lines" {
+  assert parse_strace_line("").is_none()
+  assert parse_strace_line("   \t  ").is_none()
+  assert parse_strace_line("12345 12:34:56.789000 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED} ---").is_none()
+  assert parse_strace_line("12345 12:34:56.789000 +++ exited with 0 +++").is_none()
+  assert parse_strace_line("12345 12:34:56.789000 wait4(-1,  <unfinished ...>").is_none()
+  assert parse_strace_line("12345 12:34:56.789000 <... wait4 resumed>[{WIFEXITED(s)}], 0, NULL) = 23457 <0.005000>").is_none()
+  assert parse_strace_line("not a valid strace line").is_none()
+}
+
+test "parse_strace_log parses multiple lines and skips non-events" {
+  let log = "12345 12:34:56.789012 openat(AT_FDCWD, \"/a.rs\", O_RDONLY) = 3 <0.000010>\n\n12345 12:34:56.789020 --- SIGWINCH ---\n12345 12:34:56.789030 read(3, \"x\", 1) = 1 <0.000005>\n12345 12:34:56.789040 wait4(-1, <unfinished ...>\n"
+  let events = parse_strace_log(log)
+  assert events.len() == 2
+  assert events[0].operation == "openat"
+  assert events[1].operation == "read"
+}

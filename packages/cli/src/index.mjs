@@ -30,6 +30,7 @@ import { analyzeUiMountAndMotion } from "../../ui-mount-and-motion/src/index.mjs
 import { analyzeV8Bytecode } from "../../v8-bytecode-scanner/src/index.mjs";
 import { detectLanguageEcosystems, runDotnetSidecarScan } from "./dotnet-bridge.mjs";
 import { runPythonSidecarScan } from "./python-bridge.mjs";
+import { runCargoSidecarScan } from "./cargo-bridge.mjs";
 import { ANALYZER_REGISTRY } from "./registry.mjs";
 
 export { ANALYZER_REGISTRY };
@@ -296,9 +297,9 @@ export function detectRepoProfile(rootDir) {
   const detectedEntry =
     entryCandidates.find((rel) => fs.existsSync(path.join(absRoot, rel))) ?? null;
 
-  const { hasDotnet, hasPython, hasJsTs } = detectLanguageEcosystems(absRoot);
+  const { hasDotnet, hasPython, hasCargo, hasJsTs } = detectLanguageEcosystems(absRoot);
 
-  return { include, hasReact, hasTanstackQuery, hasDotnet, hasPython, hasJsTs, detectedEntry };
+  return { include, hasReact, hasTanstackQuery, hasDotnet, hasPython, hasCargo, hasJsTs, detectedEntry };
 }
 
 function normalizeSeverity(sev, score) {
@@ -336,7 +337,8 @@ export function runPerfLabScan(options) {
   const enableJsTs =
     lang === "ts" ||
     lang === "all" ||
-    (lang === "auto" && (profile.hasJsTs || (!profile.hasDotnet && !profile.hasPython)));
+    (lang === "auto" &&
+      (profile.hasJsTs || (!profile.hasDotnet && !profile.hasPython && !profile.hasCargo)));
   const enableDotnet =
     lang === "dotnet" ||
     lang === "all" ||
@@ -349,6 +351,13 @@ export function runPerfLabScan(options) {
     groupFilter === "python" ||
     Boolean(only && [...only].some((id) => id.startsWith("python-"))) ||
     (lang === "auto" && profile.hasPython);
+  const enableCargo =
+    lang === "cargo" ||
+    lang === "rust" ||
+    lang === "all" ||
+    groupFilter === "cargo" ||
+    Boolean(only && [...only].some((id) => id.startsWith("cargo-"))) ||
+    (lang === "auto" && profile.hasCargo);
 
   const shouldRun = (id, group) => {
     if (only && !only.has(id)) return false;
@@ -369,6 +378,9 @@ export function runPerfLabScan(options) {
       }
       if (id === "python-bytecode" && options.pythonBytecode === false) return false;
       return true;
+    }
+    if (group === "cargo") {
+      return enableCargo;
     }
     if (!enableJsTs && !only) return false;
     if (group === "react" && !only && !profile.hasReact && groupFilter !== "react") return false;
@@ -906,6 +918,90 @@ export function runPerfLabScan(options) {
     }
   }
 
+  const wantCargoBuild = shouldRun("cargo-build", "cargo");
+  const wantCargoDeps = shouldRun("cargo-deps", "cargo");
+  const wantCargoCiCache = shouldRun("cargo-ci-cache", "cargo");
+  let cargoMeta = null;
+
+  if (wantCargoBuild || wantCargoDeps || wantCargoCiCache) {
+    const requestedCargoIds = [
+      ...(wantCargoBuild ? ["cargo-build"] : []),
+      ...(wantCargoDeps ? ["cargo-deps"] : []),
+      ...(wantCargoCiCache ? ["cargo-ci-cache"] : []),
+    ];
+    onProgress?.({
+      phase: "tool:start",
+      id: requestedCargoIds[0],
+      group: "cargo",
+      completed: completedCount,
+      total: plannedCount,
+    });
+    const t0 = performance.now();
+    try {
+      const sidecar = runCargoSidecarScan({
+        rootDir,
+        only: requestedCargoIds,
+        cargoBin: options.cargoBin ?? null,
+      });
+      cargoMeta = {
+        available: sidecar.available,
+        source: sidecar.source ?? null,
+        healthScore: sidecar.healthScore ?? null,
+        reason: sidecar.reason ?? null,
+      };
+      for (const r of sidecar.runs) {
+        runs.push(r);
+        if (requestedCargoIds.includes(r.id)) {
+          completedCount++;
+          onProgress?.({
+            phase: "tool:done",
+            id: r.id,
+            group: "cargo",
+            completed: completedCount,
+            total: plannedCount,
+            count: r.count ?? 0,
+            ms: r.ms ?? 0,
+            error: r.error,
+          });
+        }
+      }
+      for (const f of sidecar.findings) {
+        rawFindings.push({
+          tool: f.tool,
+          rule: f.rule,
+          severity: normalizeSeverity(f.severity, f.score),
+          score: Math.min(98, f.score ?? 75),
+          file: f.file,
+          line: f.line ?? 1,
+          fn: f.fn ?? "cargo",
+          message: f.message,
+          fix: f.fix,
+        });
+      }
+    } catch (err) {
+      const ms = +(performance.now() - t0).toFixed(0);
+      const errMsg = String(err?.message ?? err);
+      for (const id of requestedCargoIds) {
+        completedCount++;
+        runs.push({ id, group: "cargo", status: "error", ms, count: 0, error: errMsg });
+        onProgress?.({
+          phase: "tool:done",
+          id,
+          group: "cargo",
+          completed: completedCount,
+          total: plannedCount,
+          count: 0,
+          ms,
+          error: errMsg,
+        });
+      }
+    }
+  } else {
+    for (const id of ["cargo-build", "cargo-deps", "cargo-ci-cache"]) {
+      runs.push({ id, group: "cargo", status: "skipped", ms: 0, count: 0 });
+    }
+  }
+
   const isTestFile = (relFile) =>
     /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)(?:__tests__|tests?|testassets|e2e|fixtures|benchmarks?|microbenchmarks)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
@@ -1009,6 +1105,7 @@ export function runPerfLabScan(options) {
     profile: { ...profile, include, entry },
     ...(dotnetMeta ? { dotnet: dotnetMeta } : {}),
     ...(pythonMeta ? { python: pythonMeta } : {}),
+    ...(cargoMeta ? { cargo: cargoMeta } : {}),
     runs,
     hotspots,
     summary: {
@@ -1078,7 +1175,8 @@ export async function runFullPerfLabScan(options) {
   const enableJsTs =
     lang === "ts" ||
     lang === "all" ||
-    (lang === "auto" && (profile.hasJsTs || (!profile.hasDotnet && !profile.hasPython)));
+    (lang === "auto" &&
+      (profile.hasJsTs || (!profile.hasDotnet && !profile.hasPython && !profile.hasCargo)));
 
   const symbolicOnly = Boolean(options.symbolicOnly);
   const runStatic = !symbolicOnly && !(only && only.size === 1 && only.has("symbolic-profiler"));
@@ -1296,7 +1394,7 @@ export function formatMarkdown(report, limit = 30) {
     `# perf-lab Audit Report`,
     ``,
     `- **Root:** \`${report.rootDir}\``,
-    `- **Stack:** include=\`${report.profile.include.join(",")}\` | React=\`${report.profile.hasReact}\` | TanStack Query=\`${report.profile.hasTanstackQuery}\`${report.profile.hasDotnet ? ` | .NET=\`true\`` : ""}${report.profile.hasPython ? ` | Python=\`true\`` : ""}${report.profile.entry ? ` | entry=\`${report.profile.entry}\`` : ""}`,
+    `- **Stack:** include=\`${report.profile.include.join(",")}\` | React=\`${report.profile.hasReact}\` | TanStack Query=\`${report.profile.hasTanstackQuery}\`${report.profile.hasDotnet ? ` | .NET=\`true\`` : ""}${report.profile.hasPython ? ` | Python=\`true\`` : ""}${report.profile.hasCargo ? ` | Cargo/Rust=\`true\`` : ""}${report.profile.entry ? ` | entry=\`${report.profile.entry}\`` : ""}`,
     `- **Findings:** **${totalFindings}** (\`${bySeverity.critical}\` critical, \`${bySeverity.high}\` high, \`${bySeverity.medium}\` medium, \`${bySeverity.low}\` low)${baselinedCount ? ` — ${baselinedCount} baselined` : ""} in \`${totalMs} ms\``,
     ``,
   ];
@@ -1326,6 +1424,13 @@ export function formatMarkdown(report, limit = 30) {
   if (report.python && report.python.available === false) {
     lines.push(
       `> **Warning (Python sidecar unavailable):** ${report.python.reason || "perf-lab-python sidecar not found"}`,
+      ``,
+    );
+  }
+
+  if (report.cargo && report.cargo.available === false) {
+    lines.push(
+      `> **Warning (Cargo sidecar unavailable):** ${report.cargo.reason || "perf-lab-cargo sidecar binary not found"}`,
       ``,
     );
   }
@@ -1398,7 +1503,7 @@ export function formatText(report, limit = 25) {
   const activeRuns = report.runs.filter((r) => r.status === "ok" && r.count > 0);
   const lines = [
     `perf-lab scan: ${report.rootDir}`,
-    `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.hasDotnet ? ` dotnet=true` : ""}${report.profile.hasPython ? ` python=true` : ""}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
+    `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.hasDotnet ? ` dotnet=true` : ""}${report.profile.hasPython ? ` python=true` : ""}${report.profile.hasCargo ? ` cargo=true` : ""}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
     `  findings: ${totalFindings} (critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}, low=${bySeverity.low})${baselinedCount ? ` | baselined=${baselinedCount}` : ""} | ${totalMs}ms`,
   ];
 
@@ -1411,6 +1516,12 @@ export function formatText(report, limit = 25) {
   if (report.python && report.python.available === false) {
     lines.push(
       `  WARNING (Python sidecar unavailable): ${report.python.reason || "perf-lab-python sidecar not found"}`,
+    );
+  }
+
+  if (report.cargo && report.cargo.available === false) {
+    lines.push(
+      `  WARNING (Cargo sidecar unavailable): ${report.cargo.reason || "perf-lab-cargo sidecar binary not found"}`,
     );
   }
 

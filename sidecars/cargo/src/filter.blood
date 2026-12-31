@@ -1,0 +1,277 @@
+namespace rustprof
+
+// Check whether a candidate value matches a comma-separated list (e.g. "disk,net").
+// Empty list matches everything. Whitespace around tokens is ignored.
+priv fn matches_csv_list(list: str, value: str) -> bool {
+  let trimmed_list = list.trim()
+  if trimmed_list.is_empty() {
+    return true
+  }
+  let parts = trimmed_list.split(",")
+  for part in parts {
+    let token = part.trim()
+    if !token.is_empty() && token == value {
+      return true
+    }
+  }
+  false
+}
+
+priv fn is_error_result(result: str) -> bool {
+  let trimmed = result.trim()
+  !trimmed.is_empty() && trimmed != "OK"
+}
+
+priv fn event_byte_count(ev: TraceEvent) -> u64 {
+  let rw = ev.read_bytes + ev.write_bytes
+  if ev.bytes > rw {
+    ev.bytes
+  } else {
+    rw
+  }
+}
+
+priv fn crate_key_for(ev: TraceEvent) -> str {
+  let c = ev.crate_name.trim()
+  if !c.is_empty() {
+    return c
+  }
+  let p = ev.process.trim()
+  if !p.is_empty() {
+    return p
+  }
+  "(cargo)"
+}
+
+priv fn metric_value(cs: CrateStats, metric: str) -> u64 {
+  match metric {
+    "time" => cs.total_duration_us,
+    "memory" => cs.peak_rss_kb,
+    "disk" => cs.disk_read_bytes + cs.disk_write_bytes,
+    "net" => cs.net_rx_bytes + cs.net_tx_bytes,
+    "syscalls" => cs.syscalls,
+    _ => cs.total_duration_us,
+  }
+}
+
+pub fn matches_filter(ev: TraceEvent, f: FilterSpec) -> bool {
+  if f.pid != 0 && ev.pid != f.pid {
+    return false
+  }
+  if !f.process.is_empty() && !ev.process.contains(f.process) {
+    return false
+  }
+  if !f.crate_name.is_empty() && !ev.crate_name.contains(f.crate_name) {
+    return false
+  }
+  if !matches_csv_list(f.category, ev.category) {
+    return false
+  }
+  if !matches_csv_list(f.operation, ev.operation) {
+    return false
+  }
+  if !f.target_contains.is_empty() && !ev.target.contains(f.target_contains) {
+    return false
+  }
+  if !f.result_filter.is_empty() {
+    if f.result_filter == "ERR" {
+      if !is_error_result(ev.result) {
+        return false
+      }
+    } else if ev.result != f.result_filter {
+      return false
+    }
+  }
+  if f.min_duration_us > 0 && ev.duration_us < f.min_duration_us {
+    return false
+  }
+  if f.min_bytes > 0 && event_byte_count(ev) < f.min_bytes {
+    return false
+  }
+  true
+}
+
+pub fn filter_events(events: Vec<TraceEvent>, f: FilterSpec) -> Vec<TraceEvent> {
+  let out: Vec<TraceEvent> = []
+  let kept: u64 = 0
+  for ev in events {
+    if f.limit > 0 && kept >= f.limit {
+      break
+    }
+    if matches_filter(ev, f) {
+      out.push(ev.clone())
+      kept += 1
+    }
+  }
+  out
+}
+
+pub fn summarize_events(events: Vec<TraceEvent>) -> RunSummary {
+  let total_events: u64 = 0
+  let compile_invocations: u64 = 0
+  let has_ts = false
+  let min_start: u64 = 0
+  let max_end: u64 = 0
+  let total_cpu_us: u64 = 0
+  let peak_rss_kb: u64 = 0
+  let total_disk_read_bytes: u64 = 0
+  let total_disk_write_bytes: u64 = 0
+  let total_net_rx_bytes: u64 = 0
+  let total_net_tx_bytes: u64 = 0
+  let total_syscalls: u64 = 0
+  let error_events: u64 = 0
+
+  for ev in events {
+    total_events += 1
+    if ev.category == CAT_COMPILE {
+      compile_invocations += 1
+    }
+    if ev.operation != "net_delta" {
+      let ev_start = ev.ts_us
+      let ev_end = ev.ts_us + ev.duration_us
+      if !has_ts {
+        min_start = ev_start
+        max_end = ev_end
+        has_ts = true
+      } else {
+        if ev_start < min_start {
+          min_start = ev_start
+        }
+        if ev_end > max_end {
+          max_end = ev_end
+        }
+      }
+    }
+    total_cpu_us += ev.cpu_us
+    if ev.rss_kb > peak_rss_kb {
+      peak_rss_kb = ev.rss_kb
+    }
+    if ev.category == CAT_NET {
+      total_net_rx_bytes += ev.read_bytes
+      total_net_tx_bytes += ev.write_bytes
+    } else {
+      total_disk_read_bytes += ev.read_bytes
+      total_disk_write_bytes += ev.write_bytes
+    }
+    total_syscalls += ev.syscalls
+    if is_error_result(ev.result) {
+      error_events += 1
+    }
+  }
+
+  let total_wall_us: u64 = if has_ts && max_end >= min_start {
+    max_end - min_start
+  } else {
+    0
+  }
+
+  RunSummary {
+    total_events: total_events,
+    compile_invocations: compile_invocations,
+    total_wall_us: total_wall_us,
+    total_cpu_us: total_cpu_us,
+    peak_rss_kb: peak_rss_kb,
+    total_disk_read_bytes: total_disk_read_bytes,
+    total_disk_write_bytes: total_disk_write_bytes,
+    total_net_rx_bytes: total_net_rx_bytes,
+    total_net_tx_bytes: total_net_tx_bytes,
+    total_syscalls: total_syscalls,
+    error_events: error_events,
+  }
+}
+
+pub fn aggregate_by_crate(events: Vec<TraceEvent>) -> Vec<CrateStats> {
+  let stats_map: Map<str, CrateStats> = Map.new()
+  let order: Vec<str> = []
+
+  for ev in events {
+    let key = crate_key_for(ev)
+    let cur = stats_map.lookup(key) ?? CrateStats { crate_name: key.clone() }
+    if !stats_map.contains(key) {
+      order.push(key.clone())
+    }
+    let stage = if !ev.stage.is_empty() && cur.stage.is_empty() {
+      ev.stage.clone()
+    } else {
+      cur.stage
+    }
+    let invocations = if ev.category == CAT_COMPILE {
+      cur.invocations + 1
+    } else {
+      cur.invocations
+    }
+    let peak_rss = if ev.rss_kb > cur.peak_rss_kb {
+      ev.rss_kb
+    } else {
+      cur.peak_rss_kb
+    }
+    let disk_r = if ev.category == CAT_NET {
+      cur.disk_read_bytes
+    } else {
+      cur.disk_read_bytes + ev.read_bytes
+    }
+    let disk_w = if ev.category == CAT_NET {
+      cur.disk_write_bytes
+    } else {
+      cur.disk_write_bytes + ev.write_bytes
+    }
+    let net_rx = if ev.category == CAT_NET {
+      cur.net_rx_bytes + ev.read_bytes
+    } else {
+      cur.net_rx_bytes
+    }
+    let net_tx = if ev.category == CAT_NET {
+      cur.net_tx_bytes + ev.write_bytes
+    } else {
+      cur.net_tx_bytes
+    }
+    let errs = if is_error_result(ev.result) {
+      cur.errors + 1
+    } else {
+      cur.errors
+    }
+    let dur = if ev.operation == "net_delta" {
+      0
+    } else {
+      ev.duration_us
+    }
+    let updated = CrateStats {
+      crate_name: key.clone(),
+      stage: stage,
+      invocations: invocations,
+      total_duration_us: cur.total_duration_us + dur,
+      total_cpu_us: cur.total_cpu_us + ev.cpu_us,
+      peak_rss_kb: peak_rss,
+      disk_read_bytes: disk_r,
+      disk_write_bytes: disk_w,
+      net_rx_bytes: net_rx,
+      net_tx_bytes: net_tx,
+      syscalls: cur.syscalls + ev.syscalls,
+      errors: errs,
+    }
+    stats_map.insert(move key, move updated)
+  }
+
+  let out: Vec<CrateStats> = []
+  for k in order {
+    if stats_map.lookup(k) is .Some(cs) {
+      out.push(move cs)
+    }
+  }
+  out
+}
+
+pub fn sort_crates_by_metric(mut stats: Vec<CrateStats>, metric: str) -> Vec<CrateStats> {
+  stats.sort_by { a, b =>
+    let av = metric_value(a, metric)
+    let bv = metric_value(b, metric)
+    if av > bv {
+      Ordering.Less
+    } else if av < bv {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+  stats.clone()
+}

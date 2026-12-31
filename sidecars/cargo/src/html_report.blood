@@ -1,0 +1,200 @@
+namespace rustprof
+
+priv fn hr_encode_events_json(events: Vec<TraceEvent>) -> str {
+  let out = std.bytes.Bytes.new()
+  out.push_byte('[')
+  let first = true
+  for ev in events {
+    if !first {
+      out.push_byte(',')
+    }
+    out.push_str(std.json.encode<TraceEvent>(ev))
+    first = false
+  }
+  out.push_byte(']')
+  out.to_str() ?? "[]"
+}
+
+priv fn hr_encode_crates_json(crates: Vec<CrateStats>) -> str {
+  let out = std.bytes.Bytes.new()
+  out.push_byte('[')
+  let first = true
+  for cs in crates {
+    if !first {
+      out.push_byte(',')
+    }
+    out.push_str(std.json.encode<CrateStats>(cs))
+    first = false
+  }
+  out.push_byte(']')
+  out.to_str() ?? "[]"
+}
+
+pub fn render_html_dashboard(
+  title: str,
+  events: Vec<TraceEvent>,
+  audit_json: str,
+  doctor_json: str,
+  critical_path_json: str,
+  summary_opt: Option<RunSummary>,
+  crates_opt: Option<Vec<CrateStats>>,
+) -> str {
+  let esc_title = html_escape(title)
+  let summary = if summary_opt is .Some(s) { s } else { summarize_events(events) }
+  let crates = if crates_opt is .Some(c) { c } else { aggregate_by_crate(events) }
+
+  let events_js = escape_json_for_script(hr_encode_events_json(events))
+  let summary_js = escape_json_for_script(std.json.encode<RunSummary>(summary))
+  let crates_js = escape_json_for_script(hr_encode_crates_json(crates))
+  let audit_js = escape_json_for_script(audit_json)
+  let doctor_js = escape_json_for_script(doctor_json)
+  let critical_js = escape_json_for_script(critical_path_json)
+
+  let out = std.bytes.Bytes.new()
+  out.push_str("<!DOCTYPE html>\n")
+  out.push_str("<html lang=\"en\" data-theme=\"dark\">\n")
+  out.push_str("<head>\n")
+  out.push_str("  <meta charset=\"UTF-8\">\n")
+  out.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n")
+  out.push_str("  <title>${esc_title} - rustprof</title>\n")
+  out.push_str("  <style>\n")
+  hr_push_styles(mut out)
+  out.push_str("  </style>\n")
+  out.push_str("</head>\n")
+  out.push_str("<body>\n")
+  out.push_str("<div class=\"app\">\n")
+  out.push_str("  <header class=\"topbar\">\n")
+  out.push_str("    <div class=\"brand\">\n")
+  out.push_str("      <span class=\"brand-badge\">rustprof</span>\n")
+  out.push_str("      <h1>${esc_title}</h1>\n")
+  out.push_str("    </div>\n")
+  out.push_str("    <div class=\"topbar-right\">\n")
+  out.push_str("      <button id=\"theme-toggle\" class=\"btn\" type=\"button\">Light Theme</button>\n")
+  out.push_str("    </div>\n")
+  out.push_str("  </header>\n")
+  out.push_str("  <section id=\"kpi-strip\" class=\"kpi-strip\"></section>\n")
+  out.push_str("  <section id=\"whatif-waterfall\" class=\"card wf-panel\" aria-label=\"Path to 80% Faster Build\"></section>\n")
+  out.push_str("  <nav class=\"tabs\" role=\"tablist\">\n")
+  out.push_str("    <button id=\"tab-timeline\" class=\"tab-btn active\" data-tab=\"timeline\" type=\"button\">Timeline <span id=\"count-timeline\" class=\"tab-count\">0</span></button>\n")
+  out.push_str("    <button id=\"tab-flamegraph\" class=\"tab-btn\" data-tab=\"flamegraph\" type=\"button\">Flamegraph</button>\n")
+  out.push_str("    <button id=\"tab-events\" class=\"tab-btn\" data-tab=\"events\" type=\"button\">ProcMon Events <span id=\"count-events\" class=\"tab-count\">0</span></button>\n")
+  out.push_str("    <button id=\"tab-audit\" class=\"tab-btn\" data-tab=\"audit\" type=\"button\">Cargo Observatory <span id=\"count-audit\" class=\"tab-count\">0</span></button>\n")
+  out.push_str("    <button id=\"tab-doctor\" class=\"tab-btn\" data-tab=\"doctor\" type=\"button\">Build Doctor <span id=\"count-doctor\" class=\"tab-count\">0</span></button>\n")
+  out.push_str("  </nav>\n")
+
+  // Panel 1: Timeline
+  out.push_str("  <section id=\"panel-timeline\" class=\"panel active\">\n")
+  out.push_str("    <div class=\"card\">\n")
+  out.push_str("      <div class=\"toolbar\">\n")
+  out.push_str("        <input id=\"timeline-search\" class=\"input\" type=\"text\" placeholder=\"Filter crates, stage, flags...\">\n")
+  out.push_str("        <button id=\"timeline-crit-btn\" class=\"chip\" type=\"button\">Critical path only</button>\n")
+  out.push_str("        <button class=\"chip tl-sort-btn active\" data-sort=\"start\" type=\"button\">Sort: Start</button>\n")
+  out.push_str("        <button class=\"chip tl-sort-btn\" data-sort=\"duration\" type=\"button\">Sort: Slowest</button>\n")
+  out.push_str("        <button class=\"chip tl-sort-btn\" data-sort=\"rss\" type=\"button\">Sort: Peak RSS</button>\n")
+  out.push_str("        <div class=\"legend\">\n")
+  out.push_str("          <span class=\"legend-item\"><span class=\"swatch\" style=\"background:#38bdf8\"></span>lib</span>\n")
+  out.push_str("          <span class=\"legend-item\"><span class=\"swatch\" style=\"background:#10b981\"></span>bin</span>\n")
+  out.push_str("          <span class=\"legend-item\"><span class=\"swatch\" style=\"background:#a855f7\"></span>proc_macro</span>\n")
+  out.push_str("          <span class=\"legend-item\"><span class=\"swatch\" style=\"background:#f59e0b\"></span>build_script</span>\n")
+  out.push_str("          <span class=\"legend-item\"><span class=\"swatch\" style=\"background:#64748b\"></span>probe</span>\n")
+  out.push_str("          <span class=\"legend-item\"><span class=\"swatch\" style=\"background:transparent;border:2px solid #facc15\"></span>critical path</span>\n")
+  out.push_str("        </div>\n")
+  out.push_str("      </div>\n")
+  out.push_str("      <div id=\"timeline-chart\" class=\"timeline-wrap\"></div>\n")
+  out.push_str("      <div class=\"concurrency-box\">\n")
+  out.push_str("        <div class=\"concurrency-label\"><span>Concurrency Lane</span><span id=\"concurrency-peak\" class=\"mono\"></span></div>\n")
+  out.push_str("        <div id=\"concurrency-chart\"></div>\n")
+  out.push_str("      </div>\n")
+  out.push_str("    </div>\n")
+  out.push_str("  </section>\n")
+
+  // Panel 2: Flamegraph
+  out.push_str("  <section id=\"panel-flamegraph\" class=\"panel\">\n")
+  out.push_str("    <div class=\"card\">\n")
+  out.push_str("      <div class=\"toolbar\">\n")
+  out.push_str("        <button class=\"btn metric-btn active\" data-metric=\"time\" type=\"button\">Time</button>\n")
+  out.push_str("        <button class=\"btn metric-btn\" data-metric=\"memory\" type=\"button\">Peak RSS</button>\n")
+  out.push_str("        <button class=\"btn metric-btn\" data-metric=\"disk\" type=\"button\">Disk I/O</button>\n")
+  out.push_str("        <button class=\"btn metric-btn\" data-metric=\"syscalls\" type=\"button\">Syscalls</button>\n")
+  out.push_str("        <button class=\"btn metric-btn\" data-metric=\"net\" type=\"button\">Network</button>\n")
+  out.push_str("        <input id=\"flame-search\" class=\"input\" type=\"text\" placeholder=\"Search frames...\">\n")
+  out.push_str("        <button id=\"flame-reset\" class=\"btn\" type=\"button\">Reset Zoom</button>\n")
+  out.push_str("      </div>\n")
+  out.push_str("      <div id=\"flame-status\" class=\"flame-status\" style=\"margin-bottom:8px;\"></div>\n")
+  out.push_str("      <div id=\"flame-canvas\" class=\"flame-wrap\"></div>\n")
+  out.push_str("    </div>\n")
+  out.push_str("  </section>\n")
+
+  // Panel 3: ProcMon Events
+  out.push_str("  <section id=\"panel-events\" class=\"panel\">\n")
+  out.push_str("    <div class=\"card\">\n")
+  out.push_str("      <div class=\"toolbar\">\n")
+  out.push_str("        <input id=\"ev-search\" class=\"input\" type=\"text\" placeholder=\"Search crate, op, target, details...\">\n")
+  out.push_str("        <input id=\"ev-min-ms\" class=\"input input-sm\" type=\"number\" min=\"0\" step=\"1\" placeholder=\"Min ms\">\n")
+  out.push_str("        <button class=\"chip cat-chip active\" data-cat=\"all\" type=\"button\">All</button>\n")
+  out.push_str("        <button class=\"chip cat-chip\" data-cat=\"compile\" type=\"button\">compile</button>\n")
+  out.push_str("        <button class=\"chip cat-chip\" data-cat=\"process\" type=\"button\">process</button>\n")
+  out.push_str("        <button class=\"chip cat-chip\" data-cat=\"memory\" type=\"button\">memory</button>\n")
+  out.push_str("        <button class=\"chip cat-chip\" data-cat=\"disk\" type=\"button\">disk</button>\n")
+  out.push_str("        <button class=\"chip cat-chip\" data-cat=\"net\" type=\"button\">net</button>\n")
+  out.push_str("        <button class=\"chip cat-chip\" data-cat=\"syscall\" type=\"button\">syscall</button>\n")
+  out.push_str("        <span id=\"ev-count-note\" style=\"font-size:11px;color:var(--text-muted);margin-left:auto;\"></span>\n")
+  out.push_str("      </div>\n")
+  out.push_str("      <div class=\"table-wrap\">\n")
+  out.push_str("        <table>\n")
+  out.push_str("          <thead><tr>\n")
+  out.push_str("            <th class=\"sortable num\" data-sort=\"ts_us\">Time</th>\n")
+  out.push_str("            <th class=\"sortable num\" data-sort=\"pid\">PID</th>\n")
+  out.push_str("            <th class=\"sortable\" data-sort=\"crate_name\">Crate</th>\n")
+  out.push_str("            <th>Category</th>\n")
+  out.push_str("            <th>Operation</th>\n")
+  out.push_str("            <th>Target</th>\n")
+  out.push_str("            <th class=\"sortable num\" data-sort=\"duration_us\">Duration</th>\n")
+  out.push_str("            <th class=\"sortable num\" data-sort=\"bytes\">Bytes</th>\n")
+  out.push_str("            <th class=\"sortable num\" data-sort=\"rss_kb\">RSS</th>\n")
+  out.push_str("            <th>Result</th>\n")
+  out.push_str("          </tr></thead>\n")
+  out.push_str("          <tbody id=\"ev-tbody\"></tbody>\n")
+  out.push_str("        </table>\n")
+  out.push_str("      </div>\n")
+  out.push_str("    </div>\n")
+  out.push_str("  </section>\n")
+
+  // Panel 4: Cargo Observatory
+  out.push_str("  <section id=\"panel-audit\" class=\"panel\">\n")
+  out.push_str("    <div id=\"audit-content\"></div>\n")
+  out.push_str("  </section>\n")
+
+  // Panel 5: Build Doctor
+  out.push_str("  <section id=\"panel-doctor\" class=\"panel\">\n")
+  out.push_str("    <div id=\"doctor-content\"></div>\n")
+  out.push_str("  </section>\n")
+  out.push_str("</div>\n")
+  out.push_str("<div id=\"tooltip\" class=\"tooltip\"></div>\n")
+
+  // Embedded JSON data + vanilla JS
+  out.push_str("<script>\n")
+  out.push_str("  var EVENTS_JSON = ")
+  out.push_str(events_js)
+  out.push_str(";\n")
+  out.push_str("  var SUMMARY_JSON = ")
+  out.push_str(summary_js)
+  out.push_str(";\n")
+  out.push_str("  var CRATES_JSON = ")
+  out.push_str(crates_js)
+  out.push_str(";\n")
+  out.push_str("  var AUDIT_JSON = ")
+  out.push_str(audit_js)
+  out.push_str(";\n")
+  out.push_str("  var DOCTOR_JSON = ")
+  out.push_str(doctor_js)
+  out.push_str(";\n")
+  out.push_str("  var CRITICAL_JSON = ")
+  out.push_str(critical_js)
+  out.push_str(";\n")
+  hr_push_script_body(mut out)
+  out.push_str("</script>\n")
+  out.push_str("</body>\n")
+  out.push_str("</html>\n")
+  bytes_to_str(out)
+}

@@ -1,0 +1,165 @@
+namespace rustprof
+
+test "parse_proc_status full" {
+  let sample = """
+Name:	rustc
+Umask:	0022
+State:	R (running)
+Pid:	4200
+PPid:	1337
+VmPeak:	  512000 kB
+VmSize:	  400000 kB
+VmHWM:	  256000 kB
+VmRSS:	  128400 kB
+VmData:	   98304 kB
+Threads:	8
+"""
+  let st = parse_proc_status(sample)
+  assert(st.ppid == 1337)
+  assert(st.vm_peak_kb == 512000)
+  assert(st.vm_rss_kb == 128400)
+  assert(st.vm_hwm_kb == 256000)
+  assert(st.vm_data_kb == 98304)
+  assert(st.threads == 8)
+}
+
+test "parse_proc_status missing fields and empty" {
+  let empty = parse_proc_status("")
+  assert(empty == ProcStatus {})
+
+  let partial = parse_proc_status("PPid:\t42\nThreads:\t3\n")
+  assert(partial.ppid == 42)
+  assert(partial.vm_peak_kb == 0)
+  assert(partial.vm_rss_kb == 0)
+  assert(partial.vm_hwm_kb == 0)
+  assert(partial.vm_data_kb == 0)
+  assert(partial.threads == 3)
+}
+
+test "parse_proc_io full and missing" {
+  let sample = """
+rchar: 100000
+wchar: 200000
+syscr: 40
+syscw: 25
+read_bytes: 4096
+write_bytes: 8192
+cancelled_write_bytes: 1024
+"""
+  let io = parse_proc_io(sample)
+  assert(io.rchar == 100000)
+  assert(io.wchar == 200000)
+  assert(io.syscr == 40)
+  assert(io.syscw == 25)
+  assert(io.read_bytes == 4096)
+  assert(io.write_bytes == 8192)
+  assert(io.cancelled_write_bytes == 1024)
+
+  let empty = parse_proc_io("")
+  assert(empty == ProcIo {})
+
+  let partial = parse_proc_io("rchar: 55\nwrite_bytes: 99\n")
+  assert(partial.rchar == 55)
+  assert(partial.write_bytes == 99)
+  assert(partial.wchar == 0)
+  assert(partial.syscr == 0)
+}
+
+test "parse_net_dev excludes loopback and sums interfaces" {
+  let sample = """
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 9999999   99999    0    0    0     0          0         0  8888888   88888    0    0    0     0       0          0
+  eth0:    1000      10    0    0    0     0          0         0     2000      20    0    0    0     0       0          0
+ wlan0:     500       5    0    0    0     0          0         0      700       7    0    0    0     0       0          0
+"""
+  let net = parse_net_dev(sample)
+  assert(net.rx_bytes == 1500)
+  assert(net.rx_packets == 15)
+  assert(net.tx_bytes == 2700)
+  assert(net.tx_packets == 27)
+}
+
+test "parse_net_dev empty and malformed lines" {
+  let sample = """
+Inter-| Receive | Transmit
+ face |bytes packets|bytes packets
+    lo: 123 4 0 0 0 0 0 0 456 8 0 0 0 0 0 0
+  bad0: 100 2
+"""
+  let net = parse_net_dev(sample)
+  assert(net == NetCounters {})
+}
+
+test "parse_proc_stat_cpu_us standard and comm with spaces parens" {
+  // Fields after ')': state(0) ppid(1) pgrp(2) sess(3) tty(4) tpgid(5) flags(6) minflt(7) cminflt(8) majflt(9) cmajflt(10) utime(11) stime(12)
+  let line1 = "1234 (rustc) S 100 100 100 0 -1 4194304 100 0 0 0 15 5 0 0 20 0 1 0 1000"
+  assert(parse_proc_stat_cpu_us(line1) == 200_000)
+
+  let line2 = "5678 (my (weird) proc) R 1 1 1 0 -1 0 0 0 0 0 42 8 0 0 20 0 4 0 2000"
+  assert(parse_proc_stat_cpu_us(line2) == 500_000)
+
+  assert(parse_proc_stat_cpu_us("") == 0)
+  assert(parse_proc_stat_cpu_us("123 (short) S 1 2 3") == 0)
+}
+
+test "net_delta saturating subtraction" {
+  let before = NetCounters {
+    rx_bytes: 1000,
+    rx_packets: 10,
+    tx_bytes: 500,
+    tx_packets: 20,
+  }
+  let after = NetCounters {
+    rx_bytes: 1600,
+    rx_packets: 15,
+    tx_bytes: 400,
+    tx_packets: 20,
+  }
+  let d = net_delta(before, after)
+  assert(d.rx_bytes == 600)
+  assert(d.rx_packets == 5)
+  assert(d.tx_bytes == 0)
+  assert(d.tx_packets == 0)
+}
+
+test "read_* functions with MemFs" {
+  provide { std.sys.MemFs } {
+    let d1 = try std.sys.Fs.make_dir_all("/proc/999")
+    assert(d1.is_ok())
+    let d2 = try std.sys.Fs.make_dir_all("/proc/net")
+    assert(d2.is_ok())
+
+    let status_res = try std.sys.write_text("/proc/999/status", "PPid:\t111\nVmRSS:\t2048 kB\nThreads:\t4\n")
+    assert(status_res.is_ok())
+    let st = read_proc_status(999)
+    assert(st.ppid == 111)
+    assert(st.vm_rss_kb == 2048)
+    assert(st.threads == 4)
+    assert(read_proc_status(404) == ProcStatus {})
+
+    let io_res = try std.sys.write_text("/proc/999/io", "rchar: 777\nwchar: 888\n")
+    assert(io_res.is_ok())
+    let io = read_proc_io(999)
+    assert(io.rchar == 777)
+    assert(io.wchar == 888)
+    assert(read_proc_io(404) == ProcIo {})
+
+    let stat_res = try std.sys.write_text("/proc/999/stat", "999 (cargo) S 1 1 1 0 -1 0 0 0 0 0 10 3 0 0")
+    assert(stat_res.is_ok())
+    assert(read_proc_cpu_us(999) == 130_000)
+    assert(read_proc_cpu_us(404) == 0)
+
+    assert(read_net_counters() == NetCounters {})
+    let net_res = try std.sys.write_text(
+      "/proc/net/dev",
+      "lo: 500 5 0 0 0 0 0 0 500 5 0 0 0 0 0 0\neth0: 1200 12 0 0 0 0 0 0 3400 34 0 0 0 0 0 0\n"
+    )
+    assert(net_res.is_ok())
+    let net = read_net_counters()
+    assert(net.rx_bytes == 1200)
+    assert(net.rx_packets == 12)
+    assert(net.tx_bytes == 3400)
+    assert(net.tx_packets == 34)
+  }
+}

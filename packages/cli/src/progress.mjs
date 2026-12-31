@@ -80,9 +80,18 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
   return {
     isTTY,
     clearLine,
-    startScan({ rootDir, include, hasReact, hasDotnet, hasPython, runStatic, runSymbolic }) {
+    startScan({
+      rootDir,
+      include,
+      hasReact,
+      hasDotnet,
+      hasPython,
+      hasCargo,
+      runStatic,
+      runSymbolic,
+    }) {
       totalPhases = (runStatic ? 1 : 0) + (runSymbolic ? 1 : 0);
-      const stack = `include=[${include.join(", ")}]${hasReact ? " · React" : ""}${hasDotnet ? " · .NET" : ""}${hasPython ? " · Python" : ""}`;
+      const stack = `include=[${include.join(", ")}]${hasReact ? " · React" : ""}${hasDotnet ? " · .NET" : ""}${hasPython ? " · Python" : ""}${hasCargo ? " · Cargo/Rust" : ""}`;
       writeLine(`${c.bold(c.cyan("perf-lab"))} scanning ${c.bold(rootDir)} ${c.dim(`(${stack})`)}`);
       if (isTTY && runSymbolic) {
         writeLine(

@@ -1,0 +1,394 @@
+namespace rustprof
+
+priv fn make_compile_event(crate_name: str, duration_us: u64, rss_kb: u64, read_bytes: u64, write_bytes: u64) -> TraceEvent {
+  TraceEvent {
+    crate_name: crate_name.clone(),
+    category: CAT_COMPILE,
+    duration_us: duration_us,
+    rss_kb: rss_kb,
+    read_bytes: read_bytes,
+    write_bytes: write_bytes,
+  }
+}
+
+priv fn make_net_event(bytes: u64) -> TraceEvent {
+  TraceEvent {
+    category: CAT_NET,
+    bytes: bytes,
+  }
+}
+
+priv fn find_crate(report: DiffReport, name: str) -> Option<CrateDiff> {
+  for c in report.crates {
+    if c.crate_name == name {
+      return .Some(c.clone())
+    }
+  }
+  .None
+}
+
+test "compute_diff detects regression improvement and unchanged crates" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("alpha", 1_000_000, 1000, 2000, 3000),
+    make_compile_event("beta", 2_000_000, 4000, 1000, 1000),
+    make_compile_event("gamma", 500_000, 500, 100, 100),
+    make_net_event(1024),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("alpha", 1_250_000, 1500, 3000, 4000),
+    make_compile_event("beta", 1_500_000, 3000, 500, 500),
+    make_compile_event("gamma", 510_000, 500, 100, 100),
+    make_net_event(2048),
+  ]
+
+  let diff = compute_diff(before, after, 10)
+  assert(diff.before_wall_us == 3_500_000)
+  assert(diff.after_wall_us == 3_260_000)
+  assert(diff.delta_wall_us == -240_000)
+  assert(diff.delta_wall_pct == -6)
+  assert(diff.before_peak_rss_kb == 4000)
+  assert(diff.after_peak_rss_kb == 3000)
+  assert(diff.delta_rss_kb == -1000)
+  assert(diff.before_disk_bytes == 7200)
+  assert(diff.after_disk_bytes == 8200)
+  assert(diff.delta_disk_bytes == 1000)
+  assert(diff.before_net_bytes == 1024)
+  assert(diff.after_net_bytes == 2048)
+  assert(diff.delta_net_bytes == 1024)
+  assert(diff.regression_count == 1)
+  assert(diff.crates.len() == 3)
+
+  let .Some(alpha) = find_crate(diff, "alpha") else {
+    assert(false)
+    return
+  }
+  assert(alpha.status == "REGRESSED")
+  assert(alpha.delta_us == 250_000)
+  assert(alpha.delta_pct == 25)
+  assert(alpha.delta_rss_kb == 500)
+  assert(alpha.delta_disk_bytes == 2000)
+
+  let .Some(beta) = find_crate(diff, "beta") else {
+    assert(false)
+    return
+  }
+  assert(beta.status == "IMPROVED")
+  assert(beta.delta_us == -500_000)
+  assert(beta.delta_pct == -25)
+  assert(beta.delta_rss_kb == -1000)
+  assert(beta.delta_disk_bytes == -1000)
+
+  let .Some(gamma) = find_crate(diff, "gamma") else {
+    assert(false)
+    return
+  }
+  assert(gamma.status == "UNCHANGED")
+  assert(gamma.delta_pct == 2)
+}
+
+test "compute_diff handles added and removed crates" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("old_crate", 800_000, 1200, 500, 500),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("new_crate", 400_000, 900, 250, 250),
+  ]
+
+  let diff = compute_diff(before, after, 5)
+  assert(diff.crates.len() == 2)
+  assert(diff.regression_count == 0)
+
+  let .Some(added) = find_crate(diff, "new_crate") else {
+    assert(false)
+    return
+  }
+  assert(added.status == "ADDED")
+  assert(added.before_us == 0)
+  assert(added.after_us == 400_000)
+  assert(added.delta_us == 400_000)
+  assert(added.delta_pct == 0)
+  assert(added.delta_rss_kb == 900)
+  assert(added.delta_disk_bytes == 500)
+
+  let .Some(removed) = find_crate(diff, "old_crate") else {
+    assert(false)
+    return
+  }
+  assert(removed.status == "REMOVED")
+  assert(removed.before_us == 800_000)
+  assert(removed.after_us == 0)
+  assert(removed.delta_us == -800_000)
+  assert(removed.delta_pct == -100)
+  assert(removed.delta_rss_kb == -1200)
+  assert(removed.delta_disk_bytes == -1000)
+}
+
+test "compute_diff handles zero baseline without division by zero" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("zero_crate", 0, 0, 0, 0),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("zero_crate", 100_000, 500, 1024, 0),
+  ]
+
+  let empty_diff = compute_diff([], [], 10)
+  assert(empty_diff.before_wall_us == 0)
+  assert(empty_diff.after_wall_us == 0)
+  assert(empty_diff.delta_wall_pct == 0)
+  assert(empty_diff.regression_count == 0)
+  assert(empty_diff.crates.len() == 0)
+
+  let diff = compute_diff(before, after, 10)
+  assert(diff.before_wall_us == 0)
+  assert(diff.after_wall_us == 100_000)
+  assert(diff.delta_wall_pct == 0)
+  let .Some(zc) = find_crate(diff, "zero_crate") else {
+    assert(false)
+    return
+  }
+  assert(zc.delta_pct == 0)
+  assert(zc.status == "ADDED")
+}
+
+test "compute_diff aggregates multiple events per crate" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("multi", 100_000, 100, 100, 0),
+    make_compile_event("multi", 200_000, 300, 0, 200),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("multi", 250_000, 400, 150, 0),
+    make_compile_event("multi", 250_000, 250, 0, 350),
+  ]
+
+  let diff = compute_diff(before, after, 10)
+  let .Some(m) = find_crate(diff, "multi") else {
+    assert(false)
+    return
+  }
+  assert(m.before_us == 300_000)
+  assert(m.after_us == 500_000)
+  assert(m.before_rss_kb == 300)
+  assert(m.after_rss_kb == 400)
+  assert(m.before_disk_bytes == 300)
+  assert(m.after_disk_bytes == 500)
+  assert(m.status == "REGRESSED")
+}
+
+test "render_diff_report formats plain and colored terminal output" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("core", 1_000_000, 1024, 1024, 0),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("core", 1_500_000, 2048, 2048, 0),
+  ]
+  let diff = compute_diff(before, after, 10)
+
+  let plain = render_diff_report(diff, DiffRenderOpts { use_color: false })
+  assert(plain.contains("rustprof diff report"))
+  assert(plain.contains("core"))
+  assert(plain.contains("REGRESSED"))
+  assert(plain.contains("+50%"))
+  assert(plain.contains("Regressions:      1"))
+  assert(!plain.contains("[31m"))
+
+  let colored = render_diff_report(diff, DiffRenderOpts { use_color: true })
+  assert(colored.contains("[31mREGRESSED"))
+}
+
+test "render_diff_json round trips DiffReport" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("serde", 500_000, 1000, 512, 512),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("serde", 750_000, 1200, 1024, 512),
+  ]
+  let diff = compute_diff(before, after, 10)
+  let json_text = render_diff_json(diff)
+  assert(json_text.contains("\"crate_name\":\"serde\""))
+  assert(json_text.contains("\"status\":\"REGRESSED\""))
+
+  let decoded = try std.json.decode<DiffReport>(json_text)
+  assert(decoded is .Ok(_))
+  if decoded is .Ok(round_tripped) {
+    assert(round_tripped == diff)
+  }
+}
+
+test "compute_diff excludes cargo wrapper and probe noise and computes real wall clock" {
+  let before: Vec<TraceEvent> = [
+    TraceEvent { ts_us: 1_000_000, process: "cargo", stage: "cargo", operation: "cargo", category: CAT_PROCESS, duration_us: 5_000_000 },
+    TraceEvent { ts_us: 1_000_000, process: "rustc", crate_name: "___", stage: "probe", category: CAT_COMPILE, duration_us: 50_000 },
+    TraceEvent { ts_us: 1_000_000, process: "rustc", crate_name: "autocfg_abc123", stage: "lib", category: CAT_COMPILE, duration_us: 20_000 },
+    TraceEvent { ts_us: 1_000_000, process: "rustc", crate_name: "fast_a", stage: "lib", category: CAT_COMPILE, duration_us: 2_000_000, rss_kb: 100_000 },
+    TraceEvent { ts_us: 1_000_000, process: "rustc", crate_name: "fast_b", stage: "lib", category: CAT_COMPILE, duration_us: 2_000_000, rss_kb: 200_000 },
+  ]
+  let after: Vec<TraceEvent> = [
+    TraceEvent { ts_us: 2_000_000, process: "cargo", stage: "cargo", operation: "cargo", category: CAT_PROCESS, duration_us: 3_000_000 },
+    TraceEvent { ts_us: 2_000_000, process: "rustc", crate_name: "fast_a", stage: "lib", category: CAT_COMPILE, duration_us: 1_000_000, rss_kb: 80_000 },
+    TraceEvent { ts_us: 2_000_000, process: "rustc", crate_name: "fast_b", stage: "lib", category: CAT_COMPILE, duration_us: 1_500_000, rss_kb: 150_000 },
+  ]
+
+  let diff = compute_diff(before, after, 5)
+  assert(diff.before_wall_us == 2_000_000)
+  assert(diff.after_wall_us == 1_500_000)
+  assert(diff.before_total_work_us == 4_070_000)
+  assert(diff.after_total_work_us == 2_500_000)
+  assert(diff.improved_count == 2)
+  assert(diff.regression_count == 0)
+  assert(diff.crates.len() == 2)
+  assert(diff.crates[0].crate_name == "fast_a")
+
+  let md = render_diff_markdown(diff, DiffRenderOpts { top_n: 10, show_all: false })
+  assert(md.contains("## rustprof Build Diff"))
+  assert(md.contains("| Build Wall Time |"))
+  assert(md.contains("`fast_a`"))
+}
+
+test "render_diff_html generates self-contained interactive HTML diff" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("alpha", 2_000_000, 400_000, 1024, 1024),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("alpha", 1_000_000, 300_000, 512, 512),
+  ]
+  let diff = compute_diff(before, after, 5)
+  let html = render_diff_html(diff, "CLI Diff", "before.jsonl", "after.jsonl")
+  assert(html.contains("<!DOCTYPE html>"))
+  assert(html.contains("CLI Diff"))
+  assert(html.contains("before.jsonl"))
+  assert(html.contains("after.jsonl"))
+  assert(html.contains("id=\"diff-data\""))
+  assert(html.contains("\"crate_name\":\"alpha\""))
+}
+
+test "render_diff_html includes speedup multiplier badge and comparison bars" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("monolith", 8_600_000, 900_000, 4096, 4096),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("shared", 1_000_000, 200_000, 1024, 1024),
+  ]
+  let diff = compute_diff(before, after, 5)
+  let html = render_diff_html(diff, "Speedup Diff", "before.jsonl", "after.jsonl")
+
+  assert(html.contains("id=\"speedup-badge\""))
+  assert(html.contains("speedup-badge good"))
+  assert(html.contains("8.6x FASTER"))
+  assert(html.contains("id=\"time-comparison\""))
+  assert(html.contains("data-metric=\"wall\""))
+  assert(html.contains("data-metric=\"critical-path\""))
+  assert(html.contains("width:100%"))
+  assert(html.contains("width:11.6%"))
+  assert(html.contains("(100%)"))
+  assert(html.contains("(11.6%)"))
+}
+
+test "render_diff_html includes regression and unchanged speedup states" {
+  let slower_diff = compute_diff(
+    [make_compile_event("core", 1_000_000, 100, 0, 0)],
+    [make_compile_event("core", 2_500_000, 100, 0, 0)],
+    5,
+  )
+  let slower_html = render_diff_html(slower_diff, "Slower Diff", "a", "b")
+  assert(slower_html.contains("speedup-badge bad"))
+  assert(slower_html.contains("2.5x SLOWER"))
+  assert(slower_html.contains("width:40%"))
+  assert(slower_html.contains("width:100%"))
+
+  let flat_diff = compute_diff([], [], 5)
+  let flat_html = render_diff_html(flat_diff, "Flat Diff", "a", "b")
+  assert(flat_html.contains("speedup-badge flat"))
+  assert(flat_html.contains("1.0x UNCHANGED"))
+}
+
+test "render_diff_html includes crate diff filter pills and stays zero-CDN" {
+  let before: Vec<TraceEvent> = [
+    make_compile_event("old_monolith", 4_000_000, 500_000, 1024, 1024),
+    make_compile_event("shared_fast", 2_000_000, 200_000, 512, 512),
+    make_compile_event("shared_slow", 1_000_000, 100_000, 512, 512),
+  ]
+  let after: Vec<TraceEvent> = [
+    make_compile_event("shared_fast", 1_000_000, 150_000, 256, 256),
+    make_compile_event("shared_slow", 1_500_000, 120_000, 512, 512),
+  ]
+  let diff = compute_diff(before, after, 5)
+  let html = render_diff_html(diff, "Filter Pill Diff", "before.jsonl", "after.jsonl")
+
+  assert(html.contains("data-st=\"ALL\""))
+  assert(html.contains("All (3)"))
+  assert(html.contains("data-st=\"REMOVED\""))
+  assert(html.contains("Removed (1)"))
+  assert(html.contains("data-st=\"IMPROVED\""))
+  assert(html.contains("Improved (1)"))
+  assert(html.contains("data-st=\"REGRESSED\""))
+  assert(html.contains("Regressed (1)"))
+
+  assert(!html.contains("http://"))
+  assert(!html.contains("https://"))
+  assert(!html.contains("<link"))
+  assert(!html.contains("<script src="))
+  assert(!html.contains("cdn"))
+}
+
+test "render_diff_report displays speedup multiplier and sub-10s goal status" {
+  let fast_diff = compute_diff(
+    [make_compile_event("monolith", 8_600_000, 900_000, 4096, 4096)],
+    [make_compile_event("shared", 1_000_000, 200_000, 1024, 1024)],
+    5,
+  )
+  let fast_plain = render_diff_report(fast_diff, DiffRenderOpts { use_color: false })
+  assert(fast_plain.contains("Speedup         : 8.6x faster"))
+  assert(fast_plain.contains("Goal (<10s)     : ACHIEVED!"))
+
+  let fast_colored = render_diff_report(fast_diff, DiffRenderOpts { use_color: true })
+  assert(fast_colored.contains("8.6x faster"))
+  assert(fast_colored.contains("ACHIEVED!"))
+  assert(fast_colored.contains("[32m"))
+
+  let slower_diff = compute_diff(
+    [make_compile_event("core", 1_000_000, 100, 0, 0)],
+    [make_compile_event("core", 2_500_000, 100, 0, 0)],
+    5,
+  )
+  let slower_plain = render_diff_report(slower_diff, DiffRenderOpts { use_color: false })
+  assert(slower_plain.contains("Speedup         : 2.5x slower"))
+  assert(slower_plain.contains("Goal (<10s)     : ACHIEVED!"))
+
+  let slow_over_10s_diff = compute_diff(
+    [make_compile_event("big", 20_000_000, 100, 0, 0)],
+    [make_compile_event("big", 12_000_000, 100, 0, 0)],
+    5,
+  )
+  let over_10s_plain = render_diff_report(slow_over_10s_diff, DiffRenderOpts { use_color: false })
+  assert(!over_10s_plain.contains("Goal (<10s)"))
+
+  let zero_diff = compute_diff([], [], 5)
+  let zero_plain = render_diff_report(zero_diff, DiffRenderOpts { use_color: false })
+  assert(zero_plain.contains("Speedup         : 1.0x unchanged"))
+  assert(!zero_plain.contains("Goal (<10s)"))
+}
+
+test "render_diff_json includes speedup_x10 and sub_10s_achieved summary fields" {
+  let fast_diff = compute_diff(
+    [make_compile_event("monolith", 8_600_000, 900_000, 4096, 4096)],
+    [make_compile_event("shared", 1_000_000, 200_000, 1024, 1024)],
+    5,
+  )
+  let fast_json = render_diff_json(fast_diff)
+  assert(fast_json.contains("\"speedup_x10\":86"))
+  assert(fast_json.contains("\"sub_10s_achieved\":true"))
+
+  let slower_diff = compute_diff(
+    [make_compile_event("core", 10_000_000, 100, 0, 0)],
+    [make_compile_event("core", 25_000_000, 100, 0, 0)],
+    5,
+  )
+  let slower_json = render_diff_json(slower_diff)
+  assert(slower_json.contains("\"speedup_x10\":25"))
+  assert(slower_json.contains("\"sub_10s_achieved\":false"))
+
+  let zero_diff = compute_diff([], [], 5)
+  let zero_json = render_diff_json(zero_diff)
+  assert(zero_json.contains("\"speedup_x10\":10"))
+  assert(zero_json.contains("\"sub_10s_achieved\":false"))
+}

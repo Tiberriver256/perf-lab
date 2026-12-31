@@ -1,0 +1,693 @@
+namespace rustprof
+
+// Poka-yoke CLI parser for rustprof.
+// Design contract:
+//   - 1 primary default command (`rustprof`) that does everything with sane defaults.
+//   - 3 focused subcommands (`inspect`, `diff`, `audit`).
+//   - Strictly <= 8 flags per command (7 operational flags each).
+
+pub struct RunRequest {
+  pub dir: str,
+  pub trace_path: str,
+  pub html_path: str,
+  pub format: str,
+  pub max_risk: str,
+  pub syscalls: bool,
+  pub no_color: bool,
+  pub cargo_args: Vec<str>,
+}
+
+pub struct InspectRequest {
+  pub trace_path: str,
+  pub view: str,
+  pub crate_filter: str,
+  pub min_ms: u64,
+  pub metric: str,
+  pub output_path: str,
+  pub format: str,
+  pub no_color: bool,
+}
+
+pub struct DiffRequest {
+  pub before_path: str,
+  pub after_path: str,
+  pub html_path: str,
+  pub output_path: str,
+  pub threshold_pct: u64,
+  pub top_n: u64,
+  pub format: str,
+  pub title: str,
+  pub no_color: bool,
+}
+
+pub struct AuditRequest {
+  pub dir: str,
+  pub trace_path: str,
+  pub metadata_path: str,
+  pub crate_filter: str,
+  pub max_risk: str,
+  pub top_n: u64,
+  pub format: str,
+  pub no_color: bool,
+}
+
+pub enum CliAction {
+  Help,
+  Version,
+  Wrap { rustc_bin: str, rustc_args: Vec<str> },
+  Run(RunRequest),
+  Inspect(InspectRequest),
+  Diff(DiffRequest),
+  Audit(AuditRequest),
+}
+
+priv fn default_cargo_args() -> Vec<str> {
+  let out: Vec<str> = []
+  out.push("check")
+  out
+}
+
+priv fn is_cargo_verb(tok: str) -> bool {
+  match tok {
+    "build" | "check" | "test" | "clippy" | "run" | "bench" | "doc" | "b" | "c" | "t" => true,
+    _ => false,
+  }
+}
+
+priv fn normalize_html_path(raw: str) -> str {
+  let low = raw.trim().lower()
+  if low == "off" || low == "none" || low == "false" {
+    ""
+  } else {
+    raw.clone()
+  }
+}
+
+// Split `--flag=value` tokens into `["--flag", "value"]` before `--` pass-through.
+priv fn expand_equals_args(args: Vec<str>) -> Vec<str> {
+  let out: Vec<str> = []
+  let passthrough = false
+  for tok in args {
+    if passthrough {
+      out.push(tok.clone())
+    } else if tok == "--" {
+      passthrough = true
+      out.push(tok.clone())
+    } else if tok.starts_with("--") && tok.contains("=") {
+      let bs = std.bytes.of_str(tok)
+      let eq_idx: u64 = 0
+      for i in 0..bs.len() {
+        if bs[i] == 61 {
+          eq_idx = i
+          break
+        }
+      }
+      if eq_idx > 2 {
+        out.push(tok[0..eq_idx].clone())
+        out.push(tok[eq_idx + 1..tok.len()].clone())
+      } else {
+        out.push(tok.clone())
+      }
+    } else {
+      out.push(tok.clone())
+    }
+  }
+  out
+}
+
+priv fn require_value(args: Vec<str>, idx: u64, flag: str) -> Result<str, str> {
+  if idx + 1 >= args.len() {
+    return .Err("missing value for ${flag}")
+  }
+  let val = args[idx + 1]
+  if val.trim().is_empty() {
+    return .Err("missing value for ${flag}")
+  }
+  .Ok(val.clone())
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> Result<u64, str> {
+  let parsed: Option<u64> = try std.num.parse_u64(raw)
+  if parsed is .Some(v) {
+    return .Ok(v)
+  }
+  .Err("invalid non-negative integer for ${flag}: ${raw}")
+}
+
+priv fn validate_choice(val: str, flag: str, allowed: Vec<str>) -> Result<str, str> {
+  let norm = val.trim().lower()
+  for opt in allowed {
+    if norm == opt {
+      return .Ok(norm)
+    }
+  }
+  let joined = join_strs(allowed, ", ")
+  .Err("invalid ${flag} '${val}' (expected one of: ${joined})")
+}
+
+priv fn edit_distance_le2(a: str, b: str) -> bool {
+  let ab = std.bytes.of_str(a)
+  let bb = std.bytes.of_str(b)
+  let n = ab.len()
+  let m = bb.len()
+  if n > m + 2 || m > n + 2 {
+    return false
+  }
+  let prev: Vec<u64> = []
+  for j in 0..=m {
+    prev.push(j)
+  }
+  for i in 1..=n {
+    let curr: Vec<u64> = []
+    curr.push(i)
+    for j in 1..=m {
+      let cost: u64 = if ab[i - 1] == bb[j - 1] { 0 } else { 1 }
+      let del = prev[j] + 1
+      let ins = curr[j - 1] + 1
+      let sub = prev[j - 1] + cost
+      let best = if del < ins { del } else { ins }
+      let best2 = if sub < best { sub } else { best }
+      curr.push(best2)
+    }
+    prev = curr
+  }
+  prev[m] <= 2
+}
+
+priv fn suggest_subcommand_typo(tok: str) -> Option<str> {
+  let low = tok.lower()
+  if low.contains("/") || low.contains(".") || low.starts_with("-") || low.len() < 3 {
+    return .None
+  }
+  let known: Vec<str> = ["inspect", "diff", "audit", "help", "version"]
+  for cand in known {
+    if low != cand && edit_distance_le2(low, cand) {
+      return .Some(cand.clone())
+    }
+  }
+  .None
+}
+
+priv fn delegate_jsonl_to_inspect(
+  args: Vec<str>,
+  start_idx: u64,
+  tok: str,
+  dir: str,
+  seen_dir: bool,
+  seen_run_only: str,
+  format: str,
+  seen_format: bool,
+  no_color: bool,
+) -> Result<CliAction, str> {
+  if !seen_run_only.is_empty() {
+    return .Err("flag '${seen_run_only}' cannot be combined with trace file '${tok}' (use `rustprof inspect ${tok}`)")
+  }
+  if seen_dir {
+    return .Err("directory '${dir}' cannot be combined with trace file '${tok}' (use `rustprof inspect ${tok}`)")
+  }
+  parse_inspect_with_defaults(args, start_idx, format, seen_format, no_color)
+}
+
+priv fn parse_run(args: Vec<str>, start_idx: u64) -> Result<CliAction, str> {
+  let dir = "."
+  let trace_path = "rustprof-trace.jsonl"
+  let html_path = "rustprof-report.html"
+  let format = "table"
+  let seen_format = false
+  let max_risk = "high"
+  let syscalls = false
+  let no_color = false
+  let cargo_args: Vec<str> = []
+  let seen_dir = false
+  let seen_run_only = ""
+
+  let i = start_idx
+  while i < args.len() {
+    let tok = args[i]
+    if tok == "--" {
+      let j = i + 1
+      while j < args.len() {
+        cargo_args.push(args[j].clone())
+        j += 1
+      }
+      break
+    }
+    match tok {
+      "-h" | "--help" => return .Ok(.Help),
+      "-V" | "--version" => return .Ok(.Version),
+      "-d" | "--dir" => {
+        dir = require_value(args, i, tok)?
+        seen_dir = true
+        if seen_run_only.is_empty() { seen_run_only = tok.clone() }
+        i += 2
+      },
+      "-o" | "--output" => {
+        trace_path = require_value(args, i, tok)?
+        if seen_run_only.is_empty() { seen_run_only = tok.clone() }
+        i += 2
+      },
+      "--html" => {
+        let raw = require_value(args, i, tok)?
+        html_path = normalize_html_path(raw)
+        if seen_run_only.is_empty() { seen_run_only = tok.clone() }
+        i += 2
+      },
+      "--format" => {
+        let raw = require_value(args, i, tok)?
+        format = validate_choice(raw, "--format", ["table", "json"])?
+        seen_format = true
+        i += 2
+      },
+      "--max-risk" => {
+        let raw = require_value(args, i, tok)?
+        max_risk = validate_choice(raw, "--max-risk", ["safe", "low", "medium", "high"])?
+        if seen_run_only.is_empty() { seen_run_only = tok.clone() }
+        i += 2
+      },
+      "--syscalls" => {
+        syscalls = true
+        if seen_run_only.is_empty() { seen_run_only = tok.clone() }
+        i += 1
+      },
+      "--no-color" => {
+        no_color = true
+        i += 1
+      },
+      _ => {
+        if tok.starts_with("-") {
+          return .Err("unknown flag '${tok}' (tip: pass Cargo flags after `--`, e.g. `rustprof -- check --release`)")
+        }
+        if tok.ends_with(".jsonl") && cargo_args.is_empty() {
+          return delegate_jsonl_to_inspect(args, i, tok, dir, seen_dir, seen_run_only, format, seen_format, no_color)
+        }
+        if is_cargo_verb(tok) || !cargo_args.is_empty() {
+          let j = i
+          while j < args.len() {
+            cargo_args.push(args[j].clone())
+            j += 1
+          }
+          break
+        }
+        if !seen_dir {
+          let typo = suggest_subcommand_typo(tok)
+          if typo is .Some(sug) {
+            return .Err("unknown subcommand '${tok}'; did you mean `rustprof ${sug}`? (or pass `--dir ${tok}` if it is a directory)")
+          }
+          dir = tok.clone()
+          seen_dir = true
+          i += 1
+        } else {
+          return .Err("unexpected argument '${tok}' (tip: put Cargo args after `--`)")
+        }
+      },
+    }
+  }
+
+  let final_cargo = if cargo_args.is_empty() {
+    default_cargo_args()
+  } else {
+    cargo_args
+  }
+
+  .Ok(.Run(RunRequest {
+    dir: dir,
+    trace_path: trace_path,
+    html_path: html_path,
+    format: format,
+    max_risk: max_risk,
+    syscalls: syscalls,
+    no_color: no_color,
+    cargo_args: final_cargo,
+  }))
+}
+
+priv fn parse_inspect_with_defaults(
+  args: Vec<str>,
+  start_idx: u64,
+  init_format: str,
+  init_seen_format: bool,
+  init_no_color: bool,
+) -> Result<CliAction, str> {
+  let trace_path = "rustprof-trace.jsonl"
+  let view = "all"
+  let crate_filter = ""
+  let min_ms: u64 = 0
+  let metric = "time"
+  let output_path = ""
+  let format = init_format.clone()
+  let no_color = init_no_color
+  let seen_trace = false
+  let seen_view = false
+  let seen_format = init_seen_format
+
+  let i: u64 = start_idx
+  while i < args.len() {
+    let tok = args[i]
+    match tok {
+      "-h" | "--help" => return .Ok(.Help),
+      "--view" => {
+        let raw = require_value(args, i, tok)?
+        view = validate_choice(raw, "--view", ["all", "summary", "events", "critical-path", "doctor", "flamegraph"])?
+        seen_view = true
+        i += 2
+      },
+      "-c" | "--crate" => {
+        crate_filter = require_value(args, i, tok)?
+        i += 2
+      },
+      "--min-ms" => {
+        let raw = require_value(args, i, tok)?
+        min_ms = parse_u64_flag(raw, tok)?
+        i += 2
+      },
+      "--metric" => {
+        let raw = require_value(args, i, tok)?
+        metric = validate_choice(raw, "--metric", ["time", "memory", "disk", "net", "syscalls"])?
+        i += 2
+      },
+      "-o" | "--output" => {
+        output_path = require_value(args, i, tok)?
+        i += 2
+      },
+      "--format" => {
+        let raw = require_value(args, i, tok)?
+        format = validate_choice(raw, "--format", ["table", "json", "csv"])?
+        seen_format = true
+        i += 2
+      },
+      "--no-color" => {
+        no_color = true
+        i += 1
+      },
+      _ => {
+        if tok.starts_with("-") {
+          return .Err("unknown flag for inspect: ${tok}")
+        }
+        if seen_trace {
+          return .Err("unexpected extra argument for inspect: ${tok}")
+        }
+        trace_path = tok.clone()
+        seen_trace = true
+        i += 1
+      },
+    }
+  }
+
+  let out_is_html = !output_path.is_empty() && output_path.lower().ends_with(".html")
+  if out_is_html && view == "flamegraph" {
+    return .Err("flamegraph view writes SVG, not HTML; use a `.svg` output path instead of `-o ${output_path}`")
+  }
+  if out_is_html {
+    if seen_format {
+      return .Err("cannot combine `--format ${format}` with HTML dashboard output `-o ${output_path}`")
+    }
+    if seen_view && view != "all" {
+      return .Err("HTML dashboard output `-o ${output_path}` always includes all views; omit `--view ${view}` or write to a non-.html file")
+    }
+  }
+  if format == "csv" && view != "events" && view != "summary" {
+    return .Err("cannot use `--format csv` with `--view ${view}` (CSV is supported for `--view events` and `--view summary`)")
+  }
+
+  .Ok(.Inspect(InspectRequest {
+    trace_path: trace_path,
+    view: view,
+    crate_filter: crate_filter,
+    min_ms: min_ms,
+    metric: metric,
+    output_path: output_path,
+    format: format,
+    no_color: no_color,
+  }))
+}
+
+priv fn parse_inspect(args: Vec<str>) -> Result<CliAction, str> {
+  parse_inspect_with_defaults(args, 1, "table", false, false)
+}
+
+priv fn parse_diff(args: Vec<str>) -> Result<CliAction, str> {
+  let before_path = ""
+  let after_path = ""
+  let html_path = ""
+  let output_path = ""
+  let threshold_pct: u64 = 5
+  let top_n: u64 = 15
+  let format = "table"
+  let seen_format = false
+  let title = ""
+  let no_color = false
+
+  let i: u64 = 1
+  while i < args.len() {
+    let tok = args[i]
+    match tok {
+      "-h" | "--help" => return .Ok(.Help),
+      "--html" => {
+        let raw = require_value(args, i, tok)?
+        html_path = normalize_html_path(raw)
+        i += 2
+      },
+      "-o" | "--output" => {
+        output_path = require_value(args, i, tok)?
+        i += 2
+      },
+      "--threshold" => {
+        let raw = require_value(args, i, tok)?
+        threshold_pct = parse_u64_flag(raw, tok)?
+        i += 2
+      },
+      "--top" => {
+        let raw = require_value(args, i, tok)?
+        top_n = parse_u64_flag(raw, tok)?
+        i += 2
+      },
+      "--format" => {
+        let raw = require_value(args, i, tok)?
+        format = validate_choice(raw, "--format", ["table", "json", "markdown", "html"])?
+        seen_format = true
+        i += 2
+      },
+      "--title" => {
+        title = require_value(args, i, tok)?
+        i += 2
+      },
+      "--no-color" => {
+        no_color = true
+        i += 1
+      },
+      _ => {
+        if tok.starts_with("-") {
+          return .Err("unknown flag for diff: ${tok}")
+        }
+        if before_path.is_empty() {
+          before_path = tok.clone()
+          i += 1
+        } else if after_path.is_empty() {
+          after_path = tok.clone()
+          i += 1
+        } else {
+          return .Err("unexpected extra argument for diff: ${tok}")
+        }
+      },
+    }
+  }
+
+  if before_path.is_empty() || after_path.is_empty() {
+    return .Err("diff requires two trace files: `rustprof diff <before.jsonl> <after.jsonl>`")
+  }
+  let out_is_html = !output_path.is_empty() && output_path.lower().ends_with(".html")
+  if out_is_html {
+    if seen_format && format != "html" {
+      return .Err("cannot combine `--format ${format}` with HTML output `-o ${output_path}`")
+    }
+    if !seen_format {
+      format = "html"
+    }
+  }
+  if !html_path.is_empty() && format == "html" {
+    return .Err("cannot combine `--html ${html_path}` with `--format html` (omit `--html` or use `--format table|json|markdown`)")
+  }
+
+  .Ok(.Diff(DiffRequest {
+    before_path: before_path,
+    after_path: after_path,
+    html_path: html_path,
+    output_path: output_path,
+    threshold_pct: threshold_pct,
+    top_n: top_n,
+    format: format,
+    title: title,
+    no_color: no_color,
+  }))
+}
+
+priv fn parse_audit(args: Vec<str>) -> Result<CliAction, str> {
+  let dir = "."
+  let trace_path = ""
+  let metadata_path = ""
+  let crate_filter = ""
+  let max_risk = "high"
+  let top_n: u64 = 15
+  let format = "table"
+  let no_color = false
+  let seen_dir = false
+
+  let i: u64 = 1
+  while i < args.len() {
+    let tok = args[i]
+    match tok {
+      "-h" | "--help" => return .Ok(.Help),
+      "--trace" => {
+        trace_path = require_value(args, i, tok)?
+        i += 2
+      },
+      "--metadata" => {
+        metadata_path = require_value(args, i, tok)?
+        i += 2
+      },
+      "-c" | "--crate" => {
+        crate_filter = require_value(args, i, tok)?
+        i += 2
+      },
+      "--max-risk" => {
+        let raw = require_value(args, i, tok)?
+        max_risk = validate_choice(raw, "--max-risk", ["safe", "low", "medium", "high"])?
+        i += 2
+      },
+      "--top" => {
+        let raw = require_value(args, i, tok)?
+        top_n = parse_u64_flag(raw, tok)?
+        i += 2
+      },
+      "--format" => {
+        let raw = require_value(args, i, tok)?
+        format = validate_choice(raw, "--format", ["table", "json"])?
+        i += 2
+      },
+      "--no-color" => {
+        no_color = true
+        i += 1
+      },
+      _ => {
+        if tok.starts_with("-") {
+          return .Err("unknown flag for audit: ${tok}")
+        }
+        if seen_dir {
+          return .Err("unexpected extra argument for audit: ${tok}")
+        }
+        dir = tok.clone()
+        seen_dir = true
+        i += 1
+      },
+    }
+  }
+
+  .Ok(.Audit(AuditRequest {
+    dir: dir,
+    trace_path: trace_path,
+    metadata_path: metadata_path,
+    crate_filter: crate_filter,
+    max_risk: max_risk,
+    top_n: top_n,
+    format: format,
+    no_color: no_color,
+  }))
+}
+
+priv fn legacy_hint(cmd: str) -> Option<str> {
+  match cmd {
+    "record" | "cargo" => .Some("use `rustprof` directly (e.g. `rustprof -- build --release`)"),
+    "doctor" | "cargo-audit" | "deps" => .Some("use `rustprof audit [dir]` (includes Doctor, deps, and CI cache checks)"),
+    "html" | "dashboard" => .Some("`rustprof` writes `rustprof-report.html` automatically, or run `rustprof inspect <trace> -o report.html`"),
+    "report" | "events" | "critical-path" | "cp" | "flamegraph" => .Some("use `rustprof inspect <trace> --view <summary|events|critical-path|doctor|flamegraph>`"),
+    _ => .None,
+  }
+}
+
+pub fn parse_cli_args(raw_args: Vec<str>, wrap_mode_env: bool) -> Result<CliAction, str> {
+  if wrap_mode_env && raw_args.len() >= 1 {
+    return .Ok(.Wrap {
+      rustc_bin: raw_args[0].clone(),
+      rustc_args: raw_args.slice(1, raw_args.len()),
+    })
+  }
+  let args = expand_equals_args(raw_args)
+  if args.is_empty() {
+    return parse_run(args, 0)
+  }
+  let cmd = args[0]
+  match cmd {
+    "help" | "-h" | "--help" => .Ok(.Help),
+    "version" | "-V" | "--version" => .Ok(.Version),
+    "inspect" => parse_inspect(args),
+    "diff" => parse_diff(args),
+    "audit" => parse_audit(args),
+    _ => {
+      let hint = legacy_hint(cmd)
+      if hint is .Some(msg) {
+        return .Err("removed subcommand '${cmd}'; ${msg}")
+      }
+      parse_run(args, 0)
+    },
+  }
+}
+
+pub fn usage_text() -> str {
+  let body = """
+rustprof - Poka-yoke Rust build profiler, doctor, and CI cache auditor
+
+USAGE:
+  rustprof [dir|trace.jsonl] [OPTIONS] [-- <cargo args...>]
+  rustprof <inspect|diff|audit> [OPTIONS]
+
+DEFAULT COMMAND (just run `rustprof`):
+  Profiles `cargo check` (or your Cargo args), runs Build Doctor, dependency
+  audit, and GitHub Actions / Azure DevOps built-in cache checks, prints a
+  terminal summary, and writes `rustprof-report.html`. Passing a `.jsonl` file
+  automatically inspects it without rebuilding.
+
+  -d, --dir <dir>           Workspace directory (default: .)
+  -o, --output <path>       Trace JSONL output path (default: rustprof-trace.jsonl)
+  --html <path|off>         HTML dashboard path (default: rustprof-report.html; also accepts none|false)
+  --format <table|json>     Terminal output format (default: table)
+  --max-risk <level>        Cap Doctor fixes: safe|low|medium|high (default: high)
+  --syscalls                Also capture syscall telemetry via strace
+  --no-color                Disable ANSI colors
+
+SUBCOMMANDS:
+  inspect [trace.jsonl]     Deep-dive an existing trace (default: rustprof-trace.jsonl)
+    --view <mode>           all|summary|events|critical-path|doctor|flamegraph (default: all)
+    -c, --crate <name>      Filter to a specific crate
+    --min-ms <ms>           Only show events slower than N ms
+    --metric <name>         time|memory|disk|net|syscalls (default: time)
+    -o, --output <path>     Write HTML dashboard, SVG flamegraph, or report file
+    --format <fmt>          table|json|csv (default: table; csv for events|summary)
+    --no-color              Disable ANSI colors
+
+  diff <before> <after>     Compare two traces for speedups and regressions (exit 2 on regression)
+    --html <path|off>       Write interactive HTML diff report (also accepts none|false)
+    -o, --output <path>     Write formatted diff to file (.html auto-selects HTML format)
+    --threshold <pct>       Regression threshold % (default: 5)
+    --top <n>               Top N crates to display, 0 = all (default: 15)
+    --format <fmt>          table|json|markdown|html (default: table)
+    --title <text>          Report title
+    --no-color              Disable ANSI colors
+
+  audit [dir]               Static Cargo, dependency, Doctor, and CI cache audit (no build)
+    --trace <path>          Enrich audit with timings and RSS from a trace
+    --metadata <file.json>  Use pre-saved `cargo metadata --format-version 1` JSON
+    -c, --crate <name>      Focus dependency audit on one crate
+    --max-risk <level>      Cap Doctor fixes: safe|low|medium|high (default: high)
+    --top <n>               Top N dependency entries (default: 15)
+    --format <table|json>   Output format (default: table)
+    --no-color              Disable ANSI colors
+
+EXAMPLES:
+  rustprof                                 # Profile `cargo check`, Doctor, CI audit, HTML report
+  rustprof -- build --release              # Profile a release build end-to-end
+  rustprof build.jsonl                     # Inspect an existing trace immediately
+  rustprof audit                           # Static workspace + GitHub Actions / Azure DevOps audit
+  rustprof diff before.jsonl after.jsonl --html diff.html
+"""
+  "${body}\n"
+}

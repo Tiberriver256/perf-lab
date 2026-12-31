@@ -1,0 +1,123 @@
+namespace rustprof
+
+test "event_metric_weight covers all metrics and category fallbacks" {
+  let ev_time = TraceEvent {
+    crate_name: "serde",
+    stage: "compile",
+    category: CAT_COMPILE,
+    operation: "rustc",
+    duration_us: 1500,
+    rss_kb: 2048,
+    read_bytes: 100,
+    write_bytes: 50,
+    bytes: 4096,
+    syscalls: 42,
+  }
+  assert(event_metric_weight(ev_time, "time") == 1500)
+  assert(event_metric_weight(ev_time, "memory") == 2048)
+  assert(event_metric_weight(ev_time, "disk") == 150)
+  assert(event_metric_weight(ev_time, "net") == 4096)
+  assert(event_metric_weight(ev_time, "syscalls") == 42)
+  assert(event_metric_weight(ev_time, "unknown") == 0)
+
+  let ev_mem_fallback = TraceEvent {
+    category: CAT_MEMORY,
+    bytes: 8192,
+  }
+  assert(event_metric_weight(ev_mem_fallback, "memory") == 8)
+
+  let ev_disk_fallback = TraceEvent {
+    category: CAT_DISK,
+    bytes: 1234,
+  }
+  assert(event_metric_weight(ev_disk_fallback, "disk") == 1234)
+
+  let ev_net_fallback = TraceEvent {
+    category: CAT_NET,
+    read_bytes: 300,
+    write_bytes: 200,
+  }
+  assert(event_metric_weight(ev_net_fallback, "net") == 500)
+}
+
+test "build_folded_stacks aggregates identical stacks and omits empty segments" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      crate_name: "alpha",
+      stage: "build",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 100,
+      rss_kb: 512,
+      read_bytes: 10,
+      write_bytes: 20,
+      bytes: 1000,
+    },
+    TraceEvent {
+      crate_name: "alpha",
+      stage: "build",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 250,
+      rss_kb: 128,
+      read_bytes: 5,
+      write_bytes: 15,
+      bytes: 500,
+    },
+    TraceEvent {
+      crate_name: "beta",
+      stage: "",
+      category: CAT_DISK,
+      operation: "",
+      duration_us: 50,
+      read_bytes: 400,
+      write_bytes: 0,
+      bytes: 0,
+    },
+    TraceEvent {
+      crate_name: "ignored",
+      stage: "build",
+      category: CAT_COMPILE,
+      operation: "noop",
+      duration_us: 0,
+    },
+  ]
+
+  let folded_time = build_folded_stacks(events, "time")
+  assert(folded_time.contains("cargo;alpha(build);compile;rustc 350\n"))
+  assert(folded_time.contains("cargo;beta;disk 50\n"))
+  assert(!folded_time.contains("ignored"))
+
+  let folded_mem = build_folded_stacks(events, "memory")
+  assert(folded_mem.contains("cargo;alpha(build);compile;rustc 640\n"))
+
+  let folded_disk = build_folded_stacks(events, "disk")
+  assert(folded_disk.contains("cargo;alpha(build);compile;rustc 50\n"))
+  assert(folded_disk.contains("cargo;beta;disk 400\n"))
+
+  let folded_net = build_folded_stacks(events, "net")
+  assert(folded_net.contains("cargo;alpha(build);compile;rustc 1500\n"))
+}
+
+test "render_flamegraph_svg emits valid SVG with tooltips and XML escaping" {
+  let folded = "cargo;foo<bar>&\"baz\";compile;rustc 300\ncargo;foo<bar>&\"baz\";compile;link 100\n"
+  let svg = render_flamegraph_svg(folded, "Build <Time> & \"Profile\"", "time")
+
+  assert(svg.starts_with("<svg"))
+  assert(svg.contains("</svg>"))
+  assert(svg.contains("width=\"1200\""))
+  assert(svg.contains("<rect "))
+  assert(svg.contains("<title>"))
+  assert(svg.contains("Build &lt;Time&gt; &amp; &quot;Profile&quot;"))
+  assert(svg.contains("foo&lt;bar&gt;&amp;&quot;baz&quot;"))
+  assert(svg.contains("75.0%"))
+  assert(svg.contains("25.0%"))
+}
+
+test "render_flamegraph_svg handles empty input gracefully" {
+  let svg = render_flamegraph_svg("", "Empty <Run>", "memory")
+  assert(svg.starts_with("<svg"))
+  assert(svg.contains("</svg>"))
+  assert(svg.contains("No flamegraph samples"))
+  assert(svg.contains("Empty &lt;Run&gt;"))
+}

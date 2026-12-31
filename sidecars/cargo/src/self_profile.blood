@@ -1,0 +1,277 @@
+namespace rustprof
+
+// Parse rustc `-Z time-passes` output into TraceEvent records.
+// Skips non-matching lines and the summary `total` line.
+pub fn parse_time_passes(text: str, crate_name: str, pid: u32) -> Vec<TraceEvent> {
+  let events: Vec<TraceEvent> = []
+  let lines = text.lines()
+  for line in lines {
+    let ev_opt = parse_time_pass_line(line, crate_name, pid)
+    if ev_opt is .Some(ev) {
+      events.push(move ev)
+    }
+  }
+  events
+}
+
+// Parse a single rustc `-Z time-passes` line into a TraceEvent if valid.
+priv fn parse_time_pass_line(line: str, crate_name: str, pid: u32) -> Option<TraceEvent> {
+  let indent = count_leading_ws(line)
+  let trimmed = line.trim()
+  if !trimmed.starts_with("time:") {
+    return .None
+  }
+
+  let after_time = trimmed[5..trimmed.len()].trim()
+  let semi_res = try after_time.find(";")
+  let semi_idx = match semi_res {
+    .Ok(idx) => idx,
+    .Err(_) => return .None,
+  }
+
+  let secs_str = after_time[0..semi_idx].trim()
+  let duration_us = match parse_seconds_to_us(secs_str) {
+    .Some(us) => us,
+    .None => return .None,
+  }
+
+  let rest = after_time[semi_idx + 1..after_time.len()].trim().clone()
+  let rss_kb: u64 = 0
+  let delta_str = ""
+  let pass_raw = rest.clone()
+
+  if rest.starts_with("rss:") {
+    let after_rss = rest[4..rest.len()]
+    let arrow_res = try after_rss.find("->")
+    if arrow_res is .Ok(arrow_idx) {
+      let after_arrow = after_rss[arrow_idx + 2..after_rss.len()].trim()
+      let mb_res = try after_arrow.find("MB")
+      if mb_res is .Ok(mb_idx) {
+        let end_mb_str = after_arrow[0..mb_idx].trim()
+        let end_mb = parse_u64_opt(end_mb_str) ?? 0
+        rss_kb = end_mb * 1024
+        let after_mb = after_arrow[mb_idx + 2..after_arrow.len()].trim()
+        if after_mb.starts_with("(") {
+          let close_res = try after_mb.find(")")
+          if close_res is .Ok(close_idx) {
+            delta_str = after_mb[1..close_idx].trim().clone()
+            pass_raw = after_mb[close_idx + 1..after_mb.len()].clone()
+          } else {
+            pass_raw = after_mb.clone()
+          }
+        } else {
+          pass_raw = after_mb.clone()
+        }
+      } else {
+        pass_raw = after_arrow.clone()
+      }
+    }
+  }
+
+  let pass_name = pass_raw.trim().clone()
+  if pass_name.is_empty() || pass_name == "total" {
+    return .None
+  }
+
+  let details = ""
+  if !delta_str.is_empty() && indent > 0 {
+    details = "rss_delta=${delta_str},indent=${indent}"
+  } else if !delta_str.is_empty() {
+    details = "rss_delta=${delta_str}"
+  } else if indent > 0 {
+    details = "indent=${indent}"
+  }
+
+  .Some(TraceEvent {
+    pid: pid,
+    process: "rustc",
+    crate_name: crate_name.clone(),
+    stage: "pass",
+    category: CAT_COMPILE,
+    operation: pass_name.clone(),
+    target: pass_name,
+    result: "OK",
+    duration_us: duration_us,
+    rss_kb: rss_kb,
+    details: details,
+  })
+}
+
+priv fn count_leading_ws(s: str) -> u64 {
+  let n = s.len()
+  let i: u64 = 0
+  while i < n {
+    let b = s.byte(i)
+    if b == ' ' || b == '\t' {
+      i += 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+  let t = s.trim()
+  if t.is_empty() {
+    return .None
+  }
+  let res: Option<u64> = try std.num.parse_u64(t)
+  res
+}
+
+
+
+// Parse newline-delimited JSON output from `cargo build --message-format=json`.
+// Extracts `compiler-artifact` and `build-script-executed` messages into TraceEvents.
+pub fn parse_cargo_json_messages(text: str) -> Vec<TraceEvent> {
+  let events: Vec<TraceEvent> = []
+  let lines = text.lines()
+  for line in lines {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") {
+      continue
+    }
+    let ev_opt = parse_cargo_json_line(trimmed)
+    if ev_opt is .Some(ev) {
+      events.push(move ev)
+    }
+  }
+  events
+}
+
+priv fn parse_cargo_json_line(line: str) -> Option<TraceEvent> {
+  let bytes = std.bytes.of_str(line)
+  let cursor = std.json.Cursor.new(bytes)
+  let reason_res = try cursor.opt_str("reason")
+  let reason = match reason_res {
+    .Ok(.Some(r)) => r,
+    _ => return .None,
+  }
+
+  if reason == "compiler-artifact" {
+    let target_name = ""
+    let target_kind = ""
+    let t_res = try cursor.opt_field("target")
+    if t_res is .Ok(.Some(t_cur)) {
+      let name_res = try t_cur.str_or("name", "")
+      if name_res is .Ok(n) {
+        target_name = n
+      }
+      let kind_res = try t_cur.opt_field("kind")
+      if kind_res is .Ok(.Some(k_cur)) {
+        let cur_k = k_cur
+        let first_res = try cur_k.next_elem()
+        if first_res is .Ok(.Some(elem)) {
+          let ks_res = try elem.as_str()
+          if ks_res is .Ok(ks) {
+            target_kind = ks
+          }
+        }
+      }
+    }
+
+    let fresh = false
+    let fresh_res = try cursor.bool_or("fresh", false)
+    if fresh_res is .Ok(f) {
+      fresh = f
+    }
+
+    let fn_count: u64 = 0
+    let fn_res = try cursor.opt_field("filenames")
+    if fn_res is .Ok(.Some(fn_cur)) {
+      let cur = fn_cur
+      while true {
+        let next_res = try cur.next_elem()
+        if next_res is .Ok(.Some(_)) {
+          fn_count += 1
+        } else {
+          break
+        }
+      }
+    }
+
+    let result = if fresh { "FRESH" } else { "COMPILED" }
+    let stage = if !target_kind.is_empty() { target_kind.clone() } else { "artifact" }
+    let details = if !target_kind.is_empty() {
+      "kind=${target_kind},filenames=${fn_count}"
+    } else {
+      "filenames=${fn_count}"
+    }
+
+    return .Some(TraceEvent {
+      process: "cargo",
+      crate_name: target_name.clone(),
+      stage: stage,
+      category: CAT_COMPILE,
+      operation: "artifact",
+      target: target_name,
+      result: result,
+      details: details,
+    })
+  }
+
+  if reason == "build-script-executed" {
+    let package_id = ""
+    let pid_res = try cursor.str_or("package_id", "")
+    if pid_res is .Ok(p) {
+      package_id = p
+    }
+
+    let out_dir = ""
+    let od_res = try cursor.str_or("out_dir", "")
+    if od_res is .Ok(od) {
+      out_dir = od
+    }
+
+    let crate_name = extract_crate_from_package_id(package_id)
+    let target = if !out_dir.is_empty() { out_dir } else { package_id }
+
+    return .Some(TraceEvent {
+      process: "cargo",
+      crate_name: crate_name,
+      stage: "build_script",
+      category: CAT_COMPILE,
+      operation: "build_script",
+      target: target,
+      result: "COMPILED",
+      details: "package_id=${package_id}",
+    })
+  }
+
+  .None
+}
+
+// Extract crate name from common Cargo package_id formats:
+// - "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.197" -> "serde"
+// - "path+file:///workspace/my_app#0.1.0" -> "my_app"
+// - "my_crate 0.1.0 (path+file:///workspace/my_crate)" -> "my_crate"
+priv fn extract_crate_from_package_id(package_id: str) -> str {
+  let trimmed = package_id.trim()
+  if trimmed.is_empty() {
+    return ""
+  }
+
+  let hash_res = try trimmed.find("#")
+  if hash_res is .Ok(hash_idx) {
+    let before_hash = trimmed[0..hash_idx].clone()
+    let after_hash = trimmed[hash_idx + 1..trimmed.len()].clone()
+    let at_res = try after_hash.find("@")
+    if at_res is .Ok(at_idx) {
+      return after_hash[0..at_idx].clone()
+    }
+    // Format "path+file:///.../crate_name#0.1.0": take last path segment
+    let parts = before_hash.split("/")
+    let plen = parts.len()
+    if plen > 0 {
+      return parts[plen - 1].clone()
+    }
+    return after_hash
+  }
+
+  let sp_res = try trimmed.find(" ")
+  if sp_res is .Ok(sp_idx) {
+    return trimmed[0..sp_idx].clone()
+  }
+  trimmed
+}

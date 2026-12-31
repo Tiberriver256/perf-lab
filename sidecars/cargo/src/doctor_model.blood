@@ -1,0 +1,268 @@
+namespace rustprof
+
+// Build Doctor data model, severity/risk ranking, action-plan builder, and scoring.
+
+@derive(std.Json, std.Eq)
+pub struct DoctorCheck {
+  pub severity: str = "INFO",
+  pub category: str = "",
+  pub id: str = "",
+  pub title: str = "",
+  pub evidence: str = "",
+  pub impact: str = "",
+  pub fix_snippet: str = "",
+  pub est_wall_saved_us: u64 = 0,
+  pub est_savings_pct: u64 = 0,
+  pub action_cmd: str = "",
+  pub risk: str = "LOW",
+  pub effort: str = "LOW",
+  pub risk_note: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct DoctorActionStep {
+  pub rank: u64 = 0,
+  pub severity: str = "INFO",
+  pub id: str = "",
+  pub title: str = "",
+  pub est_wall_saved_us: u64 = 0,
+  pub est_savings_pct: u64 = 0,
+  pub action_cmd: str = "",
+  pub risk: str = "LOW",
+  pub effort: str = "LOW",
+  pub risk_note: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct DoctorReport {
+  pub workspace_dir: str = "",
+  pub health_score: u64 = 100,
+  pub critical_count: u64 = 0,
+  pub high_count: u64 = 0,
+  pub medium_count: u64 = 0,
+  pub info_count: u64 = 0,
+  pub checks: Vec<DoctorCheck> = [],
+  pub build_wall_us: u64 = 0,
+  pub critical_path_us: u64 = 0,
+  pub projected_wall_us: u64 = 0,
+  pub projected_savings_pct: u64 = 0,
+  pub safe_projected_wall_us: u64 = 0,
+  pub safe_projected_savings_pct: u64 = 0,
+  pub action_plan: Vec<DoctorActionStep> = [],
+}
+
+priv fn doc_severity_rank(sev: str) -> u64 {
+  match sev {
+    "CRITICAL" => 0,
+    "HIGH" => 1,
+    "MEDIUM" => 2,
+    "INFO" => 3,
+    _ => 4,
+  }
+}
+
+priv fn doc_risk_rank(risk: str) -> u64 {
+  match risk {
+    "SAFE" => 0,
+    "LOW" => 1,
+    "MEDIUM" => 2,
+    "HIGH" => 3,
+    _ => 3,
+  }
+}
+
+priv fn doc_max_risk_rank(max_risk: str) -> u64 {
+  let norm = max_risk.trim().lower()
+  match norm {
+    "safe" => 0,
+    "low" => 1,
+    "medium" => 2,
+    "high" => 3,
+    "" => 3,
+    _ => 3,
+  }
+}
+
+pub fn doc_risk_color(risk: str) -> str {
+  match risk {
+    "SAFE" => "32",
+    "LOW" => "36",
+    "MEDIUM" => "33",
+    "HIGH" => "1;31",
+    _ => "0",
+  }
+}
+
+pub fn doc_sort_checks(mut items: Vec<DoctorCheck>) {
+  items.sort_by { a, b =>
+    let ra = doc_severity_rank(a.severity)
+    let rb = doc_severity_rank(b.severity)
+    if ra < rb {
+      Ordering.Less
+    } else if ra > rb {
+      Ordering.Greater
+    } else if a.est_wall_saved_us > b.est_wall_saved_us {
+      Ordering.Less
+    } else if a.est_wall_saved_us < b.est_wall_saved_us {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+}
+
+pub fn doc_severity_color(sev: str) -> str {
+  match sev {
+    "CRITICAL" => "1;31",
+    "HIGH" => "31",
+    "MEDIUM" => "33",
+    "INFO" => "36",
+    _ => "0",
+  }
+}
+
+pub fn doc_build_action_plan(checks: Vec<DoctorCheck>, baseline_wall_us: u64) -> (Vec<DoctorActionStep>, u64, u64) {
+  let candidates: Vec<DoctorCheck> = []
+  for ch in checks {
+    if ch.est_wall_saved_us > 0 {
+      candidates.push(ch.clone())
+    }
+  }
+  candidates.sort_by { a, b =>
+    if a.est_wall_saved_us > b.est_wall_saved_us {
+      Ordering.Less
+    } else if a.est_wall_saved_us < b.est_wall_saved_us {
+      Ordering.Greater
+    } else {
+      let ra = doc_severity_rank(a.severity)
+      let rb = doc_severity_rank(b.severity)
+      if ra < rb {
+        Ordering.Less
+      } else if ra > rb {
+        Ordering.Greater
+      } else {
+        Ordering.Equal
+      }
+    }
+  }
+
+  if baseline_wall_us == 0 || candidates.is_empty() {
+    return ([], baseline_wall_us, 0)
+  }
+
+  let remaining_us = baseline_wall_us
+  let min_remaining_us = (baseline_wall_us * 5) / 100
+  let steps: Vec<DoctorActionStep> = []
+  let rank: u64 = 1
+
+  for ch in candidates {
+    if remaining_us <= min_remaining_us {
+      break
+    }
+    let raw_frac_x1000 = (ch.est_wall_saved_us * 1000) / baseline_wall_us
+    let frac_x1000 = if raw_frac_x1000 > 650 { 650 } else { raw_frac_x1000 }
+    if frac_x1000 == 0 {
+      continue
+    }
+    let step_saved_us = (remaining_us * frac_x1000) / 1000
+    if step_saved_us == 0 {
+      continue
+    }
+    let next_remaining = if remaining_us > step_saved_us { remaining_us - step_saved_us } else { 0 }
+    let capped_remaining = if next_remaining < min_remaining_us { min_remaining_us } else { next_remaining }
+    let actual_saved_us = remaining_us - capped_remaining
+    let pct = (actual_saved_us * 100) / baseline_wall_us
+    let cmd = if !ch.action_cmd.is_empty() { ch.action_cmd.clone() } else { doc_first_line(ch.fix_snippet) }
+    steps.push(DoctorActionStep {
+      rank: rank,
+      severity: ch.severity.clone(),
+      id: ch.id.clone(),
+      title: ch.title.clone(),
+      est_wall_saved_us: actual_saved_us,
+      est_savings_pct: pct,
+      action_cmd: cmd,
+      risk: ch.risk.clone(),
+      effort: ch.effort.clone(),
+      risk_note: ch.risk_note.clone(),
+    })
+    remaining_us = capped_remaining
+    rank += 1
+  }
+
+  let total_saved_us = if baseline_wall_us > remaining_us { baseline_wall_us - remaining_us } else { 0 }
+  let total_saved_pct = (total_saved_us * 100) / baseline_wall_us
+  let clamped_pct = if total_saved_pct > 95 { 95 } else { total_saved_pct }
+  let clamped_proj = baseline_wall_us - ((baseline_wall_us * clamped_pct) / 100)
+  (move steps, clamped_proj, clamped_pct)
+}
+
+pub fn doc_compute_safe_projection(checks: Vec<DoctorCheck>, baseline_wall_us: u64) -> (u64, u64) {
+  let safe_checks: Vec<DoctorCheck> = []
+  for ch in checks {
+    if ch.risk == "SAFE" || ch.risk == "LOW" {
+      safe_checks.push(ch.clone())
+    }
+  }
+  let (_, safe_proj_us, safe_proj_pct) = doc_build_action_plan(safe_checks, baseline_wall_us)
+  (safe_proj_us, safe_proj_pct)
+}
+
+pub fn doc_compute_counts_and_score(checks: Vec<DoctorCheck>) -> (u64, u64, u64, u64, u64) {
+  let crit_c: u64 = 0
+  let high_c: u64 = 0
+  let med_c: u64 = 0
+  let info_c: u64 = 0
+  let penalty: u64 = 0
+  for ch in checks {
+    match ch.severity {
+      "CRITICAL" => {
+        crit_c += 1
+        penalty += 20
+      },
+      "HIGH" => {
+        high_c += 1
+        penalty += 12
+      },
+      "MEDIUM" => {
+        med_c += 1
+        penalty += 6
+      },
+      _ => {
+        info_c += 1
+      },
+    }
+  }
+  let score: u64 = if penalty >= 100 { 0 } else { 100 - penalty }
+  (crit_c, high_c, med_c, info_c, score)
+}
+
+pub fn filter_doctor_report_by_max_risk(report: DoctorReport, max_risk: str) -> DoctorReport {
+  let limit = doc_max_risk_rank(max_risk)
+  let filtered: Vec<DoctorCheck> = []
+  for ch in report.checks {
+    if doc_risk_rank(ch.risk) <= limit {
+      filtered.push(ch.clone())
+    }
+  }
+  doc_sort_checks(mut filtered)
+  let (action_plan, projected_wall_us, projected_savings_pct) = doc_build_action_plan(filtered, report.build_wall_us)
+  let (safe_projected_wall_us, safe_projected_savings_pct) = doc_compute_safe_projection(filtered, report.build_wall_us)
+  let (crit_c, high_c, med_c, info_c, score) = doc_compute_counts_and_score(filtered)
+  DoctorReport {
+    workspace_dir: report.workspace_dir.clone(),
+    health_score: score,
+    critical_count: crit_c,
+    high_count: high_c,
+    medium_count: med_c,
+    info_count: info_c,
+    checks: filtered,
+    build_wall_us: report.build_wall_us,
+    critical_path_us: report.critical_path_us,
+    projected_wall_us: projected_wall_us,
+    projected_savings_pct: projected_savings_pct,
+    safe_projected_wall_us: safe_projected_wall_us,
+    safe_projected_savings_pct: safe_projected_savings_pct,
+    action_plan: move action_plan,
+  }
+}
+

@@ -1,0 +1,563 @@
+namespace rustprof
+
+test "render_html_dashboard emits valid standalone HTML with all 5 tabs" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 101,
+      process: "rustc",
+      crate_name: "serde",
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      target: "src/lib.rs",
+      result: "OK",
+      duration_us: 250000,
+      cpu_us: 200000,
+      rss_kb: 4096,
+      read_bytes: 1024,
+      write_bytes: 2048,
+      syscalls: 42,
+      details: "-C opt-level=2",
+    },
+    TraceEvent {
+      ts_us: 5000,
+      pid: 102,
+      process: "rustc",
+      crate_name: "my_macro",
+      stage: "proc_macro",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      target: "src/lib.rs",
+      result: "OK",
+      duration_us: 120000,
+      cpu_us: 110000,
+      rss_kb: 2048,
+      read_bytes: 512,
+      write_bytes: 1024,
+      syscalls: 18,
+    },
+  ]
+
+  let audit = "{\"misplaced_deps\":[{\"dep_name\":\"tempfile\",\"package\":\"app\"}],\"duplicate_versions\":[{\"crate_name\":\"syn\",\"versions\":[\"1.0.109\",\"2.0.0\"]}]}"
+  let doctor = "{\"health_score\":82,\"summary\":\"Good build\",\"findings\":[{\"severity\":\"HIGH\",\"title\":\"Duplicate syn\",\"fix_snippet\":\"cargo update -p syn\"}]}"
+  let crit = "{\"effective_parallelism\":1.45,\"critical_path\":[\"serde\"]}"
+
+  let html = render_html_dashboard("My Build Report", events, audit, doctor, crit, .None, .None)
+
+  assert(html.starts_with("<!DOCTYPE html>"))
+  assert(html.contains("<html lang=\"en\" data-theme=\"dark\">"))
+  assert(html.contains("</html>"))
+  assert(html.contains("<title>My Build Report - rustprof</title>"))
+  assert(html.contains("theme-toggle"))
+  assert(html.contains("kpi-strip"))
+
+  // All 5 tab buttons and panels
+  assert(html.contains("id=\"tab-timeline\""))
+  assert(html.contains("id=\"tab-flamegraph\""))
+  assert(html.contains("id=\"tab-events\""))
+  assert(html.contains("id=\"tab-audit\""))
+  assert(html.contains("id=\"tab-doctor\""))
+  assert(html.contains("id=\"panel-timeline\""))
+  assert(html.contains("id=\"panel-flamegraph\""))
+  assert(html.contains("id=\"panel-events\""))
+  assert(html.contains("id=\"panel-audit\""))
+  assert(html.contains("id=\"panel-doctor\""))
+
+  // Embedded JSON variables and data
+  assert(html.contains("var EVENTS_JSON = ["))
+  assert(html.contains("var SUMMARY_JSON = {"))
+  assert(html.contains("var CRATES_JSON = ["))
+  assert(html.contains("var AUDIT_JSON = {"))
+  assert(html.contains("var DOCTOR_JSON = {"))
+  assert(html.contains("var CRITICAL_JSON = {"))
+  assert(html.contains("\"serde\""))
+  assert(html.contains("\"my_macro\""))
+  assert(html.contains("\"tempfile\""))
+  assert(html.contains("\"health_score\":82"))
+  assert(html.contains("\"effective_parallelism\":1.45"))
+  assert(html.contains("\"compile_invocations\":2"))
+
+  // Zero external CDN dependencies
+  assert(!html.contains("https://cdn."))
+  assert(!html.contains("tailwindcss"))
+}
+
+test "render_html_dashboard wires real Blood Doctor, Audit, and CriticalPath schemas" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 100,
+      process: "cargo",
+      crate_name: "cargo",
+      stage: "record",
+      category: CAT_PROCESS,
+      operation: "record",
+      duration_us: 5000000,
+    },
+    TraceEvent {
+      ts_us: 1500,
+      pid: 101,
+      process: "rustc",
+      crate_name: "solidcore_kernel",
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 3000000,
+      rss_kb: 5200000,
+    },
+  ]
+
+  let audit_report = CargoAuditReport {
+    workspace_crates: 74,
+    resolved_packages: 938,
+    findings: [
+      DepFinding {
+        severity: "HIGH",
+        kind: "TEST_ONLY_DEP",
+        workspace_crate: "solidcraft-engine",
+        dependency: "solidcraft-feature-frames",
+        exclusive_crates: 3,
+        subtree_crates: 12,
+        prod_refs: 0,
+        test_refs: 4,
+        recommendation: "Move to [dev-dependencies]",
+      },
+    ],
+    heavy_deps: [
+      HeavyDepEntry {
+        workspace_crate: "solidcraft-engine",
+        dependency: "solidcore-kernel",
+        exclusive_crates: 45,
+        subtree_crates: 120,
+      },
+    ],
+    duplicates: [
+      DuplicateCrate {
+        name: "syn",
+        version_count: 2,
+        versions: ["1.0.109", "2.0.90"],
+        version_users: ["1.0.109 <- old-macro", "2.0.90 <- serde_derive"],
+      },
+    ],
+    bottlenecks: [
+      BottleneckCrate {
+        name: "serde_derive",
+        version: "1.0.217",
+        kind: "proc-macro",
+        downstream_crates: 88,
+      },
+    ],
+    feature_bloat: [
+      FeatureBloatEntry {
+        name: "web-sys",
+        version: "0.3.77",
+        feature_count: 166,
+        features: ["Window", "Document"],
+      },
+    ],
+  }
+
+  let doctor_report = DoctorReport {
+    workspace_dir: "/tmp/ws",
+    health_score: 0,
+    critical_count: 2,
+    high_count: 8,
+    medium_count: 54,
+    info_count: 1,
+    checks: [
+      DoctorCheck {
+        id: "DOC001",
+        severity: "CRITICAL",
+        category: "linker",
+        title: "Use mold or lld linker",
+        evidence: "No custom linker configured",
+        impact: "Cuts link time by 3x-10x",
+        fix_snippet: "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"",
+      },
+    ],
+  }
+
+  let cp_report = CriticalPathReport {
+    build_wall_us: 521550000,
+    total_crate_work_us: 1009760000,
+    effective_parallelism_x100: 193,
+    peak_concurrency: 12,
+    critical_path_us: 518460000,
+    critical_path: [
+      CriticalPathStep {
+        crate_name: "solidcore_kernel",
+        stage: "lib",
+        duration_us: 130530000,
+      },
+    ],
+  }
+
+  let html = render_html_dashboard(
+    "SolidCraft Check",
+    events,
+    std.json.encode<CargoAuditReport>(audit_report),
+    std.json.encode<DoctorReport>(doctor_report),
+    std.json.encode<CriticalPathReport>(cp_report),
+    .None,
+    .None,
+  )
+
+  // Verify embedded real schemas
+  assert(html.contains("\"checks\":["))
+  assert(html.contains("\"DOC001\""))
+  assert(html.contains("\"heavy_deps\":["))
+  assert(html.contains("\"downstream_crates\":88"))
+  assert(html.contains("\"feature_bloat\":["))
+  assert(html.contains("\"effective_parallelism_x100\":193"))
+  assert(html.contains("\"build_wall_us\":521550000"))
+
+  // Verify JS consumes real schema fields & filters wrapper events
+  assert(html.contains("getDoctorChecks"))
+  assert(html.contains("effective_parallelism_x100"))
+  assert(html.contains("a.heavy_deps"))
+  assert(html.contains("x.downstream_crates"))
+  assert(html.contains("a.feature_bloat"))
+  assert(html.contains("isWrapperEvent"))
+  assert(html.contains("@media (max-width: 640px)"))
+}
+
+test "render_html_dashboard safely escapes closing script tags and HTML title" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 100,
+      pid: 1,
+      crate_name: "xss",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 500,
+      details: "evil</script><script>alert(1)</script>",
+    },
+  ]
+  let evil_audit = "{\"note\":\"</script>break\"}"
+  let evil_doctor = "{\"note\":\"</SCRIPT>break\"}"
+  let html = render_html_dashboard("Title <script>&\"x\"", events, evil_audit, evil_doctor, "", .None, .None)
+
+  assert(html.contains("Title &lt;script&gt;&amp;&quot;x&quot; - rustprof"))
+  assert(html.contains("evil<\\/script><script>alert(1)<\\/script>"))
+  assert(html.contains("\"<\\/script>break\""))
+  assert(html.contains("\"<\\/SCRIPT>break\""))
+
+  // Exactly one closing script tag should exist (the real one at the end of the inline script block).
+  let parts = html.split("</script>")
+  assert(parts.len() == 2)
+}
+
+test "render_html_dashboard handles empty and null optional JSON cleanly" {
+  let events: Vec<TraceEvent> = []
+  let html = render_html_dashboard("Empty Run", events, "", "null", "   ", .None, .None)
+
+  assert(html.starts_with("<!DOCTYPE html>"))
+  assert(html.contains("var EVENTS_JSON = [];"))
+  assert(html.contains("var SUMMARY_JSON = {"))
+  assert(html.contains("var CRATES_JSON = [];"))
+  assert(html.contains("var AUDIT_JSON = null;"))
+  assert(html.contains("var DOCTOR_JSON = null;"))
+  assert(html.contains("var CRITICAL_JSON = null;"))
+  assert(html.contains("--manifest-dir"))
+}
+
+test "render_html_dashboard includes Path to 80% Faster Build waterfall with zero CDN" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 101,
+      process: "rustc",
+      crate_name: "frontend_check",
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 4000000,
+      details: "--emit=dep-info,metadata -C opt-level=0",
+    },
+    TraceEvent {
+      ts_us: 6000,
+      pid: 102,
+      process: "rustc",
+      crate_name: "backend_bin",
+      stage: "bin",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 12000000,
+      details: "--emit=dep-info,link -C opt-level=2",
+    },
+  ]
+
+  let doctor_report = DoctorReport {
+    workspace_dir: "/tmp/ws",
+    health_score: 48,
+    critical_count: 1,
+    high_count: 1,
+    medium_count: 1,
+    info_count: 0,
+    checks: [
+      DoctorCheck {
+        id: "HIGH_PEAK_RSS",
+        severity: "CRITICAL",
+        category: "memory",
+        title: "High peak RSS for backend_bin",
+        evidence: "3.1 GiB RSS",
+        impact: "High memory pressure",
+        fix_snippet: "[profile.dev.package.backend-bin]\ndebug = false",
+      },
+      DoctorCheck {
+        id: "LINKER_DEFAULT_LD",
+        severity: "HIGH",
+        category: "linker",
+        title: "Default system linker detected",
+        evidence: "No lld/mold configured",
+        impact: "Slow link times",
+        fix_snippet: "rustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]",
+      },
+      DoctorCheck {
+        id: "DEV_PROFILE_DEBUGINFO",
+        severity: "MEDIUM",
+        category: "profile",
+        title: "Full debuginfo in dev profile",
+        evidence: "No profile override",
+        impact: "Extra disk I/O",
+        fix_snippet: "[profile.dev]\ndebug = \"line-tables-only\"",
+      },
+    ],
+  }
+
+  let cp_report = CriticalPathReport {
+    build_wall_us: 16000000,
+    total_crate_work_us: 16000000,
+    effective_parallelism_x100: 100,
+    peak_concurrency: 1,
+    critical_path_us: 16000000,
+  }
+
+  let html = render_html_dashboard(
+    "Waterfall Check",
+    events,
+    "",
+    std.json.encode<DoctorReport>(doctor_report),
+    std.json.encode<CriticalPathReport>(cp_report),
+    .None,
+    .None,
+  )
+
+  // Waterfall container & key metrics
+  assert(html.contains("id=\"whatif-waterfall\""))
+  assert(html.contains("Path to 80% Faster Build"))
+  assert(html.contains("Baseline Wall Time"))
+  assert(html.contains("Target (-80% Goal)"))
+  assert(html.contains("Live Projected Wall Time"))
+  assert(html.contains("id=\"wf-progress-fill\""))
+  assert(html.contains("wf-target-marker"))
+  assert(html.contains("rem = rem * (1 - pct/100)"))
+
+  // Checkboxes, defaults, presets, and copy buttons
+  assert(html.contains("class=\"wf-check\""))
+  assert(html.contains("sev === 'CRITICAL' || sev === 'HIGH'"))
+  assert(html.contains("id=\"wf-preset-safe\""))
+  assert(html.contains("id=\"wf-preset-safe-low\""))
+  assert(html.contains("id=\"wf-preset-all\""))
+  assert(html.contains("id=\"wf-preset-none\""))
+  assert(html.contains("Safe Only"))
+  assert(html.contains("Safe + Low Risk"))
+  assert(html.contains("All Levers"))
+  assert(html.contains("wf-copy-btn"))
+  assert(html.contains("copyTextWithFeedback"))
+  assert(html.contains("HIGH_PEAK_RSS"))
+  assert(html.contains("LINKER_DEFAULT_LD"))
+  assert(html.contains("DEV_PROFILE_DEBUGINFO"))
+
+  // Metadata-only vs codegen build mode labels
+  assert(html.contains("isMetadataOnlyEvent"))
+  assert(html.contains("crateModeLabel"))
+  assert(html.contains("cargo check (metadata-only)"))
+  assert(html.contains("cargo build (codegen)"))
+  assert(html.contains("badge-check"))
+  assert(html.contains("badge-codegen"))
+
+  // Zero-CDN compliance
+  assert(!html.contains("https://cdn."))
+  assert(!html.contains("http://cdn."))
+  assert(!html.contains("tailwindcss"))
+  assert(!html.contains("<script src="))
+  assert(!html.contains("<link rel=\"stylesheet\""))
+}
+
+test "render_html_dashboard waterfall renders risk, effort, risk_note, presets, and summary table" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 201,
+      process: "rustc",
+      crate_name: "app",
+      stage: "bin",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 20000000,
+      details: "--emit=dep-info,link",
+    },
+  ]
+
+  let doctor_json = "{\"health_score\":55,\"checks\":[{\"id\":\"NO_SCCACHE\",\"severity\":\"HIGH\",\"category\":\"cache\",\"title\":\"Enable sccache\",\"risk\":\"SAFE\",\"effort\":\"TRIVIAL\",\"risk_note\":\"Drop-in build cache\",\"est_savings_pct\":35},{\"id\":\"DEV_PROFILE_DEBUGINFO\",\"severity\":\"MEDIUM\",\"category\":\"profile\",\"title\":\"Trim dev debuginfo\",\"risk\":\"LOW\",\"effort\":\"TRIVIAL\",\"risk_note\":\"Keeps file and line in backtraces\",\"est_savings_pct\":20},{\"id\":\"HIGH_PEAK_RSS\",\"severity\":\"CRITICAL\",\"category\":\"memory\",\"title\":\"Reduce peak RSS\",\"risk\":\"MEDIUM\",\"effort\":\"LOW\",\"risk_note\":\"Trades peak RAM for slower link\",\"est_savings_pct\":22},{\"id\":\"CUSTOM_RULE\",\"severity\":\"HIGH\",\"category\":\"other\",\"title\":\"Aggressive tweak\",\"risk\":\"HIGH\",\"effort\":\"HIGH\",\"risk_note\":\"May alter runtime perf\",\"est_savings_pct\":10}]}"
+  let crit_json = "{\"build_wall_us\":20000000,\"total_crate_work_us\":20000000,\"effective_parallelism_x100\":100}"
+
+  let html = render_html_dashboard("Risk Matrix Check", events, "", doctor_json, crit_json, .None, .None)
+
+  // Embedded risk, effort, and risk_note payloads
+  assert(html.contains("\"risk\":\"SAFE\""))
+  assert(html.contains("\"effort\":\"TRIVIAL\""))
+  assert(html.contains("\"risk_note\":\"Drop-in build cache\""))
+  assert(html.contains("\"risk\":\"LOW\""))
+  assert(html.contains("\"risk\":\"MEDIUM\""))
+  assert(html.contains("\"risk\":\"HIGH\""))
+  assert(html.contains("\"effort\":\"HIGH\""))
+
+  // Risk & effort pill CSS classes and render logic
+  assert(html.contains(".risk-pill-SAFE"))
+  assert(html.contains(".risk-pill-LOW"))
+  assert(html.contains(".risk-pill-MEDIUM"))
+  assert(html.contains(".risk-pill-HIGH"))
+  assert(html.contains(".effort-pill-TRIVIAL"))
+  assert(html.contains(".effort-pill-LOW"))
+  assert(html.contains(".effort-pill-MEDIUM"))
+  assert(html.contains(".effort-pill-HIGH"))
+  assert(html.contains("risk-pill-' + escHtml(it.risk)"))
+  assert(html.contains("effort-pill-' + escHtml(it.effort)"))
+  assert(html.contains("class=\"wf-risk-note\""))
+
+  // JS fallback mapping & 4-row summary table
+  assert(html.contains("wfFallbackMeta"))
+  assert(html.contains("wfNormalizeRisk"))
+  assert(html.contains("wfNormalizeEffort"))
+  assert(html.contains("wfCalcTier"))
+  assert(html.contains("wf-summary-table"))
+  assert(html.contains("Impact / Risk / Effort Summary"))
+  assert(html.contains("Selected Now"))
+
+  // Preset toggles
+  assert(html.contains("id=\"wf-preset-safe\""))
+  assert(html.contains("id=\"wf-preset-safe-low\""))
+  assert(html.contains("id=\"wf-preset-all\""))
+  assert(html.contains("id=\"wf-preset-none\""))
+  assert(html.contains("it.risk === 'SAFE'"))
+  assert(html.contains("it.risk === 'SAFE' || it.risk === 'LOW'"))
+
+  // Zero-CDN compliance
+  assert(!html.contains("https://cdn."))
+  assert(!html.contains("http://cdn."))
+  assert(!html.contains("tailwindcss"))
+  assert(!html.contains("<script src="))
+  assert(!html.contains("<link rel=\"stylesheet\""))
+}
+
+test "render_html_dashboard waterfall includes Copy Selected Fixes, PROC_MACRO_OPT_TRAP, and Sub-10s indicator" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 301,
+      process: "rustc",
+      crate_name: "syn",
+      stage: "proc_macro",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 14000000,
+      details: "--emit=dep-info,link -C opt-level=2",
+    },
+  ]
+
+  let doctor_json = "{\"health_score\":60,\"checks\":[{\"id\":\"PROC_MACRO_OPT_TRAP\",\"severity\":\"HIGH\",\"category\":\"profile\",\"title\":\"Optimize build-scripts and proc-macros\",\"fix_snippet\":\"[profile.dev.build-override]\\nopt-level = 3\"},{\"id\":\"NO_SCCACHE\",\"severity\":\"MEDIUM\",\"category\":\"cache\",\"title\":\"Enable sccache\",\"action_cmd\":\"cargo install sccache\"}]}"
+  let crit_json = "{\"build_wall_us\":14000000,\"total_crate_work_us\":14000000,\"effective_parallelism_x100\":100}"
+
+  let html = render_html_dashboard("Waterfall Copy & Sub-10s", events, "", doctor_json, crit_json, .None, .None)
+
+  // PROC_MACRO_OPT_TRAP fallback metadata
+  assert(html.contains("PROC_MACRO_OPT_TRAP: { risk: 'SAFE', effort: 'TRIVIAL', risk_note: 'Only affects dev build-scripts and proc-macros; cuts syn/serde_derive compile time 2x-4x with zero runtime impact.' }"))
+
+  // Copy Selected Fixes button & combined copy logic
+  assert(html.contains("id=\"wf-copy-all\""))
+  assert(html.contains("Copy Selected Fixes"))
+  assert(html.contains("wf-copy-all-btn"))
+  assert(html.contains("action_cmd: f.action_cmd || ''"))
+  assert(html.contains("it.fix_snippet || it.action_cmd"))
+  assert(html.contains("Copied ' + parts.length"))
+  assert(html.contains("fixes!"))
+  assert(html.contains("No fixes selected"))
+
+  // Sub-10s Goal indicator & CSS
+  assert(html.contains("var sub10Hit = baselineUs > 0 && rem < 10000000;"))
+  assert(html.contains("id=\"wf-sub10-goal\""))
+  assert(html.contains("SUB-10s ACHIEVED!"))
+  assert(html.contains("Sub-10s Goal"))
+  assert(html.contains(".wf-sub10-badge"))
+  assert(html.contains(".wf-sub10-achieved"))
+  assert(html.contains("wf-sub10-hit"))
+
+  // Zero-CDN compliance
+  assert(!html.contains("https://cdn."))
+  assert(!html.contains("http://cdn."))
+  assert(!html.contains("tailwindcss"))
+  assert(!html.contains("<script src="))
+  assert(!html.contains("<link rel=\"stylesheet\""))
+}
+
+test "render_html_dashboard waterfall includes INCREMENTAL_DISABLED_DEV, HEAVY_DERIVE_BLOAT, and #wf-warm-guide with zero CDN" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 401,
+      process: "rustc",
+      crate_name: "core_engine",
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 40000000,
+      details: "--emit=dep-info,link -C opt-level=0",
+    },
+    TraceEvent {
+      ts_us: 2000,
+      pid: 402,
+      process: "rustc",
+      crate_name: "leaf_cli",
+      stage: "bin",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 2500000,
+      details: "--emit=dep-info,link -C opt-level=0",
+    },
+  ]
+
+  let doctor_json = "{\"health_score\":50,\"checks\":[{\"id\":\"INCREMENTAL_DISABLED_DEV\",\"severity\":\"HIGH\",\"category\":\"profile\",\"title\":\"Incremental compilation disabled in dev\",\"fix_snippet\":\"[profile.dev]\\nincremental = true\"},{\"id\":\"HEAVY_DERIVE_BLOAT\",\"severity\":\"MEDIUM\",\"category\":\"macro\",\"title\":\"Heavy derive macro bloat\",\"fix_snippet\":\"// Trim unused derive macros\"}]}"
+  let crit_json = "{\"build_wall_us\":42500000,\"total_crate_work_us\":42500000,\"effective_parallelism_x100\":100}"
+
+  let html = render_html_dashboard("Cold vs Warm Guide", events, "", doctor_json, crit_json, .None, .None)
+
+  // New wfFallbackMeta entries
+  assert(html.contains("INCREMENTAL_DISABLED_DEV: { risk: 'SAFE', effort: 'TRIVIAL'"))
+  assert(html.contains("HEAVY_DERIVE_BLOAT: { risk: 'MEDIUM', effort: 'MEDIUM'"))
+
+  // Cold vs. Warm Sub-10s Path callout banner & CSS
+  assert(html.contains("id=\"wf-warm-guide\""))
+  assert(html.contains("Cold vs. Warm Sub-10s Path"))
+  assert(html.contains("id=\"wf-cold-est\""))
+  assert(html.contains("id=\"wf-warm-est\""))
+  assert(html.contains("id=\"wf-warm-sub10\""))
+  assert(html.contains("Warm Incremental:"))
+  assert(html.contains("~10% of projected cold"))
+  assert(html.contains("leaf crate "))
+  assert(html.contains("WARM &lt;10s HIT!"))
+  assert(html.contains("Warm &gt;=10s"))
+  assert(html.contains("var warmSub10Hit = baselineUs > 0 && warmUs < 10000000;"))
+  assert(html.contains(".wf-warm-guide"))
+  assert(html.contains(".wf-warm-sub10"))
+
+  // Zero-CDN compliance
+  assert(!html.contains("https://cdn."))
+  assert(!html.contains("http://cdn."))
+  assert(!html.contains("tailwindcss"))
+  assert(!html.contains("<script src="))
+  assert(!html.contains("<link rel=\"stylesheet\""))
+}
+

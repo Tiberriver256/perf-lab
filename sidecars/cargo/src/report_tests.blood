@@ -1,0 +1,290 @@
+namespace rustprof
+
+test "render_summary_report includes overview and aligned crate rows" {
+  let summary = RunSummary {
+    total_events: 42,
+    compile_invocations: 3,
+    total_wall_us: 2_500_000,
+    total_cpu_us: 4_100_000,
+    peak_rss_kb: 262_144,
+    total_disk_read_bytes: 10_485_760,
+    total_disk_write_bytes: 2_097_152,
+    total_net_rx_bytes: 4096,
+    total_net_tx_bytes: 1024,
+    total_syscalls: 12345,
+    error_events: 1,
+  }
+  let crates: Vec<CrateStats> = [
+    CrateStats {
+      crate_name: "serde_core",
+      stage: "compile",
+      invocations: 1,
+      total_duration_us: 1_200_000,
+      total_cpu_us: 1_800_000,
+      peak_rss_kb: 131_072,
+      disk_read_bytes: 5_242_880,
+      disk_write_bytes: 1_048_576,
+      net_rx_bytes: 0,
+      net_tx_bytes: 0,
+      syscalls: 4500,
+      errors: 0,
+    },
+    CrateStats {
+      crate_name: "my_app",
+      stage: "link",
+      invocations: 2,
+      total_duration_us: 1_300_000,
+      total_cpu_us: 2_300_000,
+      peak_rss_kb: 262_144,
+      disk_read_bytes: 5_242_880,
+      disk_write_bytes: 1_048_576,
+      net_rx_bytes: 4096,
+      net_tx_bytes: 1024,
+      syscalls: 7845,
+      errors: 1,
+    },
+  ]
+
+  let plain = render_summary_report(summary, crates, false)
+  assert plain.contains("Total Wall Time")
+  assert plain.contains("2.50s")
+  assert plain.contains("CPU Time")
+  assert plain.contains("4.10s")
+  assert plain.contains("Compile Invocations")
+  assert plain.contains("Peak RSS")
+  assert plain.contains("256.0 MiB")
+  assert plain.contains("Disk Read/Write")
+  assert plain.contains("Network RX/TX")
+  assert plain.contains("Total Syscalls")
+  assert plain.contains("12345")
+  assert plain.contains("Errors")
+  assert plain.contains("CRATE")
+  assert plain.contains("STAGE")
+  assert plain.contains("INVOC")
+  assert plain.contains("WALL")
+  assert plain.contains("PEAK RSS")
+  assert plain.contains("DISK R/W")
+  assert plain.contains("NET R/T")
+  assert plain.contains("SYSCALLS")
+  assert plain.contains("serde_core")
+  assert plain.contains("my_app")
+
+  let colored = render_summary_report(summary, crates, true)
+  let esc_prefix = std.bytes.Bytes.new()
+  esc_prefix.push_byte(27)
+  esc_prefix.push_byte('[')
+  assert colored.contains(esc_prefix.to_str() ?? "")
+}
+
+test "render_summary_report handles empty crates" {
+  let summary = RunSummary {}
+  let empty: Vec<CrateStats> = []
+  let out = render_summary_report(summary, empty, false)
+  assert out.contains("(no crate statistics)")
+}
+
+test "render_procmon_event_table aligns columns and left-truncates long target paths" {
+  let long_path = "/home/developer/very/long/nested/workspace/target/debug/deps/libmy_super_crate-abcdef1234567890.rlib"
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1_000_000,
+      pid: 4242,
+      process: "rustc",
+      crate_name: "my_super_crate",
+      category: CAT_DISK,
+      operation: "write_rlib",
+      target: long_path,
+      result: "OK",
+      duration_us: 12_500,
+      bytes: 2_097_152,
+      rss_kb: 65_536,
+    },
+    TraceEvent {
+      ts_us: 1_050_000,
+      pid: 4243,
+      process: "cargo",
+      crate_name: "my_super_crate",
+      category: CAT_NET,
+      operation: "http_get",
+      target: "https://crates.io/api/v1/crates",
+      result: "ERR_CONN",
+      duration_us: 30_000,
+      bytes: 0,
+      rss_kb: 32_768,
+    },
+  ]
+
+  let plain = render_procmon_event_table(events, false)
+  assert plain.contains("TIME")
+  assert plain.contains("PID")
+  assert plain.contains("PROCESS")
+  assert plain.contains("CRATE")
+  assert plain.contains("CAT")
+  assert plain.contains("OPERATION")
+  assert plain.contains("RESULT")
+  assert plain.contains("DUR")
+  assert plain.contains("BYTES")
+  assert plain.contains("RSS")
+  assert plain.contains("TARGET")
+  assert plain.contains("...s/libmy_super_crate-abcdef1234567890.rlib")
+  assert plain.contains("0us")
+  assert plain.contains("50.0ms")
+  assert plain.contains("4242")
+  assert plain.contains("ERR_CONN")
+
+  let lines = plain.lines()
+  // Header + separator + 2 data rows
+  assert lines.len() >= 4
+  let r0_parts = lines[2].split(" | ")
+  let r1_parts = lines[3].split(" | ")
+  assert r0_parts.len() == 11
+  assert r1_parts.len() == 11
+  assert r0_parts[0].len() == r1_parts[0].len()
+  assert r0_parts[1].len() == r1_parts[1].len()
+  assert r0_parts[2].len() == r1_parts[2].len()
+  assert r0_parts[3].len() == r1_parts[3].len()
+  assert r0_parts[4].len() == r1_parts[4].len()
+  assert r0_parts[5].len() == r1_parts[5].len()
+  assert r0_parts[6].len() == r1_parts[6].len()
+  assert r0_parts[7].len() == r1_parts[7].len()
+  assert r0_parts[8].len() == r1_parts[8].len()
+  assert r0_parts[9].len() == r1_parts[9].len()
+
+  let colored = render_procmon_event_table(events, true)
+  let esc_prefix = std.bytes.Bytes.new()
+  esc_prefix.push_byte(27)
+  esc_prefix.push_byte('[')
+  assert colored.contains(esc_prefix.to_str() ?? "")
+  // Red for error result
+  let red = std.bytes.Bytes.new()
+  red.push_byte(27)
+  red.push_str("[1;31m")
+  assert colored.contains(red.to_str() ?? "")
+}
+
+test "render_events_csv escapes commas quotes and newlines per RFC 4180" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 100,
+      pid: 10,
+      ppid: 1,
+      process: "rustc",
+      crate_name: "demo",
+      stage: "compile",
+      category: CAT_COMPILE,
+      operation: "exec",
+      target: "/tmp/a,b\"c",
+      result: "OK",
+      duration_us: 500,
+      bytes: 1024,
+      read_bytes: 512,
+      write_bytes: 512,
+      rss_kb: 4096,
+      syscalls: 42,
+      cpu_us: 400,
+      details: "line1\nline2",
+    },
+  ]
+
+  let csv = render_events_csv(events)
+  assert csv.starts_with("ts_us,pid,ppid,process,crate_name,stage,category,operation,target,result,duration_us,bytes,read_bytes,write_bytes,rss_kb,syscalls,cpu_us,details\n")
+  assert csv.contains("\"/tmp/a,b\"\"c\"")
+  assert csv.contains("\"line1\nline2\"")
+  assert csv.contains("100,10,1,rustc,demo,compile,compile,exec,")
+}
+
+test "render_summary_json produces valid pretty-printed RunSummary JSON" {
+  let summary = RunSummary {
+    total_events: 99,
+    compile_invocations: 5,
+    total_wall_us: 3_000_000,
+    total_cpu_us: 6_000_000,
+    peak_rss_kb: 524_288,
+    total_disk_read_bytes: 100,
+    total_disk_write_bytes: 200,
+    total_net_rx_bytes: 300,
+    total_net_tx_bytes: 400,
+    total_syscalls: 500,
+    error_events: 2,
+  }
+
+  let json_text = render_summary_json(summary)
+  assert json_text.contains("\n")
+  assert json_text.contains("  ")
+  let decoded = try std.json.decode<RunSummary>(json_text)
+  assert decoded is .Ok(_)
+  if decoded is .Ok(got) {
+    assert got == summary
+  }
+}
+
+test "render_summary_report displays summary wall time directly and omits cargo row" {
+  let summary = RunSummary {
+    total_events: 75,
+    compile_invocations: 72,
+    total_wall_us: 34_488_975,
+    total_cpu_us: 58_670_000,
+    peak_rss_kb: 519_228,
+    total_disk_read_bytes: 16_000_000,
+    total_disk_write_bytes: 120_000_000,
+    total_net_rx_bytes: 0,
+    total_net_tx_bytes: 0,
+    total_syscalls: 69396,
+    error_events: 2,
+  }
+  let crates: Vec<CrateStats> = [
+    CrateStats {
+      crate_name: "cargo",
+      stage: "cargo",
+      invocations: 0,
+      total_duration_us: 34_488_975,
+      total_cpu_us: 400_000,
+      peak_rss_kb: 120_268,
+      disk_read_bytes: 3_731_456,
+      disk_write_bytes: 65_675_264,
+      net_rx_bytes: 0,
+      net_tx_bytes: 0,
+      syscalls: 64709,
+      errors: 0,
+    },
+    CrateStats {
+      crate_name: "serde_derive",
+      stage: "proc-macro",
+      invocations: 2,
+      total_duration_us: 9_100_000,
+      total_cpu_us: 8_500_000,
+      peak_rss_kb: 287_846,
+      disk_read_bytes: 461_516,
+      disk_write_bytes: 6_291_456,
+      net_rx_bytes: 0,
+      net_tx_bytes: 0,
+      syscalls: 224,
+      errors: 0,
+    },
+  ]
+
+  let plain = render_summary_report(summary, crates, false)
+  assert plain.contains("34.48s")
+  assert plain.contains("serde_derive")
+  assert !plain.contains("\ncargo ")
+}
+
+test "render_summary_report shows no crate statistics when only cargo wrapper exists" {
+  let summary = RunSummary {
+    total_events: 2,
+    compile_invocations: 0,
+    total_wall_us: 20_000_000,
+  }
+  let crates: Vec<CrateStats> = [
+    CrateStats {
+      crate_name: "cargo",
+      stage: "record",
+      invocations: 0,
+      total_duration_us: 20_000_000,
+    },
+  ]
+  let plain = render_summary_report(summary, crates, false)
+  assert plain.contains("20.00s")
+  assert plain.contains("(no crate statistics)")
+}
+

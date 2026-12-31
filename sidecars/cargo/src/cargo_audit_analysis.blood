@@ -1,0 +1,867 @@
+namespace rustprof
+
+// Dependency graph reachability, duplicate/bottleneck detection, and workspace audit.
+
+priv fn dep_is_normal(dk: Vec<CargoResolveDepKind>) -> bool {
+  if dk.is_empty() {
+    return true
+  }
+  for item in dk {
+    if item.kind.is_none() {
+      return true
+    }
+  }
+  false
+}
+
+priv fn compute_reachable_indices(adj: Vec<Vec<u64>>, start: u64, skip_from: u64, skip_to: u64, skip_edge: bool) -> Vec<bool> {
+  let n = adj.len()
+  let visited: Vec<bool> = Vec.filled(n, false)
+  if start >= n {
+    return visited
+  }
+  let queue: Vec<u64> = []
+  visited[start] = true
+  queue.push(start)
+  let head: u64 = 0
+  while head < queue.len() {
+    let u = queue[head]
+    head += 1
+    let nbrs = adj[u]
+    for v in nbrs {
+      if skip_edge && u == skip_from && v == skip_to {
+        continue
+      }
+      if v < n && !visited[v] {
+        visited[v] = true
+        queue.push(v)
+      }
+    }
+  }
+  visited
+}
+
+priv fn count_true(flags: Vec<bool>) -> u64 {
+  let c: u64 = 0
+  for f in flags {
+    if f {
+      c += 1
+    }
+  }
+  c
+}
+
+priv fn package_bottleneck_kind(pkg: CargoPackage) -> str {
+  let has_pm = false
+  let has_bs = false
+  for t in pkg.targets {
+    for k in t.kind {
+      if k == "proc-macro" {
+        has_pm = true
+      } else if k == "custom-build" {
+        has_bs = true
+      }
+    }
+  }
+  if has_pm && has_bs {
+    "proc-macro+build.rs"
+  } else if has_pm {
+    "proc-macro"
+  } else if has_bs {
+    "build.rs"
+  } else {
+    ""
+  }
+}
+
+priv fn ca_lib_target_ident(pkg: CargoPackage) -> str {
+  for t in pkg.targets {
+    for k in t.kind {
+      if k == "lib" || k == "proc-macro" {
+        return crate_name_to_ident(t.name)
+      }
+    }
+  }
+  crate_name_to_ident(pkg.name)
+}
+
+priv fn ca_features_reference_dep(features: Map<str, Vec<str>>, dep_name: str, dep_ident: str) -> bool {
+  let dep_prefix = "dep:${dep_name}"
+  let slash_prefix = "${dep_name}/"
+  let q_slash_prefix = "${dep_name}?/"
+  let ident_dep = "dep:${dep_ident}"
+  let ident_slash = "${dep_ident}/"
+  for (_feat, vals) in features.entries() {
+    for v in vals {
+      if v == dep_prefix || v.starts_with(slash_prefix) || v.starts_with(q_slash_prefix) || v == ident_dep || v.starts_with(ident_slash) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+priv fn ca_dup_version_users(
+  packages: Vec<CargoPackage>,
+  ws_members: Vec<str>,
+  rev_adj: Vec<Vec<u64>>,
+  crate_name: str,
+  vers: Vec<str>,
+) -> Vec<str> {
+  let out: Vec<str> = []
+  let n = packages.len()
+  for ver in vers {
+    let users: Vec<str> = []
+    for p_idx in 0..n {
+      if packages[p_idx].name == crate_name && packages[p_idx].version == ver {
+        let rev_reach = compute_reachable_indices(rev_adj, p_idx, 0, 0, false)
+        for u_idx in 0..n {
+          if rev_reach[u_idx] && u_idx != p_idx && contains_str(ws_members, packages[u_idx].id) {
+            let uname = packages[u_idx].name.clone()
+            if !contains_str(users, uname) {
+              users.push(uname)
+              if users.len() >= 4 {
+                break
+              }
+            }
+          }
+        }
+      }
+      if users.len() >= 4 {
+        break
+      }
+    }
+    if users.is_empty() {
+      out.push(ver.clone())
+    } else {
+      let joined = join_strs(users, ", ")
+      out.push("${ver} <- [${joined}]")
+    }
+  }
+  out
+}
+
+priv struct CaDepGraph {
+  id_to_idx: Map<str, u64>,
+  adj: Vec<Vec<u64>>,
+  adj_names: Vec<Vec<str>>,
+  rev_adj: Vec<Vec<u64>>,
+  resolved_count: u64,
+  feature_bloat: Vec<FeatureBloatEntry>,
+}
+
+priv struct CaCrateSourceScan {
+  prod_counts: Map<str, u64>,
+  test_counts: Map<str, u64>,
+  files: Vec<str>,
+  has_sources: bool,
+}
+
+priv fn ca_build_dep_graph(meta: CargoMetadata) -> CaDepGraph {
+  let n = meta.packages.len()
+  let id_to_idx: Map<str, u64> = Map.new()
+  for i in 0..n {
+    id_to_idx.insert(meta.packages[i].id.clone(), i)
+  }
+
+  let adj: Vec<Vec<u64>> = []
+  let adj_names: Vec<Vec<str>> = []
+  let rev_adj: Vec<Vec<u64>> = []
+  for _i in 0..n {
+    let empty_a: Vec<u64> = []
+    let empty_n: Vec<str> = []
+    let empty_r: Vec<u64> = []
+    adj.push(empty_a)
+    adj_names.push(empty_n)
+    rev_adj.push(empty_r)
+  }
+
+  let resolved_count: u64 = 0
+  let feature_bloat: Vec<FeatureBloatEntry> = []
+  if meta.resolve is .Some(res) {
+    resolved_count = res.nodes.len()
+    for node in res.nodes {
+      let u_opt: Option<u64> = try id_to_idx.get(node.id)
+      if u_opt is .Some(u) {
+        if node.features.len() >= 4 {
+          let fpkg = meta.packages[u]
+          feature_bloat.push(FeatureBloatEntry {
+            name: fpkg.name.clone(),
+            version: fpkg.version.clone(),
+            feature_count: node.features.len(),
+            features: node.features.clone(),
+          })
+        }
+        for d in node.deps {
+          if dep_is_normal(d.dep_kinds) {
+            let v_opt: Option<u64> = try id_to_idx.get(d.pkg)
+            if v_opt is .Some(v) {
+              adj[u].push(v)
+              adj_names[u].push(d.name.clone())
+              rev_adj[v].push(u)
+            }
+          }
+        }
+      }
+    }
+  }
+  ca_sort_feature_bloat_desc(mut feature_bloat)
+
+  CaDepGraph {
+    id_to_idx: id_to_idx,
+    adj: adj,
+    adj_names: adj_names,
+    rev_adj: rev_adj,
+    resolved_count: resolved_count,
+    feature_bloat: feature_bloat,
+  }
+}
+
+priv fn ca_detect_duplicates(meta: CargoMetadata, rev_adj: Vec<Vec<u64>>) -> Vec<DuplicateCrate> {
+  let versions_by_name: Map<str, Vec<str>> = Map.new()
+  for pkg in meta.packages {
+    let existing: Option<Vec<str>> = try versions_by_name.get(pkg.name)
+    let vers: Vec<str> = if existing is .Some(v) { v } else { [] }
+    if !contains_str(vers, pkg.version) {
+      vers.push(pkg.version.clone())
+    }
+    versions_by_name.insert(pkg.name.clone(), vers)
+  }
+  let duplicates: Vec<DuplicateCrate> = []
+  for (cname, vers) in versions_by_name.entries() {
+    if vers.len() > 1 {
+      let v_users = ca_dup_version_users(meta.packages, meta.workspace_members, rev_adj, cname, vers)
+      duplicates.push(DuplicateCrate {
+        name: cname.clone(),
+        version_count: vers.len(),
+        versions: vers.clone(),
+        version_users: v_users,
+      })
+    }
+  }
+  sort_duplicates_desc(mut duplicates)
+  duplicates
+}
+
+priv fn ca_detect_bottlenecks(packages: Vec<CargoPackage>, rev_adj: Vec<Vec<u64>>) -> Vec<BottleneckCrate> {
+  let bottlenecks: Vec<BottleneckCrate> = []
+  for i in 0..packages.len() {
+    let pkg = packages[i]
+    let bkind = package_bottleneck_kind(pkg)
+    if !bkind.is_empty() {
+      let rev_reach = compute_reachable_indices(rev_adj, i, 0, 0, false)
+      let down = count_true(rev_reach)
+      let downstream = saturating_sub(down, 1)
+      if downstream > 0 {
+        bottlenecks.push(BottleneckCrate {
+          name: pkg.name.clone(),
+          version: pkg.version.clone(),
+          kind: bkind,
+          downstream_crates: downstream,
+        })
+      }
+    }
+  }
+  sort_bottlenecks_desc(mut bottlenecks)
+  bottlenecks
+}
+
+priv fn ca_check_root_manifest_traps(meta: CargoMetadata, mut findings: Vec<DepFinding>) needs { std.sys.Fs } {
+  let root_manifest_path = ca_find_root_manifest_path(meta)
+  if root_manifest_path.is_empty() {
+    return
+  }
+  let root_txt_opt: Option<str> = try std.sys.Fs.read_text(root_manifest_path)
+  if root_txt_opt is .Some(root_txt) {
+    let excludes = ca_extract_workspace_excludes(root_txt)
+    let opt_info = ca_find_profile_dev_wildcard_opt_level(root_txt)
+    if !excludes.is_empty() && !opt_info.0.is_empty() {
+      let excl_str = join_strs(excludes, ", ")
+      findings.push(DepFinding {
+        severity: "HIGH",
+        kind: "EXCLUDED_LOCAL_OPT_TRAP",
+        workspace_crate: "workspace",
+        dependency: excl_str.clone(),
+        dep_ident: "",
+        exclusive_crates: excludes.len(),
+        subtree_crates: excludes.len(),
+        exclusive_time_us: 0,
+        exclusive_rss_kb: 0,
+        prod_refs: 0,
+        test_refs: 0,
+        recommendation: "Root Cargo.toml excludes [${excl_str}] while [profile.dev.package.\"*\"] sets opt-level = ${opt_info.0}; Cargo treats excluded local path crates as external packages and compiles them at opt-level = ${opt_info.0}. Override [profile.dev.package.<crate>] opt-level = 0 or include them in workspace members.",
+        manifest_path: root_manifest_path.clone(),
+        manifest_line: opt_info.1,
+        manifest_entry: opt_info.2,
+        ref_locations: [],
+      })
+    }
+  }
+}
+
+priv fn ca_check_phantom_build_deps(pkg: CargoPackage, manifest_txt: str, mut findings: Vec<DepFinding>) needs { std.sys.Fs } {
+  let crate_dir = parent_dir(pkg.manifest_path)
+  let bdeps_info = ca_find_build_deps(manifest_txt)
+  if !bdeps_info.0.is_empty() && !ca_has_build_script(manifest_txt, crate_dir) {
+    let bdeps_str = join_strs(bdeps_info.0, ", ")
+    findings.push(DepFinding {
+      severity: "HIGH",
+      kind: "PHANTOM_BUILD_DEPS",
+      workspace_crate: pkg.name.clone(),
+      dependency: bdeps_str.clone(),
+      dep_ident: "",
+      exclusive_crates: bdeps_info.0.len(),
+      subtree_crates: bdeps_info.0.len(),
+      exclusive_time_us: 0,
+      exclusive_rss_kb: 0,
+      prod_refs: 0,
+      test_refs: 0,
+      recommendation: "Remove unused [build-dependencies] (${bdeps_str}) from `${pkg.name}` - no build.rs or [package].build script exists, yet Cargo still compiles them.",
+      manifest_path: pkg.manifest_path.clone(),
+      manifest_line: bdeps_info.1,
+      manifest_entry: bdeps_info.2,
+      ref_locations: [],
+    })
+  }
+}
+
+priv fn ca_check_stub_features(pkg: CargoPackage, manifest_txt: str, has_manifest: bool, mut findings: Vec<DepFinding>) {
+  let flagged_feats: Vec<str> = []
+  for (feat_name, _vals) in pkg.features.entries() {
+    if ca_is_stub_or_fast_dev_feature(feat_name) && !contains_str(flagged_feats, feat_name) {
+      flagged_feats.push(feat_name.clone())
+      let floc: (u64, str) = if has_manifest { ca_find_manifest_feature_line(manifest_txt, feat_name) } else { (0, "") }
+      findings.push(DepFinding {
+        severity: "MEDIUM",
+        kind: "FEATURE_GATE_BYPASS",
+        workspace_crate: pkg.name.clone(),
+        dependency: feat_name.clone(),
+        dep_ident: "",
+        exclusive_crates: 1,
+        subtree_crates: 1,
+        exclusive_time_us: 0,
+        exclusive_rss_kb: 0,
+        prod_refs: 0,
+        test_refs: 0,
+        recommendation: "Crate `${pkg.name}` defines stub/fast-dev feature `${feat_name}`; use it in dev workflows or feature-gate heavy backends behind it to bypass slow rebuilds.",
+        manifest_path: pkg.manifest_path.clone(),
+        manifest_line: floc.0,
+        manifest_entry: floc.1,
+        ref_locations: [],
+      })
+    }
+  }
+  if !has_manifest {
+    return
+  }
+  let in_feats = false
+  let fl_no: u64 = 0
+  for raw_line in manifest_txt.lines() {
+    fl_no += 1
+    let trimmed = strip_toml_comment(raw_line)
+    if trimmed.is_empty() {
+      continue
+    }
+    if trimmed.starts_with("[") {
+      in_feats = trimmed == "[features]"
+      continue
+    }
+    if in_feats {
+      let fname = ca_toml_key_name(trimmed)
+      if !fname.is_empty() && ca_is_stub_or_fast_dev_feature(fname) && !contains_str(flagged_feats, fname) {
+        flagged_feats.push(fname.clone())
+        findings.push(DepFinding {
+          severity: "MEDIUM",
+          kind: "FEATURE_GATE_BYPASS",
+          workspace_crate: pkg.name.clone(),
+          dependency: fname.clone(),
+          dep_ident: "",
+          exclusive_crates: 1,
+          subtree_crates: 1,
+          exclusive_time_us: 0,
+          exclusive_rss_kb: 0,
+          prod_refs: 0,
+          test_refs: 0,
+          recommendation: "Crate `${pkg.name}` defines stub/fast-dev feature `${fname}`; use it in dev workflows or feature-gate heavy backends behind it to bypass slow rebuilds.",
+          manifest_path: pkg.manifest_path.clone(),
+          manifest_line: fl_no,
+          manifest_entry: trimmed.clone(),
+          ref_locations: [],
+        })
+      }
+    }
+  }
+}
+
+priv fn ca_check_heavy_unconditional_deps(pkg: CargoPackage, manifest_txt: str, has_manifest: bool, mut findings: Vec<DepFinding>) {
+  let is_cli = ca_is_cli_crate(pkg)
+  for mdep in pkg.dependencies {
+    if !mdep.kind.is_none() || mdep.optional {
+      continue
+    }
+    if mdep.name == "wasmtime" && contains_str(mdep.features, "cranelift") && contains_str(mdep.features, "winch") {
+      let mloc: (u64, str) = if has_manifest { ca_find_manifest_dep_line_in_text(manifest_txt, "wasmtime") } else { (0, "") }
+      findings.push(DepFinding {
+        severity: "HIGH",
+        kind: "FEATURE_GATE_BYPASS",
+        workspace_crate: pkg.name.clone(),
+        dependency: "wasmtime",
+        dep_ident: "wasmtime",
+        exclusive_crates: 2,
+        subtree_crates: 2,
+        exclusive_time_us: 0,
+        exclusive_rss_kb: 0,
+        prod_refs: 0,
+        test_refs: 0,
+        recommendation: "Crate `${pkg.name}` pulls `wasmtime` unconditionally with both `cranelift` and `winch` backends enabled; feature-gate one backend for dev builds to slash compile time.",
+        manifest_path: pkg.manifest_path.clone(),
+        manifest_line: mloc.0,
+        manifest_entry: mloc.1,
+        ref_locations: [],
+      })
+    } else if mdep.name == "pgp" || mdep.name == "sequoia-openpgp" {
+      let mloc: (u64, str) = if has_manifest { ca_find_manifest_dep_line_in_text(manifest_txt, mdep.name) } else { (0, "") }
+      findings.push(DepFinding {
+        severity: "MEDIUM",
+        kind: "FEATURE_GATE_BYPASS",
+        workspace_crate: pkg.name.clone(),
+        dependency: mdep.name.clone(),
+        dep_ident: crate_name_to_ident(mdep.name),
+        exclusive_crates: 1,
+        subtree_crates: 1,
+        exclusive_time_us: 0,
+        exclusive_rss_kb: 0,
+        prod_refs: 0,
+        test_refs: 0,
+        recommendation: "Crate `${pkg.name}` pulls heavy crypto subsystem `${mdep.name}` unconditionally; consider making it `optional = true` behind a feature flag for faster dev builds.",
+        manifest_path: pkg.manifest_path.clone(),
+        manifest_line: mloc.0,
+        manifest_entry: mloc.1,
+        ref_locations: [],
+      })
+    } else if mdep.name == "wgpu" && is_cli {
+      let mloc: (u64, str) = if has_manifest { ca_find_manifest_dep_line_in_text(manifest_txt, "wgpu") } else { (0, "") }
+      findings.push(DepFinding {
+        severity: "HIGH",
+        kind: "FEATURE_GATE_BYPASS",
+        workspace_crate: pkg.name.clone(),
+        dependency: "wgpu",
+        dep_ident: "wgpu",
+        exclusive_crates: 1,
+        subtree_crates: 1,
+        exclusive_time_us: 0,
+        exclusive_rss_kb: 0,
+        prod_refs: 0,
+        test_refs: 0,
+        recommendation: "CLI crate `${pkg.name}` pulls `wgpu` unconditionally; feature-gate GPU rendering behind an optional feature or move it out of the CLI binary.",
+        manifest_path: pkg.manifest_path.clone(),
+        manifest_line: mloc.0,
+        manifest_entry: mloc.1,
+        ref_locations: [],
+      })
+    }
+  }
+}
+
+priv fn ca_check_crate_manifest_rules(pkg: CargoPackage, mut findings: Vec<DepFinding>) needs { std.sys.Fs } {
+  let manifest_txt: str = ""
+  let has_manifest = false
+  if !pkg.manifest_path.is_empty() {
+    let m_opt: Option<str> = try std.sys.Fs.read_text(pkg.manifest_path)
+    if m_opt is .Some(mtxt) {
+      manifest_txt = mtxt
+      has_manifest = true
+      ca_check_phantom_build_deps(pkg, manifest_txt, mut findings)
+    }
+  }
+  ca_check_stub_features(pkg, manifest_txt, has_manifest, mut findings)
+  ca_check_heavy_unconditional_deps(pkg, manifest_txt, has_manifest, mut findings)
+}
+
+priv fn ca_push_derive_bloat(
+  crate_name: str,
+  manifest_path: str,
+  js: u64,
+  ser: u64,
+  de: u64,
+  mut derive_bloat: Vec<DeriveBloatEntry>,
+  mut findings: Vec<DepFinding>,
+) {
+  let total = js + ser + de
+  if total > 0 {
+    derive_bloat.push(DeriveBloatEntry {
+      crate_name: crate_name.clone(),
+      json_schema_count: js,
+      serialize_count: ser,
+      deserialize_count: de,
+      total_count: total,
+    })
+  }
+  if ca_make_derive_bloat_finding(crate_name, manifest_path, js, ser, de) is .Some(df) {
+    findings.push(move df)
+  }
+}
+
+priv fn ca_scan_crate_sources(
+  pkg: CargoPackage,
+  packages: Vec<CargoPackage>,
+  direct_nbrs: Vec<u64>,
+  direct_names: Vec<str>,
+  mut crate_loc: Vec<CrateLocEntry>,
+  mut derive_bloat: Vec<DeriveBloatEntry>,
+  mut findings: Vec<DepFinding>,
+) -> CaCrateSourceScan needs { std.sys.Fs } {
+  let prod_counts: Map<str, u64> = Map.new()
+  let test_counts: Map<str, u64> = Map.new()
+  let files: Vec<str> = []
+  let has_sources = false
+  let crate_rs_files: u64 = 0
+  let crate_loc_count: u64 = 0
+  let crate_js_derives: u64 = 0
+  let crate_ser_derives: u64 = 0
+  let crate_de_derives: u64 = 0
+
+  if !pkg.manifest_path.is_empty() {
+    let crate_dir = parent_dir(pkg.manifest_path)
+    collect_rs_files_in_dir("${crate_dir}/src", mut files, 0)
+
+    if direct_nbrs.is_empty() {
+      let db_res = audit_heavy_derive_bloat(pkg.name, pkg.manifest_path, files)
+      if db_res.0 is .Some(entry) {
+        derive_bloat.push(move entry)
+      }
+      if db_res.1 is .Some(df) {
+        findings.push(move df)
+      }
+      if db_res.2 > 0 {
+        has_sources = true
+        crate_rs_files = db_res.2
+        crate_loc_count = db_res.3
+      }
+    } else {
+      let single_ident = if direct_nbrs.len() == 1 {
+        if !direct_names[0].is_empty() {
+          crate_name_to_ident(direct_names[0])
+        } else {
+          crate_name_to_ident(packages[direct_nbrs[0]].name)
+        }
+      } else {
+        ""
+      }
+      let sp: u64 = 0
+      let st: u64 = 0
+      for fpath in files {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(fpath)
+        if text_opt is .Some(txt) {
+          has_sources = true
+          crate_rs_files += 1
+          crate_loc_count += ca_count_lines(txt)
+          let dc = count_heavy_derives_in_source(txt)
+          crate_js_derives += dc.0
+          crate_ser_derives += dc.1
+          crate_de_derives += dc.2
+          if !single_ident.is_empty() {
+            let ref_pair = scan_rust_source_refs(txt, single_ident, is_test_source_path(fpath))
+            sp += ref_pair.0
+            st += ref_pair.1
+          } else {
+            let tok = tokenize_rust_source_idents(txt, is_test_source_path(fpath))
+            ca_merge_counts(mut prod_counts, tok.0)
+            ca_merge_counts(mut test_counts, tok.1)
+          }
+        }
+      }
+      if !single_ident.is_empty() {
+        if sp > 0 { prod_counts.insert(single_ident.clone(), sp) }
+        if st > 0 { test_counts.insert(single_ident, st) }
+      }
+      ca_push_derive_bloat(pkg.name, pkg.manifest_path, crate_js_derives, crate_ser_derives, crate_de_derives, mut derive_bloat, mut findings)
+    }
+
+    if crate_rs_files > 0 {
+      crate_loc.push(CrateLocEntry {
+        crate_name: pkg.name.clone(),
+        rs_files: crate_rs_files,
+        loc: crate_loc_count,
+      })
+      if crate_loc_count > 100_000 {
+        findings.push(DepFinding {
+          severity: "HIGH",
+          kind: "MONOLITH_CRATE",
+          workspace_crate: pkg.name.clone(),
+          dependency: "${crate_loc_count} LOC",
+          dep_ident: "",
+          exclusive_crates: crate_rs_files,
+          subtree_crates: crate_loc_count,
+          exclusive_time_us: 0,
+          exclusive_rss_kb: 0,
+          prod_refs: 0,
+          test_refs: 0,
+          recommendation: "Crate `${pkg.name}` is a monolith (${crate_rs_files} .rs files, ${crate_loc_count} LOC > 100,000). Split into cohesive sub-crates to unlock parallel rustc codegen and faster incremental rebuilds.",
+          manifest_path: pkg.manifest_path.clone(),
+          manifest_line: 0,
+          manifest_entry: "",
+          ref_locations: [],
+        })
+      }
+    }
+  }
+
+  CaCrateSourceScan {
+    prod_counts: prod_counts,
+    test_counts: test_counts,
+    files: files,
+    has_sources: has_sources,
+  }
+}
+
+priv fn ca_compute_exclusive_blast(
+  packages: Vec<CargoPackage>,
+  base_reach: Vec<bool>,
+  without_edge: Vec<bool>,
+  crate_time_us: Map<str, u64>,
+  crate_rss_kb: Map<str, u64>,
+) -> (u64, u64, u64) {
+  let excl_count: u64 = 0
+  let excl_time: u64 = 0
+  let excl_rss: u64 = 0
+  for k in 0..packages.len() {
+    if base_reach[k] && !without_edge[k] {
+      excl_count += 1
+      let k_ident = crate_name_to_ident(packages[k].name)
+      let t_opt: Option<u64> = try crate_time_us.get(k_ident)
+      excl_time += t_opt ?? 0
+      let r_opt: Option<u64> = try crate_rss_kb.get(k_ident)
+      excl_rss = max_u64(excl_rss, r_opt ?? 0)
+    }
+  }
+  (excl_count, excl_time, excl_rss)
+}
+
+priv fn ca_classify_unused_or_test_only_dep(
+  pkg: CargoPackage,
+  dep_pkg: CargoPackage,
+  dep_ident: str,
+  alt_ident: str,
+  excl_count: u64,
+  sub_count: u64,
+  excl_time: u64,
+  excl_rss: u64,
+  scan: CaCrateSourceScan,
+  mut findings: Vec<DepFinding>,
+) needs { std.sys.Fs } {
+  let p_opt: Option<u64> = try scan.prod_counts.get(dep_ident)
+  let t_opt: Option<u64> = try scan.test_counts.get(dep_ident)
+  let total_prod: u64 = p_opt ?? 0
+  let total_test: u64 = t_opt ?? 0
+  if !alt_ident.is_empty() && alt_ident != dep_ident {
+    let ap_opt: Option<u64> = try scan.prod_counts.get(alt_ident)
+    let at_opt: Option<u64> = try scan.test_counts.get(alt_ident)
+    total_prod += ap_opt ?? 0
+    total_test += at_opt ?? 0
+  }
+  if total_prod == 0 && total_test > 0 {
+    let mloc = ca_find_manifest_dep_line(pkg.manifest_path, dep_pkg.name)
+    let rlocs = ca_find_ref_locations(scan.files, dep_ident, alt_ident, 5)
+    findings.push(DepFinding {
+      severity: "HIGH",
+      kind: "TEST_ONLY_DEP",
+      workspace_crate: pkg.name.clone(),
+      dependency: dep_pkg.name.clone(),
+      dep_ident: dep_ident.clone(),
+      exclusive_crates: excl_count,
+      subtree_crates: sub_count,
+      exclusive_time_us: excl_time,
+      exclusive_rss_kb: excl_rss,
+      prod_refs: total_prod,
+      test_refs: total_test,
+      recommendation: "Move `${dep_pkg.name}` from [dependencies] to [dev-dependencies] in `${pkg.name}` (drops ${excl_count} unique transitive crates from non-test builds).",
+      manifest_path: pkg.manifest_path.clone(),
+      manifest_line: mloc.0,
+      manifest_entry: mloc.1,
+      ref_locations: rlocs,
+    })
+  } else if total_prod == 0 && total_test == 0 && excl_count >= 3 {
+    let mloc = ca_find_manifest_dep_line(pkg.manifest_path, dep_pkg.name)
+    findings.push(DepFinding {
+      severity: "MEDIUM",
+      kind: "UNUSED_DEP",
+      workspace_crate: pkg.name.clone(),
+      dependency: dep_pkg.name.clone(),
+      dep_ident: dep_ident.clone(),
+      exclusive_crates: excl_count,
+      subtree_crates: sub_count,
+      exclusive_time_us: excl_time,
+      exclusive_rss_kb: excl_rss,
+      prod_refs: total_prod,
+      test_refs: total_test,
+      recommendation: "Verify `${dep_pkg.name}` in `${pkg.name}` [dependencies] (0 direct src/ refs; ${excl_count} unique transitive crates; may be macro/feature-only).",
+      manifest_path: pkg.manifest_path.clone(),
+      manifest_line: mloc.0,
+      manifest_entry: mloc.1,
+      ref_locations: [],
+    })
+  }
+}
+
+priv fn ca_evaluate_dep_edges(
+  i: u64,
+  pkg: CargoPackage,
+  packages: Vec<CargoPackage>,
+  adj: Vec<Vec<u64>>,
+  adj_names: Vec<Vec<str>>,
+  crate_time_us: Map<str, u64>,
+  crate_rss_kb: Map<str, u64>,
+  scan_sources: bool,
+  scan: CaCrateSourceScan,
+  mut heavy_deps: Vec<HeavyDepEntry>,
+  mut findings: Vec<DepFinding>,
+) needs { std.sys.Fs } {
+  let direct_nbrs = adj[i]
+  let direct_names = adj_names[i]
+  let base_reach = compute_reachable_indices(adj, i, 0, 0, false)
+
+  for d_pos in 0..direct_nbrs.len() {
+    let dep_idx = direct_nbrs[d_pos]
+    let resolve_dep_name = direct_names[d_pos]
+    let dep_pkg = packages[dep_idx]
+    let without_edge = compute_reachable_indices(adj, i, i, dep_idx, true)
+    let sub_reach = compute_reachable_indices(adj, dep_idx, 0, 0, false)
+
+    let (excl_count, excl_time, excl_rss) = ca_compute_exclusive_blast(packages, base_reach, without_edge, crate_time_us, crate_rss_kb)
+    let sub_count = count_true(sub_reach)
+
+    if excl_count > 0 || sub_count >= 5 {
+      heavy_deps.push(HeavyDepEntry {
+        workspace_crate: pkg.name.clone(),
+        dependency: dep_pkg.name.clone(),
+        exclusive_crates: excl_count,
+        subtree_crates: sub_count,
+        exclusive_time_us: excl_time,
+        exclusive_rss_kb: excl_rss,
+      })
+    }
+
+    let dep_ident = if !resolve_dep_name.is_empty() {
+      crate_name_to_ident(resolve_dep_name)
+    } else {
+      crate_name_to_ident(dep_pkg.name)
+    }
+    let alt_ident = ca_lib_target_ident(dep_pkg)
+
+    let is_optional = false
+    let is_cfg_target = false
+    for mdep in pkg.dependencies {
+      if mdep.name == dep_pkg.name && mdep.kind.is_none() {
+        is_optional = mdep.optional
+        if mdep.target is .Some(tgt) && !tgt.is_empty() {
+          is_cfg_target = true
+        }
+        if resolve_dep_name.is_empty() {
+          if mdep.rename is .Some(rn) && !rn.is_empty() {
+            dep_ident = crate_name_to_ident(rn)
+          }
+        }
+        break
+      }
+    }
+    let is_feat_forwarded = ca_features_reference_dep(pkg.features, dep_pkg.name, dep_ident)
+
+    if scan_sources && !is_optional && !is_cfg_target && !is_feat_forwarded && scan.has_sources {
+      ca_classify_unused_or_test_only_dep(
+        pkg, dep_pkg, dep_ident, alt_ident, excl_count, sub_count, excl_time, excl_rss, scan, mut findings,
+      )
+    }
+  }
+}
+
+pub fn analyze_cargo_metadata(
+  meta: CargoMetadata,
+  filter_crate: str,
+  scan_sources: bool,
+  trace_events: Vec<TraceEvent>,
+  crates_opt: Option<Vec<CrateStats>>,
+) -> CargoAuditReport needs { std.sys.Fs } {
+  let crate_time_us: Map<str, u64> = Map.new()
+  let crate_rss_kb: Map<str, u64> = Map.new()
+  let agg: Vec<CrateStats> = if crates_opt is .Some(pre) {
+    pre
+  } else if !trace_events.is_empty() {
+    aggregate_by_crate(trace_events)
+  } else {
+    []
+  }
+  for cs in agg {
+    let ident = crate_name_to_ident(cs.crate_name)
+    crate_time_us.insert(ident.clone(), cs.total_duration_us)
+    crate_rss_kb.insert(ident, cs.peak_rss_kb)
+  }
+
+  let graph = ca_build_dep_graph(meta)
+  let duplicates = ca_detect_duplicates(meta, graph.rev_adj)
+  let bottlenecks = ca_detect_bottlenecks(meta.packages, graph.rev_adj)
+
+  let findings: Vec<DepFinding> = []
+  let heavy_deps: Vec<HeavyDepEntry> = []
+  let crate_loc: Vec<CrateLocEntry> = []
+  let derive_bloat: Vec<DeriveBloatEntry> = []
+  let ws_count: u64 = 0
+
+  ca_check_root_manifest_traps(meta, mut findings)
+
+  for i in 0..meta.packages.len() {
+    let pkg = meta.packages[i]
+    if !contains_str(meta.workspace_members, pkg.id) {
+      continue
+    }
+    ws_count += 1
+    if !filter_crate.is_empty() && pkg.name != filter_crate && crate_name_to_ident(pkg.name) != filter_crate {
+      continue
+    }
+
+    ca_check_crate_manifest_rules(pkg, mut findings)
+
+    let scan = if scan_sources {
+      ca_scan_crate_sources(pkg, meta.packages, graph.adj[i], graph.adj_names[i], mut crate_loc, mut derive_bloat, mut findings)
+    } else {
+      CaCrateSourceScan {
+        prod_counts: Map.new(),
+        test_counts: Map.new(),
+        files: [],
+        has_sources: false,
+      }
+    }
+
+    ca_evaluate_dep_edges(
+      i,
+      pkg,
+      meta.packages,
+      graph.adj,
+      graph.adj_names,
+      crate_time_us,
+      crate_rss_kb,
+      scan_sources,
+      scan,
+      mut heavy_deps,
+      mut findings,
+    )
+  }
+
+  sort_findings_desc(mut findings)
+  sort_heavy_deps_desc(mut heavy_deps)
+  ca_sort_crate_loc_desc(mut crate_loc)
+  ca_sort_derive_bloat_desc(mut derive_bloat)
+
+  CargoAuditReport {
+    workspace_crates: ws_count,
+    resolved_packages: graph.resolved_count,
+    findings: findings,
+    heavy_deps: heavy_deps,
+    duplicates: duplicates,
+    bottlenecks: bottlenecks,
+    feature_bloat: graph.feature_bloat,
+    crate_loc: crate_loc,
+    derive_bloat: derive_bloat,
+  }
+}
+

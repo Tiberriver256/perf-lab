@@ -1,0 +1,257 @@
+namespace rustprof
+
+// Shared text, escaping, padding, numeric, and terminal formatting helpers used across modules.
+
+pub fn bytes_to_str(b: std.bytes.Bytes) -> str {
+  b.to_str() ?? ""
+}
+
+pub fn join_strs(items: Vec<str>, sep: str) -> str {
+  let buf = std.bytes.Bytes.new()
+  for i in 0..items.len() {
+    if i > 0 {
+      buf.push_str(sep)
+    }
+    buf.push_str(items[i])
+  }
+  bytes_to_str(buf)
+}
+
+pub fn format_pretty_json(raw: str) -> str {
+  std.json.format_pretty(raw) ?? raw
+}
+
+pub fn saturating_sub(a: u64, b: u64) -> u64 {
+  if a >= b { a - b } else { 0 }
+}
+
+pub fn format_x100(val: u64) -> str {
+  let whole = val / 100
+  let frac = val % 100
+  if frac < 10 {
+    "${whole}.0${frac}x"
+  } else {
+    "${whole}.${frac}x"
+  }
+}
+
+pub fn parse_seconds_to_us(s: str) -> Option<u64> {
+  let t = s.trim()
+  if t.is_empty() {
+    return .None
+  }
+  let dot_res = try t.find(".")
+  if dot_res is .Ok(dot_idx) {
+    let whole_str = t[0..dot_idx]
+    let frac_str = t[(dot_idx + 1)..t.len()]
+    let whole: u64 = if whole_str.is_empty() {
+      0
+    } else {
+      let parsed: Option<u64> = try std.num.parse_u64(whole_str)
+      match parsed {
+        .Some(v) => v,
+        .None => return .None,
+      }
+    }
+    let frac_us: u64 = 0
+    let scale: u64 = 100_000
+    let i: u64 = 0
+    let flen = frac_str.len()
+    while i < flen && i < 6 {
+      let b = frac_str.byte(i)
+      if b < '0' || b > '9' {
+        return .None
+      }
+      let digit = (b - '0').to_u64()
+      frac_us += digit * scale
+      scale = scale / 10
+      i += 1
+    }
+    return .Some(whole * 1_000_000 + frac_us)
+  }
+  let parsed_whole: Option<u64> = try std.num.parse_u64(t)
+  match parsed_whole {
+    .Some(whole) => .Some(whole * 1_000_000),
+    .None => .None,
+  }
+}
+
+pub fn crate_name_to_ident(name: str) -> str {
+  let out = std.bytes.Bytes.new()
+  let bs = std.bytes.of_str(name)
+  for i in 0..bs.len() {
+    let b = bs[i]
+    if b == 45 {
+      out.push_byte(95)
+    } else {
+      out.push_byte(b)
+    }
+  }
+  bytes_to_str(out)
+}
+
+priv fn push_spaces(mut b: std.bytes.Bytes, count: u64) {
+  for _ in 0..count {
+    b.push_byte(' ')
+  }
+}
+
+pub fn push_dashes(mut b: std.bytes.Bytes, count: u64) {
+  for _ in 0..count {
+    b.push_byte('-')
+  }
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+  if s.len() >= width {
+    return s.clone()
+  }
+  let b = std.bytes.Bytes.new()
+  b.push_str(s)
+  push_spaces(mut b, width - s.len())
+  bytes_to_str(b)
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+  if s.len() >= width {
+    return s.clone()
+  }
+  let b = std.bytes.Bytes.new()
+  push_spaces(mut b, width - s.len())
+  b.push_str(s)
+  bytes_to_str(b)
+}
+
+pub fn fit_right(s: str, width: u64) -> str {
+  let b = std.bytes.Bytes.new()
+  if s.len() <= width {
+    b.push_str(s)
+    push_spaces(mut b, width - s.len())
+  } else if width <= 3 {
+    let end = s.floor_char_boundary(width)
+    b.push_str(s[0..end])
+  } else {
+    let end = s.floor_char_boundary(width - 3)
+    b.push_str(s[0..end])
+    b.push_str("...")
+    let written = end + 3
+    if written < width {
+      push_spaces(mut b, width - written)
+    }
+  }
+  bytes_to_str(b)
+}
+
+pub fn push_kv_line(mut out: std.bytes.Bytes, label: str, value: str, width: u64, use_color: bool, val_color: str) {
+  out.push_str("  ")
+  out.push_str(pad_right(label, width))
+  out.push_str(": ")
+  out.push_str(colorize(value, val_color, use_color))
+  out.push_byte('\n')
+}
+
+pub fn html_escape(s: str) -> str {
+  let out = std.bytes.Bytes.new()
+  let bs = std.bytes.of_str(s)
+  let n = bs.len()
+  for i in 0..n {
+    let c = bs[i]
+    if c == 38 {
+      out.push_str("&amp;")
+    } else if c == 60 {
+      out.push_str("&lt;")
+    } else if c == 62 {
+      out.push_str("&gt;")
+    } else if c == 34 {
+      out.push_str("&quot;")
+    } else if c == 39 {
+      out.push_str("&#39;")
+    } else {
+      out.push_byte(c)
+    }
+  }
+  bytes_to_str(out)
+}
+
+pub fn escape_json_for_script(raw: str) -> str {
+  let trimmed = raw.trim()
+  if trimmed.is_empty() {
+    return "null"
+  }
+  let out = std.bytes.Bytes.new()
+  let bs = std.bytes.of_str(trimmed)
+  let n = bs.len()
+  for i in 0..n {
+    if bs[i] == 60 && (i + 1) < n && bs[i + 1] == 47 {
+      out.push_str("<\\")
+    } else if bs[i] == 60 && (i + 3) < n && bs[i + 1] == 33 && bs[i + 2] == 45 && bs[i + 3] == 45 {
+      out.push_str("\\u003c")
+    } else {
+      out.push_byte(bs[i])
+    }
+  }
+  bytes_to_str(out)
+}
+
+priv fn ansi_esc(code: str) -> str {
+  let out = std.bytes.Bytes.new()
+  out.push_byte(27)
+  out.push_str("[")
+  out.push_str(code)
+  out.push_str("m")
+  bytes_to_str(out)
+}
+
+pub fn colorize(text: str, code: str, use_color: bool) -> str {
+  if !use_color || code.is_empty() || code == "0" {
+    return text.clone()
+  }
+  let out = std.bytes.Bytes.new()
+  out.push_str(ansi_esc(code))
+  out.push_str(text)
+  out.push_str(ansi_esc("0"))
+  bytes_to_str(out)
+}
+
+pub fn max_u64(a: u64, b: u64) -> u64 {
+  if a >= b { a } else { b }
+}
+
+pub fn contains_str(items: Vec<str>, target: str) -> bool {
+  for item in items {
+    if item == target {
+      return true
+    }
+  }
+  false
+}
+
+pub fn strip_toml_comment(line: str) -> str {
+  let bytes = std.bytes.of_str(line)
+  let in_dq = false
+  let in_sq = false
+  let escaped = false
+  for i in 0..bytes.len() {
+    let b = bytes[i]
+    if in_dq {
+      if escaped {
+        escaped = false
+      } else if b == '\\' {
+        escaped = true
+      } else if b == '"' {
+        in_dq = false
+      }
+    } else if in_sq {
+      if b == '\'' {
+        in_sq = false
+      }
+    } else if b == '"' {
+      in_dq = true
+    } else if b == '\'' {
+      in_sq = true
+    } else if b == '#' {
+      return line[0..i].trim().clone()
+    }
+  }
+  line.trim().clone()
+}

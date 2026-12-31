@@ -1,0 +1,561 @@
+namespace rustprof
+
+// Rust source tokenizer, file walker, LOC counter, and derive bloat scanner.
+
+priv fn is_ident_byte(b: u8) -> bool {
+  (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ca_is_ident_start_byte(b: u8) -> bool {
+  (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ca_inc_count(mut counts: Map<str, u64>, key: str) {
+  let cur: Option<u64> = try counts.get(key)
+  counts.insert(key.clone(), (cur ?? 0) + 1)
+}
+
+pub fn ca_merge_counts(mut dst: Map<str, u64>, src: Map<str, u64>) {
+  for (k, v) in src.entries() {
+    let cur: Option<u64> = try dst.get(k)
+    dst.insert(k.clone(), (cur ?? 0) + v)
+  }
+}
+
+priv fn ca_attr_is_cfg_test(attr: str) -> bool {
+  attr.contains("cfg(test)") || attr.contains("cfg(all(test,") || attr.contains("cfg(all(test ")
+}
+
+// Single-pass Rust source tokenizer producing (prod_counts, test_counts) maps
+// from identifier token to reference count in non-test vs test code.
+// Handles // line comments, nested /* ... */ block comments, "..." strings with
+// escapes, simple char literals, stacked attributes above #[cfg(test)], and
+// #![cfg(test)] inner attributes.
+priv fn ca_skip_line_comment(bytes: Vec<u8>, start: u64) -> u64 {
+  let i = start + 2
+  let hlen = bytes.len()
+  while i < hlen && bytes[i] != '\n' {
+    i += 1
+  }
+  i
+}
+
+priv fn ca_skip_block_comment(bytes: Vec<u8>, start: u64) -> u64 {
+  let i = start + 2
+  let hlen = bytes.len()
+  let depth: u64 = 1
+  while i < hlen && depth > 0 {
+    if bytes[i] == '/' && i + 1 < hlen && bytes[i + 1] == '*' {
+      depth += 1
+      i += 2
+    } else if bytes[i] == '*' && i + 1 < hlen && bytes[i + 1] == '/' {
+      depth -= 1
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  i
+}
+
+priv fn ca_skip_string_literal(bytes: Vec<u8>, start: u64) -> u64 {
+  let i = start + 1
+  let hlen = bytes.len()
+  while i < hlen {
+    let sb = bytes[i]
+    if sb == '\\' {
+      i += 2
+    } else if sb == '"' {
+      return i + 1
+    } else {
+      i += 1
+    }
+  }
+  hlen
+}
+
+priv fn ca_skip_char_literal(bytes: Vec<u8>, start: u64) -> u64 {
+  let hlen = bytes.len()
+  if start + 2 < hlen && bytes[start + 2] == '\'' && bytes[start + 1] != '\\' {
+    return start + 3
+  }
+  if start + 3 < hlen && bytes[start + 1] == '\\' && bytes[start + 3] == '\'' {
+    return start + 4
+  }
+  start + 1
+}
+
+priv fn ca_scan_attr_bracket_end(bytes: Vec<u8>, attr_start: u64) -> u64 {
+  let j = attr_start
+  let hlen = bytes.len()
+  let bracket_depth: u64 = 1
+  while j < hlen && bracket_depth > 0 {
+    let ab = bytes[j]
+    if ab == '"' {
+      j = ca_skip_string_literal(bytes, j)
+      continue
+    }
+    if ab == '[' {
+      bracket_depth += 1
+    } else if ab == ']' {
+      bracket_depth -= 1
+      if bracket_depth == 0 {
+        break
+      }
+    }
+    j += 1
+  }
+  j
+}
+
+pub fn tokenize_rust_source_idents(source: str, whole_file_is_test: bool) -> (Map<str, u64>, Map<str, u64>) {
+  let prod_counts: Map<str, u64> = Map.new()
+  let test_counts: Map<str, u64> = Map.new()
+  let bytes = std.bytes.of_str(source)
+  let hlen = bytes.len()
+
+  let file_is_test = whole_file_is_test
+  let pending_cfg_test = false
+  let in_cfg_test_block = false
+  let test_brace_depth: i64 = 0
+
+  let i: u64 = 0
+  while i < hlen {
+    let b = bytes[i]
+
+    if b == '/' && i + 1 < hlen && bytes[i + 1] == '/' {
+      i = ca_skip_line_comment(bytes, i)
+      continue
+    }
+    if b == '/' && i + 1 < hlen && bytes[i + 1] == '*' {
+      i = ca_skip_block_comment(bytes, i)
+      continue
+    }
+    if b == '"' {
+      i = ca_skip_string_literal(bytes, i)
+      continue
+    }
+    if b == '\'' {
+      i = ca_skip_char_literal(bytes, i)
+      continue
+    }
+
+    // Attribute: #![...] or #[...]
+    if b == '#' {
+      let j = i + 1
+      while j < hlen && (bytes[j] == ' ' || bytes[j] == '\t') {
+        j += 1
+      }
+      let is_inner = false
+      if j < hlen && bytes[j] == '!' {
+        is_inner = true
+        j += 1
+        while j < hlen && (bytes[j] == ' ' || bytes[j] == '\t') {
+          j += 1
+        }
+      }
+      if j < hlen && bytes[j] == '[' {
+        let attr_start = j + 1
+        j = ca_scan_attr_bracket_end(bytes, attr_start)
+        let attr_text = source[attr_start..j].clone()
+        if ca_attr_is_cfg_test(attr_text) {
+          if is_inner {
+            file_is_test = true
+          } else {
+            pending_cfg_test = true
+          }
+        }
+        i = if j < hlen { j + 1 } else { hlen }
+        continue
+      }
+      i += 1
+      continue
+    }
+
+    // Braces tracking #[cfg(test)] blocks
+    if b == '{' {
+      if pending_cfg_test {
+        in_cfg_test_block = true
+        pending_cfg_test = false
+        test_brace_depth = 1
+      } else if in_cfg_test_block {
+        test_brace_depth += 1
+      }
+      i += 1
+      continue
+    }
+    if b == '}' {
+      if in_cfg_test_block {
+        test_brace_depth -= 1
+        if test_brace_depth <= 0 {
+          in_cfg_test_block = false
+          test_brace_depth = 0
+        }
+      }
+      i += 1
+      continue
+    }
+
+    // Semicolon terminates pending non-block attribute item (e.g. #[cfg(test)] mod tests;)
+    if b == ';' {
+      if pending_cfg_test {
+        pending_cfg_test = false
+      }
+      i += 1
+      continue
+    }
+
+    // Identifier token
+    if ca_is_ident_start_byte(b) {
+      let start = i
+      i += 1
+      while i < hlen && is_ident_byte(bytes[i]) {
+        i += 1
+      }
+      let prev_is_dot = start > 0 && bytes[start - 1] == '.'
+      if !prev_is_dot {
+        let next_b: u8 = if i < hlen { bytes[i] } else { ' ' }
+        let is_path = next_b == ':' || next_b == '!' || next_b == ';' || next_b == ',' || next_b == ' ' || next_b == '\t' || next_b == '\r' || next_b == '\n'
+        if is_path {
+          let ident = source[start..i].clone()
+          if file_is_test || in_cfg_test_block || pending_cfg_test {
+            ca_inc_count(mut test_counts, ident)
+          } else {
+            ca_inc_count(mut prod_counts, ident)
+          }
+        }
+      }
+      continue
+    }
+
+    i += 1
+  }
+
+  (prod_counts, test_counts)
+}
+
+// Scans a Rust source file's text and returns (prod_refs, test_refs) for `ident`.
+// Delegates to the single-pass tokenize_rust_source_idents tokenizer.
+pub fn scan_rust_source_refs(source: str, ident: str, whole_file_is_test: bool) -> (u64, u64) {
+  if ident.is_empty() {
+    return (0, 0)
+  }
+  let maps = tokenize_rust_source_idents(source, whole_file_is_test)
+  let p_opt: Option<u64> = try maps.0.get(ident)
+  let t_opt: Option<u64> = try maps.1.get(ident)
+  (p_opt ?? 0, t_opt ?? 0)
+}
+
+pub fn is_test_source_path(path: str) -> bool {
+  path.ends_with("/tests.rs") || path.ends_with("/test.rs") || path.contains("/tests/") || path.ends_with("_tests.rs") || path.ends_with("_test.rs")
+}
+
+pub fn parent_dir(path: str) -> str {
+  let bytes = std.bytes.of_str(path)
+  let last_slash: i64 = -1
+  for i in 0..bytes.len() {
+    if bytes[i] == '/' {
+      last_slash = i.to_i64()
+    }
+  }
+  if last_slash <= 0 {
+    return "."
+  }
+  path[0..last_slash.to_u64()].clone()
+}
+
+pub fn collect_rs_files_in_dir(dir: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+  if depth > 12 {
+    return
+  }
+  let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+  if entries_opt is .Some(entries) {
+    for ent in entries {
+      let name = ent.name
+      if name == "target" || name == ".git" || name == "node_modules" {
+        continue
+      }
+      let full = "${dir}/${name}"
+      match ent.kind {
+        .Dir => collect_rs_files_in_dir(full, mut out, depth + 1),
+        .File => {
+          if name.ends_with(".rs") {
+            out.push(full)
+          }
+        },
+        _ => {},
+      }
+    }
+  }
+}
+
+priv fn ca_line_contains_ident(line: str, ident: str) -> bool {
+  if ident.is_empty() || line.len() < ident.len() {
+    return false
+  }
+  let n = line.len()
+  let m = ident.len()
+  for i in 0..(n - m + 1) {
+    let matched = for j in 0..m {
+      if line.byte(i + j) != ident.byte(j) {
+        break false
+      }
+    } else {
+      true
+    }
+    if matched {
+      let left_ok = i == 0 || !is_ident_byte(line.byte(i - 1))
+      let right_ok = (i + m == n) || !is_ident_byte(line.byte(i + m))
+      if left_ok && right_ok {
+        return true
+      }
+    }
+  }
+  false
+}
+
+pub fn ca_find_ref_locations(files: Vec<str>, dep_ident: str, alt_ident: str, max_refs: u64) -> Vec<str> needs { std.sys.Fs } {
+  let out: Vec<str> = []
+  for fpath in files {
+    if out.len() >= max_refs {
+      break
+    }
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(fpath)
+    if txt_opt is .Some(txt) {
+      let line_no: u64 = 0
+      for raw_line in txt.lines() {
+        line_no += 1
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+          continue
+        }
+        let hit = ca_line_contains_ident(trimmed, dep_ident) || (!alt_ident.is_empty() && alt_ident != dep_ident && ca_line_contains_ident(trimmed, alt_ident))
+        if hit {
+          let snippet = if trimmed.len() <= 110 {
+            trimmed
+          } else {
+            let end = trimmed.floor_char_boundary(110)
+            "${trimmed[0..end]}..."
+          }
+          out.push("${fpath}:${line_no}: ${snippet}")
+          if out.len() >= max_refs {
+            break
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+pub fn ca_count_lines(text: str) -> u64 {
+  if text.is_empty() {
+    return 0
+  }
+  let bytes = std.bytes.of_str(text)
+  let count: u64 = 0
+  for i in 0..bytes.len() {
+    if bytes[i] == '\n' {
+      count += 1
+    }
+  }
+  if bytes[bytes.len() - 1] != '\n' {
+    count += 1
+  }
+  count
+}
+
+priv fn ca_count_derives_in_list(list_text: str) -> (u64, u64, u64) {
+  let js_count: u64 = 0
+  let ser_count: u64 = 0
+  let de_count: u64 = 0
+  let bytes = std.bytes.of_str(list_text)
+  let n = bytes.len()
+  let i: u64 = 0
+  while i < n {
+    let b = bytes[i]
+    if ca_is_ident_start_byte(b) {
+      let start = i
+      i += 1
+      while i < n && is_ident_byte(bytes[i]) {
+        i += 1
+      }
+      // Skip module path prefixes like `serde::` or `schemars::`
+      let k = i
+      while k < n && (bytes[k] == ' ' || bytes[k] == '\t' || bytes[k] == '\r' || bytes[k] == '\n') {
+        k += 1
+      }
+      if k + 1 < n && bytes[k] == ':' && bytes[k + 1] == ':' {
+        i = k + 2
+        continue
+      }
+      let ident = list_text[start..i]
+      if ident == "JsonSchema" {
+        js_count += 1
+      } else if ident == "Serialize" {
+        ser_count += 1
+      } else if ident == "Deserialize" {
+        de_count += 1
+      }
+      continue
+    }
+    i += 1
+  }
+  (js_count, ser_count, de_count)
+}
+
+// Counts unconditional JsonSchema, Serialize, and Deserialize derives in Rust source.
+// Skips line comments, nested block comments, string/char literals, and cfg_attr-gated derives.
+pub fn count_heavy_derives_in_source(source: str) -> (u64, u64, u64) {
+  let js_count: u64 = 0
+  let ser_count: u64 = 0
+  let de_count: u64 = 0
+  let bytes = std.bytes.of_str(source)
+  let hlen = bytes.len()
+
+  let i: u64 = 0
+  while i < hlen {
+    let b = bytes[i]
+
+    if b == '/' && i + 1 < hlen && bytes[i + 1] == '/' {
+      i = ca_skip_line_comment(bytes, i)
+      continue
+    }
+    if b == '/' && i + 1 < hlen && bytes[i + 1] == '*' {
+      i = ca_skip_block_comment(bytes, i)
+      continue
+    }
+    if b == '"' {
+      i = ca_skip_string_literal(bytes, i)
+      continue
+    }
+    if b == '\'' {
+      i = ca_skip_char_literal(bytes, i)
+      continue
+    }
+
+    if b == '#' {
+      let j = i + 1
+      while j < hlen && (bytes[j] == ' ' || bytes[j] == '\t') {
+        j += 1
+      }
+      if j < hlen && bytes[j] == '!' {
+        j += 1
+        while j < hlen && (bytes[j] == ' ' || bytes[j] == '\t') {
+          j += 1
+        }
+      }
+      if j < hlen && bytes[j] == '[' {
+        let attr_start = j + 1
+        j = ca_scan_attr_bracket_end(bytes, attr_start)
+        let attr_trimmed = source[attr_start..j].trim()
+        if attr_trimmed.starts_with("derive") {
+          let p = 6
+          while p < attr_trimmed.len() && (attr_trimmed.byte(p) == ' ' || attr_trimmed.byte(p) == '\t' || attr_trimmed.byte(p) == '\r' || attr_trimmed.byte(p) == '\n') {
+            p += 1
+          }
+          if p < attr_trimmed.len() && attr_trimmed.byte(p) == '(' {
+            let list_start = p + 1
+            let p_depth: u64 = 1
+            let q = list_start
+            while q < attr_trimmed.len() && p_depth > 0 {
+              let pb = attr_trimmed.byte(q)
+              if pb == '(' {
+                p_depth += 1
+              } else if pb == ')' {
+                p_depth -= 1
+                if p_depth == 0 {
+                  break
+                }
+              }
+              q += 1
+            }
+            let counts = ca_count_derives_in_list(attr_trimmed[list_start..q])
+            js_count += counts.0
+            ser_count += counts.1
+            de_count += counts.2
+          }
+        }
+        i = if j < hlen { j + 1 } else { hlen }
+        continue
+      }
+      i += 1
+      continue
+    }
+
+    i += 1
+  }
+
+  (js_count, ser_count, de_count)
+}
+
+pub fn ca_make_derive_bloat_finding(
+  crate_name: str,
+  manifest_path: str,
+  js_count: u64,
+  ser_count: u64,
+  de_count: u64,
+) -> Option<DepFinding> {
+  let total = js_count + ser_count + de_count
+  if js_count < 200 && total < 500 {
+    return .None
+  }
+  let sev = if js_count >= 200 || total >= 1000 { "HIGH" } else { "MEDIUM" }
+  let primary_ident = if js_count >= 200 { "JsonSchema" } else { "serde_derive" }
+  .Some(DepFinding {
+    severity: sev,
+    kind: "HEAVY_DERIVE_BLOAT",
+    workspace_crate: crate_name.clone(),
+    dependency: "${js_count} JsonSchema, ${ser_count} Serialize, ${de_count} Deserialize",
+    dep_ident: primary_ident,
+    exclusive_crates: js_count,
+    subtree_crates: total,
+    exclusive_time_us: 0,
+    exclusive_rss_kb: 0,
+    prod_refs: 0,
+    test_refs: 0,
+    recommendation: "Crate `${crate_name}` has ${total} heavy derives (${js_count} JsonSchema, ${ser_count} Serialize, ${de_count} Deserialize). Gate schema derives behind an optional feature using `#[cfg_attr(feature = \"json-schema\", derive(schemars::JsonSchema))]` to cut macro expansion and compile time.",
+    manifest_path: manifest_path.clone(),
+    manifest_line: 0,
+    manifest_entry: "",
+    ref_locations: [],
+  })
+}
+
+pub fn audit_heavy_derive_bloat(
+  crate_name: str,
+  manifest_path: str,
+  files: Vec<str>,
+) -> (Option<DeriveBloatEntry>, Option<DepFinding>, u64, u64) needs { std.sys.Fs } {
+  let js_count: u64 = 0
+  let ser_count: u64 = 0
+  let de_count: u64 = 0
+  let files_read: u64 = 0
+  let loc_total: u64 = 0
+  for fpath in files {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(fpath)
+    if text_opt is .Some(txt) {
+      files_read += 1
+      loc_total += ca_count_lines(txt)
+      let c = count_heavy_derives_in_source(txt)
+      js_count += c.0
+      ser_count += c.1
+      de_count += c.2
+    }
+  }
+  let total = js_count + ser_count + de_count
+  let entry_opt: Option<DeriveBloatEntry> = if total > 0 {
+    .Some(DeriveBloatEntry {
+      crate_name: crate_name.clone(),
+      json_schema_count: js_count,
+      serialize_count: ser_count,
+      deserialize_count: de_count,
+      total_count: total,
+    })
+  } else {
+    .None
+  }
+  let finding_opt = ca_make_derive_bloat_finding(crate_name, manifest_path, js_count, ser_count, de_count)
+  (entry_opt, finding_opt, files_read, loc_total)
+}
+

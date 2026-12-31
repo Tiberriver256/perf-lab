@@ -1,0 +1,508 @@
+namespace rustprof
+
+@derive(std.Json, std.Eq)
+pub struct CriticalPathStep {
+  pub crate_name: str = "",
+  pub stage: str = "",
+  pub target: str = "",
+  pub start_offset_us: u64 = 0,
+  pub duration_us: u64 = 0,
+  pub rss_kb: u64 = 0,
+  pub pct_of_wall: u64 = 0,
+  pub details: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct RebuildChurnEntry {
+  pub crate_name: str = "",
+  pub compile_count: u64 = 0,
+  pub total_duration_us: u64 = 0,
+  pub wasted_duration_us: u64 = 0,
+  pub peak_rss_kb: u64 = 0,
+  pub stages: Vec<str> = [],
+  pub details_sample: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct PhaseTaxEntry {
+  pub phase: str = "",
+  pub count: u64 = 0,
+  pub total_duration_us: u64 = 0,
+  pub pct_of_work: u64 = 0,
+  pub peak_rss_kb: u64 = 0,
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub struct ConcurrencyBucket {
+  pub start_offset_us: u64 = 0,
+  pub end_offset_us: u64 = 0,
+  pub active_workers: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct CriticalPathReport {
+  pub build_wall_us: u64 = 0,
+  pub total_crate_work_us: u64 = 0,
+  pub effective_parallelism_x100: u64 = 0,
+  pub peak_concurrency: u64 = 0,
+  pub serial_wall_us: u64 = 0,
+  pub serial_pct: u64 = 0,
+  pub critical_path_us: u64 = 0,
+  pub critical_path: Vec<CriticalPathStep> = [],
+  pub rebuild_churn: Vec<RebuildChurnEntry> = [],
+  pub phase_tax: Vec<PhaseTaxEntry> = [],
+  pub concurrency_buckets: Vec<ConcurrencyBucket> = [],
+  pub sparkline: str = "",
+}
+
+priv struct CpInterval {
+  start_us: u64 = 0,
+  end_us: u64 = 0,
+  duration_us: u64 = 0,
+  crate_name: str = "",
+  stage: str = "",
+  target: str = "",
+  rss_kb: u64 = 0,
+  details: str = "",
+}
+
+priv struct CpChurnAcc {
+  crate_name: str = "",
+  compile_count: u64 = 0,
+  total_duration_us: u64 = 0,
+  max_single_duration_us: u64 = 0,
+  peak_rss_kb: u64 = 0,
+  stages: Vec<str> = [],
+  details_sample: str = "",
+}
+
+priv struct CpPhaseAcc {
+  phase: str = "",
+  count: u64 = 0,
+  total_duration_us: u64 = 0,
+  peak_rss_kb: u64 = 0,
+}
+
+priv fn cp_spark_byte(active: u64, peak: u64) -> u8 {
+  if active == 0 || peak == 0 {
+    return ' '
+  }
+  let ramp = ".:-=+*#@"
+  let scaled = ((active * 7) / peak)
+  let idx = if scaled > 7 { 7 } else { scaled }
+  ramp.byte(idx)
+}
+
+priv fn cp_phase_label(stage: str) -> str {
+  let trimmed = stage.trim()
+  if trimmed.is_empty() {
+    "compile"
+  } else {
+    trimmed
+  }
+}
+
+priv fn cp_sort_intervals(mut intervals: Vec<CpInterval>) -> Vec<CpInterval> {
+  intervals.sort_by { a, b =>
+    if a.end_us < b.end_us {
+      Ordering.Less
+    } else if a.end_us > b.end_us {
+      Ordering.Greater
+    } else if a.start_us < b.start_us {
+      Ordering.Less
+    } else if a.start_us > b.start_us {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+  intervals.clone()
+}
+
+priv fn cp_build_concurrency(
+  intervals: Vec<CpInterval>,
+  min_ts: u64,
+  build_wall: u64,
+) -> (Vec<ConcurrencyBucket>, u64, u64, str) {
+  let num_buckets: u64 = 40
+  let buckets: Vec<ConcurrencyBucket> = []
+  let peak_conc: u64 = 0
+  let serial_wall: u64 = 0
+
+  for i in 0..num_buckets {
+    let b_start = (build_wall * i) / num_buckets
+    let b_end = (build_wall * (i + 1)) / num_buckets
+    let abs_start = min_ts + b_start
+    let abs_end = min_ts + b_end
+    let active: u64 = 0
+    for iv in intervals {
+      let overlaps = if b_end > b_start {
+        iv.start_us < abs_end && iv.end_us > abs_start
+      } else {
+        iv.start_us <= abs_start && iv.end_us > abs_start
+      }
+      if overlaps {
+        active += 1
+      }
+    }
+    if active > peak_conc {
+      peak_conc = active
+    }
+    if active <= 1 && b_end > b_start {
+      serial_wall += (b_end - b_start)
+    }
+    buckets.push(ConcurrencyBucket {
+      start_offset_us: b_start,
+      end_offset_us: b_end,
+      active_workers: active,
+    })
+  }
+
+  let spark_buf = std.bytes.Bytes.new()
+  for bk in buckets {
+    spark_buf.push_byte(cp_spark_byte(bk.active_workers, peak_conc))
+  }
+  (buckets, peak_conc, serial_wall, bytes_to_str(spark_buf))
+}
+
+priv fn cp_solve_longest_chain(
+  intervals: Vec<CpInterval>,
+  min_ts: u64,
+  build_wall: u64,
+) -> (u64, Vec<CriticalPathStep>) {
+  let n = intervals.len()
+  let dp: Vec<u64> = []
+  let prev: Vec<u64> = []
+  for i in 0..n {
+    let best_dur = intervals[i].duration_us
+    let best_prev = n
+    let cur_start = intervals[i].start_us
+    let cur_dur = intervals[i].duration_us
+    for j in 0..i {
+      if intervals[j].end_us <= cur_start {
+        let cand = dp[j] + cur_dur
+        if cand > best_dur {
+          best_dur = cand
+          best_prev = j
+        }
+      }
+    }
+    dp.push(best_dur)
+    prev.push(best_prev)
+  }
+
+  let best_idx: u64 = 0
+  let critical_us: u64 = 0
+  for i in 0..n {
+    if dp[i] > critical_us {
+      critical_us = dp[i]
+      best_idx = i
+    }
+  }
+
+  let rev_indices: Vec<u64> = []
+  loop (cur: u64 = best_idx) {
+    rev_indices.push(cur)
+    let p = prev[cur]
+    if p >= n {
+      break
+    }
+    continue(p)
+  }
+
+  let crit_steps: Vec<CriticalPathStep> = []
+  let rev_len = rev_indices.len()
+  for k in 0..rev_len {
+    let idx = rev_indices[rev_len - 1 - k]
+    let iv = intervals[idx]
+    let pct = if build_wall > 0 { (iv.duration_us * 100) / build_wall } else { 0 }
+    crit_steps.push(CriticalPathStep {
+      crate_name: iv.crate_name.clone(),
+      stage: iv.stage.clone(),
+      target: iv.target.clone(),
+      start_offset_us: iv.start_us - min_ts,
+      duration_us: iv.duration_us,
+      rss_kb: iv.rss_kb,
+      pct_of_wall: pct,
+      details: iv.details.clone(),
+    })
+  }
+  (critical_us, crit_steps)
+}
+
+priv fn cp_compute_churn(intervals: Vec<CpInterval>) -> Vec<RebuildChurnEntry> {
+  let churn_map: Map<str, CpChurnAcc> = Map.new()
+  let churn_order: Vec<str> = []
+  for iv in intervals {
+    let cname = iv.crate_name.trim()
+    if cname.is_empty() || cname == "___" {
+      continue
+    }
+    let cur = churn_map.lookup(cname) ?? CpChurnAcc { crate_name: cname.clone() }
+    if !churn_map.contains(cname) {
+      churn_order.push(cname.clone())
+    }
+    let stages = cur.stages.clone()
+    if !iv.stage.is_empty() && !contains_str(stages, iv.stage) {
+      stages.push(iv.stage.clone())
+    }
+    let sample = if cur.details_sample.is_empty() && !iv.details.is_empty() {
+      iv.details.clone()
+    } else {
+      cur.details_sample.clone()
+    }
+    let updated = CpChurnAcc {
+      crate_name: cname.clone(),
+      compile_count: cur.compile_count + 1,
+      total_duration_us: cur.total_duration_us + iv.duration_us,
+      max_single_duration_us: max_u64(cur.max_single_duration_us, iv.duration_us),
+      peak_rss_kb: max_u64(cur.peak_rss_kb, iv.rss_kb),
+      stages: move stages,
+      details_sample: sample,
+    }
+    churn_map.insert(cname.clone(), move updated)
+  }
+
+  let churn_entries: Vec<RebuildChurnEntry> = []
+  for cname in churn_order {
+    if churn_map.lookup(cname) is .Some(acc) {
+      if acc.compile_count > 1 {
+        let wasted = if acc.total_duration_us >= acc.max_single_duration_us {
+          acc.total_duration_us - acc.max_single_duration_us
+        } else {
+          0
+        }
+        churn_entries.push(RebuildChurnEntry {
+          crate_name: acc.crate_name.clone(),
+          compile_count: acc.compile_count,
+          total_duration_us: acc.total_duration_us,
+          wasted_duration_us: wasted,
+          peak_rss_kb: acc.peak_rss_kb,
+          stages: acc.stages.clone(),
+          details_sample: acc.details_sample.clone(),
+        })
+      }
+    }
+  }
+  churn_entries.sort_by { a, b =>
+    if a.wasted_duration_us > b.wasted_duration_us {
+      Ordering.Less
+    } else if a.wasted_duration_us < b.wasted_duration_us {
+      Ordering.Greater
+    } else if a.total_duration_us > b.total_duration_us {
+      Ordering.Less
+    } else if a.total_duration_us < b.total_duration_us {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+  churn_entries
+}
+
+priv fn cp_compute_phase_tax(intervals: Vec<CpInterval>, total_work: u64) -> Vec<PhaseTaxEntry> {
+  let phase_map: Map<str, CpPhaseAcc> = Map.new()
+  let phase_order: Vec<str> = []
+  for iv in intervals {
+    let pname = cp_phase_label(iv.stage)
+    let cur = phase_map.lookup(pname) ?? CpPhaseAcc { phase: pname.clone() }
+    if !phase_map.contains(pname) {
+      phase_order.push(pname.clone())
+    }
+    let updated = CpPhaseAcc {
+      phase: pname.clone(),
+      count: cur.count + 1,
+      total_duration_us: cur.total_duration_us + iv.duration_us,
+      peak_rss_kb: max_u64(cur.peak_rss_kb, iv.rss_kb),
+    }
+    phase_map.insert(pname.clone(), move updated)
+  }
+
+  let phase_entries: Vec<PhaseTaxEntry> = []
+  for pname in phase_order {
+    if phase_map.lookup(pname) is .Some(acc) {
+      let pct = if total_work > 0 { (acc.total_duration_us * 100) / total_work } else { 0 }
+      phase_entries.push(PhaseTaxEntry {
+        phase: acc.phase.clone(),
+        count: acc.count,
+        total_duration_us: acc.total_duration_us,
+        pct_of_work: pct,
+        peak_rss_kb: acc.peak_rss_kb,
+      })
+    }
+  }
+  phase_entries.sort_by { a, b =>
+    if a.total_duration_us > b.total_duration_us {
+      Ordering.Less
+    } else if a.total_duration_us < b.total_duration_us {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+  phase_entries
+}
+
+pub fn compute_critical_path(events: Vec<TraceEvent>) -> CriticalPathReport {
+  let raw_intervals: Vec<CpInterval> = []
+  let min_ts: u64 = 0
+  let max_end: u64 = 0
+  let total_work: u64 = 0
+  let found_any = false
+
+  for ev in events {
+    if ev.category != CAT_COMPILE || ev.duration_us == 0 {
+      continue
+    }
+    let start = ev.ts_us
+    let end = ev.ts_us + ev.duration_us
+    if !found_any {
+      min_ts = start
+      max_end = end
+      found_any = true
+    } else {
+      if start < min_ts { min_ts = start }
+      if end > max_end { max_end = end }
+    }
+    total_work += ev.duration_us
+    raw_intervals.push(CpInterval {
+      start_us: start,
+      end_us: end,
+      duration_us: ev.duration_us,
+      crate_name: ev.crate_name.clone(),
+      stage: cp_phase_label(ev.stage),
+      target: ev.target.clone(),
+      rss_kb: ev.rss_kb,
+      details: ev.details.clone(),
+    })
+  }
+
+  if !found_any {
+    return CriticalPathReport {}
+  }
+
+  let build_wall = max_end - min_ts
+  let eff_par = if build_wall > 0 { (total_work * 100) / build_wall } else { 0 }
+  let intervals = cp_sort_intervals(mut raw_intervals)
+
+  let conc = cp_build_concurrency(intervals, min_ts, build_wall)
+  let serial_pct = if build_wall > 0 { (conc.2 * 100) / build_wall } else { 0 }
+  let chain = cp_solve_longest_chain(intervals, min_ts, build_wall)
+  let churn_entries = cp_compute_churn(intervals)
+  let phase_entries = cp_compute_phase_tax(intervals, total_work)
+
+  CriticalPathReport {
+    build_wall_us: build_wall,
+    total_crate_work_us: total_work,
+    effective_parallelism_x100: eff_par,
+    peak_concurrency: conc.1,
+    serial_wall_us: conc.2,
+    serial_pct: serial_pct,
+    critical_path_us: chain.0,
+    critical_path: chain.1,
+    rebuild_churn: move churn_entries,
+    phase_tax: move phase_entries,
+    concurrency_buckets: conc.0,
+    sparkline: conc.3,
+  }
+}
+
+pub fn render_critical_path_report(report: CriticalPathReport, use_color: bool) -> str {
+  let out = std.bytes.Bytes.new()
+
+  out.push_str(colorize("rustprof Build Critical Path & Parallelism", "1;36", use_color))
+  out.push_byte('\n')
+  push_dashes(mut out, 72)
+  out.push_byte('\n')
+
+  if report.build_wall_us == 0 && report.critical_path.is_empty() {
+    out.push_str("(no compile events with duration > 0)\n")
+    return bytes_to_str(out)
+  }
+
+  push_kv_line(mut out, "Build Wall Time", format_duration_us(report.build_wall_us), 24, use_color, "1")
+  push_kv_line(mut out, "Total Crate Work", format_duration_us(report.total_crate_work_us), 24, use_color, "0")
+  push_kv_line(mut out, "Effective Parallelism", format_x100(report.effective_parallelism_x100), 24, use_color, "1;32")
+  push_kv_line(mut out, "Peak Concurrency", "${report.peak_concurrency} workers", 24, use_color, "36")
+  let serial_str = "${format_duration_us(report.serial_wall_us)} (${report.serial_pct}%)"
+  let serial_color = if report.serial_pct >= 50 { "1;33" } else { "0" }
+  push_kv_line(mut out, "Serial Bottleneck", serial_str, 24, use_color, serial_color)
+  push_kv_line(mut out, "Critical Path Time", format_duration_us(report.critical_path_us), 24, use_color, "35")
+  push_kv_line(mut out, "Concurrency Sparkline", "[${report.sparkline}]", 24, use_color, "34")
+
+  // Critical path chain table
+  out.push_byte('\n')
+  out.push_str(colorize("Critical Path Chain", "1;36", use_color))
+  out.push_byte('\n')
+  let cp_hdr = "${pad_left("OFFSET", 9)} | ${pad_left("DUR", 9)} | ${pad_left("%WALL", 5)} | ${pad_right("STAGE", 12)} | ${pad_right("CRATE", 22)} | ${pad_left("RSS", 10)} | DETAILS"
+  out.push_str(colorize(cp_hdr, "1", use_color))
+  out.push_byte('\n')
+  push_dashes(mut out, cp_hdr.len() + 14)
+  out.push_byte('\n')
+  if report.critical_path.is_empty() {
+    out.push_str("(no critical path steps)\n")
+  } else {
+    for step in report.critical_path {
+      let off_col = pad_left(format_duration_us(step.start_offset_us), 9)
+      let dur_col = pad_left(format_duration_us(step.duration_us), 9)
+      let pct_col = pad_left("${step.pct_of_wall}%", 5)
+      let stg_col = fit_right(step.stage, 12)
+      let crt_col = fit_right(step.crate_name, 22)
+      let rss_col = pad_left(format_rss_kb(step.rss_kb), 10)
+      let det_col = fit_right(step.details, 28)
+      out.push_str("${off_col} | ${dur_col} | ${pct_col} | ${stg_col} | ${crt_col} | ${rss_col} | ${det_col}\n")
+    }
+  }
+
+  // Rebuild churn warnings
+  out.push_byte('\n')
+  let churn_title = if report.rebuild_churn.is_empty() {
+    colorize("Rebuild Churn", "1;36", use_color)
+  } else {
+    colorize("Rebuild Churn Warnings", "1;33", use_color)
+  }
+  out.push_str(churn_title)
+  out.push_byte('\n')
+  if report.rebuild_churn.is_empty() {
+    out.push_str("(no rebuild churn detected)\n")
+  } else {
+    let ch_hdr = "${pad_right("CRATE", 22)} | ${pad_left("COUNT", 5)} | ${pad_left("TOTAL", 9)} | ${pad_left("WASTED", 9)} | ${pad_left("PEAK RSS", 10)} | STAGES"
+    out.push_str(colorize(ch_hdr, "1", use_color))
+    out.push_byte('\n')
+    push_dashes(mut out, ch_hdr.len() + 10)
+    out.push_byte('\n')
+    for entry in report.rebuild_churn {
+      let crt_col = fit_right(entry.crate_name, 22)
+      let cnt_col = pad_left("${entry.compile_count}", 5)
+      let tot_col = pad_left(format_duration_us(entry.total_duration_us), 9)
+      let wst_col = pad_left(format_duration_us(entry.wasted_duration_us), 9)
+      let rss_col = pad_left(format_rss_kb(entry.peak_rss_kb), 10)
+      let stg_col = join_strs(entry.stages, ",")
+      out.push_str("${crt_col} | ${cnt_col} | ${tot_col} | ${wst_col} | ${rss_col} | ${stg_col}\n")
+    }
+  }
+
+  // Phase tax breakdown
+  out.push_byte('\n')
+  out.push_str(colorize("Phase Tax Breakdown", "1;36", use_color))
+  out.push_byte('\n')
+  let ph_hdr = "${pad_right("PHASE", 14)} | ${pad_left("COUNT", 5)} | ${pad_left("TOTAL DUR", 10)} | ${pad_left("%WORK", 5)} | ${pad_left("PEAK RSS", 10)}"
+  out.push_str(colorize(ph_hdr, "1", use_color))
+  out.push_byte('\n')
+  push_dashes(mut out, ph_hdr.len())
+  out.push_byte('\n')
+  for ph in report.phase_tax {
+    let p_col = fit_right(ph.phase, 14)
+    let cnt_col = pad_left("${ph.count}", 5)
+    let dur_col = pad_left(format_duration_us(ph.total_duration_us), 10)
+    let pct_col = pad_left("${ph.pct_of_work}%", 5)
+    let rss_col = pad_left(format_rss_kb(ph.peak_rss_kb), 10)
+    out.push_str("${p_col} | ${cnt_col} | ${dur_col} | ${pct_col} | ${rss_col}\n")
+  }
+
+  bytes_to_str(out)
+}
+
+pub fn render_critical_path_json(report: CriticalPathReport) -> str {
+  format_pretty_json(std.json.encode<CriticalPathReport>(report))
+}

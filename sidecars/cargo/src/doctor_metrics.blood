@@ -1,0 +1,163 @@
+namespace rustprof
+
+// Trace metric aggregation for Build Doctor rules.
+
+pub struct DoctorTraceMetrics {
+  pub workspace_dir: str = "",
+  pub baseline_wall_us: u64 = 0,
+  pub critical_path_us: u64 = 0,
+  pub effective_wall_us: u64 = 0,
+  pub cp_denom_us: u64 = 0,
+  pub total_write_bytes: u64 = 0,
+  pub total_read_bytes: u64 = 0,
+  pub max_rss_kb: u64 = 0,
+  pub real_compiles: u64 = 0,
+  pub total_compile_dur_us: u64 = 0,
+  pub crate_time_by_ident: Map<str, u64> = Map.new(),
+  pub crate_cpu_by_ident: Map<str, u64> = Map.new(),
+  pub crate_rss_by_ident: Map<str, u64> = Map.new(),
+  pub crate_meta_by_ident: Map<str, bool> = Map.new(),
+  pub crate_name_by_ident: Map<str, str> = Map.new(),
+  pub crate_max_opt_ev: Map<str, TraceEvent> = Map.new(),
+  pub peak_ev_by_crate: Map<str, TraceEvent> = Map.new(),
+  pub churn_events_by_crate: Map<str, Vec<TraceEvent>> = Map.new(),
+  pub lock_wait_count: u64 = 0,
+  pub lock_wait_us: u64 = 0,
+  pub proc_macro_build_dur_us: u64 = 0,
+  pub proc_macro_build_count: u64 = 0,
+  pub proc_macro_build_opt_ge2_dur_us: u64 = 0,
+  pub proc_macro_build_opt_ge2_count: u64 = 0,
+  pub emit_meta_or_lib_count: u64 = 0,
+  pub has_incremental_flag: bool = false,
+  pub cp_dur_by_ident: Map<str, u64> = Map.new(),
+  pub cp_meta_by_ident: Map<str, bool> = Map.new(),
+  pub cp_details_by_ident: Map<str, str> = Map.new(),
+  pub cfg_display: str = ".cargo/config.toml",
+  pub toml_display: str = "Cargo.toml",
+  pub stub_feat: str = "",
+}
+
+priv fn doc_record_compile_event(ev: TraceEvent, mut m: DoctorTraceMetrics) {
+  m.real_compiles += 1
+  m.total_compile_dur_us += ev.duration_us
+  if ev.details.contains("-C incremental=") || ev.details.contains("-Cincremental=") {
+    m.has_incremental_flag = true
+  }
+  let emit_val = doc_extract_kv(ev.details, "emit").lower()
+  if emit_val.contains("meta") || emit_val.contains("lib") || doc_is_meta_only(ev.stage, ev.details) {
+    m.emit_meta_or_lib_count += 1
+  }
+  if doc_is_proc_macro_or_build_script(ev) {
+    m.proc_macro_build_dur_us += ev.duration_us
+    m.proc_macro_build_count += 1
+    if doc_parse_opt_level(ev.details) >= 2 {
+      m.proc_macro_build_opt_ge2_dur_us += ev.duration_us
+      m.proc_macro_build_opt_ge2_count += 1
+    }
+  }
+  if ev.crate_name.is_empty() || ev.crate_name == "___" || ev.crate_name == "build_script_build" {
+    return
+  }
+  let ident = crate_name_to_ident(ev.crate_name)
+  m.crate_name_by_ident.insert(ident.clone(), ev.crate_name.clone())
+  let prev_t: Option<u64> = try m.crate_time_by_ident.get(ident)
+  m.crate_time_by_ident.insert(ident.clone(), (prev_t ?? 0) + ev.duration_us)
+  let prev_cpu: Option<u64> = try m.crate_cpu_by_ident.get(ident)
+  m.crate_cpu_by_ident.insert(ident.clone(), (prev_cpu ?? 0) + ev.cpu_us)
+  let prev_r: Option<u64> = try m.crate_rss_by_ident.get(ident)
+  if ev.rss_kb > (prev_r ?? 0) {
+    m.crate_rss_by_ident.insert(ident.clone(), ev.rss_kb)
+  }
+  let is_meta = doc_is_meta_only(ev.stage, ev.details)
+  let prev_meta: Option<bool> = try m.crate_meta_by_ident.get(ident)
+  if is_meta {
+    if prev_meta is .None {
+      m.crate_meta_by_ident.insert(ident.clone(), true)
+    }
+  } else {
+    m.crate_meta_by_ident.insert(ident.clone(), false)
+  }
+
+  let opt_lvl = doc_parse_opt_level(ev.details)
+  if doc_is_codegen_compile(ev.stage, ev.details) && !is_meta && opt_lvl >= 2 {
+    let prev_opt_ev: Option<TraceEvent> = try m.crate_max_opt_ev.get(ident)
+    let prev_dur = if prev_opt_ev is .Some(pe) { pe.duration_us } else { 0 }
+    if ev.duration_us >= prev_dur {
+      m.crate_max_opt_ev.insert(ident.clone(), ev.clone())
+    }
+  }
+
+  let existing_opt: Option<Vec<TraceEvent>> = try m.churn_events_by_crate.get(ev.crate_name)
+  let list: Vec<TraceEvent> = if existing_opt is .Some(v) { v } else { [] }
+  list.push(ev.clone())
+  m.churn_events_by_crate.insert(ev.crate_name.clone(), list)
+}
+
+priv fn doc_record_cp_steps(cp: CriticalPathReport, mut m: DoctorTraceMetrics) {
+  for step in cp.critical_path {
+    if !step.crate_name.is_empty() && step.crate_name != "___" && step.crate_name != "build_script_build" {
+      let ident = crate_name_to_ident(step.crate_name)
+      let prev_d: Option<u64> = try m.cp_dur_by_ident.get(ident)
+      m.cp_dur_by_ident.insert(ident.clone(), (prev_d ?? 0) + step.duration_us)
+      m.crate_name_by_ident.insert(ident.clone(), step.crate_name.clone())
+      if doc_is_meta_only(step.stage, step.details) {
+        m.cp_meta_by_ident.insert(ident.clone(), true)
+      }
+      if !step.details.is_empty() {
+        m.cp_details_by_ident.insert(ident.clone(), step.details.clone())
+      }
+    }
+  }
+}
+
+pub fn doc_collect_trace_metrics(
+  workspace_dir: str,
+  cargo_toml_text: str,
+  events: Vec<TraceEvent>,
+  cp: CriticalPathReport,
+) -> DoctorTraceMetrics {
+  let cfg_display = if workspace_dir.is_empty() || workspace_dir == "." {
+    ".cargo/config.toml"
+  } else {
+    "${workspace_dir}/.cargo/config.toml"
+  }
+  let toml_display = if workspace_dir.is_empty() || workspace_dir == "." {
+    "Cargo.toml"
+  } else {
+    "${workspace_dir}/Cargo.toml"
+  }
+  let m = DoctorTraceMetrics {
+    workspace_dir: workspace_dir.clone(),
+    baseline_wall_us: cp.build_wall_us,
+    critical_path_us: cp.critical_path_us,
+    cfg_display: cfg_display,
+    toml_display: toml_display,
+    stub_feat: doc_detect_stub_feature(cargo_toml_text),
+  }
+
+  for ev in events {
+    m.total_write_bytes += ev.write_bytes
+    m.total_read_bytes += ev.read_bytes
+    m.max_rss_kb = max_u64(m.max_rss_kb, ev.rss_kb)
+    if doc_is_real_compile_event(ev) {
+      doc_record_compile_event(ev, mut m)
+    }
+    if doc_is_rustc_event(ev) && ev.rss_kb > 1_048_576 {
+      let cname = if ev.crate_name.is_empty() { "<unknown>" } else { ev.crate_name.clone() }
+      let prev_ev_opt: Option<TraceEvent> = try m.peak_ev_by_crate.get(cname)
+      let prev_rss: u64 = if prev_ev_opt is .Some(pe) { pe.rss_kb } else { 0 }
+      if ev.rss_kb > prev_rss {
+        m.peak_ev_by_crate.insert(cname, ev.clone())
+      }
+    }
+    if ev.operation == "lock_wait" {
+      m.lock_wait_count += 1
+      m.lock_wait_us += ev.duration_us
+    }
+  }
+
+  m.effective_wall_us = if m.baseline_wall_us > 0 { m.baseline_wall_us } else { m.total_compile_dur_us }
+  m.cp_denom_us = if m.critical_path_us > 0 { m.critical_path_us } else { m.effective_wall_us }
+  doc_record_cp_steps(cp, mut m)
+  m
+}

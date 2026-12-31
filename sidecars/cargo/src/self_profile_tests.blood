@@ -1,0 +1,90 @@
+namespace rustprof
+
+test "parse_time_passes parses standard lines and skips total" {
+  let input = "time:   0.042; rss:   48MB ->   62MB (  +14MB)  parse_crate\ntime:   0.185; rss:   62MB ->  110MB (  +48MB)  type_check_crate\ntime:   0.012; rss:  110MB ->  110MB (   +0MB)  total\n"
+  let events = parse_time_passes(input, "my_crate", 4242)
+  assert events.len() == 2
+
+  let e0 = events[0]
+  assert e0.category == CAT_COMPILE
+  assert e0.process == "rustc"
+  assert e0.crate_name == "my_crate"
+  assert e0.pid == 4242
+  assert e0.stage == "pass"
+  assert e0.operation == "parse_crate"
+  assert e0.target == "parse_crate"
+  assert e0.duration_us == 42_000
+  assert e0.rss_kb == 62 * 1024
+  assert e0.details == "rss_delta=+14MB"
+
+  let e1 = events[1]
+  assert e1.operation == "type_check_crate"
+  assert e1.duration_us == 185_000
+  assert e1.rss_kb == 110 * 1024
+  assert e1.details == "rss_delta=+48MB"
+}
+
+test "parse_time_passes handles indented sub-passes and negative RSS delta" {
+  let input = "  time:   0.010; rss:   50MB ->   52MB (   +2MB)\texpand_crate\n    time:   1.250; rss:  120MB ->  105MB (  -15MB)  free_global_ctxt\nnot a time line\n"
+  let events = parse_time_passes(input, "core_lib", 100)
+  assert events.len() == 2
+
+  let e0 = events[0]
+  assert e0.operation == "expand_crate"
+  assert e0.duration_us == 10_000
+  assert e0.rss_kb == 52 * 1024
+  assert e0.details.contains("+2MB")
+  assert e0.details.contains("indent=2")
+
+  let e1 = events[1]
+  assert e1.operation == "free_global_ctxt"
+  assert e1.duration_us == 1_250_000
+  assert e1.rss_kb == 105 * 1024
+  assert e1.details.contains("-15MB")
+  assert e1.details.contains("indent=4")
+}
+
+test "parse_cargo_json_messages extracts compiler-artifact fresh and compiled" {
+  let input = """
+{"reason":"compiler-artifact","target":{"name":"serde","kind":["lib"]},"fresh":true,"filenames":["/tmp/libserde.rlib"]}
+{"reason":"compiler-artifact","target":{"name":"my_app","kind":["bin"]},"fresh":false,"filenames":["/tmp/my_app","/tmp/my_app.d"]}
+{"reason":"compiler-message","message":{"message":"unused variable"}}
+"""
+  let events = parse_cargo_json_messages(input)
+  assert events.len() == 2
+
+  let e0 = events[0]
+  assert e0.category == CAT_COMPILE
+  assert e0.process == "cargo"
+  assert e0.operation == "artifact"
+  assert e0.crate_name == "serde"
+  assert e0.target == "serde"
+  assert e0.stage == "lib"
+  assert e0.result == "FRESH"
+  assert e0.details == "kind=lib,filenames=1"
+
+  let e1 = events[1]
+  assert e1.crate_name == "my_app"
+  assert e1.stage == "bin"
+  assert e1.result == "COMPILED"
+  assert e1.details == "kind=bin,filenames=2"
+}
+
+test "parse_cargo_json_messages extracts build-script-executed and ignores bad lines" {
+  let input = """
+not json at all
+{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#ring@0.17.8","out_dir":"/tmp/target/debug/build/ring-abc/out"}
+{"reason":"build-finished","success":true}
+"""
+  let events = parse_cargo_json_messages(input)
+  assert events.len() == 1
+
+  let e0 = events[0]
+  assert e0.category == CAT_COMPILE
+  assert e0.process == "cargo"
+  assert e0.operation == "build_script"
+  assert e0.stage == "build_script"
+  assert e0.crate_name == "ring"
+  assert e0.target == "/tmp/target/debug/build/ring-abc/out"
+  assert e0.result == "COMPILED"
+}

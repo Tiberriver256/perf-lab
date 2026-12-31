@@ -150,6 +150,21 @@ export const ANALYZER_REGISTRY = [
       "Isolated-subprocess Python CPU (α) & tracemalloc allocation (α_alloc) scaling profiler",
   },
   {
+    id: "cargo-build",
+    group: "cargo",
+    description: "Cargo workspace profile, linker, sccache, proc-macro & derive bloat auditor",
+  },
+  {
+    id: "cargo-deps",
+    group: "cargo",
+    description: "Cargo dependency graph, duplicate crate version & test-only dep auditor",
+  },
+  {
+    id: "cargo-ci-cache",
+    group: "cargo",
+    description: "CI workflow Rust/Cargo build cache configuration auditor",
+  },
+  {
     id: "symbolic-profiler",
     group: "symbolic",
     description: "Concolic + V8-calibrated scaling exponent (α) & serial I/O waterfall profiler",

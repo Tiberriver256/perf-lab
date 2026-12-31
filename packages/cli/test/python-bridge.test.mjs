@@ -25,11 +25,13 @@ test("detectLanguageEcosystems distinguishes pure Python, polyglot JS+Python, an
     assert.deepEqual(detectLanguageEcosystems(pyDir), {
       hasDotnet: false,
       hasPython: true,
+      hasCargo: false,
       hasJsTs: false,
     });
     assert.deepEqual(detectLanguageEcosystems(polyDir), {
       hasDotnet: false,
       hasPython: true,
+      hasCargo: false,
       hasJsTs: true,
     });
   } finally {

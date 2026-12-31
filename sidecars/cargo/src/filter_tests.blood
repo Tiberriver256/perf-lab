@@ -1,0 +1,338 @@
+namespace rustprof
+
+priv fn sample_events() -> Vec<TraceEvent> {
+  [
+    TraceEvent {
+      ts_us: 100,
+      pid: 101,
+      process: "cargo",
+      crate_name: "",
+      stage: "fetch",
+      category: CAT_NET,
+      operation: "recv",
+      target: "index.crates.io",
+      result: "OK",
+      duration_us: 500,
+      bytes: 2048,
+      read_bytes: 2048,
+      write_bytes: 0,
+      rss_kb: 12000,
+      syscalls: 10,
+      cpu_us: 100,
+    },
+    TraceEvent {
+      ts_us: 200,
+      pid: 202,
+      process: "rustc",
+      crate_name: "serde",
+      stage: "compile",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      target: "src/lib.rs",
+      result: "OK",
+      duration_us: 5000,
+      bytes: 0,
+      read_bytes: 4096,
+      write_bytes: 8192,
+      rss_kb: 64000,
+      syscalls: 200,
+      cpu_us: 4500,
+    },
+    TraceEvent {
+      ts_us: 300,
+      pid: 202,
+      process: "rustc",
+      crate_name: "serde",
+      stage: "compile",
+      category: CAT_DISK,
+      operation: "read",
+      target: "target/deps/libserde.rlib",
+      result: "OK",
+      duration_us: 300,
+      bytes: 1024,
+      read_bytes: 1024,
+      write_bytes: 0,
+      rss_kb: 70000,
+      syscalls: 5,
+      cpu_us: 50,
+    },
+    TraceEvent {
+      ts_us: 400,
+      pid: 303,
+      process: "rustc",
+      crate_name: "tokio",
+      stage: "compile",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      target: "src/runtime.rs",
+      result: "OK",
+      duration_us: 12000,
+      bytes: 0,
+      read_bytes: 2048,
+      write_bytes: 1024,
+      rss_kb: 128000,
+      syscalls: 500,
+      cpu_us: 11000,
+    },
+    TraceEvent {
+      ts_us: 500,
+      pid: 303,
+      process: "rustc",
+      crate_name: "tokio",
+      stage: "compile",
+      category: CAT_DISK,
+      operation: "openat",
+      target: "/missing/file.rs",
+      result: "ENOENT",
+      duration_us: 50,
+      bytes: 0,
+      read_bytes: 0,
+      write_bytes: 0,
+      rss_kb: 90000,
+      syscalls: 1,
+      cpu_us: 10,
+    },
+    TraceEvent {
+      ts_us: 600,
+      pid: 404,
+      process: "",
+      crate_name: "",
+      stage: "build",
+      category: CAT_DISK,
+      operation: "write",
+      target: "target/debug/app",
+      result: "OK",
+      duration_us: 800,
+      bytes: 16384,
+      read_bytes: 0,
+      write_bytes: 16384,
+      rss_kb: 32000,
+      syscalls: 15,
+      cpu_us: 200,
+    },
+  ]
+}
+
+test "matches_filter supports multi-operation csv" {
+  let events = sample_events()
+  let f = FilterSpec { operation: "read,openat" }
+  let matched = filter_events(events, f)
+  assert(matched.len() == 2)
+  assert(matched[0].operation == "read")
+  assert(matched[1].operation == "openat")
+}
+
+test "matches_filter supports multi-category csv and limit" {
+  let events = sample_events()
+  let f = FilterSpec { category: "disk, net", limit: 2 }
+  let matched = filter_events(events, f)
+  assert(matched.len() == 2)
+  assert(matched[0].category == CAT_NET)
+  assert(matched[1].category == CAT_DISK)
+}
+
+test "matches_filter supports pid process crate target and result ERR" {
+  let events = sample_events()
+  let f_err = FilterSpec { result_filter: "ERR" }
+  let errs = filter_events(events, f_err)
+  assert(errs.len() == 1)
+  assert(errs[0].result == "ENOENT")
+
+  let f_pid = FilterSpec { pid: 202, process: "rust", crate_name: "ser", target_contains: "libserde" }
+  let by_pid = filter_events(events, f_pid)
+  assert(by_pid.len() == 1)
+  assert(by_pid[0].operation == "read")
+}
+
+test "matches_filter supports min_duration_us and min_bytes" {
+  let events = sample_events()
+  let f_dur = FilterSpec { min_duration_us: 5000 }
+  let slow = filter_events(events, f_dur)
+  assert(slow.len() == 2)
+
+  let f_bytes = FilterSpec { min_bytes: 10000 }
+  let heavy = filter_events(events, f_bytes)
+  assert(heavy.len() == 2)
+}
+
+test "summarize_events computes exact run totals" {
+  let events = sample_events()
+  let s = summarize_events(events)
+  assert(s.total_events == 6)
+  assert(s.compile_invocations == 2)
+  assert(s.total_wall_us == 12300)
+  assert(s.total_cpu_us == 15860)
+  assert(s.peak_rss_kb == 128000)
+  assert(s.total_disk_read_bytes == 7168)
+  assert(s.total_disk_write_bytes == 25600)
+  assert(s.total_net_rx_bytes == 2048)
+  assert(s.total_net_tx_bytes == 0)
+  assert(s.total_syscalls == 731)
+  assert(s.error_events == 1)
+}
+
+test "aggregate_by_crate groups by crate with process and cargo fallbacks" {
+  let events = sample_events()
+  let crates = aggregate_by_crate(events)
+  assert(crates.len() == 4)
+
+  // First group: empty crate_name falls back to process name "cargo"
+  assert(crates[0].crate_name == "cargo")
+  assert(crates[0].net_rx_bytes == 2048)
+  assert(crates[0].invocations == 0)
+
+  // Second group: "serde" merges compile + disk events
+  assert(crates[1].crate_name == "serde")
+  assert(crates[1].invocations == 1)
+  assert(crates[1].total_duration_us == 5300)
+  assert(crates[1].total_cpu_us == 4550)
+  assert(crates[1].peak_rss_kb == 70000)
+  assert(crates[1].disk_read_bytes == 5120)
+  assert(crates[1].disk_write_bytes == 8192)
+  assert(crates[1].syscalls == 205)
+  assert(crates[1].errors == 0)
+
+  // Third group: "tokio" merges compile + error event
+  assert(crates[2].crate_name == "tokio")
+  assert(crates[2].invocations == 1)
+  assert(crates[2].total_duration_us == 12050)
+  assert(crates[2].peak_rss_kb == 128000)
+  assert(crates[2].errors == 1)
+
+  // Fourth group: empty crate_name and empty process falls back to "(cargo)"
+  assert(crates[3].crate_name == "(cargo)")
+  assert(crates[3].disk_write_bytes == 16384)
+}
+
+test "sort_crates_by_metric sorts descending for all supported metrics" {
+  let events = sample_events()
+  let c1 = aggregate_by_crate(events)
+  let by_time = sort_crates_by_metric(mut c1, "time")
+  assert(by_time[0].crate_name == "tokio")
+  assert(by_time[1].crate_name == "serde")
+
+  let c2 = aggregate_by_crate(events)
+  let by_mem = sort_crates_by_metric(mut c2, "memory")
+  assert(by_mem[0].crate_name == "tokio")
+  assert(by_mem[1].crate_name == "serde")
+
+  let c3 = aggregate_by_crate(events)
+  let by_disk = sort_crates_by_metric(mut c3, "disk")
+  assert(by_disk[0].crate_name == "(cargo)")
+  assert(by_disk[1].crate_name == "serde")
+
+  let c4 = aggregate_by_crate(events)
+  let by_net = sort_crates_by_metric(mut c4, "net")
+  assert(by_net[0].crate_name == "cargo")
+
+  let c5 = aggregate_by_crate(events)
+  let by_sys = sort_crates_by_metric(mut c5, "syscalls")
+  assert(by_sys[0].crate_name == "tokio")
+  assert(by_sys[1].crate_name == "serde")
+}
+
+test "summarize_events does not double-count overlapping parallel wall time" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 1,
+      process: "rustc",
+      crate_name: "a",
+      stage: "compile",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      target: "a/src/lib.rs",
+      result: "OK",
+      duration_us: 5000,
+      cpu_us: 4000,
+    },
+    TraceEvent {
+      ts_us: 2000,
+      pid: 2,
+      process: "rustc",
+      crate_name: "b",
+      stage: "compile",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      target: "b/src/lib.rs",
+      result: "OK",
+      duration_us: 6000,
+      cpu_us: 5000,
+    },
+  ]
+  let s = summarize_events(events)
+  // Interval A: [1000, 6000], Interval B: [2000, 8000] -> span = 8000 - 1000 = 7000
+  assert(s.total_wall_us == 7000)
+  // CPU time stays summed across parallel invocations
+  assert(s.total_cpu_us == 9000)
+}
+
+test "summarize_events and aggregate_by_crate exclude net_delta from wall time and duration" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1_000_000,
+      pid: 10,
+      process: "cargo",
+      crate_name: "",
+      stage: "cargo",
+      category: CAT_PROCESS,
+      operation: "run",
+      target: "cargo build",
+      result: "OK",
+      duration_us: 34_488_975,
+      cpu_us: 400_000,
+      syscalls: 500,
+    },
+    TraceEvent {
+      ts_us: 35_488_975,
+      pid: 10,
+      process: "cargo",
+      crate_name: "",
+      stage: "cargo",
+      category: CAT_NET,
+      operation: "net_delta",
+      target: "total",
+      result: "OK",
+      duration_us: 34_488_975,
+      read_bytes: 1024,
+      write_bytes: 2048,
+    },
+  ]
+  let s = summarize_events(events)
+  assert(s.total_wall_us == 34_488_975)
+  assert(s.total_net_rx_bytes == 1024)
+  assert(s.total_net_tx_bytes == 2048)
+  assert(s.total_events == 2)
+
+  let crates = aggregate_by_crate(events)
+  assert(crates.len() == 1)
+  assert(crates[0].crate_name == "cargo")
+  assert(crates[0].total_duration_us == 34_488_975)
+  assert(crates[0].net_rx_bytes == 1024)
+  assert(crates[0].net_tx_bytes == 2048)
+}
+
+test "summarize_events returns zero wall time for standalone net_delta event" {
+  let events: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 5_000_000,
+      pid: 10,
+      process: "cargo",
+      crate_name: "",
+      stage: "record",
+      category: CAT_NET,
+      operation: "net_delta",
+      target: "total",
+      result: "OK",
+      duration_us: 5_000_000,
+      read_bytes: 512,
+    },
+  ]
+  let s = summarize_events(events)
+  assert(s.total_wall_us == 0)
+  assert(s.total_net_rx_bytes == 512)
+  let crates = aggregate_by_crate(events)
+  assert(crates.len() == 1)
+  assert(crates[0].total_duration_us == 0)
+}
+

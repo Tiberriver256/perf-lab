@@ -21,6 +21,7 @@ test("detectLanguageEcosystems distinguishes pure .NET, pure JS/TS, and polyglot
     assert.deepEqual(detectLanguageEcosystems(dotnetDir), {
       hasDotnet: true,
       hasPython: false,
+      hasCargo: false,
       hasJsTs: false,
     });
 
@@ -29,6 +30,7 @@ test("detectLanguageEcosystems distinguishes pure .NET, pure JS/TS, and polyglot
     assert.deepEqual(detectLanguageEcosystems(polyDir), {
       hasDotnet: true,
       hasPython: false,
+      hasCargo: false,
       hasJsTs: true,
     });
   } finally {

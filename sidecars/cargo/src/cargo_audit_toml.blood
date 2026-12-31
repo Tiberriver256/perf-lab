@@ -1,0 +1,323 @@
+namespace rustprof
+
+// Cargo.toml manifest scanning helpers for cargo audit.
+
+pub fn ca_find_manifest_dep_line(manifest_path: str, dep_name: str) -> (u64, str) needs { std.sys.Fs } {
+  if manifest_path.is_empty() || dep_name.is_empty() {
+    return (0, "")
+  }
+  let txt_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+  if txt_opt is .Some(txt) {
+    return ca_find_manifest_dep_line_in_text(txt, dep_name)
+  }
+  (0, "")
+}
+
+priv fn ca_strip_quotes(s: str) -> str {
+  let t = s.trim()
+  if t.len() >= 2 {
+    let first = t.byte(0)
+    let last = t.byte(t.len() - 1)
+    if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+      return t[1..(t.len() - 1)].clone()
+    }
+  }
+  t.clone()
+}
+
+priv fn ca_extract_quoted_items(s: str, mut out: Vec<str>) {
+  let bytes = std.bytes.of_str(s)
+  let i: u64 = 0
+  let n = bytes.len()
+  while i < n {
+    let b = bytes[i]
+    if b == '"' || b == '\'' {
+      let quote = b
+      let start = i + 1
+      i += 1
+      while i < n && bytes[i] != quote {
+        if quote == '"' && bytes[i] == '\\' && i + 1 < n {
+          i += 2
+        } else {
+          i += 1
+        }
+      }
+      if i > start {
+        let item = s[start..i].trim().clone()
+        if !item.is_empty() && !contains_str(out, item) {
+          out.push(item)
+        }
+      }
+      i += 1
+      continue
+    }
+    i += 1
+  }
+}
+
+pub fn ca_toml_key_name(line: str) -> str {
+  let bytes = std.bytes.of_str(line)
+  let end: u64 = 0
+  while end < bytes.len() {
+    let b = bytes[end]
+    if b == '=' || b == '.' || b == ' ' || b == '\t' {
+      break
+    }
+    end += 1
+  }
+  if end == 0 {
+    return ""
+  }
+  ca_strip_quotes(line[0..end])
+}
+
+priv fn ca_is_build_deps_header(trimmed: str) -> bool {
+  trimmed == "[build-dependencies]" || trimmed.starts_with("[build-dependencies.") || trimmed.ends_with(".build-dependencies]") || trimmed.contains(".build-dependencies.")
+}
+
+priv fn ca_extract_build_dep_from_header(trimmed: str) -> str {
+  if trimmed.starts_with("[build-dependencies.") && trimmed.ends_with("]") {
+    let inner = trimmed[20..(trimmed.len() - 1)]
+    return ca_toml_key_name(inner)
+  }
+  ""
+}
+
+pub fn ca_find_build_deps(manifest_text: str) -> (Vec<str>, u64, str) {
+  let deps: Vec<str> = []
+  let first_line: u64 = 0
+  let first_entry: str = ""
+  let in_build_deps = false
+  let line_no: u64 = 0
+  for raw_line in manifest_text.lines() {
+    line_no += 1
+    let trimmed = strip_toml_comment(raw_line)
+    if trimmed.is_empty() {
+      continue
+    }
+    if trimmed.starts_with("[") {
+      in_build_deps = ca_is_build_deps_header(trimmed)
+      if in_build_deps {
+        let hdep = ca_extract_build_dep_from_header(trimmed)
+        if !hdep.is_empty() && !contains_str(deps, hdep) {
+          if first_line == 0 {
+            first_line = line_no
+            first_entry = trimmed.clone()
+          }
+          deps.push(hdep)
+        }
+      }
+      continue
+    }
+    if !in_build_deps {
+      continue
+    }
+    let key = ca_toml_key_name(trimmed)
+    if !key.is_empty() && !contains_str(deps, key) {
+      if first_line == 0 {
+        first_line = line_no
+        first_entry = trimmed.clone()
+      }
+      deps.push(key)
+    }
+  }
+  (deps, first_line, first_entry)
+}
+
+pub fn ca_has_build_script(manifest_text: str, crate_dir: str) -> bool needs { std.sys.Fs } {
+  let in_package = false
+  for raw_line in manifest_text.lines() {
+    let trimmed = strip_toml_comment(raw_line)
+    if trimmed.is_empty() {
+      continue
+    }
+    if trimmed.starts_with("[") {
+      in_package = trimmed == "[package]"
+      continue
+    }
+    if in_package && (trimmed.starts_with("build =") || trimmed.starts_with("build=")) {
+      let bytes = std.bytes.of_str(trimmed)
+      let eq_pos: u64 = 0
+      while eq_pos < bytes.len() && bytes[eq_pos] != '=' {
+        eq_pos += 1
+      }
+      if eq_pos + 1 < bytes.len() {
+        let val = trimmed[(eq_pos + 1)..trimmed.len()].trim()
+        if val == "false" {
+          return false
+        }
+        let unq = ca_strip_quotes(val)
+        if !unq.is_empty() {
+          return true
+        }
+      }
+    }
+  }
+  let build_rs_path = "${crate_dir}/build.rs"
+  let rs_opt: Option<str> = try std.sys.Fs.read_text(build_rs_path)
+  rs_opt.is_some()
+}
+
+pub fn ca_find_root_manifest_path(meta: CargoMetadata) -> str needs { std.sys.Fs } {
+  if !meta.workspace_root.is_empty() {
+    let candidate = "${meta.workspace_root}/Cargo.toml"
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(candidate)
+    if txt_opt.is_some() {
+      return candidate
+    }
+  }
+  for pkg in meta.packages {
+    if contains_str(meta.workspace_members, pkg.id) && !pkg.manifest_path.is_empty() {
+      let dir = parent_dir(pkg.manifest_path)
+      let hops: u64 = 0
+      while hops < 5 {
+        let candidate = "${dir}/Cargo.toml"
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(candidate)
+        if txt_opt is .Some(txt) {
+          if txt.contains("[workspace]") {
+            return candidate
+          }
+        }
+        let next_dir = parent_dir(dir)
+        if next_dir == dir || next_dir == "." {
+          break
+        }
+        dir = next_dir
+        hops += 1
+      }
+    }
+  }
+  ""
+}
+
+pub fn ca_extract_workspace_excludes(toml_text: str) -> Vec<str> {
+  let excludes: Vec<str> = []
+  let in_workspace = false
+  let in_exclude_array = false
+  for raw_line in toml_text.lines() {
+    let trimmed = strip_toml_comment(raw_line)
+    if trimmed.is_empty() {
+      continue
+    }
+    if !in_exclude_array && trimmed.starts_with("[") {
+      in_workspace = trimmed == "[workspace]"
+      continue
+    }
+    if in_exclude_array {
+      ca_extract_quoted_items(trimmed, mut excludes)
+      if trimmed.contains("]") {
+        in_exclude_array = false
+      }
+      continue
+    }
+    if in_workspace && (trimmed.starts_with("exclude =") || trimmed.starts_with("exclude=")) {
+      ca_extract_quoted_items(trimmed, mut excludes)
+      if trimmed.contains("[") && !trimmed.contains("]") {
+        in_exclude_array = true
+      }
+    }
+  }
+  excludes
+}
+
+pub fn ca_find_profile_dev_wildcard_opt_level(toml_text: str) -> (str, u64, str) {
+  let in_wildcard = false
+  let line_no: u64 = 0
+  for raw_line in toml_text.lines() {
+    line_no += 1
+    let trimmed = strip_toml_comment(raw_line)
+    if trimmed.is_empty() {
+      continue
+    }
+    if trimmed.starts_with("[") {
+      in_wildcard = trimmed == "[profile.dev.package.\"*\"]" || trimmed == "[profile.dev.package.'*']"
+      continue
+    }
+    let is_inline_match = trimmed.starts_with("profile.dev.package.\"*\"") || trimmed.starts_with("profile.dev.package.'*'")
+    if (in_wildcard && (trimmed.starts_with("opt-level =") || trimmed.starts_with("opt-level="))) || (is_inline_match && trimmed.contains("opt-level")) {
+      let bytes = std.bytes.of_str(trimmed)
+      let eq_pos: u64 = 0
+      while eq_pos < bytes.len() && bytes[eq_pos] != '=' {
+        eq_pos += 1
+      }
+      if eq_pos + 1 < bytes.len() {
+        let val = ca_strip_quotes(trimmed[(eq_pos + 1)..trimmed.len()])
+        if val == "2" || val == "3" {
+          return (val, line_no, trimmed.clone())
+        }
+      }
+    }
+  }
+  ("", 0, "")
+}
+
+pub fn ca_is_cli_crate(pkg: CargoPackage) -> bool {
+  let has_bin = false
+  let has_lib = false
+  for t in pkg.targets {
+    for k in t.kind {
+      if k == "bin" {
+        has_bin = true
+      } else if k == "lib" || k == "proc-macro" {
+        has_lib = true
+      }
+    }
+  }
+  if has_bin && !has_lib {
+    return true
+  }
+  let name = pkg.name
+  name.ends_with("-cli") || name.ends_with("_cli") || name == "cli" || name.ends_with("-bin")
+}
+
+pub fn ca_is_stub_or_fast_dev_feature(feat_name: str) -> bool {
+  feat_name.contains("stub") || feat_name.contains("fast-dev") || feat_name.contains("fast_dev") || feat_name.contains("mock-kernel") || feat_name.contains("no-kernel")
+}
+
+pub fn ca_find_manifest_feature_line(manifest_text: str, feat_name: str) -> (u64, str) {
+  let in_features = false
+  let line_no: u64 = 0
+  let p_eq = "${feat_name} ="
+  let p_eq2 = "${feat_name}="
+  let p_q = "\"${feat_name}\""
+  for raw_line in manifest_text.lines() {
+    line_no += 1
+    let trimmed = strip_toml_comment(raw_line)
+    if trimmed.is_empty() {
+      continue
+    }
+    if trimmed.starts_with("[") {
+      in_features = trimmed == "[features]"
+      continue
+    }
+    if in_features && (trimmed.starts_with(p_eq) || trimmed.starts_with(p_eq2) || trimmed.starts_with(p_q)) {
+      return (line_no, trimmed.clone())
+    }
+  }
+  (0, "")
+}
+
+pub fn ca_find_manifest_dep_line_in_text(manifest_text: str, dep_name: str) -> (u64, str) {
+  let in_deps = false
+  let line_no: u64 = 0
+  let p_eq = "${dep_name} ="
+  let p_eq2 = "${dep_name}="
+  let p_dot = "${dep_name}."
+  let p_q = "\"${dep_name}\""
+  for raw_line in manifest_text.lines() {
+    line_no += 1
+    let trimmed = strip_toml_comment(raw_line)
+    if trimmed.is_empty() {
+      continue
+    }
+    if trimmed.starts_with("[") {
+      in_deps = trimmed == "[dependencies]" || trimmed.starts_with("[dependencies.") || trimmed.ends_with(".dependencies]")
+      continue
+    }
+    if in_deps && (trimmed.starts_with(p_eq) || trimmed.starts_with(p_eq2) || trimmed.starts_with(p_dot) || trimmed.starts_with(p_q)) {
+      return (line_no, trimmed.clone())
+    }
+  }
+  (0, "")
+}
+

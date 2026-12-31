@@ -1,0 +1,240 @@
+namespace rustprof
+
+test "parse standard lib build" {
+  let args: Vec<str> = [
+    "--crate-name", "serde_json",
+    "--edition=2024",
+    "--crate-type", "lib",
+    "-C", "opt-level=3",
+    "-C", "codegen-units=16",
+    "--out-dir", "target/release/deps",
+    "src/lib.rs",
+  ]
+  let inv = parse_rustc_args(args)
+  assert(inv.crate_name == "serde_json")
+  assert(inv.crate_type == "lib")
+  assert(inv.edition == "2024")
+  assert(inv.opt_level == "3")
+  assert(inv.codegen_units == "16")
+  assert(inv.lto == "")
+  assert(inv.out_dir == "target/release/deps")
+  assert(inv.stage == "lib")
+  assert(!inv.is_build_script)
+  assert(!inv.is_proc_macro)
+  assert(!inv.is_probe)
+  assert(format_rustc_details(inv) == "edition=2024 type=lib opt=3 cgu=16")
+}
+
+test "parse standard bin build with equals and joined -C flags" {
+  let args: Vec<str> = [
+    "--crate-name=my_app",
+    "--edition", "2021",
+    "--crate-type=bin",
+    "-Copt-level=s",
+    "-Ccodegen-units=1",
+    "-Clto=thin",
+    "--out-dir=target/release",
+  ]
+  let inv = parse_rustc_args(args)
+  assert(inv.crate_name == "my_app")
+  assert(inv.crate_type == "bin")
+  assert(inv.edition == "2021")
+  assert(inv.opt_level == "s")
+  assert(inv.codegen_units == "1")
+  assert(inv.lto == "thin")
+  assert(inv.out_dir == "target/release")
+  assert(inv.stage == "bin")
+  assert(format_rustc_details(inv) == "edition=2021 type=bin opt=s cgu=1 lto=thin")
+}
+
+test "parse bare -C lto flag" {
+  let args: Vec<str> = [
+    "--crate-name", "demo",
+    "--crate-type", "bin",
+    "-C", "lto",
+  ]
+  let inv = parse_rustc_args(args)
+  assert(inv.lto == "true")
+  assert(inv.stage == "bin")
+}
+
+test "parse build script build_script_build and prefix" {
+  let args1: Vec<str> = [
+    "--crate-name", "build_script_build",
+    "--edition=2021",
+    "--crate-type", "bin",
+  ]
+  let inv1 = parse_rustc_args(args1)
+  assert(inv1.is_build_script)
+  assert(inv1.stage == "build-script")
+
+  let args2: Vec<str> = [
+    "--crate-name", "build_script_main",
+    "--crate-type", "bin",
+  ]
+  let inv2 = parse_rustc_args(args2)
+  assert(inv2.is_build_script)
+  assert(inv2.stage == "build-script")
+}
+
+test "parse proc-macro with multiple crate types" {
+  let args: Vec<str> = [
+    "--crate-name", "serde_derive",
+    "--edition=2021",
+    "--crate-type", "proc-macro",
+    "--crate-type=lib",
+  ]
+  let inv = parse_rustc_args(args)
+  assert(inv.crate_type == "proc-macro,lib")
+  assert(inv.is_proc_macro)
+  assert(inv.stage == "proc-macro")
+}
+
+test "parse rustc probes -vV, --version, --print cfg, and ___" {
+  let inv_vv = parse_rustc_args(["-vV"])
+  assert(inv_vv.is_probe)
+  assert(inv_vv.stage == "probe")
+
+  let inv_ver = parse_rustc_args(["--version"])
+  assert(inv_ver.is_probe)
+  assert(inv_ver.stage == "probe")
+
+  let inv_print = parse_rustc_args(["--print", "cfg", "--target", "x86_64-unknown-linux-gnu"])
+  assert(inv_print.is_probe)
+  assert(inv_print.stage == "probe")
+
+  let inv_print_eq = parse_rustc_args(["--print=sysroot"])
+  assert(inv_print_eq.is_probe)
+  assert(inv_print_eq.stage == "probe")
+
+  let inv_triple = parse_rustc_args(["--crate-name", "___", "--print", "file-names"])
+  assert(inv_triple.is_probe)
+  assert(inv_triple.stage == "probe")
+  assert(inv_triple.crate_name == "___")
+}
+
+test "parse --test invocation" {
+  let args: Vec<str> = [
+    "--crate-name", "my_lib",
+    "--edition=2024",
+    "--test",
+    "src/lib.rs",
+  ]
+  let inv = parse_rustc_args(args)
+  assert(inv.stage == "test")
+  assert(!inv.is_probe)
+  assert(!inv.is_build_script)
+  assert(!inv.is_proc_macro)
+}
+
+test "parse default compile stage" {
+  let inv = parse_rustc_args(["src/main.rs"])
+  assert(inv.stage == "compile")
+  assert(format_rustc_details(inv) == "")
+}
+
+test "classify_process_name extracts basename" {
+  assert(classify_process_name("/usr/bin/rustc") == "rustc")
+  assert(classify_process_name("/home/user/.cargo/bin/cargo") == "cargo")
+  assert(classify_process_name("rustc") == "rustc")
+  assert(classify_process_name("") == "")
+  assert(classify_process_name("C:\\Users\\dev\\.rustup\\rustc.exe") == "rustc.exe")
+}
+
+test "parse_rustc_args_ext extracts features, target, debuginfo, cgu, lto, linker, incremental" {
+  let args: Vec<str> = [
+    "--crate-name", "my_crate",
+    "--edition=2024",
+    "--crate-type", "lib",
+    "--target", "wasm32-unknown-unknown",
+    "--cfg", "feature=\"default\"",
+    "--cfg", "'feature=\"plugins\"'",
+    "--cfg=feature=\"serde\"",
+    "--cfg", "target_os=\"linux\"",
+    "-C", "opt-level=3",
+    "-C", "debuginfo=2",
+    "-C", "codegen-units=16",
+    "-C", "lto=thin",
+    "-C", "linker=lld",
+    "-C", "incremental=/tmp/inc",
+    "src/lib.rs",
+  ]
+  let ext = parse_rustc_args_ext(args)
+  assert(ext.crate_name == "my_crate")
+  assert(ext.edition == "2024")
+  assert(ext.crate_type == "lib")
+  assert(ext.target_triple == "wasm32-unknown-unknown")
+  assert(ext.opt_level == "3")
+  assert(ext.debuginfo == "2")
+  assert(ext.codegen_units == "16")
+  assert(ext.lto == "thin")
+  assert(ext.linker == "lld")
+  assert(ext.incremental)
+  assert(ext.features.len() == 3)
+  assert(ext.features[0] == "default")
+  assert(ext.features[1] == "plugins")
+  assert(ext.features[2] == "serde")
+  let details = format_rustc_details_ext(ext)
+  assert(details == "edition=2024 type=lib opt=3 cgu=16 lto=thin dbg=2 linker=lld target=wasm32-unknown-unknown features=[default,plugins,serde] incr=1")
+}
+
+test "parse_rustc_args_ext handles joined -C flags and --target=" {
+  let args: Vec<str> = [
+    "--crate-name=tool",
+    "--crate-type=bin",
+    "--target=aarch64-unknown-linux-gnu",
+    "-Cdebuginfo=1",
+    "-Ccodegen-units=4",
+    "-Clto=fat",
+    "-Clinker=clang",
+    "-Cincremental=/var/tmp/inc",
+  ]
+  let ext = parse_rustc_args_ext(args)
+  assert(ext.target_triple == "aarch64-unknown-linux-gnu")
+  assert(ext.debuginfo == "1")
+  assert(ext.codegen_units == "4")
+  assert(ext.lto == "fat")
+  assert(ext.linker == "clang")
+  assert(ext.incremental)
+  assert(ext.features.len() == 0)
+  assert(format_rustc_details_ext(ext) == "type=bin cgu=4 lto=fat dbg=1 linker=clang target=aarch64-unknown-linux-gnu incr=1")
+}
+
+test "parse_rustc_args_ext classifies --emit=dep-info,metadata as emit=meta" {
+  let args: Vec<str> = [
+    "--crate-name", "meta_crate",
+    "--edition=2021",
+    "--crate-type", "lib",
+    "--emit=dep-info,metadata",
+  ]
+  let ext = parse_rustc_args_ext(args)
+  assert(ext.emit_kinds == "dep-info,metadata")
+  assert(ext.is_metadata_only)
+  assert(format_rustc_details_ext(ext) == "edition=2021 type=lib emit=meta")
+}
+
+test "parse_rustc_args_ext classifies --emit=dep-info,link as emit=codegen" {
+  let args: Vec<str> = [
+    "--crate-name", "bin_crate",
+    "--edition=2021",
+    "--crate-type", "bin",
+    "--emit=dep-info,link",
+  ]
+  let ext = parse_rustc_args_ext(args)
+  assert(ext.emit_kinds == "dep-info,link")
+  assert(!ext.is_metadata_only)
+  assert(format_rustc_details_ext(ext) == "edition=2021 type=bin emit=codegen")
+}
+
+test "parse_rustc_args_ext handles space-separated --emit and mixed codegen kinds" {
+  let args: Vec<str> = [
+    "--crate-name", "mixed",
+    "--crate-type", "lib",
+    "--emit", "metadata,obj",
+  ]
+  let ext = parse_rustc_args_ext(args)
+  assert(ext.emit_kinds == "metadata,obj")
+  assert(!ext.is_metadata_only)
+  assert(format_rustc_details_ext(ext) == "type=lib emit=codegen")
+}
+

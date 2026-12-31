@@ -1,0 +1,129 @@
+namespace rustprof
+
+// Terminal and JSON rendering for cargo audit reports.
+
+pub fn render_cargo_audit_json(report: CargoAuditReport) -> str {
+  std.json.encode(report)
+}
+
+pub fn render_cargo_audit_report(report: CargoAuditReport, top_n: u64) -> str {
+  let limit = if top_n == 0 { 15 } else { top_n }
+  let out = std.bytes.Bytes.new()
+  out.push_str("=== rustprof Cargo Dependency & Build Graph Observatory ===\n")
+  out.push_str("Workspace crates: ${report.workspace_crates} | Resolved packages: ${report.resolved_packages} | Duplicate crates: ${report.duplicates.len()} | Bottlenecks: ${report.bottlenecks.len()}\n\n")
+
+  out.push_str("--- Misplaced / Test-Only Normal Dependencies (${report.findings.len()} findings) ---\n")
+  if report.findings.is_empty() {
+    out.push_str("  (none detected)\n")
+  } else {
+    let shown: u64 = 0
+    for f in report.findings {
+      if shown >= limit {
+        break
+      }
+      let time_part = if f.exclusive_time_us > 0 {
+        " | trace_time=${format_duration_us(f.exclusive_time_us)}"
+      } else {
+        ""
+      }
+      out.push_str("  [${f.severity}] ${f.kind}: ${f.workspace_crate} -> ${f.dependency} (drops ${f.exclusive_crates} unique crates, subtree=${f.subtree_crates}, prod_refs=${f.prod_refs}, test_refs=${f.test_refs}${time_part})\n")
+      out.push_str("         -> ${f.recommendation}\n")
+      shown += 1
+    }
+  }
+
+  out.push_str("\n--- Heaviest Direct Dependencies by Exclusive Blast Radius (top ${limit}) ---\n")
+  if report.heavy_deps.is_empty() {
+    out.push_str("  (none)\n")
+  } else {
+    let shown: u64 = 0
+    for h in report.heavy_deps {
+      if shown >= limit {
+        break
+      }
+      let time_part = if h.exclusive_time_us > 0 {
+        " | trace_time=${format_duration_us(h.exclusive_time_us)}"
+      } else {
+        ""
+      }
+      out.push_str("  ${h.workspace_crate} -> ${h.dependency}: +${h.exclusive_crates} exclusive crates (${h.subtree_crates} total subtree${time_part})\n")
+      shown += 1
+    }
+  }
+
+  out.push_str("\n--- Duplicate Crate Versions (${report.duplicates.len()} crates compiled multiple times) ---\n")
+  if report.duplicates.is_empty() {
+    out.push_str("  (none)\n")
+  } else {
+    let shown: u64 = 0
+    for d in report.duplicates {
+      if shown >= limit {
+        break
+      }
+      let ver_str = if !d.version_users.is_empty() {
+        join_strs(d.version_users, "; ")
+      } else {
+        join_strs(d.versions, ", ")
+      }
+      out.push_str("  ${d.name} (${d.version_count}x): ${ver_str}\n")
+      shown += 1
+    }
+  }
+
+  out.push_str("\n--- Proc-Macro & build.rs Serialization Bottlenecks (top ${limit}) ---\n")
+  if report.bottlenecks.is_empty() {
+    out.push_str("  (none)\n")
+  } else {
+    let shown: u64 = 0
+    for b in report.bottlenecks {
+      if shown >= limit {
+        break
+      }
+      out.push_str("  ${b.name} v${b.version} [${b.kind}]: blocks ${b.downstream_crates} downstream crates\n")
+      shown += 1
+    }
+  }
+
+  out.push_str("\n--- Heavy Feature Sets (>= 4 enabled features, top ${limit}) ---\n")
+  if report.feature_bloat.is_empty() {
+    out.push_str("  (none)\n")
+  } else {
+    let shown: u64 = 0
+    for fb in report.feature_bloat {
+      if shown >= limit {
+        break
+      }
+      let feat_str = join_strs(fb.features, ", ")
+      out.push_str("  ${fb.name} v${fb.version} (${fb.feature_count} features): ${feat_str}\n")
+      shown += 1
+    }
+  }
+
+  if !report.crate_loc.is_empty() {
+    out.push_str("\n--- Per-Crate Source Size (top ${limit}) ---\n")
+    let shown: u64 = 0
+    for cl in report.crate_loc {
+      if shown >= limit {
+        break
+      }
+      let tag = if cl.loc > 100_000 { " [MONOLITH]" } else { "" }
+      out.push_str("  ${cl.crate_name}: ${cl.rs_files} .rs files, ${cl.loc} LOC${tag}\n")
+      shown += 1
+    }
+  }
+
+  if !report.derive_bloat.is_empty() {
+    out.push_str("\n--- Heavy Derive Counts (JsonSchema / Serialize / Deserialize, top ${limit}) ---\n")
+    let shown: u64 = 0
+    for db in report.derive_bloat {
+      if shown >= limit {
+        break
+      }
+      let tag = if db.json_schema_count >= 200 || db.total_count >= 500 { " [HEAVY_DERIVE_BLOAT]" } else { "" }
+      out.push_str("  ${db.crate_name}: ${db.total_count} total (${db.json_schema_count} JsonSchema, ${db.serialize_count} Serialize, ${db.deserialize_count} Deserialize)${tag}\n")
+      shown += 1
+    }
+  }
+
+  bytes_to_str(out)
+}

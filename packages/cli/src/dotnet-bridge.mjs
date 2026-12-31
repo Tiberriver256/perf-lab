@@ -24,6 +24,8 @@ const PYTHON_ROOT_MARKERS = new Set([
   "uv.lock",
 ]);
 
+const CARGO_ROOT_MARKERS = new Set(["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]);
+
 const SKIP_DIRS = new Set([
   ".git",
   ".vs",
@@ -32,6 +34,7 @@ const SKIP_DIRS = new Set([
   "venv",
   "__pycache__",
   "node_modules",
+  "target",
   "bin",
   "obj",
   "dist",
@@ -44,17 +47,18 @@ const SKIP_DIRS = new Set([
 ]);
 
 /**
- * Fast shallow detection of .NET/C#, Python, and JS/TS ecosystems in `rootDir`.
+ * Fast shallow detection of .NET/C#, Python, Cargo/Rust, and JS/TS ecosystems in `rootDir`.
  * Avoids traversing deep trees so CLI startup stays <10ms even on giant monorepos.
  */
 export function detectLanguageEcosystems(rootDir) {
   const absRoot = path.resolve(rootDir);
   let hasDotnet = false;
   let hasPython = false;
+  let hasCargo = false;
   let hasJsTs = false;
 
   const inspectDir = (dir, depth) => {
-    if (hasDotnet && hasPython && hasJsTs) return;
+    if (hasDotnet && hasPython && hasCargo && hasJsTs) return;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -90,6 +94,12 @@ export function detectLanguageEcosystems(rootDir) {
         }
       }
 
+      if (!hasCargo) {
+        if (CARGO_ROOT_MARKERS.has(name) || name.endsWith(".rs")) {
+          hasCargo = true;
+        }
+      }
+
       if (!hasJsTs) {
         if (
           name === "package.json" ||
@@ -106,15 +116,15 @@ export function detectLanguageEcosystems(rootDir) {
       }
     }
 
-    if (hasDotnet && hasPython && hasJsTs) return;
+    if (hasDotnet && hasPython && hasCargo && hasJsTs) return;
     for (const sub of subdirs) {
       inspectDir(sub, depth + 1);
-      if (hasDotnet && hasPython && hasJsTs) return;
+      if (hasDotnet && hasPython && hasCargo && hasJsTs) return;
     }
   };
 
   inspectDir(absRoot, 0);
-  return { hasDotnet, hasPython, hasJsTs };
+  return { hasDotnet, hasPython, hasCargo, hasJsTs };
 }
 
 function commandExists(cmd) {

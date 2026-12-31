@@ -1,0 +1,283 @@
+namespace rustprof
+
+priv fn category_color(cat: str) -> str {
+  match cat {
+    "process" => "36",
+    "compile" => "34",
+    "memory" => "35",
+    "disk" => "33",
+    "net" => "32",
+    "syscall" => "90",
+    _ => "0",
+  }
+}
+
+priv fn report_is_error_result(res: str) -> bool {
+  if res.is_empty() || res == "OK" || res == "ok" || res == "0" {
+    return false
+  }
+  true
+}
+
+priv fn ceil_char_boundary(s: str, idx: u64) -> u64 {
+  let n = s.len()
+  if idx >= n {
+    return n
+  }
+  loop (i: u64 = idx) {
+    if i >= n {
+      return n
+    }
+    if s.is_char_boundary(i) {
+      return i
+    }
+    continue(i + 1)
+  }
+}
+
+priv fn truncate_left(s: str, max_len: u64) -> str {
+  if s.len() <= max_len {
+    return s.clone()
+  }
+  if max_len <= 3 {
+    return "..."[0..max_len]
+  }
+  let keep = max_len - 3
+  let raw_start = s.len() - keep
+  let start = ceil_char_boundary(s, raw_start)
+  let b = std.bytes.Bytes.new()
+  b.push_str("...")
+  b.push_str(s[start..s.len()])
+  b.to_str() ?? s.clone()
+}
+
+priv fn format_pair(a: u64, b: u64) -> str {
+  "${format_bytes(a)} / ${format_bytes(b)}"
+}
+
+priv fn csv_escape(s: str) -> str {
+  let needs_quote = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+  if !needs_quote {
+    return s.clone()
+  }
+  let out = std.bytes.Bytes.new()
+  out.push_byte('"')
+  for i in 0..s.len() {
+    let ch = s.byte(i)
+    if ch == '"' {
+      out.push_byte('"')
+      out.push_byte('"')
+    } else {
+      out.push_byte(ch)
+    }
+  }
+  out.push_byte('"')
+  out.to_str() ?? s.clone()
+}
+
+priv fn min_event_ts(events: Vec<TraceEvent>) -> u64 {
+  if events.is_empty() {
+    return 0
+  }
+  let base = events[0].ts_us
+  for ev in events {
+    if ev.ts_us < base {
+      base = ev.ts_us
+    }
+  }
+  base
+}
+
+priv fn is_cargo_wrapper_crate(c: CrateStats) -> bool {
+  c.crate_name == "cargo" && c.invocations == 0 && (c.stage == "cargo" || c.stage == "record" || c.stage.is_empty())
+}
+
+pub fn render_summary_report(summary: RunSummary, crates: Vec<CrateStats>, use_color: bool) -> str {
+  let out = std.bytes.Bytes.new()
+
+  let title = colorize("rustprof Performance Summary", "1;36", use_color)
+  out.push_str(title)
+  out.push_byte('\n')
+  push_dashes(mut out, 64)
+  out.push_byte('\n')
+
+  push_kv_line(mut out, "Total Wall Time", format_duration_us(summary.total_wall_us), 22, use_color, "1")
+  push_kv_line(mut out, "CPU Time", format_duration_us(summary.total_cpu_us), 22, use_color, "0")
+  push_kv_line(mut out, "Compile Invocations", "${summary.compile_invocations}", 22, use_color, "0")
+  push_kv_line(mut out, "Peak RSS", format_rss_kb(summary.peak_rss_kb), 22, use_color, "35")
+  push_kv_line(mut out, "Disk Read/Write", format_pair(summary.total_disk_read_bytes, summary.total_disk_write_bytes), 22, use_color, "33")
+  push_kv_line(mut out, "Network RX/TX", format_pair(summary.total_net_rx_bytes, summary.total_net_tx_bytes), 22, use_color, "32")
+  push_kv_line(mut out, "Total Syscalls", "${summary.total_syscalls}", 22, use_color, "0")
+  push_kv_line(mut out, "Total Events", "${summary.total_events}", 22, use_color, "0")
+  let err_color = if summary.error_events > 0 { "1;31" } else { "32" }
+  push_kv_line(mut out, "Errors", "${summary.error_events}", 22, use_color, err_color)
+
+  out.push_byte('\n')
+  out.push_str(colorize("Per-Crate Breakdown", "1;36", use_color))
+  out.push_byte('\n')
+
+  let visible_crates: Vec<CrateStats> = []
+  for c in crates {
+    if !is_cargo_wrapper_crate(c) {
+      visible_crates.push(c.clone())
+    }
+  }
+
+  let w_crate: u64 = 16
+  let w_stage: u64 = 10
+  let w_invoc: u64 = 5
+  let w_wall: u64 = 9
+  let w_rss: u64 = 10
+  let w_disk: u64 = 21
+  let w_net: u64 = 19
+  let w_sys: u64 = 8
+
+  for c in visible_crates {
+    w_crate = max_u64(w_crate, c.crate_name.len())
+    w_stage = max_u64(w_stage, c.stage.len())
+    let invoc_s = "${c.invocations}"
+    w_invoc = max_u64(w_invoc, invoc_s.len())
+    let wall_s = format_duration_us(c.total_duration_us)
+    w_wall = max_u64(w_wall, wall_s.len())
+    let rss_s = format_rss_kb(c.peak_rss_kb)
+    w_rss = max_u64(w_rss, rss_s.len())
+    let disk_s = format_pair(c.disk_read_bytes, c.disk_write_bytes)
+    w_disk = max_u64(w_disk, disk_s.len())
+    let net_s = format_pair(c.net_rx_bytes, c.net_tx_bytes)
+    w_net = max_u64(w_net, net_s.len())
+    let sys_s = "${c.syscalls}"
+    w_sys = max_u64(w_sys, sys_s.len())
+  }
+
+  let header = "${pad_right("CRATE", w_crate)} | ${pad_right("STAGE", w_stage)} | ${pad_left("INVOC", w_invoc)} | ${pad_left("WALL", w_wall)} | ${pad_left("PEAK RSS", w_rss)} | ${pad_left("DISK R/W", w_disk)} | ${pad_left("NET R/T", w_net)} | ${pad_left("SYSCALLS", w_sys)}"
+  out.push_str(colorize(header, "1", use_color))
+  out.push_byte('\n')
+
+  push_dashes(mut out, header.len())
+  out.push_byte('\n')
+
+  if visible_crates.is_empty() {
+    out.push_str("(no crate statistics)\n")
+    return bytes_to_str(out)
+  }
+
+  for c in visible_crates {
+    let crate_col = pad_right(c.crate_name, w_crate)
+    let stage_col = pad_right(c.stage, w_stage)
+    let invoc_col = pad_left("${c.invocations}", w_invoc)
+    let wall_col = pad_left(format_duration_us(c.total_duration_us), w_wall)
+    let rss_col = pad_left(format_rss_kb(c.peak_rss_kb), w_rss)
+    let disk_col = pad_left(format_pair(c.disk_read_bytes, c.disk_write_bytes), w_disk)
+    let net_col = pad_left(format_pair(c.net_rx_bytes, c.net_tx_bytes), w_net)
+    let sys_col = pad_left("${c.syscalls}", w_sys)
+    let row = "${crate_col} | ${stage_col} | ${invoc_col} | ${wall_col} | ${rss_col} | ${disk_col} | ${net_col} | ${sys_col}"
+    if c.errors > 0 && use_color {
+      out.push_str(colorize(row, "31", true))
+    } else {
+      out.push_str(row)
+    }
+    out.push_byte('\n')
+  }
+
+  bytes_to_str(out)
+}
+
+pub fn render_procmon_event_table(events: Vec<TraceEvent>, use_color: bool) -> str {
+  let w_time: u64 = 10
+  let w_pid: u64 = 7
+  let w_proc: u64 = 12
+  let w_crate: u64 = 16
+  let w_cat: u64 = 8
+  let w_op: u64 = 16
+  let w_res: u64 = 8
+  let w_dur: u64 = 9
+  let w_bytes: u64 = 10
+  let w_rss: u64 = 10
+  let w_target: u64 = 44
+
+  let out = std.bytes.Bytes.new()
+  let header = "${pad_left("TIME", w_time)} | ${pad_left("PID", w_pid)} | ${pad_right("PROCESS", w_proc)} | ${pad_right("CRATE", w_crate)} | ${pad_right("CAT", w_cat)} | ${pad_right("OPERATION", w_op)} | ${pad_right("RESULT", w_res)} | ${pad_left("DUR", w_dur)} | ${pad_left("BYTES", w_bytes)} | ${pad_left("RSS", w_rss)} | TARGET"
+  out.push_str(colorize(header, "1", use_color))
+  out.push_byte('\n')
+  push_dashes(mut out, header.len() + w_target - 6)
+  out.push_byte('\n')
+
+  if events.is_empty() {
+    out.push_str("(no events)\n")
+    return bytes_to_str(out)
+  }
+
+  let base_ts = min_event_ts(events)
+  for ev in events {
+    let rel_us = if ev.ts_us >= base_ts { ev.ts_us - base_ts } else { 0 }
+    let time_col = pad_left(format_duration_us(rel_us), w_time)
+    let pid_col = pad_left("${ev.pid}", w_pid)
+    let proc_col = fit_right(ev.process, w_proc)
+    let crate_col = fit_right(ev.crate_name, w_crate)
+    let cat_padded = fit_right(ev.category, w_cat)
+    let cat_col = colorize(cat_padded, category_color(ev.category), use_color)
+    let op_col = fit_right(ev.operation, w_op)
+    let err = report_is_error_result(ev.result)
+    let res_padded = fit_right(ev.result, w_res)
+    let res_color = if err { "1;31" } else { "32" }
+    let res_col = colorize(res_padded, res_color, use_color)
+    let dur_col = pad_left(format_duration_us(ev.duration_us), w_dur)
+    let bytes_col = pad_left(format_bytes(ev.bytes), w_bytes)
+    let rss_col = pad_left(format_rss_kb(ev.rss_kb), w_rss)
+    let target_col = truncate_left(ev.target, w_target)
+
+    out.push_str("${time_col} | ${pid_col} | ${proc_col} | ${crate_col} | ${cat_col} | ${op_col} | ${res_col} | ${dur_col} | ${bytes_col} | ${rss_col} | ${target_col}\n")
+  }
+
+  bytes_to_str(out)
+}
+
+pub fn render_events_csv(events: Vec<TraceEvent>) -> str {
+  let out = std.bytes.Bytes.new()
+  out.push_str("ts_us,pid,ppid,process,crate_name,stage,category,operation,target,result,duration_us,bytes,read_bytes,write_bytes,rss_kb,syscalls,cpu_us,details\n")
+
+  for ev in events {
+    out.push_u64(ev.ts_us)
+    out.push_byte(',')
+    out.push_u64(ev.pid.to_u64())
+    out.push_byte(',')
+    out.push_u64(ev.ppid.to_u64())
+    out.push_byte(',')
+    out.push_str(csv_escape(ev.process))
+    out.push_byte(',')
+    out.push_str(csv_escape(ev.crate_name))
+    out.push_byte(',')
+    out.push_str(csv_escape(ev.stage))
+    out.push_byte(',')
+    out.push_str(csv_escape(ev.category))
+    out.push_byte(',')
+    out.push_str(csv_escape(ev.operation))
+    out.push_byte(',')
+    out.push_str(csv_escape(ev.target))
+    out.push_byte(',')
+    out.push_str(csv_escape(ev.result))
+    out.push_byte(',')
+    out.push_u64(ev.duration_us)
+    out.push_byte(',')
+    out.push_u64(ev.bytes)
+    out.push_byte(',')
+    out.push_u64(ev.read_bytes)
+    out.push_byte(',')
+    out.push_u64(ev.write_bytes)
+    out.push_byte(',')
+    out.push_u64(ev.rss_kb)
+    out.push_byte(',')
+    out.push_u64(ev.syscalls)
+    out.push_byte(',')
+    out.push_u64(ev.cpu_us)
+    out.push_byte(',')
+    out.push_str(csv_escape(ev.details))
+    out.push_byte('\n')
+  }
+
+  bytes_to_str(out)
+}
+
+pub fn render_summary_json(summary: RunSummary) -> str {
+  format_pretty_json(std.json.encode<RunSummary>(summary))
+}

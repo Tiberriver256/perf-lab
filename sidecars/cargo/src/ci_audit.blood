@@ -1,0 +1,408 @@
+namespace rustprof
+
+// Built-in CI pipeline caching auditor for GitHub Actions and Azure DevOps Pipelines.
+// Strictly audits built-in platform caching (Swatinem/rust-cache, actions/cache, Azure Cache@2)
+// and never recommends external remote cache servers.
+
+@derive(std.Json, std.Eq)
+pub struct CiFinding {
+  pub provider: str = "",
+  pub file_path: str = "",
+  pub check_id: str = "",
+  pub severity: str = "",
+  pub title: str = "",
+  pub detail: str = "",
+  pub fix: str = "",
+}
+
+@derive(std.Json, std.Eq)
+pub struct CiAuditReport {
+  pub workspace_dir: str = "",
+  pub gha_files_scanned: u64 = 0,
+  pub azdo_files_scanned: u64 = 0,
+  pub rust_pipelines_found: u64 = 0,
+  pub findings: Vec<CiFinding> = [],
+}
+
+priv fn ci_is_yaml_file(name: str) -> bool {
+  let low = name.lower()
+  low.ends_with(".yml") || low.ends_with(".yaml")
+}
+
+// Strip `# ...` YAML comments outside single/double quotes so commented-out cache
+// steps or env vars never produce false negatives or false positives.
+priv fn ci_strip_yaml_comments(content: str) -> str {
+  let out = std.bytes.Bytes.new()
+  for line in content.lines() {
+    let bs = std.bytes.of_str(line)
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let prev_space = true
+    let i: u64 = 0
+    while i < bs.len() {
+      let c = bs[i]
+      if in_double {
+        out.push_byte(c)
+        if escaped {
+          escaped = false
+        } else if c == 92 {
+          escaped = true
+        } else if c == 34 {
+          in_double = false
+        }
+        prev_space = false
+      } else if c == 39 {
+        in_single = !in_single
+        out.push_byte(c)
+        prev_space = false
+      } else if c == 34 && !in_single {
+        in_double = true
+        out.push_byte(c)
+        prev_space = false
+      } else if c == 35 && !in_single && prev_space {
+        break
+      } else {
+        out.push_byte(c)
+        prev_space = (c == 32 || c == 9)
+      }
+      i += 1
+    }
+    out.push_byte(10)
+  }
+  bytes_to_str(out)
+}
+
+priv fn ci_is_rust_pipeline_clean(clean_low: str) -> bool {
+  clean_low.contains("cargo ")
+    || clean_low.contains("cargo\t")
+    || clean_low.contains("cargo\n")
+    || clean_low.contains("rust-toolchain")
+    || clean_low.contains("swatinem/rust-cache")
+    || clean_low.contains("actions-rs/")
+    || clean_low.contains("dtolnay/rust-toolchain")
+}
+
+priv fn ci_is_rust_pipeline(content: str) -> bool {
+  ci_is_rust_pipeline_clean(ci_strip_yaml_comments(content).lower())
+}
+
+priv fn ci_line_value_is_zero(vln: str) -> bool {
+  if !vln.contains("value:") {
+    return false
+  }
+  let after_val = vln.split("value:")
+  if after_val.len() >= 2 {
+    let v = after_val[1].trim()
+    return v == "0" || v == "\"0\"" || v == "'0'"
+  }
+  false
+}
+
+priv fn ci_azdo_name_value_is_zero(clean_low: str) -> bool {
+  let lines: Vec<str> = []
+  for ln in clean_low.lines() {
+    lines.push(ln.trim())
+  }
+  let i: u64 = 0
+  while i < lines.len() {
+    let ln = lines[i]
+    if ln.contains("name:") && ln.contains("cargo_incremental") {
+      if ci_line_value_is_zero(ln) {
+        return true
+      }
+      // Scan backward to the start of this `- ` list item (handles `value: 0` before `name:`)
+      let k = i
+      while k > 0 {
+        if lines[k].starts_with("- ") {
+          break
+        }
+        k -= 1
+        let prev_ln = lines[k]
+        if prev_ln.is_empty() || prev_ln.ends_with(":") {
+          break
+        }
+        if ci_line_value_is_zero(prev_ln) {
+          return true
+        }
+        if prev_ln.starts_with("- ") {
+          break
+        }
+      }
+      // Scan forward within the same list item
+      let j = i + 1
+      while j < lines.len() && j <= i + 3 {
+        let vln = lines[j]
+        if vln.is_empty() || vln.starts_with("- ") || vln.starts_with("name:") || vln.ends_with(":") {
+          break
+        }
+        if vln.contains("value:") {
+          if ci_line_value_is_zero(vln) {
+            return true
+          }
+          break
+        }
+        j += 1
+      }
+    }
+    i += 1
+  }
+  false
+}
+
+priv fn ci_disables_incremental(clean_low: str) -> bool {
+  clean_low.contains("cargo_incremental: 0")
+    || clean_low.contains("cargo_incremental: \"0\"")
+    || clean_low.contains("cargo_incremental: '0'")
+    || clean_low.contains("cargo_incremental=0")
+    || ci_azdo_name_value_is_zero(clean_low)
+}
+
+priv fn ci_caches_incremental_dir(clean_low: str) -> bool {
+  clean_low.contains("target/debug/incremental") || clean_low.contains("target/release/incremental")
+}
+
+priv fn ci_append_common_incremental_findings(
+  mut findings: Vec<CiFinding>,
+  provider: str,
+  file_path: str,
+  clean_low: str,
+) {
+  let is_gha = provider == "github-actions"
+  if !ci_disables_incremental(clean_low) {
+    findings.push(CiFinding {
+      provider: provider.clone(),
+      file_path: file_path.clone(),
+      check_id: "CI_INCREMENTAL_NOT_DISABLED",
+      severity: "LOW",
+      title: if is_gha {
+        "CI workflow does not set CARGO_INCREMENTAL=0"
+      } else {
+        "Azure DevOps pipeline does not set CARGO_INCREMENTAL=0"
+      },
+      detail: if is_gha {
+        "${file_path} leaves incremental compilation enabled on ephemeral GitHub Actions runners, bloating cache archives and slowing cold checks."
+      } else {
+        "${file_path} leaves incremental compilation enabled on CI agents, bloating Cache@2 archives and adding disk I/O overhead."
+      },
+      fix: if is_gha {
+        "env:\n  CARGO_INCREMENTAL: 0\n  CARGO_TERM_COLOR: always"
+      } else {
+        "variables:\n  CARGO_INCREMENTAL: 0"
+      },
+    })
+  }
+
+  if ci_caches_incremental_dir(clean_low) {
+    findings.push(CiFinding {
+      provider: provider.clone(),
+      file_path: file_path.clone(),
+      check_id: "CI_CACHING_INCREMENTAL_DIR",
+      severity: "MED",
+      title: if is_gha {
+        "CI workflow explicitly caches target/*/incremental"
+      } else {
+        "Azure DevOps pipeline explicitly caches target/*/incremental"
+      },
+      detail: if is_gha {
+        "${file_path} caches Cargo incremental state on ephemeral runners, inflating restore/save times without improving cold builds."
+      } else {
+        "${file_path} caches Cargo incremental artifacts, slowing Cache@2 restore and save without helping ephemeral builds."
+      },
+      fix: if is_gha {
+        "Remove target/*/incremental from cached paths and set CARGO_INCREMENTAL: 0."
+      } else {
+        "Exclude target/*/incremental from Cache@2 paths and set CARGO_INCREMENTAL: 0."
+      },
+    })
+  }
+}
+
+pub fn audit_github_actions_yaml(file_path: str, content: str) -> Vec<CiFinding> {
+  let findings: Vec<CiFinding> = []
+  let clean_low = ci_strip_yaml_comments(content).lower()
+  if !ci_is_rust_pipeline_clean(clean_low) {
+    return findings
+  }
+  let has_rust_cache = clean_low.contains("swatinem/rust-cache")
+    || clean_low.contains("useblacksmith/stickydisk")
+    || clean_low.contains("mozilla-actions/sccache-action")
+  let has_actions_cache = clean_low.contains("actions/cache")
+  let raw_low = content.lower()
+  let forbids_third_party = raw_low.contains("no third-party actions")
+    || raw_low.contains("no third party actions")
+
+  if !has_rust_cache && !has_actions_cache && !forbids_third_party {
+    findings.push(CiFinding {
+      provider: "github-actions",
+      file_path: file_path.clone(),
+      check_id: "CI_GHA_NO_RUST_CACHE",
+      severity: "HIGH",
+      title: "GitHub Actions Rust workflow has no built-in Cargo cache",
+      detail: "${file_path} runs Cargo without Swatinem/rust-cache or actions/cache, forcing full cold dependency compilation on every ephemeral runner.",
+      fix: "- uses: Swatinem/rust-cache@v2\n  with:\n    shared-key: \"rust-ci\"\n    cache-on-failure: true",
+    })
+  } else if has_actions_cache && !has_rust_cache {
+    let has_lock_key = clean_low.contains("cargo.lock")
+    let has_restore = clean_low.contains("restore-keys")
+    if !has_lock_key || !has_restore {
+      findings.push(CiFinding {
+        provider: "github-actions",
+        file_path: file_path.clone(),
+        check_id: "CI_GHA_CACHE_KEY_WEAK",
+        severity: "MED",
+        title: "GitHub Actions cache missing Cargo.lock key or restore-keys fallback",
+        detail: "${file_path} uses actions/cache without both hashFiles('**/Cargo.lock') and a restore-keys prefix ladder, causing unnecessary cold misses on lockfile updates.",
+        fix: "- uses: actions/cache@v4\n  with:\n    path: |\n      ~/.cargo/registry/index/\n      ~/.cargo/registry/cache/\n      ~/.cargo/git/db/\n      target/\n    key: $${{ runner.os }}-cargo-$${{ hashFiles('**/Cargo.lock') }}\n    restore-keys: |\n      $${{ runner.os }}-cargo-",
+      })
+    }
+  }
+
+  ci_append_common_incremental_findings(mut findings, "github-actions", file_path, clean_low)
+  findings
+}
+
+pub fn audit_azure_devops_yaml(file_path: str, content: str) -> Vec<CiFinding> {
+  let findings: Vec<CiFinding> = []
+  let clean_low = ci_strip_yaml_comments(content).lower()
+  if !ci_is_rust_pipeline_clean(clean_low) {
+    return findings
+  }
+  let has_cache_task = clean_low.contains("cache@2") || clean_low.contains("cache@1")
+
+  if !has_cache_task {
+    findings.push(CiFinding {
+      provider: "azure-devops",
+      file_path: file_path.clone(),
+      check_id: "CI_AZDO_NO_RUST_CACHE",
+      severity: "HIGH",
+      title: "Azure DevOps Rust pipeline has no built-in Cache@2 step",
+      detail: "${file_path} runs Cargo without the built-in Azure Pipelines Cache@2 task, causing full cold dependency compilation on every agent run.",
+      fix: "- task: Cache@2\n  displayName: Cache Cargo registry and target\n  inputs:\n    key: 'cargo | \"$(Agent.OS)\" | Cargo.lock'\n    restoreKeys: |\n      cargo | \"$(Agent.OS)\"\n    path: $(Pipeline.Workspace)/.cargo-cache",
+    })
+  } else {
+    let has_lock_key = clean_low.contains("cargo.lock")
+    let has_restore = clean_low.contains("restorekeys")
+    if !has_lock_key || !has_restore {
+      findings.push(CiFinding {
+        provider: "azure-devops",
+        file_path: file_path.clone(),
+        check_id: "CI_AZDO_CACHE_KEY_WEAK",
+        severity: "MED",
+        title: "Azure DevOps Cache@2 missing Cargo.lock key or restoreKeys fallback",
+        detail: "${file_path} uses Cache@2 without both Cargo.lock in key: and a restoreKeys: fallback prefix, reducing cache reuse across PRs.",
+        fix: "- task: Cache@2\n  inputs:\n    key: 'cargo | \"$(Agent.OS)\" | Cargo.lock'\n    restoreKeys: |\n      cargo | \"$(Agent.OS)\"\n    path: $(CARGO_HOME)",
+      })
+    }
+  }
+
+  ci_append_common_incremental_findings(mut findings, "azure-devops", file_path, clean_low)
+  findings
+}
+
+priv fn ci_collect_yaml_in_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
+  let out: Vec<str> = []
+  let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+  if entries_opt is .Some(entries) {
+    for ent in entries {
+      if ci_is_yaml_file(ent.name) {
+        out.push("${dir}/${ent.name}")
+      }
+    }
+  }
+  out
+}
+
+pub fn run_ci_audit_on_workspace(ws_dir: str) -> CiAuditReport needs { std.sys.Fs } {
+  let ws = if ws_dir.is_empty() { "." } else { ws_dir }
+  let gha_files = ci_collect_yaml_in_dir("${ws}/.github/workflows")
+  let azdo_files: Vec<str> = []
+  let root_candidates: Vec<str> = [
+    "${ws}/azure-pipelines.yml",
+    "${ws}/azure-pipelines.yaml",
+  ]
+  for cand in root_candidates {
+    let ex: Option<bool> = try std.sys.Fs.exists(cand)
+    if ex ?? false {
+      azdo_files.push(cand.clone())
+    }
+  }
+  let azdo_dirs: Vec<str> = [
+    "${ws}/.azure-pipelines",
+    "${ws}/.azuredevops",
+    "${ws}/pipelines",
+  ]
+  for d in azdo_dirs {
+    let found = ci_collect_yaml_in_dir(d)
+    for f in found {
+      azdo_files.push(f.clone())
+    }
+  }
+
+  let findings: Vec<CiFinding> = []
+  let rust_pipelines: u64 = 0
+
+  for f in gha_files {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(f)
+    if txt_opt is .Some(txt) {
+      if ci_is_rust_pipeline(txt) {
+        rust_pipelines += 1
+        let f_findings = audit_github_actions_yaml(f, txt)
+        for item in f_findings {
+          findings.push(item.clone())
+        }
+      }
+    }
+  }
+
+  for f in azdo_files {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(f)
+    if txt_opt is .Some(txt) {
+      if ci_is_rust_pipeline(txt) {
+        rust_pipelines += 1
+        let f_findings = audit_azure_devops_yaml(f, txt)
+        for item in f_findings {
+          findings.push(item.clone())
+        }
+      }
+    }
+  }
+
+  CiAuditReport {
+    workspace_dir: ws.clone(),
+    gha_files_scanned: gha_files.len(),
+    azdo_files_scanned: azdo_files.len(),
+    rust_pipelines_found: rust_pipelines,
+    findings: findings,
+  }
+}
+
+pub fn render_ci_audit_report(report: CiAuditReport, use_color: bool) -> str {
+  let out = std.bytes.Bytes.new()
+  let hdr = colorize("=== Built-In CI Cache Audit (GitHub Actions & Azure DevOps) ===", "1;36", use_color)
+  out.push_str("${hdr}\n")
+  out.push_str("Scanned: ${report.gha_files_scanned} GitHub Actions, ${report.azdo_files_scanned} Azure DevOps (${report.rust_pipelines_found} Rust pipelines)\n")
+  if report.rust_pipelines_found == 0 {
+    let info = colorize("No GitHub Actions or Azure DevOps Rust pipelines found in this workspace.", "90", use_color)
+    out.push_str("${info}\n")
+    return bytes_to_str(out)
+  }
+  if report.findings.is_empty() {
+    let ok = colorize("OK: All detected Rust CI pipelines use built-in caching cleanly.", "32", use_color)
+    out.push_str("${ok}\n")
+    return bytes_to_str(out)
+  }
+  for f in report.findings {
+    let code = if f.severity == "HIGH" { "31" } else if f.severity == "MED" { "33" } else { "36" }
+    let tag = colorize("[${f.severity}]", code, use_color)
+    out.push_str("\n${tag} ${f.check_id} (${f.provider}) - ${f.title}\n")
+    out.push_str("  File: ${f.file_path}\n")
+    out.push_str("  Why:  ${f.detail}\n")
+    out.push_str("  Fix:\n")
+    for line in f.fix.lines() {
+      out.push_str("    ${line}\n")
+    }
+  }
+  bytes_to_str(out)
+}
+

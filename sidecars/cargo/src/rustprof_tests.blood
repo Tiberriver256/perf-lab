@@ -1,0 +1,44 @@
+namespace rustprof
+
+// Unit tests for rustprof.blood JSON rendering and metadata audit error propagation.
+
+test "render_run_json_output and render_audit_json_output produce valid pretty JSON with trailing newline" {
+  let run_out = RunJsonOutput {
+    summary: RunSummary { total_events: 2, compile_invocations: 1, total_wall_us: 1_500_000 },
+    critical_path: CriticalPathReport { build_wall_us: 1_500_000 },
+    doctor: DoctorReport { workspace_dir: "/repo", health_score: 95 },
+    cargo_audit: .None,
+    ci_audit: CiAuditReport { gha_files_scanned: 1, rust_pipelines_found: 1 },
+  }
+  let run_json = render_run_json_output(run_out)
+  assert run_json.ends_with("\n")
+  assert run_json.contains("\"compile_invocations\": 1")
+  assert run_json.contains("\"health_score\": 95")
+
+  let audit_out = AuditJsonOutput {
+    doctor: DoctorReport { workspace_dir: "/repo", health_score: 88 },
+    cargo_audit: .None,
+    ci_audit: CiAuditReport { azdo_files_scanned: 1, rust_pipelines_found: 1 },
+  }
+  let audit_json = render_audit_json_output(audit_out)
+  assert audit_json.ends_with("\n")
+  assert audit_json.contains("\"health_score\": 88")
+  assert audit_json.contains("\"azdo_files_scanned\": 1")
+}
+
+test "load_metadata_file_audit propagates missing and invalid metadata file errors" {
+  provide { std.sys.MemFs() } {
+    let missing = load_metadata_file_audit("does-not-exist.json", [], .None, "", false)
+    assert missing is .Err(_)
+    if missing is .Err(msg) {
+      assert msg.contains("failed to read metadata file")
+    }
+
+    let _w = try std.sys.write_text("bad.json", "{not valid json")
+    let invalid = load_metadata_file_audit("bad.json", [], .None, "", false)
+    assert invalid is .Err(_)
+    if invalid is .Err(msg) {
+      assert msg.contains("failed to parse metadata file")
+    }
+  }
+}

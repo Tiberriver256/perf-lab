@@ -1,0 +1,408 @@
+namespace rustprof
+
+// Returns the numeric weight of a trace event for the requested flamegraph metric.
+pub fn event_metric_weight(ev: TraceEvent, metric: str) -> u64 {
+  match metric {
+    "time" => ev.duration_us,
+    "memory" => {
+      if ev.rss_kb > 0 {
+        ev.rss_kb
+      } else if ev.category == CAT_MEMORY {
+        ev.bytes / 1024
+      } else {
+        0
+      }
+    },
+    "disk" => {
+      let io_total = ev.read_bytes + ev.write_bytes
+      if io_total > 0 {
+        io_total
+      } else if ev.category == CAT_DISK {
+        ev.bytes
+      } else {
+        0
+      }
+    },
+    "net" => {
+      if ev.bytes > 0 {
+        ev.bytes
+      } else if ev.category == CAT_NET {
+        ev.read_bytes + ev.write_bytes
+      } else {
+        0
+      }
+    },
+    "syscalls" => ev.syscalls,
+    _ => 0,
+  }
+}
+
+priv fn build_stack_key(ev: TraceEvent) -> str {
+  let parts: Vec<str> = []
+  parts.push("cargo")
+
+  if !ev.crate_name.is_empty() && !ev.stage.is_empty() {
+    parts.push("${ev.crate_name}(${ev.stage})")
+  } else if !ev.crate_name.is_empty() {
+    parts.push(ev.crate_name.clone())
+  } else if !ev.stage.is_empty() {
+    parts.push(ev.stage.clone())
+  }
+
+  if !ev.category.is_empty() {
+    parts.push(ev.category.clone())
+  }
+
+  if !ev.operation.is_empty() {
+    parts.push(ev.operation.clone())
+  }
+
+  join_strs(parts, ";")
+}
+
+// Aggregates identical stacks into sorted Brendan Gregg folded-stack lines.
+pub fn build_folded_stacks(events: Vec<TraceEvent>, metric: str) -> str {
+  let agg: Map<str, u64> = Map.new()
+
+  for ev in events {
+    let w = event_metric_weight(ev, metric)
+    if w == 0 {
+      continue
+    }
+    let key = build_stack_key(ev)
+    let prev = agg.lookup(key) ?? 0
+    agg.insert(key, prev + w)
+  }
+
+  if agg.len() == 0 {
+    return ""
+  }
+
+  let keys: Vec<str> = []
+  for k in agg.keys_view() {
+    keys.push(k.clone())
+  }
+  keys.sort()
+
+  let out = std.bytes.Bytes.new()
+  for k in keys {
+    let w = agg.lookup(k) ?? 0
+    out.push_str(k)
+    out.push_byte(' ')
+    out.push_u64(w)
+    out.push_byte('\n')
+  }
+  bytes_to_str(out)
+}
+
+priv struct FoldedEntry {
+  stack: str = "",
+  frames: Vec<str> = [],
+  weight: u64 = 0,
+}
+
+
+priv fn hash_str(s: str) -> u64 {
+  let h: u64 = 5381
+  let n = s.len()
+  for i in 0..n {
+    let b = s.byte(i).to_u64()
+    h = (((h * 33) % 1000000007) ^ b) % 1000000007
+  }
+  h
+}
+
+priv fn frame_color(name: str, metric: str) -> str {
+  let h = hash_str(name)
+  let idx = h % 6
+  match metric {
+    "time" => {
+      match idx {
+        0 => "#f97316",
+        1 => "#fb923c",
+        2 => "#ef4444",
+        3 => "#f59e0b",
+        4 => "#ea580c",
+        _ => "#fbbf24",
+      }
+    },
+    "memory" => {
+      match idx {
+        0 => "#8b5cf6",
+        1 => "#6366f1",
+        2 => "#3b82f6",
+        3 => "#7c3aed",
+        4 => "#60a5fa",
+        _ => "#a78bfa",
+      }
+    },
+    "disk" => {
+      match idx {
+        0 => "#10b981",
+        1 => "#14b8a6",
+        2 => "#059669",
+        3 => "#2dd4bf",
+        4 => "#34d399",
+        _ => "#0d9488",
+      }
+    },
+    "net" => {
+      match idx {
+        0 => "#f59e0b",
+        1 => "#eab308",
+        2 => "#d97706",
+        3 => "#facc15",
+        4 => "#fbbf24",
+        _ => "#ca8a04",
+      }
+    },
+    _ => {
+      match idx {
+        0 => "#38bdf8",
+        1 => "#0ea5e9",
+        2 => "#22d3ee",
+        3 => "#64748b",
+        4 => "#94a3b8",
+        _ => "#0284c7",
+      }
+    },
+  }
+}
+
+priv fn legend_swatch(metric: str) -> str {
+  match metric {
+    "time" => "#f97316",
+    "memory" => "#8b5cf6",
+    "disk" => "#10b981",
+    "net" => "#f59e0b",
+    _ => "#38bdf8",
+  }
+}
+
+priv fn format_metric_value(val: u64, metric: str) -> str {
+  match metric {
+    "time" => format_duration_us(val),
+    "memory" => format_bytes(val * 1024),
+    "disk" => format_bytes(val),
+    "net" => format_bytes(val),
+    "syscalls" => "${val} syscalls",
+    _ => "${val}",
+  }
+}
+
+priv fn format_pct(part: u64, total: u64) -> str {
+  if total == 0 {
+    return "0.0%"
+  }
+  let tenths = (part * 1000) / total
+  let whole = tenths / 10
+  let frac = tenths % 10
+  "${whole}.${frac}%"
+}
+
+priv fn parse_folded_line(line: str) -> Option<FoldedEntry> {
+  let trimmed = line.trim()
+  if trimmed.is_empty() {
+    return .None
+  }
+  let n = trimmed.len()
+  let last_space: u64 = 0
+  let found = false
+  for i in 0..n {
+    if trimmed.byte(i) == ' ' {
+      last_space = i
+      found = true
+    }
+  }
+  if !found || last_space == 0 || last_space + 1 >= n {
+    return .None
+  }
+  let stack_part = trimmed[0..last_space].trim()
+  let weight_part = trimmed[(last_space + 1)..n].trim()
+  if stack_part.is_empty() || weight_part.is_empty() {
+    return .None
+  }
+  let weight = std.num.parse_u64(weight_part) catch {
+    std.Malformed { .. } => return .None,
+    std.Overflow => return .None,
+  }
+  if weight == 0 {
+    return .None
+  }
+  let raw_frames = stack_part.split(";")
+  let frames: Vec<str> = []
+  for f in raw_frames {
+    let ft = f.trim()
+    if !ft.is_empty() {
+      frames.push(ft)
+    }
+  }
+  if frames.is_empty() {
+    return .None
+  }
+  .Some(FoldedEntry {
+    stack: stack_part,
+    frames: move frames,
+    weight: weight,
+  })
+}
+
+priv fn same_prefix_at(a: FoldedEntry, b: FoldedEntry, depth: u64) -> bool {
+  if a.frames.len() <= depth || b.frames.len() <= depth {
+    return false
+  }
+  for i in 0..=depth {
+    if a.frames[i] != b.frames[i] {
+      return false
+    }
+  }
+  true
+}
+
+priv fn clip_label(label: str, rect_w: u64) -> str {
+  if rect_w < 32 {
+    return ""
+  }
+  let max_chars = (rect_w - 10) / 7
+  if max_chars < 3 {
+    return ""
+  }
+  if label.len() <= max_chars {
+    return label.clone()
+  }
+  let keep = max_chars - 2
+  let safe = label.floor_char_boundary(keep)
+  "${label[0..safe]}.."
+}
+
+priv fn render_empty_svg(title: str, metric: str) -> str {
+  let esc_title = html_escape(title)
+  let esc_metric = html_escape(metric)
+  let swatch = legend_swatch(metric)
+  let out = std.bytes.Bytes.new()
+  out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1200 220\" width=\"1200\" height=\"220\">\n")
+  out.push_str("  <rect x=\"0\" y=\"0\" width=\"1200\" height=\"220\" rx=\"8\" fill=\"#0f172a\" />\n")
+  out.push_str("  <text x=\"24\" y=\"34\" font-family=\"ui-sans-serif, system-ui, sans-serif\" font-size=\"18\" font-weight=\"700\" fill=\"#f8fafc\">${esc_title}</text>\n")
+  out.push_str("  <rect x=\"24\" y=\"48\" width=\"10\" height=\"10\" rx=\"2\" fill=\"${swatch}\" />\n")
+  out.push_str("  <text x=\"40\" y=\"57\" font-family=\"ui-monospace, SFMono-Regular, Menlo, monospace\" font-size=\"12\" fill=\"#94a3b8\">metric: ${esc_metric} | total: 0</text>\n")
+  out.push_str("  <rect x=\"24\" y=\"84\" width=\"1152\" height=\"104\" rx=\"6\" fill=\"#1e293b\" stroke=\"#334155\" stroke-width=\"1\" />\n")
+  out.push_str("  <text x=\"600\" y=\"138\" text-anchor=\"middle\" font-family=\"ui-sans-serif, system-ui, sans-serif\" font-size=\"14\" fill=\"#cbd5e1\">No flamegraph samples available for metric &quot;${esc_metric}&quot;</text>\n")
+  out.push_str("</svg>\n")
+  bytes_to_str(out)
+}
+
+priv fn append_frame_svg(
+  mut out: std.bytes.Bytes,
+  name: str,
+  metric: str,
+  x: u64,
+  y: u64,
+  w: u64,
+  h: u64,
+  weight: u64,
+  total: u64,
+) {
+  let fill = frame_color(name, metric)
+  let esc_name = html_escape(name)
+  let val_str = html_escape(format_metric_value(weight, metric))
+  let pct_str = format_pct(weight, total)
+  out.push_str("  <g>\n")
+  out.push_str("    <title>${esc_name} (${val_str}, ${pct_str})</title>\n")
+  out.push_str("    <rect x=\"${x}\" y=\"${y}\" width=\"${w}\" height=\"${h}\" rx=\"2\" fill=\"${fill}\" stroke=\"#0f172a\" stroke-width=\"0.75\" />\n")
+  let clipped = clip_label(name, w)
+  if !clipped.is_empty() {
+    let esc_label = html_escape(clipped)
+    let tx = x + 5
+    let ty = y + 15
+    out.push_str("    <text x=\"${tx}\" y=\"${ty}\" font-family=\"ui-monospace, SFMono-Regular, Menlo, monospace\" font-size=\"11\" fill=\"#0f172a\">${esc_label}</text>\n")
+  }
+  out.push_str("  </g>\n")
+}
+
+// Renders a standalone dark-mode friendly SVG flamegraph from folded-stack lines.
+pub fn render_flamegraph_svg(folded: str, title: str, metric: str) -> str {
+  let entries: Vec<FoldedEntry> = []
+  let total_weight: u64 = 0
+  let max_depth: u64 = 0
+
+  for line in folded.lines() {
+    if parse_folded_line(line) is .Some(entry) {
+      let d = entry.frames.len()
+      if d > max_depth {
+        max_depth = d
+      }
+      total_weight += entry.weight
+      entries.push(move entry)
+    }
+  }
+
+  if entries.is_empty() || total_weight == 0 {
+    return render_empty_svg(title, metric)
+  }
+
+  entries.sort_by { a, b =>
+    if a.stack < b.stack {
+      .Less
+    } else if a.stack > b.stack {
+      .Greater
+    } else {
+      .Equal
+    }
+  }
+
+  let width: u64 = 1200
+  let pad_x: u64 = 16
+  let chart_w: u64 = width - (pad_x * 2)
+  let header_h: u64 = 74
+  let row_h: u64 = 22
+  let footer_h: u64 = 32
+  let chart_h: u64 = max_depth * row_h
+  let height: u64 = header_h + chart_h + footer_h
+  let esc_title = html_escape(title)
+  let esc_metric = html_escape(metric)
+  let swatch = legend_swatch(metric)
+  let total_str = html_escape(format_metric_value(total_weight, metric))
+  let samples = entries.len()
+
+  let out = std.bytes.Bytes.new()
+  out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${width} ${height}\" width=\"${width}\" height=\"${height}\">\n")
+  out.push_str("  <rect x=\"0\" y=\"0\" width=\"${width}\" height=\"${height}\" rx=\"8\" fill=\"#0f172a\" />\n")
+  out.push_str("  <text x=\"${pad_x}\" y=\"32\" font-family=\"ui-sans-serif, system-ui, sans-serif\" font-size=\"18\" font-weight=\"700\" fill=\"#f8fafc\">${esc_title}</text>\n")
+  out.push_str("  <rect x=\"${pad_x}\" y=\"45\" width=\"10\" height=\"10\" rx=\"2\" fill=\"${swatch}\" />\n")
+  out.push_str("  <text x=\"${pad_x + 16}\" y=\"54\" font-family=\"ui-monospace, SFMono-Regular, Menlo, monospace\" font-size=\"12\" fill=\"#94a3b8\">metric: ${esc_metric} | total: ${total_str} | stacks: ${samples} | max depth: ${max_depth}</text>\n")
+  out.push_str("  <text x=\"${width - pad_x}\" y=\"54\" text-anchor=\"end\" font-family=\"ui-sans-serif, system-ui, sans-serif\" font-size=\"11\" fill=\"#64748b\">hover frames for details</text>\n")
+
+  let n = entries.len()
+  for depth in 0..max_depth {
+    let y = header_h + ((max_depth - 1 - depth) * row_h)
+    let cum: u64 = 0
+    let idx: u64 = 0
+    while idx < n {
+      let cur = entries[idx]
+      if cur.frames.len() <= depth {
+        cum += cur.weight
+        idx += 1
+        continue
+      }
+      let run_start = cum
+      let run_weight = cur.weight
+      let frame_name = cur.frames[depth].clone()
+      let j = idx + 1
+      while j < n && same_prefix_at(cur, entries[j], depth) {
+        run_weight += entries[j].weight
+        j += 1
+      }
+      let x0 = pad_x + (run_start * chart_w) / total_weight
+      let x1 = pad_x + ((run_start + run_weight) * chart_w) / total_weight
+      let rect_w = if x1 > x0 { x1 - x0 } else { 1 }
+      append_frame_svg(mut out, frame_name, metric, x0, y, rect_w, row_h - 2, run_weight, total_weight)
+      cum = run_start + run_weight
+      idx = j
+    }
+  }
+
+  let fy = height - 12
+  out.push_str("  <text x=\"${pad_x}\" y=\"${fy}\" font-family=\"ui-sans-serif, system-ui, sans-serif\" font-size=\"11\" fill=\"#64748b\">rustprof flamegraph (folded-stack layout, bottom-up root at base)</text>\n")
+  out.push_str("</svg>\n")
+  bytes_to_str(out)
+}

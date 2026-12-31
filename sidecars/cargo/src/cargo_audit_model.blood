@@ -1,0 +1,279 @@
+namespace rustprof
+
+// Cargo metadata models, audit report types, metadata loader, and sorters.
+
+
+// Cargo dependency graph, blast-radius, and misplaced-dependency observatory.
+// Built to surface workspace build issues like normal [dependencies] that are
+// only referenced in #[cfg(test)] (pulling large transitive subtrees like wgpu
+// into non-test builds), duplicate semver crates, and proc-macro / build.rs
+// serialization bottlenecks.
+
+@derive(std.Json)
+pub struct CargoDep {
+  pub name: str = "",
+  pub kind: Option<str> = .None,
+  pub rename: Option<str> = .None,
+  pub target: Option<str> = .None,
+  pub optional: bool = false,
+  pub uses_default_features: bool = true,
+  pub features: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct CargoTarget {
+  pub name: str = "",
+  pub kind: Vec<str> = [],
+  pub src_path: str = "",
+}
+
+@derive(std.Json)
+pub struct CargoPackage {
+  pub id: str = "",
+  pub name: str = "",
+  pub version: str = "",
+  pub manifest_path: str = "",
+  pub dependencies: Vec<CargoDep> = [],
+  pub targets: Vec<CargoTarget> = [],
+  pub features: Map<str, Vec<str>> = Map.new(),
+}
+
+@derive(std.Json)
+pub struct CargoResolveDepKind {
+  pub kind: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct CargoResolveDep {
+  pub name: str = "",
+  pub pkg: str = "",
+  pub dep_kinds: Vec<CargoResolveDepKind> = [],
+}
+
+@derive(std.Json)
+pub struct CargoResolveNode {
+  pub id: str = "",
+  pub deps: Vec<CargoResolveDep> = [],
+  pub features: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct CargoResolve {
+  pub nodes: Vec<CargoResolveNode> = [],
+}
+
+@derive(std.Json)
+pub struct CargoMetadata {
+  pub packages: Vec<CargoPackage> = [],
+  pub workspace_members: Vec<str> = [],
+  pub workspace_root: str = "",
+  pub resolve: Option<CargoResolve> = .None,
+}
+
+@derive(std.Json, std.Eq)
+pub struct DepFinding {
+  pub severity: str = "HIGH",
+  pub kind: str = "TEST_ONLY_DEP",
+  pub workspace_crate: str = "",
+  pub dependency: str = "",
+  pub dep_ident: str = "",
+  pub exclusive_crates: u64 = 0,
+  pub subtree_crates: u64 = 0,
+  pub exclusive_time_us: u64 = 0,
+  pub exclusive_rss_kb: u64 = 0,
+  pub prod_refs: u64 = 0,
+  pub test_refs: u64 = 0,
+  pub recommendation: str = "",
+  pub manifest_path: str = "",
+  pub manifest_line: u64 = 0,
+  pub manifest_entry: str = "",
+  pub ref_locations: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct HeavyDepEntry {
+  pub workspace_crate: str = "",
+  pub dependency: str = "",
+  pub exclusive_crates: u64 = 0,
+  pub subtree_crates: u64 = 0,
+  pub exclusive_time_us: u64 = 0,
+  pub exclusive_rss_kb: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct DuplicateCrate {
+  pub name: str = "",
+  pub version_count: u64 = 0,
+  pub versions: Vec<str> = [],
+  pub version_users: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct BottleneckCrate {
+  pub name: str = "",
+  pub version: str = "",
+  pub kind: str = "",
+  pub downstream_crates: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct FeatureBloatEntry {
+  pub name: str = "",
+  pub version: str = "",
+  pub feature_count: u64 = 0,
+  pub features: Vec<str> = [],
+}
+
+@derive(std.Json, std.Eq)
+pub struct CrateLocEntry {
+  pub crate_name: str = "",
+  pub rs_files: u64 = 0,
+  pub loc: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct DeriveBloatEntry {
+  pub crate_name: str = "",
+  pub json_schema_count: u64 = 0,
+  pub serialize_count: u64 = 0,
+  pub deserialize_count: u64 = 0,
+  pub total_count: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct CargoAuditReport {
+  pub workspace_crates: u64 = 0,
+  pub resolved_packages: u64 = 0,
+  pub findings: Vec<DepFinding> = [],
+  pub heavy_deps: Vec<HeavyDepEntry> = [],
+  pub duplicates: Vec<DuplicateCrate> = [],
+  pub bottlenecks: Vec<BottleneckCrate> = [],
+  pub feature_bloat: Vec<FeatureBloatEntry> = [],
+  pub crate_loc: Vec<CrateLocEntry> = [],
+  pub derive_bloat: Vec<DeriveBloatEntry> = [],
+}
+
+pub fn parse_cargo_metadata(json_text: str) -> Result<CargoMetadata, str> {
+  let decoded = try std.json.decode<CargoMetadata>(json_text)
+  match move decoded {
+    .Ok(meta) => .Ok(meta),
+    .Err(bad) => .Err("failed to parse cargo metadata JSON: ${bad.format()}"),
+  }
+}
+
+pub fn sort_findings_desc(mut items: Vec<DepFinding>) {
+  items.sort_by { a, b =>
+    if a.severity != b.severity {
+      if a.severity == "HIGH" { Ordering.Less } else if b.severity == "HIGH" { Ordering.Greater } else { Ordering.Equal }
+    } else if a.exclusive_crates > b.exclusive_crates {
+      Ordering.Less
+    } else if a.exclusive_crates < b.exclusive_crates {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+}
+
+pub fn sort_heavy_deps_desc(mut items: Vec<HeavyDepEntry>) {
+  items.sort_by { a, b =>
+    if a.exclusive_crates > b.exclusive_crates {
+      Ordering.Less
+    } else if a.exclusive_crates < b.exclusive_crates {
+      Ordering.Greater
+    } else if a.subtree_crates > b.subtree_crates {
+      Ordering.Less
+    } else if a.subtree_crates < b.subtree_crates {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+}
+
+pub fn sort_bottlenecks_desc(mut items: Vec<BottleneckCrate>) {
+  items.sort_by { a, b =>
+    if a.downstream_crates > b.downstream_crates {
+      Ordering.Less
+    } else if a.downstream_crates < b.downstream_crates {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+}
+
+pub fn sort_duplicates_desc(mut items: Vec<DuplicateCrate>) {
+  items.sort_by { a, b =>
+    if a.version_count > b.version_count {
+      Ordering.Less
+    } else if a.version_count < b.version_count {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+}
+
+pub fn ca_sort_feature_bloat_desc(mut items: Vec<FeatureBloatEntry>) {
+  items.sort_by { a, b =>
+    if a.feature_count > b.feature_count {
+      Ordering.Less
+    } else if a.feature_count < b.feature_count {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+}
+
+pub fn ca_sort_crate_loc_desc(mut items: Vec<CrateLocEntry>) {
+  items.sort_by { a, b =>
+    if a.loc > b.loc {
+      Ordering.Less
+    } else if a.loc < b.loc {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+}
+
+pub fn ca_sort_derive_bloat_desc(mut items: Vec<DeriveBloatEntry>) {
+  items.sort_by { a, b =>
+    if a.total_count > b.total_count {
+      Ordering.Less
+    } else if a.total_count < b.total_count {
+      Ordering.Greater
+    } else if a.json_schema_count > b.json_schema_count {
+      Ordering.Less
+    } else if a.json_schema_count < b.json_schema_count {
+      Ordering.Greater
+    } else {
+      Ordering.Equal
+    }
+  }
+}
+
+pub fn run_cargo_metadata_cmd(manifest_dir: str) -> Result<str, str> needs { std.sys.Process } {
+  let cmd = std.sys.command("cargo")
+  cmd.args = ["metadata", "--format-version", "1"]
+  if !manifest_dir.is_empty() {
+    cmd.cwd = manifest_dir.clone()
+  }
+  // Allow up to 64 MiB for large workspaces like solidcraft
+  let out_res = try std.sys.run_bytes(cmd, 67_108_864)
+  match move out_res {
+    .Err(e) => .Err("failed to run `cargo metadata`: ${e.path}"),
+    .Ok(out) => {
+      let text_opt: Option<str> = try std.text.from_utf8(out.stdout.clone())
+      if text_opt is .Some(txt) && !txt.is_empty() {
+        return .Ok(txt)
+      }
+      let err_opt: Option<str> = try std.text.from_utf8(out.stderr.clone())
+      let err_msg = err_opt ?? "unknown cargo metadata error"
+      .Err("cargo metadata produced no output: ${err_msg}")
+    },
+  }
+}
+

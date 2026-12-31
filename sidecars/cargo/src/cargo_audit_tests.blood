@@ -1,0 +1,865 @@
+namespace rustprof
+
+test "scan_rust_source_refs separates prod code from cfg(test) blocks and comments" {
+  let src = """
+use serde_json::Value;
+// viewport_gpu::init() should be ignored in comments
+pub fn run() -> Value {
+  serde_json::json!({})
+}
+
+#[cfg(test)]
+mod tests {
+  use solidcraft_viewport_gpu::Renderer;
+  #[test]
+  fn renders() {
+    let _ = Renderer::new();
+  }
+}
+"""
+  let serde_counts = scan_rust_source_refs(src, "serde_json", false)
+  assert serde_counts.0 == 2
+  assert serde_counts.1 == 0
+
+  let gpu_counts = scan_rust_source_refs(src, "solidcraft_viewport_gpu", false)
+  assert gpu_counts.0 == 0
+  assert gpu_counts.1 == 1
+}
+
+test "analyze_cargo_metadata computes exclusive blast radius, duplicates, and bottlenecks" {
+  let sample_json = """
+{
+  "packages": [
+    {
+      "id": "ws-mcp",
+      "name": "solidcraft-mcp",
+      "version": "0.1.0",
+      "manifest_path": "",
+      "dependencies": [
+        { "name": "solidcraft-viewport-gpu", "kind": null, "optional": false },
+        { "name": "serde", "kind": null, "optional": false }
+      ],
+      "targets": [{ "name": "solidcraft-mcp", "kind": ["lib"], "src_path": "" }]
+    },
+    {
+      "id": "ws-gpu",
+      "name": "solidcraft-viewport-gpu",
+      "version": "0.1.0",
+      "manifest_path": "",
+      "dependencies": [
+        { "name": "wgpu", "kind": null, "optional": false },
+        { "name": "serde", "kind": null, "optional": false }
+      ],
+      "targets": [{ "name": "solidcraft-viewport-gpu", "kind": ["lib"], "src_path": "" }]
+    },
+    {
+      "id": "wgpu-1",
+      "name": "wgpu",
+      "version": "24.0.0",
+      "manifest_path": "",
+      "dependencies": [
+        { "name": "naga", "kind": null, "optional": false }
+      ],
+      "targets": [{ "name": "wgpu", "kind": ["lib"], "src_path": "" }]
+    },
+    {
+      "id": "naga-1",
+      "name": "naga",
+      "version": "24.0.0",
+      "manifest_path": "",
+      "dependencies": [],
+      "targets": [{ "name": "naga", "kind": ["lib"], "src_path": "" }]
+    },
+    {
+      "id": "serde-1",
+      "name": "serde",
+      "version": "1.0.200",
+      "manifest_path": "",
+      "dependencies": [
+        { "name": "serde_derive", "kind": null, "optional": false }
+      ],
+      "targets": [{ "name": "serde", "kind": ["lib"], "src_path": "" }]
+    },
+    {
+      "id": "serde-derive-1",
+      "name": "serde_derive",
+      "version": "1.0.200",
+      "manifest_path": "",
+      "dependencies": [
+        { "name": "syn", "kind": null, "optional": false }
+      ],
+      "targets": [{ "name": "serde_derive", "kind": ["proc-macro"], "src_path": "" }]
+    },
+    {
+      "id": "syn-1",
+      "name": "syn",
+      "version": "1.0.109",
+      "manifest_path": "",
+      "dependencies": [],
+      "targets": [{ "name": "syn", "kind": ["lib"], "src_path": "" }]
+    },
+    {
+      "id": "syn-2",
+      "name": "syn",
+      "version": "2.0.90",
+      "manifest_path": "",
+      "dependencies": [],
+      "targets": [{ "name": "syn", "kind": ["lib"], "src_path": "" }]
+    }
+  ],
+  "workspace_members": ["ws-mcp", "ws-gpu"],
+  "resolve": {
+    "nodes": [
+      {
+        "id": "ws-mcp",
+        "deps": [
+          { "name": "solidcraft_viewport_gpu", "pkg": "ws-gpu", "dep_kinds": [{ "kind": null }] },
+          { "name": "serde", "pkg": "serde-1", "dep_kinds": [{ "kind": null }] }
+        ],
+        "features": []
+      },
+      {
+        "id": "ws-gpu",
+        "deps": [
+          { "name": "wgpu", "pkg": "wgpu-1", "dep_kinds": [{ "kind": null }] },
+          { "name": "serde", "pkg": "serde-1", "dep_kinds": [{ "kind": null }] }
+        ],
+        "features": []
+      },
+      {
+        "id": "wgpu-1",
+        "deps": [
+          { "name": "naga", "pkg": "naga-1", "dep_kinds": [{ "kind": null }] }
+        ],
+        "features": []
+      },
+      { "id": "naga-1", "deps": [], "features": [] },
+      {
+        "id": "serde-1",
+        "deps": [
+          { "name": "serde_derive", "pkg": "serde-derive-1", "dep_kinds": [{ "kind": null }] }
+        ],
+        "features": []
+      },
+      {
+        "id": "serde-derive-1",
+        "deps": [
+          { "name": "syn", "pkg": "syn-2", "dep_kinds": [{ "kind": null }] }
+        ],
+        "features": []
+      },
+      { "id": "syn-1", "deps": [], "features": [] },
+      { "id": "syn-2", "deps": [], "features": [] }
+    ]
+  }
+}
+"""
+  let parsed = parse_cargo_metadata(sample_json)
+  assert parsed is .Ok(_)
+  if parsed is .Ok(meta) {
+    let trace_evs: Vec<TraceEvent> = [
+      TraceEvent { crate_name: "wgpu", category: CAT_COMPILE, duration_us: 4_500_000, rss_kb: 512_000 },
+      TraceEvent { crate_name: "naga", category: CAT_COMPILE, duration_us: 2_500_000, rss_kb: 300_000 },
+    ]
+    let rep = provide { std.sys.MemFs() } { analyze_cargo_metadata(meta, "solidcraft-mcp", false, trace_evs, .None) }
+    assert rep.resolved_packages == 8
+    assert rep.duplicates.len() == 1
+    assert rep.duplicates[0].name == "syn"
+    assert rep.duplicates[0].version_count == 2
+    assert rep.bottlenecks.len() == 1
+    assert rep.bottlenecks[0].name == "serde_derive"
+    assert rep.bottlenecks[0].kind == "proc-macro"
+    assert rep.bottlenecks[0].downstream_crates == 3
+
+    // solidcraft-mcp -> solidcraft-viewport-gpu exclusively pulls in {ws-gpu, wgpu, naga} = 3 crates
+    assert !rep.heavy_deps.is_empty()
+    assert rep.heavy_deps[0].dependency == "solidcraft-viewport-gpu"
+    assert rep.heavy_deps[0].exclusive_crates == 3
+    assert rep.heavy_deps[0].exclusive_time_us == 7_000_000
+
+    let txt = render_cargo_audit_report(rep, 10)
+    assert txt.contains("solidcraft-viewport-gpu")
+    assert txt.contains("serde_derive")
+    assert txt.contains("syn (2x)")
+    assert txt.contains("2.0.90 <- [solidcraft-mcp, solidcraft-viewport-gpu]")
+  }
+}
+
+test "tokenize_rust_source_idents handles nested block comments, strings, char literals, and stacked cfg(test) attributes" {
+  let src = """
+use real_dep::Thing;
+/* outer comment fake_a::foo()
+   /* nested comment fake_b::bar() */
+   still commented fake_c::baz()
+*/
+pub fn make() -> &'static str {
+  let _open = '{';
+  let _close = '}';
+  let _s = "quoted fake_str::x() \"escaped\" // not a comment";
+  real_dep::build()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[allow(unused_imports)]
+mod tests {
+  use test_only_crate::Helper;
+  #[test]
+  fn works() {
+    let _ = Helper::new();
+  }
+}
+
+pub fn after_tests() {
+  after_dep::run();
+}
+"""
+  let maps = tokenize_rust_source_idents(src, false)
+  let prod = maps.0
+  let tests = maps.1
+
+  let rd_p: Option<u64> = try prod.get("real_dep")
+  let rd_t: Option<u64> = try tests.get("real_dep")
+  assert (rd_p ?? 0) == 2
+  assert (rd_t ?? 0) == 0
+
+  let fa_p: Option<u64> = try prod.get("fake_a")
+  let fb_p: Option<u64> = try prod.get("fake_b")
+  let fc_p: Option<u64> = try prod.get("fake_c")
+  let fs_p: Option<u64> = try prod.get("fake_str")
+  assert (fa_p ?? 0) == 0
+  assert (fb_p ?? 0) == 0
+  assert (fc_p ?? 0) == 0
+  assert (fs_p ?? 0) == 0
+
+  let td_p: Option<u64> = try prod.get("test_only_crate")
+  let td_t: Option<u64> = try tests.get("test_only_crate")
+  assert (td_p ?? 0) == 0
+  assert (td_t ?? 0) == 1
+
+  let ad_p: Option<u64> = try prod.get("after_dep")
+  let ad_t: Option<u64> = try tests.get("after_dep")
+  assert (ad_p ?? 0) == 1
+  assert (ad_t ?? 0) == 0
+
+  // Whole file marked with #![cfg(test)]
+  let inner_src = """
+#![cfg(test)]
+use whole_test_dep::Mock;
+fn t() { Mock::go(); }
+"""
+  let inner_counts = scan_rust_source_refs(inner_src, "whole_test_dep", false)
+  assert inner_counts.0 == 0
+  assert inner_counts.1 == 1
+}
+
+test "analyze_cargo_metadata reports feature_bloat and respects resolve.deps[].name, target cfg, and feature forwarding" {
+  let sample_json = """
+{
+  "packages": [
+    {
+      "id": "ws-app",
+      "name": "app",
+      "version": "0.1.0",
+      "manifest_path": "/ws/app/Cargo.toml",
+      "dependencies": [
+        { "name": "solidcraft-feature-frames", "kind": null, "optional": false },
+        { "name": "only-test-dep", "kind": null, "optional": false },
+        { "name": "macos-only-dep", "kind": null, "target": "cfg(target_os = \\"macos\\")", "optional": false },
+        { "name": "feat-fwd-dep", "kind": null, "optional": false }
+      ],
+      "targets": [{ "name": "app", "kind": ["lib"], "src_path": "/ws/app/src/lib.rs" }],
+      "features": {
+        "fwd": ["dep:feat-fwd-dep"]
+      }
+    },
+    {
+      "id": "pkg-frames",
+      "name": "solidcraft-feature-frames",
+      "version": "0.1.0",
+      "manifest_path": "",
+      "dependencies": [],
+      "targets": [{ "name": "custom_frames", "kind": ["lib"], "src_path": "" }],
+      "features": {}
+    },
+    {
+      "id": "pkg-test",
+      "name": "only-test-dep",
+      "version": "0.1.0",
+      "manifest_path": "",
+      "dependencies": [],
+      "targets": [{ "name": "only_test_dep", "kind": ["lib"], "src_path": "" }],
+      "features": {}
+    },
+    {
+      "id": "pkg-macos",
+      "name": "macos-only-dep",
+      "version": "0.1.0",
+      "manifest_path": "",
+      "dependencies": [
+        { "name": "m1", "kind": null, "optional": false },
+        { "name": "m2", "kind": null, "optional": false },
+        { "name": "m3", "kind": null, "optional": false }
+      ],
+      "targets": [{ "name": "macos_only_dep", "kind": ["lib"], "src_path": "" }],
+      "features": {}
+    },
+    {
+      "id": "pkg-fwd",
+      "name": "feat-fwd-dep",
+      "version": "0.1.0",
+      "manifest_path": "",
+      "dependencies": [
+        { "name": "m1", "kind": null, "optional": false },
+        { "name": "m2", "kind": null, "optional": false },
+        { "name": "m3", "kind": null, "optional": false }
+      ],
+      "targets": [{ "name": "feat_fwd_dep", "kind": ["lib"], "src_path": "" }],
+      "features": {}
+    },
+    { "id": "pkg-m1", "name": "m1", "version": "1.0.0", "manifest_path": "", "dependencies": [], "targets": [{ "name": "m1", "kind": ["lib"], "src_path": "" }], "features": {} },
+    { "id": "pkg-m2", "name": "m2", "version": "1.0.0", "manifest_path": "", "dependencies": [], "targets": [{ "name": "m2", "kind": ["lib"], "src_path": "" }], "features": {} },
+    { "id": "pkg-m3", "name": "m3", "version": "1.0.0", "manifest_path": "", "dependencies": [], "targets": [{ "name": "m3", "kind": ["lib"], "src_path": "" }], "features": {} }
+  ],
+  "workspace_members": ["ws-app"],
+  "resolve": {
+    "nodes": [
+      {
+        "id": "ws-app",
+        "deps": [
+          { "name": "custom_frames", "pkg": "pkg-frames", "dep_kinds": [{ "kind": null }] },
+          { "name": "only_test_dep", "pkg": "pkg-test", "dep_kinds": [{ "kind": null }] },
+          { "name": "macos_only_dep", "pkg": "pkg-macos", "dep_kinds": [{ "kind": null }] },
+          { "name": "feat_fwd_dep", "pkg": "pkg-fwd", "dep_kinds": [{ "kind": null }] }
+        ],
+        "features": ["f1", "f2", "f3", "f4"]
+      },
+      { "id": "pkg-frames", "deps": [], "features": ["default", "a", "b", "c", "d", "e"] },
+      { "id": "pkg-test", "deps": [], "features": ["default", "x"] },
+      { "id": "pkg-macos", "deps": [
+        { "name": "m1", "pkg": "pkg-m1", "dep_kinds": [{ "kind": null }] },
+        { "name": "m2", "pkg": "pkg-m2", "dep_kinds": [{ "kind": null }] },
+        { "name": "m3", "pkg": "pkg-m3", "dep_kinds": [{ "kind": null }] }
+      ], "features": [] },
+      { "id": "pkg-fwd", "deps": [
+        { "name": "m1", "pkg": "pkg-m1", "dep_kinds": [{ "kind": null }] },
+        { "name": "m2", "pkg": "pkg-m2", "dep_kinds": [{ "kind": null }] },
+        { "name": "m3", "pkg": "pkg-m3", "dep_kinds": [{ "kind": null }] }
+      ], "features": [] },
+      { "id": "pkg-m1", "deps": [], "features": [] },
+      { "id": "pkg-m2", "deps": [], "features": [] },
+      { "id": "pkg-m3", "deps": [], "features": [] }
+    ]
+  }
+}
+"""
+  let parsed = parse_cargo_metadata(sample_json)
+  assert parsed is .Ok(_)
+  if parsed is .Ok(meta) {
+    let rep = provide { std.sys.MemFs() } {
+      let d_res = try std.sys.Fs.make_dir_all("/ws/app/src")
+      assert d_res.is_ok()
+      let w_res = try std.sys.write_text("/ws/app/src/lib.rs", """
+use custom_frames::Frame;
+pub fn run() {
+  Frame::new();
+}
+#[cfg(test)]
+mod tests {
+  use only_test_dep::Assert;
+  fn t() { Assert::ok(); }
+}
+""")
+      assert w_res.is_ok()
+      analyze_cargo_metadata(meta, "", true, [], .None)
+    }
+    // Only only-test-dep should be flagged; custom_frames is used via resolve.deps[].name,
+    // macos-only-dep has cfg(target_os = ...), and feat-fwd-dep is referenced by features.
+    assert rep.findings.len() == 1
+    assert rep.findings[0].dependency == "only-test-dep"
+    assert rep.findings[0].kind == "TEST_ONLY_DEP"
+
+    // Feature bloat: solidcraft-feature-frames (6) before app (4); only-test-dep (2) excluded
+    assert rep.feature_bloat.len() == 2
+    assert rep.feature_bloat[0].name == "solidcraft-feature-frames"
+    assert rep.feature_bloat[0].feature_count == 6
+    assert rep.feature_bloat[1].name == "app"
+    assert rep.feature_bloat[1].feature_count == 4
+
+    let txt = render_cargo_audit_report(rep, 10)
+    assert txt.contains("Heavy Feature Sets")
+    assert txt.contains("solidcraft-feature-frames v0.1.0 (6 features)")
+  }
+}
+
+test "detects PHANTOM_BUILD_DEPS only when crate has build-dependencies without build.rs or build key" {
+  let meta_json = """
+{
+  "packages": [
+    {
+      "id": "ws-phantom",
+      "name": "phantom-crate",
+      "version": "0.1.0",
+      "manifest_path": "/ws/phantom/Cargo.toml",
+      "dependencies": [],
+      "targets": [{ "name": "phantom_crate", "kind": ["lib"], "src_path": "/ws/phantom/src/lib.rs" }],
+      "features": {}
+    },
+    {
+      "id": "ws-valid-rs",
+      "name": "valid-rs-crate",
+      "version": "0.1.0",
+      "manifest_path": "/ws/valid_rs/Cargo.toml",
+      "dependencies": [],
+      "targets": [{ "name": "valid_rs_crate", "kind": ["lib"], "src_path": "/ws/valid_rs/src/lib.rs" }],
+      "features": {}
+    },
+    {
+      "id": "ws-valid-key",
+      "name": "valid-key-crate",
+      "version": "0.1.0",
+      "manifest_path": "/ws/valid_key/Cargo.toml",
+      "dependencies": [],
+      "targets": [{ "name": "valid_key_crate", "kind": ["lib"], "src_path": "/ws/valid_key/src/lib.rs" }],
+      "features": {}
+    }
+  ],
+  "workspace_members": ["ws-phantom", "ws-valid-rs", "ws-valid-key"],
+  "resolve": { "nodes": [] }
+}
+"""
+  let parsed = parse_cargo_metadata(meta_json)
+  assert parsed is .Ok(_)
+  if parsed is .Ok(meta) {
+    let rep = provide { std.sys.MemFs() } {
+      let _ = try std.sys.Fs.make_dir_all("/ws/phantom")
+      let _ = try std.sys.Fs.make_dir_all("/ws/valid_rs")
+      let _ = try std.sys.Fs.make_dir_all("/ws/valid_key")
+      let _ = try std.sys.write_text("/ws/phantom/Cargo.toml", """
+[package]
+name = "phantom-crate"
+version = "0.1.0"
+
+[build-dependencies]
+syn = "2"
+serde = { version = "1", features = ["derive"] }
+""")
+      let _ = try std.sys.write_text("/ws/valid_rs/Cargo.toml", """
+[package]
+name = "valid-rs-crate"
+version = "0.1.0"
+
+[build-dependencies]
+cc = "1"
+""")
+      let _ = try std.sys.write_text("/ws/valid_rs/build.rs", "fn main() {}\n")
+      let _ = try std.sys.write_text("/ws/valid_key/Cargo.toml", """
+[package]
+name = "valid-key-crate"
+version = "0.1.0"
+build = "codegen.rs"
+
+[build-dependencies]
+cc = "1"
+""")
+      analyze_cargo_metadata(meta, "", false, [], .None)
+    }
+
+    let phantom_count: u64 = 0
+    for f in rep.findings {
+      if f.kind == "PHANTOM_BUILD_DEPS" {
+        phantom_count += 1
+        assert f.severity == "HIGH"
+        assert f.workspace_crate == "phantom-crate"
+        assert f.dependency.contains("syn")
+        assert f.dependency.contains("serde")
+      }
+    }
+    assert phantom_count == 1
+  }
+}
+
+test "detects EXCLUDED_LOCAL_OPT_TRAP when root Cargo.toml has exclude and dev wildcard opt-level 2 or 3" {
+  let meta_json = """
+{
+  "packages": [
+    {
+      "id": "ws-core",
+      "name": "core",
+      "version": "0.1.0",
+      "manifest_path": "/ws/crates/core/Cargo.toml",
+      "dependencies": [],
+      "targets": [{ "name": "core", "kind": ["lib"], "src_path": "/ws/crates/core/src/lib.rs" }],
+      "features": {}
+    }
+  ],
+  "workspace_members": ["ws-core"],
+  "workspace_root": "/ws",
+  "resolve": { "nodes": [] }
+}
+"""
+  let parsed = parse_cargo_metadata(meta_json)
+  assert parsed is .Ok(_)
+  if parsed is .Ok(meta) {
+    let rep = provide { std.sys.MemFs() } {
+      let _ = try std.sys.Fs.make_dir_all("/ws/crates/core")
+      let _ = try std.sys.write_text("/ws/Cargo.toml", """
+[workspace]
+members = ["crates/core"]
+exclude = [
+  "vendor/local-engine",
+  "tools/helper",
+]
+
+[profile.dev.package."*"]
+opt-level = 2
+""")
+      let _ = try std.sys.write_text("/ws/crates/core/Cargo.toml", """
+[package]
+name = "core"
+version = "0.1.0"
+""")
+      analyze_cargo_metadata(meta, "", false, [], .None)
+    }
+
+    let trap_count: u64 = 0
+    for f in rep.findings {
+      if f.kind == "EXCLUDED_LOCAL_OPT_TRAP" {
+        trap_count += 1
+        assert f.severity == "HIGH"
+        assert f.dependency.contains("vendor/local-engine")
+        assert f.dependency.contains("tools/helper")
+        assert f.recommendation.contains("opt-level = 2")
+      }
+    }
+    assert trap_count == 1
+  }
+}
+
+test "tracks per-crate LOC and flags MONOLITH_CRATE over 100000 LOC" {
+  let meta_json = """
+{
+  "packages": [
+    {
+      "id": "ws-mono",
+      "name": "huge-monolith",
+      "version": "0.1.0",
+      "manifest_path": "/ws/mono/Cargo.toml",
+      "dependencies": [],
+      "targets": [{ "name": "huge_monolith", "kind": ["lib"], "src_path": "/ws/mono/src/lib.rs" }],
+      "features": {}
+    }
+  ],
+  "workspace_members": ["ws-mono"],
+  "resolve": { "nodes": [] }
+}
+"""
+  let parsed = parse_cargo_metadata(meta_json)
+  assert parsed is .Ok(_)
+  if parsed is .Ok(meta) {
+    let big_a = std.bytes.Bytes.new()
+    for _i in 0..60_000 {
+      big_a.push_str("pub fn f() {}\n")
+    }
+    let big_b = std.bytes.Bytes.new()
+    for _i in 0..40_005 {
+      big_b.push_str("pub fn g() {}\n")
+    }
+    let a_opt: Option<str> = try std.text.from_utf8(big_a.view_of().to_vec())
+    let b_opt: Option<str> = try std.text.from_utf8(big_b.view_of().to_vec())
+    let a_str = a_opt ?? ""
+    let b_str = b_opt ?? ""
+    assert !a_str.is_empty()
+    assert !b_str.is_empty()
+
+    let rep = provide { std.sys.MemFs() } {
+      let d_res = try std.sys.Fs.make_dir_all("/ws/mono/src")
+      assert d_res.is_ok()
+      let w0 = try std.sys.write_text("/ws/mono/Cargo.toml", "[package]\nname = \"huge-monolith\"\nversion = \"0.1.0\"\n")
+      assert w0.is_ok()
+      let w1 = try std.sys.write_text("/ws/mono/src/lib.rs", a_str)
+      assert w1.is_ok()
+      let w2 = try std.sys.write_text("/ws/mono/src/extra.rs", b_str)
+      assert w2.is_ok()
+      analyze_cargo_metadata(meta, "", true, [], .None)
+    }
+
+    assert rep.workspace_crates == 1
+    assert rep.crate_loc.len() == 1
+    assert rep.crate_loc[0].crate_name == "huge-monolith"
+    assert rep.crate_loc[0].rs_files == 2
+    assert rep.crate_loc[0].loc == 100_005
+
+    let mono_count: u64 = 0
+    for f in rep.findings {
+      if f.kind == "MONOLITH_CRATE" {
+        mono_count += 1
+        assert f.severity == "HIGH"
+        assert f.workspace_crate == "huge-monolith"
+        assert f.exclusive_crates == 2
+        assert f.subtree_crates == 100_005
+      }
+    }
+    assert mono_count == 1
+
+    let txt = render_cargo_audit_report(rep, 10)
+    assert txt.contains("Per-Crate Source Size")
+    assert txt.contains("huge-monolith: 2 .rs files, 100005 LOC [MONOLITH]")
+  }
+}
+
+test "detects FEATURE_GATE_BYPASS for stub features and unconditional heavy subsystems" {
+  let meta_json = """
+{
+  "packages": [
+    {
+      "id": "ws-cli",
+      "name": "my-cli",
+      "version": "0.1.0",
+      "manifest_path": "/ws/cli/Cargo.toml",
+      "dependencies": [
+        { "name": "wasmtime", "kind": null, "optional": false, "features": ["cranelift", "winch"] },
+        { "name": "pgp", "kind": null, "optional": false, "features": [] },
+        { "name": "wgpu", "kind": null, "optional": false, "features": [] }
+      ],
+      "targets": [{ "name": "my-cli", "kind": ["bin"], "src_path": "/ws/cli/src/main.rs" }],
+      "features": {
+        "kernel-stub": []
+      }
+    },
+    {
+      "id": "ws-opt",
+      "name": "opt-crate",
+      "version": "0.1.0",
+      "manifest_path": "/ws/opt/Cargo.toml",
+      "dependencies": [
+        { "name": "pgp", "kind": null, "optional": true, "features": [] },
+        { "name": "wgpu", "kind": null, "optional": false, "features": [] }
+      ],
+      "targets": [{ "name": "opt_crate", "kind": ["lib"], "src_path": "/ws/opt/src/lib.rs" }],
+      "features": {}
+    }
+  ],
+  "workspace_members": ["ws-cli", "ws-opt"],
+  "resolve": { "nodes": [] }
+}
+"""
+  let parsed = parse_cargo_metadata(meta_json)
+  assert parsed is .Ok(_)
+  if parsed is .Ok(meta) {
+    let rep = provide { std.sys.MemFs() } {
+      let _ = try std.sys.Fs.make_dir_all("/ws/cli")
+      let _ = try std.sys.Fs.make_dir_all("/ws/opt")
+      let _ = try std.sys.write_text("/ws/cli/Cargo.toml", """
+[package]
+name = "my-cli"
+version = "0.1.0"
+
+[features]
+kernel-stub = []
+
+[dependencies]
+wasmtime = { version = "26", features = ["cranelift", "winch"] }
+pgp = "0.14"
+wgpu = "24"
+""")
+      let _ = try std.sys.write_text("/ws/opt/Cargo.toml", """
+[package]
+name = "opt-crate"
+version = "0.1.0"
+
+[dependencies]
+pgp = { version = "0.14", optional = true }
+wgpu = "24"
+""")
+      analyze_cargo_metadata(meta, "", false, [], .None)
+    }
+
+    let found_stub = false
+    let found_wasmtime = false
+    let found_pgp = false
+    let found_wgpu = false
+    let opt_flagged = false
+    for f in rep.findings {
+      if f.kind == "FEATURE_GATE_BYPASS" {
+        if f.workspace_crate == "opt-crate" {
+          opt_flagged = true
+        }
+        if f.dependency == "kernel-stub" {
+          found_stub = true
+        } else if f.dependency == "wasmtime" {
+          assert f.severity == "HIGH"
+          found_wasmtime = true
+        } else if f.dependency == "pgp" {
+          found_pgp = true
+        } else if f.dependency == "wgpu" {
+          assert f.severity == "HIGH"
+          found_wgpu = true
+        }
+      }
+    }
+    assert found_stub
+    assert found_wasmtime
+    assert found_pgp
+    assert found_wgpu
+    assert !opt_flagged
+  }
+}
+
+test "count_heavy_derives_in_source handles qualified paths, ignores comments, strings, and cfg_attr" {
+  let src = """
+// #[derive(JsonSchema, Serialize, Deserialize)]
+/* #[derive(JsonSchema)]
+   /* nested #[derive(Serialize)] */
+*/
+let _s = "#[derive(JsonSchema, Serialize, Deserialize)]";
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Foo { pub x: i32 }
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Bar { pub y: i32 }
+
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Serialize)]
+pub struct AlreadyGated { pub z: i32 }
+"""
+  let counts = count_heavy_derives_in_source(src)
+  assert counts.0 == 2
+  assert counts.1 == 3
+  assert counts.2 == 2
+}
+
+test "audit_heavy_derive_bloat flags heavy crates with exact counts and ignores normal crates" {
+  let normal_buf = std.bytes.Bytes.new()
+  for i in 0..10 {
+    normal_buf.push_str("#[derive(Serialize, Deserialize, JsonSchema)]\npub struct Small${i};\n")
+  }
+  let normal_opt: Option<str> = try std.text.from_utf8(normal_buf.view_of().to_vec())
+  let normal_src = normal_opt ?? ""
+
+  let heavy_js_buf = std.bytes.Bytes.new()
+  for i in 0..205 {
+    heavy_js_buf.push_str("#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]\npub struct Big${i};\n")
+  }
+  let heavy_js_opt: Option<str> = try std.text.from_utf8(heavy_js_buf.view_of().to_vec())
+  let heavy_js_src = heavy_js_opt ?? ""
+
+  let heavy_serde_buf = std.bytes.Bytes.new()
+  for i in 0..260 {
+    heavy_serde_buf.push_str("#[derive(Serialize, Deserialize)]\npub struct Ser${i};\n")
+  }
+  let heavy_serde_opt: Option<str> = try std.text.from_utf8(heavy_serde_buf.view_of().to_vec())
+  let heavy_serde_src = heavy_serde_opt ?? ""
+
+  let meta_json = """
+{
+  "packages": [
+    {
+      "id": "ws-normal",
+      "name": "normal-crate",
+      "version": "0.1.0",
+      "manifest_path": "/ws/normal/Cargo.toml",
+      "dependencies": [],
+      "targets": [{ "name": "normal_crate", "kind": ["lib"], "src_path": "/ws/normal/src/lib.rs" }],
+      "features": {}
+    },
+    {
+      "id": "ws-heavy-js",
+      "name": "solidcraft-engine",
+      "version": "0.1.0",
+      "manifest_path": "/ws/engine/Cargo.toml",
+      "dependencies": [],
+      "targets": [{ "name": "solidcraft_engine", "kind": ["lib"], "src_path": "/ws/engine/src/lib.rs" }],
+      "features": {}
+    },
+    {
+      "id": "ws-heavy-serde",
+      "name": "serde-heavy",
+      "version": "0.1.0",
+      "manifest_path": "/ws/serde_heavy/Cargo.toml",
+      "dependencies": [],
+      "targets": [{ "name": "serde_heavy", "kind": ["lib"], "src_path": "/ws/serde_heavy/src/lib.rs" }],
+      "features": {}
+    }
+  ],
+  "workspace_members": ["ws-normal", "ws-heavy-js", "ws-heavy-serde"],
+  "resolve": { "nodes": [] }
+}
+"""
+  let parsed = parse_cargo_metadata(meta_json)
+  assert parsed is .Ok(_)
+  if parsed is .Ok(meta) {
+    let rep = provide { std.sys.MemFs() } {
+      let _ = try std.sys.Fs.make_dir_all("/ws/normal/src")
+      let _ = try std.sys.Fs.make_dir_all("/ws/engine/src")
+      let _ = try std.sys.Fs.make_dir_all("/ws/serde_heavy/src")
+      let _ = try std.sys.write_text("/ws/normal/Cargo.toml", "[package]\nname = \"normal-crate\"\nversion = \"0.1.0\"\n")
+      let _ = try std.sys.write_text("/ws/normal/src/lib.rs", normal_src)
+      let _ = try std.sys.write_text("/ws/engine/Cargo.toml", "[package]\nname = \"solidcraft-engine\"\nversion = \"0.1.0\"\n")
+      let _ = try std.sys.write_text("/ws/engine/src/lib.rs", heavy_js_src)
+      let _ = try std.sys.write_text("/ws/serde_heavy/Cargo.toml", "[package]\nname = \"serde-heavy\"\nversion = \"0.1.0\"\n")
+      let _ = try std.sys.write_text("/ws/serde_heavy/src/lib.rs", heavy_serde_src)
+
+      let direct_normal = audit_heavy_derive_bloat("normal-crate", "/ws/normal/Cargo.toml", ["/ws/normal/src/lib.rs"])
+      assert direct_normal.0 is .Some(_)
+      if direct_normal.0 is .Some(de) {
+        assert de.json_schema_count == 10
+        assert de.serialize_count == 10
+        assert de.deserialize_count == 10
+        assert de.total_count == 30
+      }
+      assert direct_normal.1 is .None
+
+      let direct_heavy = audit_heavy_derive_bloat("solidcraft-engine", "/ws/engine/Cargo.toml", ["/ws/engine/src/lib.rs"])
+      assert direct_heavy.1 is .Some(_)
+
+      analyze_cargo_metadata(meta, "", true, [], .None)
+    }
+
+    assert rep.derive_bloat.len() == 3
+    // Sorted descending by total_count: solidcraft-engine (615), serde-heavy (520), normal-crate (30)
+    assert rep.derive_bloat[0].crate_name == "solidcraft-engine"
+    assert rep.derive_bloat[0].json_schema_count == 205
+    assert rep.derive_bloat[0].serialize_count == 205
+    assert rep.derive_bloat[0].deserialize_count == 205
+    assert rep.derive_bloat[0].total_count == 615
+
+    assert rep.derive_bloat[1].crate_name == "serde-heavy"
+    assert rep.derive_bloat[1].json_schema_count == 0
+    assert rep.derive_bloat[1].serialize_count == 260
+    assert rep.derive_bloat[1].deserialize_count == 260
+    assert rep.derive_bloat[1].total_count == 520
+
+    assert rep.derive_bloat[2].crate_name == "normal-crate"
+    assert rep.derive_bloat[2].total_count == 30
+
+    let found_engine = false
+    let found_serde = false
+    let found_normal = false
+    for f in rep.findings {
+      if f.kind == "HEAVY_DERIVE_BLOAT" {
+        if f.workspace_crate == "solidcraft-engine" {
+          found_engine = true
+          assert f.severity == "HIGH"
+          assert f.exclusive_crates == 205
+          assert f.subtree_crates == 615
+          assert f.recommendation.contains("#[cfg_attr(feature = \"json-schema\", derive(schemars::JsonSchema))]")
+        } else if f.workspace_crate == "serde-heavy" {
+          found_serde = true
+          assert f.severity == "MEDIUM"
+          assert f.exclusive_crates == 0
+          assert f.subtree_crates == 520
+        } else if f.workspace_crate == "normal-crate" {
+          found_normal = true
+        }
+      }
+    }
+    assert found_engine
+    assert found_serde
+    assert !found_normal
+
+    let txt = render_cargo_audit_report(rep, 10)
+    assert txt.contains("Heavy Derive Counts")
+    assert txt.contains("solidcraft-engine: 615 total (205 JsonSchema, 205 Serialize, 205 Deserialize) [HEAVY_DERIVE_BLOAT]")
+  }
+}

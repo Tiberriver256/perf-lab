@@ -1,0 +1,286 @@
+namespace rustprof
+
+// Parse a decimal u64 from the start of a trimmed string, returning 0 on error.
+priv fn parse_u64_or_zero(raw: str) -> u64 {
+  let trimmed = raw.trim()
+  if trimmed.is_empty() {
+    return 0
+  }
+  let res: Option<u64> = try std.num.parse_u64(trimmed)
+  if res is .Some(v) {
+    v
+  } else {
+    0
+  }
+}
+
+// Split a string on ASCII whitespace, omitting empty tokens.
+priv fn split_ws(text: str) -> Vec<str> {
+  let out: Vec<str> = []
+  let cur = std.bytes.Bytes.new()
+  let n = text.len()
+  for i in 0..n {
+    let b = text.byte(i)
+    let is_ws = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+    if is_ws {
+      if !cur.is_empty() {
+        let tok = cur.to_str() ?? ""
+        out.push(move tok)
+        cur.clear()
+      }
+    } else {
+      cur.push_byte(b)
+    }
+  }
+  if !cur.is_empty() {
+    let tok = cur.to_str() ?? ""
+    out.push(move tok)
+  }
+  out
+}
+
+// Parse the first whitespace-separated u64 value after a ':' delimiter.
+priv fn parse_first_u64(after_colon: str) -> u64 {
+  let tokens = split_ws(after_colon)
+  if tokens.is_empty() {
+    0
+  } else {
+    parse_u64_or_zero(tokens[0])
+  }
+}
+
+// Return the substring after the first ':' on a line, if present.
+priv fn after_first_colon(line: str) -> Option<str> {
+  let res = try line.find(":")
+  if res is .Ok(idx) {
+    .Some(line[(idx + 1)..line.len()].clone())
+  } else {
+    .None
+  }
+}
+
+// Find the index of the last ')' byte in text.
+priv fn find_last_rparen(text: str) -> Option<u64> {
+  let n = text.len()
+  let found: Option<u64> = .None
+  for i in 0..n {
+    if text.byte(i) == ')' {
+      found = .Some(i)
+    }
+  }
+  found
+}
+
+// Parses PPid, VmPeak, VmRSS, VmHWM, VmData, and Threads from /proc/<pid>/status.
+pub fn parse_proc_status(text: str) -> ProcStatus {
+  let ppid: u32 = 0
+  let vm_peak_kb: u64 = 0
+  let vm_rss_kb: u64 = 0
+  let vm_hwm_kb: u64 = 0
+  let vm_data_kb: u64 = 0
+  let threads: u64 = 0
+  let lines = text.lines()
+  for line in lines {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+      continue
+    }
+    if trimmed.starts_with("PPid:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        let v = parse_first_u64(rest)
+        if v <= std.u32.MAX.to_u64() {
+          ppid = v.to_u32()
+        } else {
+          ppid = std.u32.MAX
+        }
+      }
+    } else if trimmed.starts_with("VmPeak:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        vm_peak_kb = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("VmRSS:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        vm_rss_kb = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("VmHWM:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        vm_hwm_kb = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("VmData:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        vm_data_kb = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("Threads:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        threads = parse_first_u64(rest)
+      }
+    }
+  }
+  ProcStatus {
+    ppid,
+    vm_peak_kb,
+    vm_rss_kb,
+    vm_hwm_kb,
+    vm_data_kb,
+    threads,
+  }
+}
+
+// Parses rchar, wchar, syscr, syscw, read_bytes, write_bytes, cancelled_write_bytes from /proc/<pid>/io.
+pub fn parse_proc_io(text: str) -> ProcIo {
+  let rchar: u64 = 0
+  let wchar: u64 = 0
+  let syscr: u64 = 0
+  let syscw: u64 = 0
+  let read_bytes: u64 = 0
+  let write_bytes: u64 = 0
+  let cancelled_write_bytes: u64 = 0
+  let lines = text.lines()
+  for line in lines {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+      continue
+    }
+    if trimmed.starts_with("rchar:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        rchar = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("wchar:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        wchar = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("syscr:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        syscr = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("syscw:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        syscw = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("read_bytes:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        read_bytes = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("write_bytes:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        write_bytes = parse_first_u64(rest)
+      }
+    } else if trimmed.starts_with("cancelled_write_bytes:") {
+      if after_first_colon(trimmed) is .Some(rest) {
+        cancelled_write_bytes = parse_first_u64(rest)
+      }
+    }
+  }
+  ProcIo {
+    rchar,
+    wchar,
+    syscr,
+    syscw,
+    read_bytes,
+    write_bytes,
+    cancelled_write_bytes,
+  }
+}
+
+// Sums non-loopback interfaces' rx_bytes, rx_packets, tx_bytes, tx_packets from /proc/net/dev.
+pub fn parse_net_dev(text: str) -> NetCounters {
+  let rx_bytes: u64 = 0
+  let rx_packets: u64 = 0
+  let tx_bytes: u64 = 0
+  let tx_packets: u64 = 0
+  let lines = text.lines()
+  for line in lines {
+    let colon = try line.find(":")
+    if colon is .Ok(idx) {
+      let iface = line[0..idx].trim()
+      if iface.is_empty() || iface == "lo" {
+        continue
+      }
+      let rest = line[(idx + 1)..line.len()]
+      let cols = split_ws(rest)
+      if cols.len() >= 10 {
+        rx_bytes += parse_u64_or_zero(cols[0])
+        rx_packets += parse_u64_or_zero(cols[1])
+        tx_bytes += parse_u64_or_zero(cols[8])
+        tx_packets += parse_u64_or_zero(cols[9])
+      }
+    }
+  }
+  NetCounters {
+    rx_bytes,
+    rx_packets,
+    tx_bytes,
+    tx_packets,
+  }
+}
+
+// Parses utime + stime clock ticks from /proc/<pid>/stat and converts assuming 100 Hz (ticks * 10000 us).
+pub fn parse_proc_stat_cpu_us(text: str) -> u64 {
+  let rparen = find_last_rparen(text)
+  if rparen is .Some(idx) {
+    let rest = text[(idx + 1)..text.len()]
+    let fields = split_ws(rest)
+    // After ')': index 0=state, ..., 11=utime, 12=stime.
+    if fields.len() >= 13 {
+      let utime = parse_u64_or_zero(fields[11])
+      let stime = parse_u64_or_zero(fields[12])
+      return (utime + stime) * 10_000
+    }
+  }
+  0
+}
+
+// Computes saturating delta between two NetCounters snapshots.
+pub fn net_delta(before: NetCounters, after: NetCounters) -> NetCounters {
+  NetCounters {
+    rx_bytes: saturating_sub(after.rx_bytes, before.rx_bytes),
+    rx_packets: saturating_sub(after.rx_packets, before.rx_packets),
+    tx_bytes: saturating_sub(after.tx_bytes, before.tx_bytes),
+    tx_packets: saturating_sub(after.tx_packets, before.tx_packets),
+  }
+}
+
+// Computes saturating delta between two ProcIo snapshots.
+
+// Reads /proc/<pid>/status, returning default ProcStatus on error.
+pub fn read_proc_status(pid: u32) -> ProcStatus needs { std.sys.Fs } {
+  let path = "/proc/${pid}/status"
+  let res: Option<str> = try std.sys.Fs.read_text(path)
+  if res is .Some(text) {
+    parse_proc_status(text)
+  } else {
+    ProcStatus {}
+  }
+}
+
+// Reads /proc/<pid>/io, returning default ProcIo on error.
+pub fn read_proc_io(pid: u32) -> ProcIo needs { std.sys.Fs } {
+  let path = "/proc/${pid}/io"
+  let res: Option<str> = try std.sys.Fs.read_text(path)
+  if res is .Some(text) {
+    parse_proc_io(text)
+  } else {
+    ProcIo {}
+  }
+}
+
+// Reads /proc/<pid>/stat and returns CPU time in microseconds, or 0 on error.
+pub fn read_proc_cpu_us(pid: u32) -> u64 needs { std.sys.Fs } {
+  let path = "/proc/${pid}/stat"
+  let res: Option<str> = try std.sys.Fs.read_text(path)
+  if res is .Some(text) {
+    parse_proc_stat_cpu_us(text)
+  } else {
+    0
+  }
+}
+
+// Reads /proc/net/dev, returning default NetCounters on error.
+pub fn read_net_counters() -> NetCounters needs { std.sys.Fs } {
+  let res: Option<str> = try std.sys.Fs.read_text("/proc/net/dev")
+  if res is .Some(text) {
+    parse_net_dev(text)
+  } else {
+    NetCounters {}
+  }
+}

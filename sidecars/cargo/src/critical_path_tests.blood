@@ -1,0 +1,187 @@
+namespace rustprof
+
+priv fn cp_mk_compile(
+  ts_us: u64,
+  duration_us: u64,
+  crate_name: str,
+  stage: str,
+  target: str,
+  rss_kb: u64,
+  details: str,
+) -> TraceEvent {
+  TraceEvent {
+    ts_us: ts_us,
+    pid: 1000,
+    process: "rustc",
+    crate_name: crate_name.clone(),
+    stage: stage.clone(),
+    category: CAT_COMPILE,
+    operation: "rustc",
+    target: target.clone(),
+    result: "OK",
+    duration_us: duration_us,
+    rss_kb: rss_kb,
+    details: details.clone(),
+  }
+}
+
+test "compute_critical_path handles empty and non-compile traces" {
+  let empty: Vec<TraceEvent> = []
+  let r0 = compute_critical_path(empty)
+  assert(r0.build_wall_us == 0)
+  assert(r0.total_crate_work_us == 0)
+  assert(r0.effective_parallelism_x100 == 0)
+  assert(r0.peak_concurrency == 0)
+  assert(r0.serial_wall_us == 0)
+  assert(r0.serial_pct == 0)
+  assert(r0.critical_path_us == 0)
+  assert(r0.critical_path.is_empty())
+  assert(r0.rebuild_churn.is_empty())
+  assert(r0.phase_tax.is_empty())
+  assert(r0.concurrency_buckets.is_empty())
+  assert(r0.sparkline.is_empty())
+
+  let non_compile: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 100,
+      category: CAT_DISK,
+      duration_us: 5000,
+      crate_name: "serde",
+    },
+    TraceEvent {
+      ts_us: 200,
+      category: CAT_COMPILE,
+      duration_us: 0,
+      crate_name: "zero",
+    },
+  ]
+  let r1 = compute_critical_path(non_compile)
+  assert(r1.build_wall_us == 0)
+  assert(r1.critical_path.is_empty())
+}
+
+test "compute_critical_path serial chain has 1.00x parallelism and 100% serial" {
+  let events: Vec<TraceEvent> = [
+    cp_mk_compile(1000, 2000, "a", "lib", "a/lib.rs", 10000, ""),
+    cp_mk_compile(3000, 3000, "b", "proc_macro", "b/lib.rs", 25000, ""),
+    cp_mk_compile(6000, 5000, "c", "bin", "c/main.rs", 40000, ""),
+  ]
+  let r = compute_critical_path(events)
+  assert(r.build_wall_us == 10000)
+  assert(r.total_crate_work_us == 10000)
+  assert(r.effective_parallelism_x100 == 100)
+  assert(r.peak_concurrency == 1)
+  assert(r.serial_wall_us == 10000)
+  assert(r.serial_pct == 100)
+  assert(r.critical_path_us == 10000)
+  assert(r.critical_path.len() == 3)
+  assert(r.critical_path[0].crate_name == "a")
+  assert(r.critical_path[0].start_offset_us == 0)
+  assert(r.critical_path[1].crate_name == "b")
+  assert(r.critical_path[1].start_offset_us == 2000)
+  assert(r.critical_path[2].crate_name == "c")
+  assert(r.critical_path[2].start_offset_us == 5000)
+  assert(r.concurrency_buckets.len() == 40)
+  assert(r.sparkline.len() == 40)
+}
+
+test "compute_critical_path selects longest non-overlapping DP path in parallel build" {
+  // Two competing tracks in [0, 10000]:
+  //   Fast track: short1 [0, 2000] + short2 [2000, 4000] = 4000
+  //   Heavy track: heavy1 [0, 4000] + heavy2 [4000, 10000] = 10000
+  //   Distractor: wide [1000, 6000] (5000, overlaps both heavy1 and heavy2)
+  //   Parallel leaf: leaf [1000, 3000] (2000)
+  let events: Vec<TraceEvent> = [
+    cp_mk_compile(0, 2000, "short1", "lib", "s1.rs", 10000, ""),
+    cp_mk_compile(2000, 2000, "short2", "lib", "s2.rs", 10000, ""),
+    cp_mk_compile(0, 4000, "heavy1", "build_script", "h1.rs", 30000, ""),
+    cp_mk_compile(1000, 5000, "wide", "lib", "w.rs", 20000, ""),
+    cp_mk_compile(1000, 2000, "leaf", "lib", "l.rs", 15000, ""),
+    cp_mk_compile(4000, 6000, "heavy2", "bin", "h2.rs", 50000, ""),
+  ]
+  let r = compute_critical_path(events)
+  assert(r.build_wall_us == 10000)
+  assert(r.total_crate_work_us == 21000)
+  assert(r.effective_parallelism_x100 == 210)
+  assert(r.peak_concurrency == 4)
+  assert(r.critical_path_us == 10000)
+  assert(r.critical_path.len() == 2)
+  assert(r.critical_path[0].crate_name == "heavy1")
+  assert(r.critical_path[1].crate_name == "heavy2")
+  assert(r.critical_path[0].pct_of_wall == 40)
+  assert(r.critical_path[1].pct_of_wall == 60)
+}
+
+test "compute_critical_path detects rebuild churn and excludes probe sentinel" {
+  let events: Vec<TraceEvent> = [
+    cp_mk_compile(0, 1000, "___", "probe", "probe.rs", 5000, "probe 1"),
+    cp_mk_compile(100, 1000, "___", "probe", "probe.rs", 5000, "probe 2"),
+    cp_mk_compile(0, 4000, "serde", "lib", "serde/lib.rs", 60000, "target=x86_64"),
+    cp_mk_compile(1000, 1500, "serde", "proc_macro", "serde/lib.rs", 40000, "host"),
+    cp_mk_compile(2000, 3000, "syn", "lib", "syn/lib.rs", 80000, "feat=full"),
+    cp_mk_compile(3000, 2000, "syn", "lib", "syn/lib.rs", 70000, "feat=default"),
+    cp_mk_compile(4000, 1000, "syn", "lib", "syn/lib.rs", 50000, "feat=minimal"),
+    cp_mk_compile(0, 2000, "unique", "bin", "main.rs", 30000, ""),
+  ]
+  let r = compute_critical_path(events)
+  assert(r.rebuild_churn.len() == 2)
+  // "syn": total 6000, max single 3000, wasted 3000 (sorted first)
+  assert(r.rebuild_churn[0].crate_name == "syn")
+  assert(r.rebuild_churn[0].compile_count == 3)
+  assert(r.rebuild_churn[0].total_duration_us == 6000)
+  assert(r.rebuild_churn[0].wasted_duration_us == 3000)
+  assert(r.rebuild_churn[0].peak_rss_kb == 80000)
+  assert(r.rebuild_churn[0].stages.len() == 1)
+  // "serde": total 5500, max single 4000, wasted 1500
+  assert(r.rebuild_churn[1].crate_name == "serde")
+  assert(r.rebuild_churn[1].compile_count == 2)
+  assert(r.rebuild_churn[1].total_duration_us == 5500)
+  assert(r.rebuild_churn[1].wasted_duration_us == 1500)
+  assert(r.rebuild_churn[1].stages.len() == 2)
+}
+
+test "compute_critical_path aggregates phase tax sorted by duration" {
+  let events: Vec<TraceEvent> = [
+    cp_mk_compile(0, 500, "p1", "probe", "p.rs", 10000, ""),
+    cp_mk_compile(500, 2000, "bs", "build_script", "b.rs", 20000, ""),
+    cp_mk_compile(2500, 6000, "l1", "lib", "l1.rs", 50000, ""),
+    cp_mk_compile(3000, 1500, "l2", "", "l2.rs", 30000, ""),
+  ]
+  let r = compute_critical_path(events)
+  assert(r.phase_tax.len() == 4)
+  assert(r.phase_tax[0].phase == "lib")
+  assert(r.phase_tax[0].total_duration_us == 6000)
+  assert(r.phase_tax[0].pct_of_work == 60)
+  assert(r.phase_tax[1].phase == "build_script")
+  assert(r.phase_tax[1].total_duration_us == 2000)
+  assert(r.phase_tax[2].phase == "compile")
+  assert(r.phase_tax[2].total_duration_us == 1500)
+  assert(r.phase_tax[3].phase == "probe")
+  assert(r.phase_tax[3].total_duration_us == 500)
+}
+
+test "render_critical_path_report and render_critical_path_json emit expected sections" {
+  let events: Vec<TraceEvent> = [
+    cp_mk_compile(0, 3000, "core", "lib", "core.rs", 40000, "opt=2"),
+    cp_mk_compile(0, 1000, "core", "build_script", "build.rs", 15000, "host"),
+    cp_mk_compile(3000, 2000, "app", "bin", "main.rs", 60000, ""),
+  ]
+  let r = compute_critical_path(events)
+  let text = render_critical_path_report(r, false)
+  assert(text.contains("Build Critical Path"))
+  assert(text.contains("Effective Parallelism"))
+  assert(text.contains("Concurrency Sparkline"))
+  assert(text.contains("Critical Path Chain"))
+  assert(text.contains("Rebuild Churn Warnings"))
+  assert(text.contains("Phase Tax Breakdown"))
+  assert(text.contains("core"))
+  assert(text.contains("app"))
+
+  let json_str = render_critical_path_json(r)
+  assert(json_str.contains("build_wall_us"))
+  assert(json_str.contains("effective_parallelism_x100"))
+  assert(json_str.contains("critical_path"))
+  assert(json_str.contains("rebuild_churn"))
+  assert(json_str.contains("phase_tax"))
+  assert(json_str.contains("sparkline"))
+}

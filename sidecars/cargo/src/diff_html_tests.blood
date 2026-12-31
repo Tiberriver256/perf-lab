@@ -1,0 +1,100 @@
+namespace rustprof
+
+priv fn count_substr(hay: str, needle: str) -> u64 {
+  let n = needle.len()
+  let h = hay.len()
+  if n == 0 || h < n {
+    return 0
+  }
+  let count: u64 = 0
+  let i: u64 = 0
+  while i + n <= h {
+    if hay[i..(i + n)] == needle {
+      count += 1
+      i += n
+    } else {
+      i += 1
+    }
+  }
+  count
+}
+
+test "render_diff_html emits balanced script tags, single diff-data payload, and escapes XSS" {
+  let before: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 1,
+      process: "rustc",
+      crate_name: "alpha",
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 2_000_000,
+      rss_kb: 10000,
+    },
+  ]
+  let after: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 2,
+      process: "rustc",
+      crate_name: "alpha",
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 1_000_000,
+      rss_kb: 8000,
+    },
+  ]
+  let diff = compute_diff(before, after, 5)
+  let html = render_diff_html(diff, "<script>alert(1)</script>", "before.jsonl", "after.jsonl")
+
+  assert html.starts_with("<!DOCTYPE html>")
+  assert html.contains("</html>")
+  assert html.contains("2.0x FASTER")
+  assert !html.contains("<script>alert(1)</script>")
+  assert html.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+  // Exactly one diff-data JSON script tag and one inline JS script tag (2 total pairs)
+  assert count_substr(html, "<script id=\"diff-data\"") == 1
+  assert count_substr(html, "<script") == 2
+  assert count_substr(html, "</script>") == 2
+  assert html.contains("document.getElementById('diff-data')")
+}
+
+test "render_diff_html escapes XSS in before/after labels and crate names" {
+  let evil_crate = "alpha</script><!--evil"
+  let before: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 1,
+      process: "rustc",
+      crate_name: evil_crate.clone(),
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 2_000_000,
+    },
+  ]
+  let after: Vec<TraceEvent> = [
+    TraceEvent {
+      ts_us: 1000,
+      pid: 2,
+      process: "rustc",
+      crate_name: evil_crate,
+      stage: "lib",
+      category: CAT_COMPILE,
+      operation: "rustc",
+      duration_us: 1_500_000,
+    },
+  ]
+  let diff = compute_diff(before, after, 5)
+  let html = render_diff_html(diff, "Safe", "<img src=x onerror=1>", "after</script>")
+  assert !html.contains("<img src=x onerror=1>")
+  assert html.contains("&lt;img src=x onerror=1&gt;")
+  assert !html.contains("after</script>")
+  assert html.contains("after&lt;/script&gt;")
+  assert !html.contains("alpha</script>")
+  assert !html.contains("<!--evil")
+  assert count_substr(html, "</script>") == 2
+}

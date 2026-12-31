@@ -1,0 +1,145 @@
+namespace rustprof
+
+priv fn fmt_tenths(x10: u64) -> str {
+  let whole = x10 / 10
+  let frac = x10 % 10
+  "${whole}.${frac}"
+}
+
+priv fn fmt_ratio_x10(numer: u64, denom: u64) -> str {
+  if denom == 0 {
+    return "0.0"
+  }
+  let x10 = (numer * 10 + denom / 2) / denom
+  fmt_tenths(x10)
+}
+
+priv fn fmt_pct_x10(part: u64, max_val: u64) -> str {
+  if max_val == 0 {
+    return "0"
+  }
+  let x10 = (part * 1000 + max_val / 2) / max_val
+  if x10 % 10 == 0 {
+    let whole = x10 / 10
+    return "${whole}"
+  }
+  fmt_tenths(x10)
+}
+
+priv fn speedup_badge_class(before_us: u64, after_us: u64) -> str {
+  if before_us > after_us && after_us > 0 {
+    "good"
+  } else if after_us > before_us && before_us > 0 {
+    "bad"
+  } else {
+    "flat"
+  }
+}
+
+priv fn speedup_badge_text(before_us: u64, after_us: u64) -> str {
+  if before_us > 0 && after_us > 0 {
+    if before_us > after_us {
+      let ratio = fmt_ratio_x10(before_us, after_us)
+      "${ratio}x FASTER"
+    } else if after_us > before_us {
+      let ratio = fmt_ratio_x10(after_us, before_us)
+      "${ratio}x SLOWER"
+    } else {
+      "1.0x UNCHANGED"
+    }
+  } else if before_us > 0 && after_us == 0 {
+    "0.0s AFTER"
+  } else if before_us == 0 && after_us > 0 {
+    "NEW BUILD"
+  } else {
+    "1.0x UNCHANGED"
+  }
+}
+
+pub fn render_diff_html(diff: DiffReport, title: str, before_label: str, after_label: str) -> str {
+  let safe_title = html_escape(if title.is_empty() { "rustprof Build Diff" } else { title })
+  let safe_before = html_escape(before_label)
+  let safe_after = html_escape(after_label)
+  let diff_json = escape_json_for_script(render_diff_json(diff))
+
+  let wall_speedup_cls = speedup_badge_class(diff.before_wall_us, diff.after_wall_us)
+  let wall_speedup_txt = speedup_badge_text(diff.before_wall_us, diff.after_wall_us)
+  let cp_speedup_cls = speedup_badge_class(diff.before_critical_path_us, diff.after_critical_path_us)
+  let cp_speedup_txt = speedup_badge_text(diff.before_critical_path_us, diff.after_critical_path_us)
+
+  let wall_max = max_u64(diff.before_wall_us, diff.after_wall_us)
+  let wall_before_pct = fmt_pct_x10(diff.before_wall_us, wall_max)
+  let wall_after_pct = fmt_pct_x10(diff.after_wall_us, wall_max)
+  let wall_before_dur = format_duration_us(diff.before_wall_us)
+  let wall_after_dur = format_duration_us(diff.after_wall_us)
+
+  let cp_max = max_u64(diff.before_critical_path_us, diff.after_critical_path_us)
+  let cp_before_pct = fmt_pct_x10(diff.before_critical_path_us, cp_max)
+  let cp_after_pct = fmt_pct_x10(diff.after_critical_path_us, cp_max)
+  let cp_before_dur = format_duration_us(diff.before_critical_path_us)
+  let cp_after_dur = format_duration_us(diff.after_critical_path_us)
+
+  let total_crates = diff.crates.len()
+  let out = std.bytes.Bytes.new()
+  out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n")
+  out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n")
+  out.push_str("<title>${safe_title}</title>\n<style>\n")
+  diff_html_push_styles(mut out)
+  out.push_str("</style>\n</head>\n<body>\n<div class=\"wrap\">\n")
+  out.push_str("<div class=\"header\">\n<div>\n<h1 class=\"title\">${safe_title}</h1>\n")
+  out.push_str("<div class=\"run-meta\">\n")
+  out.push_str("<span class=\"run-pill\">Before: ${safe_before}</span>\n")
+  out.push_str("<span class=\"run-pill\">After: ${safe_after}</span>\n")
+  out.push_str("</div>\n</div>\n<div id=\"verdict-badge\" class=\"verdict flat\">Loading...</div>\n</div>\n")
+  out.push_str("<div class=\"hero-strip\">\n")
+  out.push_str("<div id=\"speedup-badge\" class=\"speedup-badge ${wall_speedup_cls}\">")
+  out.push_str("<div class=\"speedup-label\">Wall-Time Speedup</div>")
+  out.push_str("<div id=\"speedup-value\" class=\"speedup-value\">${wall_speedup_txt}</div>")
+  out.push_str("<div id=\"speedup-sub\" class=\"speedup-sub\">${wall_before_dur} &rarr; ${wall_after_dur}</div>")
+  out.push_str("</div>\n")
+  out.push_str("<div id=\"kpi-grid\" class=\"kpi-grid\"></div>\n</div>\n")
+  out.push_str("<div id=\"time-comparison\" class=\"card comparison-card\">\n")
+  out.push_str("<h2><span>Before vs. After: Wall Time &amp; Critical Path</span><span class=\"pos-neutral\">Shrinkage at a Glance</span></h2>\n")
+  out.push_str("<div class=\"compare-grid\">\n")
+  out.push_str("<div class=\"compare-metric\" data-metric=\"wall\">\n")
+  out.push_str("<div class=\"compare-head\"><span>Wall Time</span><span id=\"cmp-wall-ratio\" class=\"compare-ratio pos-${wall_speedup_cls}\">${wall_speedup_txt}</span></div>\n")
+  out.push_str("<div class=\"compare-row\"><span class=\"compare-tag\">Before</span><div class=\"compare-track\"><div id=\"cmp-wall-before-bar\" class=\"compare-fill before\" style=\"width:${wall_before_pct}%\"></div></div><span id=\"cmp-wall-before-val\" class=\"compare-val\">${wall_before_dur} (${wall_before_pct}%)</span></div>\n")
+  out.push_str("<div class=\"compare-row\"><span class=\"compare-tag\">After</span><div class=\"compare-track\"><div id=\"cmp-wall-after-bar\" class=\"compare-fill after-${wall_speedup_cls}\" style=\"width:${wall_after_pct}%\"></div></div><span id=\"cmp-wall-after-val\" class=\"compare-val\">${wall_after_dur} (${wall_after_pct}%)</span></div>\n")
+  out.push_str("</div>\n")
+  out.push_str("<div class=\"compare-metric\" data-metric=\"critical-path\">\n")
+  out.push_str("<div class=\"compare-head\"><span>Critical Path</span><span id=\"cmp-cp-ratio\" class=\"compare-ratio pos-${cp_speedup_cls}\">${cp_speedup_txt}</span></div>\n")
+  out.push_str("<div class=\"compare-row\"><span class=\"compare-tag\">Before</span><div class=\"compare-track\"><div id=\"cmp-cp-before-bar\" class=\"compare-fill before\" style=\"width:${cp_before_pct}%\"></div></div><span id=\"cmp-cp-before-val\" class=\"compare-val\">${cp_before_dur} (${cp_before_pct}%)</span></div>\n")
+  out.push_str("<div class=\"compare-row\"><span class=\"compare-tag\">After</span><div class=\"compare-track\"><div id=\"cmp-cp-after-bar\" class=\"compare-fill after-${cp_speedup_cls}\" style=\"width:${cp_after_pct}%\"></div></div><span id=\"cmp-cp-after-val\" class=\"compare-val\">${cp_after_dur} (${cp_after_pct}%)</span></div>\n")
+  out.push_str("</div>\n</div>\n</div>\n")
+  out.push_str("<div class=\"charts-grid\">\n")
+  out.push_str("<div class=\"card\"><h2><span>Top Improvements</span><span id=\"imp-count\" class=\"pos-good\"></span></h2><div id=\"imp-bars\" class=\"bar-list\"></div></div>\n")
+  out.push_str("<div class=\"card\"><h2><span>Top Regressions</span><span id=\"reg-count\" class=\"pos-bad\"></span></h2><div id=\"reg-bars\" class=\"bar-list\"></div></div>\n")
+  out.push_str("</div>\n")
+  out.push_str("<div class=\"card\">\n<h2><span>Per-Crate Diff Explorer</span><span id=\"row-count\" class=\"pos-neutral\"></span></h2>\n")
+  out.push_str("<div class=\"controls\">\n<div id=\"status-chips\" class=\"chips\">")
+  out.push_str("<button type=\"button\" class=\"chip active\" data-st=\"ALL\" aria-pressed=\"true\">All (${total_crates})</button>")
+  out.push_str("<button type=\"button\" class=\"chip\" data-st=\"REMOVED\" aria-pressed=\"false\">Removed (${diff.removed_count})</button>")
+  out.push_str("<button type=\"button\" class=\"chip\" data-st=\"IMPROVED\" aria-pressed=\"false\">Improved (${diff.improved_count})</button>")
+  out.push_str("<button type=\"button\" class=\"chip\" data-st=\"REGRESSED\" aria-pressed=\"false\">Regressed (${diff.regression_count})</button>")
+  out.push_str("<button type=\"button\" class=\"chip\" data-st=\"ADDED\" aria-pressed=\"false\">Added (${diff.added_count})</button>")
+  out.push_str("<button type=\"button\" class=\"chip\" data-st=\"UNCHANGED\" aria-pressed=\"false\">Unchanged (${diff.unchanged_count})</button>")
+  out.push_str("</div>\n")
+  out.push_str("<div class=\"search-row\">\n")
+  out.push_str("<input id=\"crate-search\" type=\"search\" placeholder=\"Filter crates...\">\n")
+  out.push_str("<select id=\"sort-select\">\n")
+  out.push_str("<option value=\"abs_delta\">Sort: Largest |Delta|</option>\n")
+  out.push_str("<option value=\"saved\">Sort: Most Time Saved</option>\n")
+  out.push_str("<option value=\"regressed\">Sort: Most Time Added</option>\n")
+  out.push_str("<option value=\"rss\">Sort: Largest |RSS Delta|</option>\n")
+  out.push_str("<option value=\"after\">Sort: Slowest After</option>\n")
+  out.push_str("<option value=\"name\">Sort: Crate Name</option>\n")
+  out.push_str("</select>\n</div>\n</div>\n")
+  out.push_str("<div class=\"table-scroll\"><table><thead><tr>\n")
+  out.push_str("<th>Crate</th><th>Status</th><th class=\"num\">Before</th><th class=\"num\">After</th><th class=\"num\">Delta</th><th class=\"num\">%</th><th class=\"num\">RSS Delta</th><th class=\"num\">Disk Delta</th>\n")
+  out.push_str("</tr></thead><tbody id=\"crate-tbody\"></tbody></table></div>\n</div>\n</div>\n")
+  out.push_str("<script id=\"diff-data\" type=\"application/json\">${diff_json}</script>\n")
+  out.push_str("<script>\n")
+  diff_html_push_script(mut out)
+  out.push_str("\n</script>\n</body>\n</html>\n")
+  bytes_to_str(out)
+}

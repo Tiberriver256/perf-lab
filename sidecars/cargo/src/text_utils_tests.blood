@@ -1,0 +1,42 @@
+namespace rustprof
+
+test "text_utils escapes HTML entities and script breakout sequences" {
+  assert html_escape("<a>&\"'</a>") == "&lt;a&gt;&amp;&quot;&#39;&lt;/a&gt;"
+  let escaped = escape_json_for_script("{\"k\":\"</script><!--evil\"}")
+  assert !escaped.contains("</script>")
+  assert !escaped.contains("<!--")
+  assert escaped.contains("<\\/script>")
+  assert escaped.contains("\\u003c!--")
+  assert escape_json_for_script("   ") == "null"
+}
+
+test "text_utils crate_name_to_ident and join_strs" {
+  assert crate_name_to_ident("serde-json") == "serde_json"
+  assert crate_name_to_ident("syn") == "syn"
+  assert join_strs(["a", "b", "c"], ", ") == "a, b, c"
+  assert join_strs([], ", ") == ""
+}
+
+test "text_utils padding and colorize" {
+  assert pad_right("hi", 5) == "hi   "
+  assert pad_left("hi", 5) == "   hi"
+  assert fit_right("abcdef", 5) == "ab..."
+  assert colorize("ok", "32", false) == "ok"
+  let colored = colorize("ok", "32", true)
+  assert colored.contains("[32m")
+  assert colored.contains("[0m")
+}
+
+test "text_utils strip_toml_comment handles quotes, escapes, and comments" {
+  assert strip_toml_comment("opt-level = 2 # comment") == "opt-level = 2"
+  assert strip_toml_comment("val = \"a \\\"b\\\" # not comment\" # real comment") == "val = \"a \\\"b\\\" # not comment\""
+  assert strip_toml_comment("val = 'x # not comment' # real") == "val = 'x # not comment'"
+  assert strip_toml_comment("   # full comment") == ""
+}
+
+test "text_utils max_u64 and contains_str" {
+  assert max_u64(3, 9) == 9
+  assert max_u64(12, 4) == 12
+  assert contains_str(["a", "b", "c"], "b")
+  assert !contains_str(["a", "b", "c"], "z")
+}

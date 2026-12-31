@@ -1,0 +1,625 @@
+namespace rustprof
+
+priv fn wall_ts_us() -> u64 needs { std.sys.Clock } {
+  let ts = std.sys.Clock.wall()
+  if ts.ns > 0 {
+    (ts.ns / 1000).to_u64()
+  } else {
+    0
+  }
+}
+
+priv fn now_us() -> u64 needs { std.sys.Clock } {
+  std.sys.Clock.now() / 1000
+}
+
+priv fn exit_to_code(exit: std.sys.Exit) -> u8 {
+  match exit {
+    .Code { code } => code,
+    .Signal { number } => {
+      let n = number.to_u64() + 128
+      if n > 255 {
+        255
+      } else {
+        n.to_u8()
+      }
+    },
+    .Unknown => 1,
+  }
+}
+
+priv fn exit_to_result(code: u8) -> str {
+  if code == 0 {
+    "OK"
+  } else {
+    "EXIT_${code}"
+  }
+}
+
+priv fn drain_stream_chunk(bytes: [u8], is_stderr: bool) needs { std.sys.Stdio } {
+  if bytes.len() == 0 {
+    return
+  }
+  if is_stderr {
+    let _res = try std.sys.Stdio.write_err_bytes(bytes)
+  } else {
+    let _res = try std.sys.Stdio.write_out(bytes)
+  }
+}
+
+pub fn append_event_jsonl(trace_path: str, ev: TraceEvent) needs { std.sys.Fs } fails { std.sys.IoError } {
+  let line = encode_event_line(ev)
+  let buf = std.bytes.Bytes.new()
+  buf.push_str(line)
+  buf.push_byte('\n')
+  let fd = std.sys.Fs.open(trace_path, .Append)?
+  let write_res = try std.sys.Fs.write_all(fd, buf.view_of())
+  std.sys.Fs.close(move fd)?
+  if write_res is .Err(e) {
+    fail e
+  }
+}
+
+pub fn build_child_env_with_overrides(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+  let existing = std.sys.Env.vars()
+  let used: Vec<bool> = Vec.filled(overrides.len(), false)
+  let out: Vec<str> = []
+  for pair in existing {
+    let k = pair.0
+    let v = pair.1
+    let replaced = false
+    for j in 0..overrides.len() {
+      let ov = overrides[j]
+      if ov.0 == k {
+        if !replaced {
+          out.push("${k}=${ov.1}")
+          replaced = true
+        }
+        used[j] = true
+      }
+    }
+    if !replaced {
+      out.push("${k}=${v}")
+    }
+  }
+  for j in 0..overrides.len() {
+    if !used[j] {
+      let ov = overrides[j]
+      out.push("${ov.0}=${ov.1}")
+    }
+  }
+  out
+}
+
+pub fn build_time_passes_rustflags(existing_rustflags: str) -> str {
+  let trimmed = existing_rustflags.trim()
+  if trimmed.is_empty() {
+    "-Z time-passes"
+  } else if trimmed.contains("-Z time-passes") || trimmed.contains("-Ztime-passes") {
+    trimmed
+  } else {
+    "${trimmed} -Z time-passes"
+  }
+}
+
+pub fn build_record_env_overrides(self_exe: str, trace_path: str, enable_time_passes: bool, existing_rustflags: str) -> Vec<(str, str)> {
+  let overrides: Vec<(str, str)> = [
+    ("RUSTC_WRAPPER", self_exe.clone()),
+    ("RUSTPROF_WRAP_MODE", "1"),
+    ("RUSTPROF_TRACE_FILE", trace_path.clone()),
+  ]
+  if enable_time_passes {
+    overrides.push(("RUSTC_BOOTSTRAP", "1"))
+    overrides.push(("RUSTFLAGS", build_time_passes_rustflags(existing_rustflags)))
+  }
+  overrides
+}
+
+pub fn extract_cargo_command_info(cargo_args: Vec<str>) -> (str, str) {
+  let subcmd = ""
+  let jobs = ""
+  let i: u64 = 0
+  let n = cargo_args.len()
+  while i < n {
+    let a = cargo_args[i]
+    if a == "--" {
+      break
+    }
+    if a == "-j" || a == "--jobs" {
+      if i + 1 < n {
+        jobs = cargo_args[i + 1].clone()
+        i += 2
+        continue
+      }
+      i += 1
+      continue
+    }
+    if a.starts_with("--jobs=") {
+      jobs = a[7..a.len()].clone()
+      i += 1
+      continue
+    }
+    if a.starts_with("-j") && a.len() > 2 {
+      jobs = a[2..a.len()].clone()
+      i += 1
+      continue
+    }
+    if subcmd.is_empty() && !a.starts_with("-") {
+      subcmd = a.clone()
+    }
+    i += 1
+  }
+  (subcmd, jobs)
+}
+
+pub fn format_record_session_details(cwd: str, cargo_args: Vec<str>, enable_time_passes: bool) -> str {
+  let info = extract_cargo_command_info(cargo_args)
+  let subcmd = info.0
+  let jobs = info.1
+  let parts: Vec<str> = []
+  if !cwd.is_empty() {
+    parts.push("cwd=${cwd}")
+  }
+  if !subcmd.is_empty() {
+    parts.push("cargo=${subcmd}")
+  }
+  if !jobs.is_empty() {
+    parts.push("jobs=${jobs}")
+  }
+  if enable_time_passes {
+    parts.push("time_passes=1")
+  }
+  if parts.is_empty() {
+    return ""
+  }
+  join_strs(parts, " ")
+}
+
+priv fn make_spawn_opts() -> std.sys.SpawnOptions {
+  std.sys.SpawnOptions {
+    stdin: .Inherit,
+    stdout: .Capture,
+    stderr: .Capture,
+    own_group: false,
+    reset_sigpipe: false,
+    detached: false,
+  }
+}
+
+priv fn rn_extract_cargo_crate_name(rest: str) -> str {
+  let trimmed = rest.trim()
+  let n = trimmed.len()
+  let i: u64 = 0
+  while i < n {
+    let b = trimmed.byte(i)
+    if b == ' ' || b == '\t' || b == '(' {
+      return trimmed[0..i].clone()
+    }
+    i += 1
+  }
+  trimmed
+}
+
+pub fn parse_cargo_stderr_events(stderr_text: str, pid: u32, ppid: u32, ts_us: u64) -> Vec<TraceEvent> {
+  let out: Vec<TraceEvent> = []
+  let lines = stderr_text.split("\n")
+  for raw in lines {
+    let line = raw.trim()
+    if line.is_empty() {
+      continue
+    }
+    if line.starts_with("Blocking waiting for file lock") {
+      out.push(TraceEvent {
+        ts_us: ts_us,
+        pid: pid,
+        ppid: ppid,
+        process: "cargo",
+        crate_name: "",
+        stage: "cargo",
+        category: CAT_PROCESS,
+        operation: "lock_wait",
+        target: line.clone(),
+        result: "WAIT",
+        duration_us: 0,
+        details: line.clone(),
+      })
+    } else if line.starts_with("Updating ") || line.starts_with("Downloading ") || line.starts_with("Downloaded ") {
+      out.push(TraceEvent {
+        ts_us: ts_us,
+        pid: pid,
+        ppid: ppid,
+        process: "cargo",
+        crate_name: "",
+        stage: "cargo",
+        category: CAT_NET,
+        operation: "cargo_fetch",
+        target: line.clone(),
+        result: "OK",
+        duration_us: 0,
+        details: line.clone(),
+      })
+    } else if line.starts_with("Fresh ") {
+      let crate_name = rn_extract_cargo_crate_name(line[6..line.len()])
+      out.push(TraceEvent {
+        ts_us: ts_us,
+        pid: pid,
+        ppid: ppid,
+        process: "cargo",
+        crate_name: crate_name.clone(),
+        stage: "cargo",
+        category: CAT_COMPILE,
+        operation: "cargo_fresh",
+        target: line.clone(),
+        result: "FRESH",
+        duration_us: 0,
+        details: line.clone(),
+      })
+    } else if line.starts_with("Compiling ") {
+      let crate_name = rn_extract_cargo_crate_name(line[10..line.len()])
+      out.push(TraceEvent {
+        ts_us: ts_us,
+        pid: pid,
+        ppid: ppid,
+        process: "cargo",
+        crate_name: crate_name,
+        stage: "cargo",
+        category: CAT_COMPILE,
+        operation: "cargo_compile",
+        target: line.clone(),
+        result: "OK",
+        duration_us: 0,
+        details: line.clone(),
+      })
+    } else if line.starts_with("Checking ") {
+      let crate_name = rn_extract_cargo_crate_name(line[9..line.len()])
+      out.push(TraceEvent {
+        ts_us: ts_us,
+        pid: pid,
+        ppid: ppid,
+        process: "cargo",
+        crate_name: crate_name,
+        stage: "cargo",
+        category: CAT_COMPILE,
+        operation: "cargo_check",
+        target: line.clone(),
+        result: "OK",
+        duration_us: 0,
+        details: line.clone(),
+      })
+    } else if line.starts_with("Finished ") {
+      out.push(TraceEvent {
+        ts_us: ts_us,
+        pid: pid,
+        ppid: ppid,
+        process: "cargo",
+        crate_name: "",
+        stage: "cargo",
+        category: CAT_PROCESS,
+        operation: "cargo_finished",
+        target: line.clone(),
+        result: "OK",
+        duration_us: 0,
+        details: line.clone(),
+      })
+    }
+  }
+  out
+}
+
+priv fn emit_cargo_stderr_events(stderr_text: str, trace_path: str, pid: u32, ppid: u32) needs { std.sys.Fs, std.sys.Clock } {
+  let ts = wall_ts_us()
+  let evs = parse_cargo_stderr_events(stderr_text, pid, ppid, ts)
+  for ev in evs {
+    let _l = try append_event_jsonl(trace_path, ev)
+  }
+}
+
+pub fn drain_closed_stderr_events(
+  stderr_text: str,
+  trace_path: str,
+  pid: u32,
+  ppid: u32,
+  ts_us: u64,
+  parse_cargo_stderr: bool,
+) needs { std.sys.Fs } {
+  if parse_cargo_stderr && !stderr_text.is_empty() {
+    let evs = parse_cargo_stderr_events(stderr_text, pid, ppid, ts_us)
+    for ev in evs {
+      let _l = try append_event_jsonl(trace_path, ev)
+    }
+  }
+}
+
+@derive(Copy)
+priv struct ChildPollResult {
+  pub exit_code: u8 = 1,
+  pub child_pid: u32 = 0,
+  pub child_ppid: u32 = 0,
+  pub peak_rss_kb: u64 = 0,
+  pub peak_cpu_us: u64 = 0,
+  pub total_read: u64 = 0,
+  pub total_write: u64 = 0,
+  pub total_syscalls: u64 = 0,
+}
+
+priv fn poll_child_process(
+  move child: std.sys.IoChild,
+  trace_path: str,
+  parse_cargo_stderr: bool,
+) -> ChildPollResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+  let child_pid = child.pid()
+  let peak_rss_kb: u64 = 0
+  let last_io = ProcIo {}
+  let peak_cpu_us: u64 = 0
+  let child_ppid: u32 = 0
+  let exit_opt: Option<std.sys.Exit> = .None
+  let out_buf = std.bytes.Bytes.new()
+  let err_buf = std.bytes.Bytes.new()
+
+  while exit_opt.is_none() {
+    let st = read_proc_status(child_pid)
+    if st.ppid != 0 {
+      child_ppid = st.ppid
+    }
+    peak_rss_kb = max_u64(peak_rss_kb, max_u64(st.vm_hwm_kb, st.vm_rss_kb))
+    peak_cpu_us = max_u64(peak_cpu_us, read_proc_cpu_us(child_pid))
+    let io = read_proc_io(child_pid)
+    last_io = ProcIo {
+      rchar: max_u64(last_io.rchar, io.rchar),
+      wchar: max_u64(last_io.wchar, io.wchar),
+      syscr: max_u64(last_io.syscr, io.syscr),
+      syscw: max_u64(last_io.syscw, io.syscw),
+      read_bytes: max_u64(last_io.read_bytes, io.read_bytes),
+      write_bytes: max_u64(last_io.write_bytes, io.write_bytes),
+      cancelled_write_bytes: max_u64(last_io.cancelled_write_bytes, io.cancelled_write_bytes),
+    }
+
+    out_buf.clear()
+    let r_out = try child.read_stdout_within(mut out_buf, 1_000_000)
+    if r_out is .Ok(n) && n > 0 {
+      drain_stream_chunk(out_buf.view_of(), false)
+    }
+    err_buf.clear()
+    let r_err = try child.read_stderr_within(mut err_buf, 1_000_000)
+    if r_err is .Ok(n) && n > 0 {
+      drain_stream_chunk(err_buf.view_of(), true)
+      if parse_cargo_stderr {
+        let es_opt: Option<str> = try std.text.from_utf8(err_buf.view_of().to_vec())
+        if es_opt is .Some(es) {
+          emit_cargo_stderr_events(es, trace_path, child_pid, child_ppid)
+        }
+      }
+    }
+
+    let waited = try child.wait_within(5_000_000)
+    if waited is .Ok(opt) {
+      exit_opt = opt
+    } else {
+      break
+    }
+  }
+
+  let closed = try child.close()
+  let code: u8 = if exit_opt is .Some(ex) {
+    exit_to_code(ex)
+  } else {
+    1
+  }
+  if closed is .Ok(output) {
+    let so = std.bytes.of_str(output.stdout)
+    drain_stream_chunk(so.view_of(), false)
+    if output.stdout.contains("compiler-artifact") {
+      let cargo_evs = parse_cargo_json_messages(output.stdout)
+      for cev in cargo_evs {
+        let _cl = try append_event_jsonl(trace_path, cev)
+      }
+    }
+    let se = std.bytes.of_str(output.stderr)
+    drain_stream_chunk(se.view_of(), true)
+    drain_closed_stderr_events(output.stderr, trace_path, child_pid, child_ppid, wall_ts_us(), parse_cargo_stderr)
+    if exit_opt.is_none() {
+      code = exit_to_code(output.status)
+    }
+  }
+
+  let total_read = if last_io.read_bytes > 0 { last_io.read_bytes } else { last_io.rchar }
+  let total_write = if last_io.write_bytes > 0 { last_io.write_bytes } else { last_io.wchar }
+  ChildPollResult {
+    exit_code: code,
+    child_pid: child_pid,
+    child_ppid: child_ppid,
+    peak_rss_kb: peak_rss_kb,
+    peak_cpu_us: peak_cpu_us,
+    total_read: total_read,
+    total_write: total_write,
+    total_syscalls: last_io.syscr + last_io.syscw,
+  }
+}
+
+pub fn run_rustc_wrapper(rustc_bin: str, rustc_args: Vec<str>, trace_path: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+  let inv = parse_rustc_args(rustc_args)
+  let ext = parse_rustc_args_ext(rustc_args)
+  let proc_name = classify_process_name(rustc_bin)
+  let crate_name = inv.crate_name.clone()
+  let crate_type = inv.crate_type.clone()
+  let stage = inv.stage.clone()
+  let details = format_rustc_details_ext(ext)
+
+  let cmd = std.sys.command(rustc_bin)
+  cmd.args = rustc_args.clone()
+  let start_wall = wall_ts_us()
+  let start_mono = now_us()
+  let spawned = try std.sys.spawn_io(cmd, make_spawn_opts())
+  let child = match move spawned {
+    .Ok(c) => c,
+    .Err(e) => {
+      let ev = TraceEvent {
+        ts_us: start_wall,
+        pid: std.sys.Process.pid(),
+        ppid: 0,
+        process: "rustc",
+        crate_name: crate_name,
+        stage: stage,
+        category: CAT_COMPILE,
+        operation: "spawn",
+        target: rustc_bin.clone(),
+        result: "SPAWN_ERR",
+        duration_us: 0,
+        details: e.path.clone(),
+      }
+      let _log = try append_event_jsonl(trace_path, ev)
+      return 127
+    },
+  }
+  let res = poll_child_process(move child, trace_path, false)
+  let code = res.exit_code
+  let child_pid = res.child_pid
+  let dur_us = saturating_sub(now_us(), start_mono)
+  let ev = TraceEvent {
+    ts_us: start_wall,
+    pid: child_pid,
+    ppid: res.child_ppid,
+    process: proc_name,
+    crate_name: crate_name.clone(),
+    stage: stage,
+    category: CAT_COMPILE,
+    operation: "compile",
+    target: crate_type,
+    result: exit_to_result(code),
+    duration_us: dur_us,
+    bytes: res.total_read + res.total_write,
+    read_bytes: res.total_read,
+    write_bytes: res.total_write,
+    rss_kb: res.peak_rss_kb,
+    syscalls: res.total_syscalls,
+    cpu_us: res.peak_cpu_us,
+    details: details,
+  }
+  let _log = try append_event_jsonl(trace_path, ev)
+  let tp_file = std.sys.Env.var("RUSTPROF_TIME_PASSES_LOG") ?? ""
+  if !tp_file.is_empty() {
+    let tp_txt_opt: Option<str> = try std.sys.Fs.read_text(tp_file)
+    if tp_txt_opt is .Some(tp_txt) {
+      let tp_events = parse_time_passes(tp_txt, crate_name, child_pid)
+      for tev in tp_events {
+        let _tl = try append_event_jsonl(trace_path, tev)
+      }
+    }
+  }
+  code
+}
+
+@derive(Copy)
+pub struct RecordOptions {
+  pub enable_syscalls: bool = false,
+  pub enable_time_passes: bool = false,
+}
+
+pub fn run_cargo_record(cargo_args: Vec<str>, trace_path: str, opts: RecordOptions, cwd: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+  let self_res = try std.sys.Process.self_path()
+  let self_exe = if self_res is .Ok(p) { p } else { "rustprof" }
+
+  let existing_rustflags = std.sys.Env.var("RUSTFLAGS") ?? ""
+  let overrides = build_record_env_overrides(self_exe, trace_path, opts.enable_time_passes, existing_rustflags)
+  let child_env = build_child_env_with_overrides(overrides)
+
+  let program = if opts.enable_syscalls { "strace" } else { "cargo" }
+  let final_args: Vec<str> = []
+  if opts.enable_syscalls {
+    final_args.push("-f")
+    final_args.push("-T")
+    final_args.push("-tt")
+    final_args.push("-o")
+    final_args.push("${trace_path}.strace")
+    final_args.push("cargo")
+  }
+  for a in cargo_args {
+    final_args.push(a.clone())
+  }
+
+  let cmd = std.sys.command(program)
+  cmd.args = final_args
+  cmd.cwd = cwd.clone()
+  cmd.env = .Some(child_env)
+
+  let net_before = read_net_counters()
+  let start_wall = wall_ts_us()
+  let start_mono = now_us()
+
+  let spawned = try std.sys.spawn_io(cmd, make_spawn_opts())
+  let child = match move spawned {
+    .Ok(c) => c,
+    .Err(e) => {
+      let ev = TraceEvent {
+        ts_us: start_wall,
+        pid: std.sys.Process.pid(),
+        ppid: 0,
+        process: "cargo",
+        crate_name: "",
+        stage: "record",
+        category: CAT_PROCESS,
+        operation: "spawn",
+        target: program,
+        result: "SPAWN_ERR",
+        duration_us: 0,
+        details: e.path.clone(),
+      }
+      let _log = try append_event_jsonl(trace_path, ev)
+      return 127
+    },
+  }
+  let res = poll_child_process(move child, trace_path, true)
+  let code = res.exit_code
+  let child_pid = res.child_pid
+  let child_ppid = res.child_ppid
+  let dur_us = saturating_sub(now_us(), start_mono)
+  let net_after = read_net_counters()
+  let nd = net_delta(net_before, net_after)
+  let rx_delta = nd.rx_bytes
+  let tx_delta = nd.tx_bytes
+
+  let proc_ev = TraceEvent {
+    ts_us: start_wall,
+    pid: child_pid,
+    ppid: child_ppid,
+    process: "cargo",
+    crate_name: "",
+    stage: "record",
+    category: CAT_PROCESS,
+    operation: "run",
+    target: program,
+    result: exit_to_result(code),
+    duration_us: dur_us,
+    bytes: res.total_read + res.total_write,
+    read_bytes: res.total_read,
+    write_bytes: res.total_write,
+    rss_kb: res.peak_rss_kb,
+    syscalls: res.total_syscalls,
+    cpu_us: res.peak_cpu_us,
+    details: format_record_session_details(cwd, cargo_args, opts.enable_time_passes),
+  }
+  let _log1 = try append_event_jsonl(trace_path, proc_ev)
+
+  let net_ev = TraceEvent {
+    ts_us: wall_ts_us(),
+    pid: child_pid,
+    ppid: child_ppid,
+    process: "cargo",
+    crate_name: "",
+    stage: "record",
+    category: CAT_NET,
+    operation: "net_delta",
+    target: "non-lo",
+    result: "OK",
+    duration_us: dur_us,
+    bytes: rx_delta + tx_delta,
+    read_bytes: rx_delta,
+    write_bytes: tx_delta,
+    rss_kb: 0,
+    syscalls: 0,
+    cpu_us: 0,
+    details: "rx=${rx_delta} tx=${tx_delta}",
+  }
+  let _log2 = try append_event_jsonl(trace_path, net_ev)
+  code
+}

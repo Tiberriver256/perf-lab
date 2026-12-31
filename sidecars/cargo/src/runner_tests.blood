@@ -1,0 +1,187 @@
+namespace rustprof
+
+test "build_child_env_with_overrides replaces and appends" {
+  provide { std.sys.Env.Test } {
+    std.sys.Env.Test.set("PATH", "/usr/bin")
+    std.sys.Env.Test.set("RUSTC_WRAPPER", "old_wrapper")
+    let overrides: Vec<(str, str)> = [
+      ("RUSTC_WRAPPER", "/bin/rustprof"),
+      ("RUSTPROF_WRAP_MODE", "1"),
+      ("RUSTPROF_TRACE_FILE", "/tmp/trace.jsonl"),
+    ]
+    let env = build_child_env_with_overrides(overrides)
+    assert(env.len() == 4)
+    assert(env.contains("PATH=/usr/bin"))
+    assert(env.contains("RUSTC_WRAPPER=/bin/rustprof"))
+    assert(!env.contains("RUSTC_WRAPPER=old_wrapper"))
+    assert(env.contains("RUSTPROF_WRAP_MODE=1"))
+    assert(env.contains("RUSTPROF_TRACE_FILE=/tmp/trace.jsonl"))
+  }
+}
+
+test "build_child_env_with_overrides handles empty env" {
+  provide { std.sys.Env.Test } {
+    let overrides: Vec<(str, str)> = [
+      ("RUSTPROF_WRAP_MODE", "1"),
+    ]
+    let env = build_child_env_with_overrides(overrides)
+    assert(env.len() == 1)
+    assert(env[0] == "RUSTPROF_WRAP_MODE=1")
+  }
+}
+
+test "append_event_jsonl creates and appends multiple JSONL lines" {
+  provide { std.sys.MemFs() } {
+    let ev1 = TraceEvent {
+      ts_us: 100,
+      pid: 42,
+      process: "rustc",
+      crate_name: "demo",
+      stage: "compile",
+      category: CAT_COMPILE,
+      operation: "compile",
+      target: "lib",
+      result: "OK",
+      duration_us: 1200,
+      rss_kb: 4096,
+      read_bytes: 512,
+      write_bytes: 256,
+      syscalls: 10,
+    }
+    let ev2 = TraceEvent {
+      ts_us: 200,
+      pid: 43,
+      process: "cargo",
+      stage: "record",
+      category: CAT_PROCESS,
+      operation: "run",
+      target: "cargo",
+      result: "OK",
+      duration_us: 5000,
+      read_bytes: 1024,
+      write_bytes: 2048,
+      syscalls: 30,
+    }
+    append_event_jsonl("trace.jsonl", ev1)?
+    append_event_jsonl("trace.jsonl", ev2)?
+    let text = std.sys.Fs.read_text("trace.jsonl")?
+    let decoded = decode_trace_jsonl(text)
+    assert(decoded.len() == 2)
+    assert(decoded[0].crate_name == "demo")
+    assert(decoded[0].pid == 42)
+    assert(decoded[0].category == CAT_COMPILE)
+    assert(decoded[0].rss_kb == 4096)
+    assert(decoded[1].process == "cargo")
+    assert(decoded[1].pid == 43)
+    assert(decoded[1].category == CAT_PROCESS)
+    assert(decoded[1].write_bytes == 2048)
+  }
+}
+
+test "parse_cargo_stderr_events captures lock_wait, fetch, fresh, compile, check, and finished" {
+  let lines: Vec<str> = [
+    "Blocking waiting for file lock on build directory",
+    "Updating crates.io index",
+    "Downloading crates ...",
+    "Downloaded serde v1.0.200",
+    "   Fresh libc v0.2.155",
+    "   Compiling serde_json v1.0.120",
+    "    Checking my_app v0.1.0 (/work/my_app)",
+    "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.23s",
+    "warning: unused variable `x`",
+  ]
+  let stderr = std.text.join(lines, "\n")
+  let evs = parse_cargo_stderr_events(stderr, 100, 1, 999)
+  assert(evs.len() == 8)
+
+  assert(evs[0].operation == "lock_wait")
+  assert(evs[0].category == CAT_PROCESS)
+  assert(evs[0].result == "WAIT")
+
+  assert(evs[1].operation == "cargo_fetch")
+  assert(evs[1].category == CAT_NET)
+  assert(evs[2].operation == "cargo_fetch")
+  assert(evs[3].operation == "cargo_fetch")
+
+  assert(evs[4].operation == "cargo_fresh")
+  assert(evs[4].category == CAT_COMPILE)
+  assert(evs[4].result == "FRESH")
+  assert(evs[4].crate_name == "libc")
+
+  assert(evs[5].operation == "cargo_compile")
+  assert(evs[5].category == CAT_COMPILE)
+  assert(evs[5].result == "OK")
+  assert(evs[5].crate_name == "serde_json")
+
+  assert(evs[6].operation == "cargo_check")
+  assert(evs[6].category == CAT_COMPILE)
+  assert(evs[6].result == "OK")
+  assert(evs[6].crate_name == "my_app")
+
+  assert(evs[7].operation == "cargo_finished")
+  assert(evs[7].category == CAT_PROCESS)
+  assert(evs[7].result == "OK")
+}
+
+test "build_time_passes_rustflags appends without duplicating" {
+  assert(build_time_passes_rustflags("") == "-Z time-passes")
+  assert(build_time_passes_rustflags("  ") == "-Z time-passes")
+  assert(build_time_passes_rustflags("-C opt-level=2") == "-C opt-level=2 -Z time-passes")
+  assert(build_time_passes_rustflags("-C opt-level=2 -Z time-passes") == "-C opt-level=2 -Z time-passes")
+  assert(build_time_passes_rustflags("-Ztime-passes -C debuginfo=1") == "-Ztime-passes -C debuginfo=1")
+}
+
+test "build_record_env_overrides sets RUSTC_BOOTSTRAP and RUSTFLAGS for time_passes" {
+  let plain = build_record_env_overrides("/bin/rustprof", "out.jsonl", false, "-C target-cpu=native")
+  assert(plain.len() == 3)
+
+  let tp = build_record_env_overrides("/bin/rustprof", "out.jsonl", true, "-C target-cpu=native")
+  assert(tp.len() == 5)
+  assert(tp[3].0 == "RUSTC_BOOTSTRAP")
+  assert(tp[3].1 == "1")
+  assert(tp[4].0 == "RUSTFLAGS")
+  assert(tp[4].1 == "-C target-cpu=native -Z time-passes")
+}
+
+test "extract_cargo_command_info captures subcommand and jobs" {
+  let a1: Vec<str> = ["check", "-j", "8", "--workspace"]
+  let i1 = extract_cargo_command_info(a1)
+  assert(i1.0 == "check")
+  assert(i1.1 == "8")
+
+  let a2: Vec<str> = ["build", "--release", "-j4"]
+  let i2 = extract_cargo_command_info(a2)
+  assert(i2.0 == "build")
+  assert(i2.1 == "4")
+
+  let a3: Vec<str> = ["test", "--jobs=12", "--", "--nocapture"]
+  let i3 = extract_cargo_command_info(a3)
+  assert(i3.0 == "test")
+  assert(i3.1 == "12")
+
+  let a4: Vec<str> = ["clippy", "--all-targets"]
+  let i4 = extract_cargo_command_info(a4)
+  assert(i4.0 == "clippy")
+  assert(i4.1 == "")
+}
+
+test "format_record_session_details includes cwd, cargo subcommand, jobs, and time_passes" {
+  let args: Vec<str> = ["build", "-j", "6", "--release"]
+  assert(format_record_session_details("/repo", args, true) == "cwd=/repo cargo=build jobs=6 time_passes=1")
+  assert(format_record_session_details("", ["check"], false) == "cargo=check")
+}
+
+test "drain_closed_stderr_events emits trailing cargo events when enabled" {
+  provide { std.sys.MemFs() } {
+    let _c = try std.sys.write_text("trace.jsonl", "")
+    drain_closed_stderr_events("   Compiling foo v0.1.0\n    Finished dev [unoptimized] in 0.10s\n", "trace.jsonl", 42, 1, 1_000, true)
+    drain_closed_stderr_events("   Compiling ignored v0.1.0\n", "trace.jsonl", 42, 1, 2_000, false)
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("trace.jsonl")
+    let raw = raw_opt ?? ""
+    let evs = decode_trace_jsonl(raw)
+    assert(evs.len() == 2)
+    assert(evs[0].operation == "cargo_compile")
+    assert(evs[0].crate_name == "foo")
+    assert(evs[1].operation == "cargo_finished")
+  }
+}

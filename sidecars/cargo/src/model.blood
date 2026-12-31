@@ -1,0 +1,189 @@
+namespace rustprof
+
+pub const CAT_PROCESS: str = "process"
+pub const CAT_COMPILE: str = "compile"
+pub const CAT_MEMORY: str = "memory"
+pub const CAT_DISK: str = "disk"
+pub const CAT_NET: str = "net"
+pub const CAT_SYSCALL: str = "syscall"
+
+@derive(std.Json, std.Eq)
+pub struct TraceEvent {
+  pub ts_us: u64 = 0,
+  pub pid: u32 = 0,
+  pub ppid: u32 = 0,
+  pub process: str = "",
+  pub crate_name: str = "",
+  pub stage: str = "",
+  pub category: str = "",
+  pub operation: str = "",
+  pub target: str = "",
+  pub result: str = "OK",
+  pub duration_us: u64 = 0,
+  pub bytes: u64 = 0,
+  pub read_bytes: u64 = 0,
+  pub write_bytes: u64 = 0,
+  pub rss_kb: u64 = 0,
+  pub syscalls: u64 = 0,
+  pub cpu_us: u64 = 0,
+  pub details: str = "",
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub struct ProcStatus {
+  pub ppid: u32 = 0,
+  pub vm_peak_kb: u64 = 0,
+  pub vm_rss_kb: u64 = 0,
+  pub vm_hwm_kb: u64 = 0,
+  pub vm_data_kb: u64 = 0,
+  pub threads: u64 = 0,
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub struct ProcIo {
+  pub rchar: u64 = 0,
+  pub wchar: u64 = 0,
+  pub syscr: u64 = 0,
+  pub syscw: u64 = 0,
+  pub read_bytes: u64 = 0,
+  pub write_bytes: u64 = 0,
+  pub cancelled_write_bytes: u64 = 0,
+}
+
+@derive(Copy, std.Json, std.Eq)
+pub struct NetCounters {
+  pub rx_bytes: u64 = 0,
+  pub rx_packets: u64 = 0,
+  pub tx_bytes: u64 = 0,
+  pub tx_packets: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct RustcInvocation {
+  pub crate_name: str = "",
+  pub crate_type: str = "",
+  pub edition: str = "",
+  pub opt_level: str = "",
+  pub codegen_units: str = "",
+  pub lto: str = "",
+  pub stage: str = "compile",
+  pub out_dir: str = "",
+  pub is_build_script: bool = false,
+  pub is_proc_macro: bool = false,
+  pub is_probe: bool = false,
+}
+
+@derive(std.Json, std.Eq)
+pub struct CrateStats {
+  pub crate_name: str = "",
+  pub stage: str = "",
+  pub invocations: u64 = 0,
+  pub total_duration_us: u64 = 0,
+  pub total_cpu_us: u64 = 0,
+  pub peak_rss_kb: u64 = 0,
+  pub disk_read_bytes: u64 = 0,
+  pub disk_write_bytes: u64 = 0,
+  pub net_rx_bytes: u64 = 0,
+  pub net_tx_bytes: u64 = 0,
+  pub syscalls: u64 = 0,
+  pub errors: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct RunSummary {
+  pub total_events: u64 = 0,
+  pub compile_invocations: u64 = 0,
+  pub total_wall_us: u64 = 0,
+  pub total_cpu_us: u64 = 0,
+  pub peak_rss_kb: u64 = 0,
+  pub total_disk_read_bytes: u64 = 0,
+  pub total_disk_write_bytes: u64 = 0,
+  pub total_net_rx_bytes: u64 = 0,
+  pub total_net_tx_bytes: u64 = 0,
+  pub total_syscalls: u64 = 0,
+  pub error_events: u64 = 0,
+}
+
+@derive(std.Json, std.Eq)
+pub struct FilterSpec {
+  pub pid: u32 = 0,
+  pub process: str = "",
+  pub crate_name: str = "",
+  pub category: str = "",
+  pub operation: str = "",
+  pub target_contains: str = "",
+  pub result_filter: str = "",
+  pub min_duration_us: u64 = 0,
+  pub min_bytes: u64 = 0,
+  pub limit: u64 = 0,
+}
+
+pub fn encode_event_line(ev: TraceEvent) -> str {
+  std.json.encode<TraceEvent>(ev)
+}
+
+pub fn encode_trace_jsonl(events: Vec<TraceEvent>) -> str {
+  let out = std.bytes.Bytes.new()
+  for ev in events {
+    let line = std.json.encode<TraceEvent>(ev)
+    out.push_str(line)
+    out.push_byte('\n')
+  }
+  bytes_to_str(out)
+}
+
+pub fn decode_trace_jsonl(text: str) -> Vec<TraceEvent> {
+  let events: Vec<TraceEvent> = []
+  let lines = text.lines()
+  for line in lines {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+      continue
+    }
+    let parsed = try std.json.decode<TraceEvent>(trimmed)
+    if parsed is .Ok(ev) {
+      events.push(move ev)
+    }
+  }
+  events
+}
+
+pub fn format_bytes(b: u64) -> str {
+  if b >= 1_073_741_824 {
+    let whole = b / 1_073_741_824
+    let frac = ((b % 1_073_741_824) * 10) / 1_073_741_824
+    return "${whole}.${frac} GiB"
+  }
+  if b >= 1_048_576 {
+    let whole = b / 1_048_576
+    let frac = ((b % 1_048_576) * 10) / 1_048_576
+    return "${whole}.${frac} MiB"
+  }
+  if b >= 1024 {
+    let whole = b / 1024
+    let frac = ((b % 1024) * 10) / 1024
+    return "${whole}.${frac} KiB"
+  }
+  "${b} B"
+}
+
+pub fn format_rss_kb(kb: u64) -> str {
+  format_bytes(kb * 1024)
+}
+
+pub fn format_duration_us(us: u64) -> str {
+  if us >= 1_000_000 {
+    let secs = us / 1_000_000
+    let ms = (us % 1_000_000) / 10_000
+    if ms < 10 {
+      return "${secs}.0${ms}s"
+    }
+    return "${secs}.${ms}s"
+  }
+  if us >= 1000 {
+    let ms = us / 1000
+    let tenths = (us % 1000) / 100
+    return "${ms}.${tenths}ms"
+  }
+  "${us}us"
+}

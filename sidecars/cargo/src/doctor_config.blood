@@ -1,0 +1,466 @@
+namespace rustprof
+
+// Cargo.toml, .cargo/config.toml, and trace event classification helpers for Build Doctor.
+
+priv fn doc_is_opt_ge2(rest: str) -> bool {
+  rest.starts_with("2")
+    || rest.starts_with("3")
+    || rest.starts_with("\"2\"")
+    || rest.starts_with("\"3\"")
+    || rest.starts_with("'2'")
+    || rest.starts_with("'3'")
+    || rest.starts_with("\"s\"")
+    || rest.starts_with("\"z\"")
+    || rest.starts_with("'s'")
+    || rest.starts_with("'z'")
+}
+
+priv fn doc_strip_quotes(raw: str) -> str {
+  let t = raw.trim()
+  if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+    return t[1..(t.len() - 1)].trim().clone()
+  }
+  t
+}
+
+priv fn doc_value_has_fast_linker(val: str) -> bool {
+  let lower = val.lower()
+  lower.contains("mold")
+    || lower.contains("lld")
+    || lower.contains("rust-lld")
+    || lower.contains("ld.lld")
+    || lower.contains("ld64.lld")
+    || lower.contains("lld-link")
+    || lower.contains("linker-flavor=lld")
+    || lower.contains("-fuse-ld=")
+}
+
+pub fn doc_has_fast_linker(cfg: str) -> bool {
+  let in_rustflags_array = false
+  for line in cfg.lines() {
+    let active = strip_toml_comment(line)
+    if active.is_empty() {
+      continue
+    }
+    if in_rustflags_array {
+      if doc_value_has_fast_linker(active) {
+        return true
+      }
+      if active.contains("]") {
+        in_rustflags_array = false
+      }
+      continue
+    }
+    if active.starts_with("[") {
+      continue
+    }
+    let eq_pos: Option<u64> = try active.find("=")
+    if eq_pos is .Some(idx) {
+      let key = active[0..idx].trim().lower()
+      let val = active[(idx + 1)..active.len()].trim()
+      if key == "linker" || key == "rustflags" {
+        if doc_value_has_fast_linker(val) {
+          return true
+        }
+        if key == "rustflags" && val.contains("[") && !val.contains("]") {
+          in_rustflags_array = true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn doc_has_dev_profile_tuning(toml: str) -> bool {
+  for line in toml.lines() {
+    let t = strip_toml_comment(line)
+    if t.is_empty() {
+      continue
+    }
+    if t.contains("[profile.dev]")
+      || t.contains("[profile.dev.package.\"*\"]")
+      || t.contains("[profile.dev.package.'*']")
+      || t.contains("debug =")
+      || t.contains("split-debuginfo") {
+      return true
+    }
+  }
+  false
+}
+
+pub fn doc_has_sccache(cfg: str) -> bool {
+  for line in cfg.lines() {
+    let active = strip_toml_comment(line)
+    if active.is_empty() || active.starts_with("[") {
+      continue
+    }
+    let eq_pos: Option<u64> = try active.find("=")
+    if eq_pos is .Some(idx) {
+      let key = active[0..idx].trim().lower()
+      if key == "rustc-wrapper" {
+        let val = doc_strip_quotes(active[(idx + 1)..active.len()])
+        if !val.is_empty() {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn doc_is_real_compile_event(ev: TraceEvent) -> bool {
+  let is_comp = ev.category == CAT_COMPILE || ev.operation == "compile" || ev.operation == "rustc"
+  if !is_comp {
+    return false
+  }
+  if ev.stage == "cargo" || ev.stage == "record" || ev.operation == "record" {
+    return false
+  }
+  ev.duration_us > 0
+}
+
+pub fn doc_is_rustc_event(ev: TraceEvent) -> bool {
+  if ev.stage == "cargo" || ev.stage == "record" || ev.operation == "record" {
+    return false
+  }
+  ev.category == CAT_COMPILE || ev.operation == "compile" || ev.operation == "rustc" || ev.process.contains("rustc")
+}
+
+pub fn doc_strip_ws_prefix(path: str, ws: str) -> str {
+  if ws.is_empty() || ws == "." {
+    return path.clone()
+  }
+  let prefix = if ws.ends_with("/") { ws.clone() } else { "${ws}/" }
+  if path.starts_with(prefix) {
+    path[prefix.len()..path.len()].clone()
+  } else {
+    path.clone()
+  }
+}
+
+pub fn doc_trim_details(s: str, max_len: u64) -> str {
+  let t = s.trim()
+  if t.len() <= max_len {
+    t
+  } else {
+    let end = t.floor_char_boundary(max_len)
+    "${t[0..end]}..."
+  }
+}
+
+pub fn doc_pkg_dash(name: str) -> str {
+  let out = std.bytes.Bytes.new()
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if b == '_' {
+      out.push_byte('-')
+    } else {
+      out.push_byte(b)
+    }
+  }
+  bytes_to_str(out)
+}
+
+// Parse a `key=value` token out of `ev.details` (stopped by whitespace, `,`, or `;`).
+pub fn doc_extract_kv(details: str, key: str) -> str {
+  let needle = "${key}="
+  let n_len = needle.len()
+  let d_len = details.len()
+  if n_len == 0 || d_len < n_len {
+    return ""
+  }
+  let limit = d_len - n_len + 1
+  for i in 0..limit {
+    let ok_boundary = if i == 0 {
+      true
+    } else {
+      let prev = details.byte(i - 1)
+      prev == ' ' || prev == '\t' || prev == ',' || prev == ';' || prev == '(' || prev == '['
+    }
+    if ok_boundary && details[i..(i + n_len)] == needle {
+      let start = i + n_len
+      let end = start
+      while end < d_len {
+        let ch = details.byte(end)
+        if ch == ' ' || ch == '\t' || ch == ',' || ch == ';' || ch == ')' || ch == ']' || ch == '\n' {
+          break
+        }
+        end += 1
+      }
+      return details[start..end].clone()
+    }
+  }
+  ""
+}
+
+pub fn doc_is_meta_only(stage: str, details: str) -> bool {
+  let emit = doc_extract_kv(details, "emit").lower()
+  if emit == "meta" || emit == "metadata" {
+    return true
+  }
+  if emit.contains("codegen") || emit.contains("link") || emit.contains("obj") {
+    return false
+  }
+  let st = stage.lower()
+  st == "cargo_check" || st == "check"
+}
+
+pub fn doc_is_codegen_compile(stage: str, details: str) -> bool {
+  let emit = doc_extract_kv(details, "emit").lower()
+  if emit.contains("codegen") || emit.contains("link") || emit.contains("obj") {
+    return true
+  }
+  if emit == "meta" || emit == "metadata" {
+    return false
+  }
+  let st = stage.lower()
+  st == "cargo_compile" || st == "compile" || st == "build"
+}
+
+pub fn doc_parse_opt_level(details: str) -> i64 {
+  let v = doc_extract_kv(details, "opt").lower()
+  match v {
+    "0" => 0,
+    "1" => 1,
+    "2" => 2,
+    "3" => 3,
+    "s" => 2,
+    "z" => 2,
+    _ => -1,
+  }
+}
+
+pub fn doc_first_line(s: str) -> str {
+  for line in s.lines() {
+    let t = strip_toml_comment(line)
+    if !t.is_empty() {
+      return t
+    }
+  }
+  ""
+}
+
+// Parse `[build-dependencies]` entries from a Cargo.toml string.
+pub fn doc_parse_build_deps(toml: str) -> Vec<str> {
+  let deps: Vec<str> = []
+  let in_build_deps = false
+  for line in toml.lines() {
+    let t = strip_toml_comment(line)
+    if t.is_empty() {
+      continue
+    }
+    if t.starts_with("[") {
+      in_build_deps = (t == "[build-dependencies]" || t.starts_with("[build-dependencies."))
+      continue
+    }
+    if in_build_deps {
+      let eq_pos: Option<u64> = try t.find("=")
+      if eq_pos is .Some(idx) {
+        let name = t[0..idx].trim()
+        if !name.is_empty() {
+          deps.push(name)
+        }
+      }
+    }
+  }
+  deps
+}
+
+// Detect root Cargo.toml `exclude = [...]` combined with `[profile.dev.package."*"]` `opt-level >= 2`.
+pub fn doc_has_excluded_local_opt_trap(toml: str) -> bool {
+  let has_exclude = false
+  let in_workspace = false
+  let in_dev_pkg_star = false
+  let star_opt_ge2 = false
+
+  for line in toml.lines() {
+    let t = strip_toml_comment(line)
+    if t.is_empty() {
+      continue
+    }
+    if t.starts_with("[") {
+      in_workspace = (t == "[workspace]")
+      in_dev_pkg_star = (t == "[profile.dev.package.\"*\"]" || t == "[profile.dev.package.'*']")
+      continue
+    }
+    if in_workspace && t.starts_with("exclude") && t.contains("=") {
+      let eq_pos: Option<u64> = try t.find("=")
+      let rest = if eq_pos is .Some(eq_i) { t[(eq_i + 1)..t.len()].trim() } else { "" }
+      if rest != "[]" && !rest.is_empty() {
+        has_exclude = true
+      }
+    }
+    if in_dev_pkg_star && t.starts_with("opt-level") && t.contains("=") {
+      let eq_pos: Option<u64> = try t.find("=")
+      let rest = if eq_pos is .Some(eq_i) { t[(eq_i + 1)..t.len()].trim() } else { "" }
+      if doc_is_opt_ge2(rest) {
+        star_opt_ge2 = true
+      }
+    }
+  }
+  has_exclude && star_opt_ge2
+}
+
+// Detect root Cargo.toml `[profile.dev.package."*"]` `opt-level >= 2`.
+// Note: in Cargo, `[profile.dev.package."*"]` overrides `[profile.dev.build-override]`
+// for crates.io dependencies (syn, serde_derive, etc.), so build-override alone does NOT
+// prevent the trap. Only an explicit `[profile.dev-fast.package."*"] opt-level = 0` or
+// per-package `opt-level = 0` override for `syn` suppresses this check.
+pub fn doc_has_proc_macro_opt_trap_toml(toml: str) -> bool {
+  let in_dev_pkg_star = false
+  let in_dev_fast_pkg_star = false
+  let in_dev_pkg_syn = false
+  let star_opt_ge2 = false
+  let dev_fast_star_opt_zero = false
+  let syn_opt_zero = false
+
+  for line in toml.lines() {
+    let t = strip_toml_comment(line)
+    if t.is_empty() {
+      continue
+    }
+    if t.starts_with("[") {
+      in_dev_pkg_star = (t == "[profile.dev.package.\"*\"]" || t == "[profile.dev.package.'*']")
+      in_dev_fast_pkg_star = (t == "[profile.dev-fast.package.\"*\"]" || t == "[profile.dev-fast.package.'*']")
+      in_dev_pkg_syn = (
+        t == "[profile.dev.package.syn]"
+        || t == "[profile.dev.package.\"syn\"]"
+        || t == "[profile.dev.package.'syn']"
+      )
+      continue
+    }
+    if t.starts_with("opt-level") && t.contains("=") {
+      let eq_pos: Option<u64> = try t.find("=")
+      let rest = if eq_pos is .Some(eq_i) { t[(eq_i + 1)..t.len()].trim() } else { "" }
+      if in_dev_pkg_star && doc_is_opt_ge2(rest) {
+        star_opt_ge2 = true
+      }
+      if in_dev_fast_pkg_star && (rest.starts_with("0") || rest.starts_with("\"0\"") || rest.starts_with("'0'")) {
+        dev_fast_star_opt_zero = true
+      }
+      if in_dev_pkg_syn && (rest.starts_with("0") || rest.starts_with("\"0\"") || rest.starts_with("'0'")) {
+        syn_opt_zero = true
+      }
+    }
+  }
+  star_opt_ge2 && !dev_fast_star_opt_zero && !syn_opt_zero
+}
+
+// Detect root Cargo.toml `[profile.dev]` explicitly setting `incremental = false`.
+pub fn doc_has_incremental_disabled_dev_toml(toml: str) -> bool {
+  let in_dev_profile = false
+  for line in toml.lines() {
+    let t = strip_toml_comment(line)
+    if t.is_empty() {
+      continue
+    }
+    if t.starts_with("[") {
+      in_dev_profile = (t == "[profile.dev]")
+      continue
+    }
+    if in_dev_profile && t.starts_with("incremental") && t.contains("=") {
+      let eq_pos: Option<u64> = try t.find("=")
+      if eq_pos is .Some(eq_i) {
+        let key = t[0..eq_i].trim()
+        let rest = t[(eq_i + 1)..t.len()].trim()
+        if key == "incremental" && rest.starts_with("false") {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+pub fn doc_is_proc_macro_or_build_script(ev: TraceEvent) -> bool {
+  let st = ev.stage.lower()
+  let det = ev.details.lower()
+  let cn = ev.crate_name.lower()
+  st.contains("proc-macro")
+    || st.contains("proc_macro")
+    || st.contains("build-script")
+    || st.contains("build_script")
+    || det.contains("proc-macro")
+    || det.contains("proc_macro")
+    || det.contains("build-script")
+    || det.contains("build_script")
+    || cn.contains("build-script")
+    || cn.contains("build_script")
+}
+
+// Detect optional stub/bypass features in Cargo.toml (prioritizing `kernel-stub`).
+pub fn doc_detect_stub_feature(toml: str) -> str {
+  let in_features = false
+  let found = ""
+  for line in toml.lines() {
+    let t = strip_toml_comment(line)
+    if t.is_empty() {
+      continue
+    }
+    if t.starts_with("[") {
+      in_features = (t == "[features]")
+      continue
+    }
+    if in_features {
+      let eq_pos: Option<u64> = try t.find("=")
+      if eq_pos is .Some(idx) {
+        let fname = t[0..idx].trim()
+        if fname == "kernel-stub" {
+          return "kernel-stub"
+        }
+        if found.is_empty() && (fname.ends_with("-stub") || fname == "stub" || fname == "no-kernel") {
+          found = fname
+        }
+      }
+    }
+  }
+  found
+}
+
+// Parse simple `[workspace] members = ["a", "b"]` (single-line or multi-line).
+pub fn doc_parse_workspace_members(toml: str) -> Vec<str> {
+  let members: Vec<str> = []
+  let in_workspace = false
+  let in_members = false
+  for line in toml.lines() {
+    let t = strip_toml_comment(line)
+    if t.is_empty() {
+      continue
+    }
+    if t.starts_with("[") && !in_members {
+      in_workspace = (t == "[workspace]")
+      continue
+    }
+    if in_workspace && !in_members && t.starts_with("members") && t.contains("=") {
+      in_members = true
+    }
+    if in_members {
+      let start = 0
+      let len = t.len()
+      let in_q = false
+      let q_char: u8 = '"'
+      let q_start: u64 = 0
+      while start < len {
+        let ch = t.byte(start)
+        if !in_q {
+          if ch == '"' || ch == '\'' {
+            in_q = true
+            q_char = ch
+            q_start = start + 1
+          } else if ch == ']' {
+            in_members = false
+            break
+          }
+        } else if ch == q_char {
+          let item = t[q_start..start].trim()
+          if !item.is_empty() {
+            members.push(item)
+          }
+          in_q = false
+        }
+        start += 1
+      }
+    }
+  }
+  members
+}

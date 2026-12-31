@@ -4,7 +4,7 @@
 [![npm version](https://img.shields.io/npm/v/@tiberriver256/perf-lab.svg)](https://www.npmjs.com/package/@tiberriver256/perf-lab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**Polyglot performance engineering CLI for TypeScript, JavaScript, and .NET/C# codebases.**
+**Polyglot performance engineering CLI for TypeScript, JavaScript, .NET/C#, Python, and Cargo/Rust codebases.**
 
 `@tiberriver256/perf-lab` bundles **30 specialized performance analyzers** into a single zero-config CLI — combining static AST/dataflow analysis, **176 zero-false-positive commit-mined TS/JS rules**, **V8 Ignition bytecode & runtime IC/deopt mining**, **concolic `.cpuprofile` scaling projection**, and an **optional zero-bloat .NET/C# sidecar** (**155 Roslyn AST, ECMA-335 IL bytecode, and GC-allocation scaling rules** plus a **66-rule semantic Roslyn IDE analyzer `PLAB001`–`PLAB066`**).
 
@@ -14,6 +14,8 @@ npx @tiberriver256/perf-lab /path/to/your-repo
 ```
 
 > **.NET / C# note:** To keep the npm tarball lean, the optional `perf-lab-dotnet` sidecar lives in [`sidecars/dotnet/`](./sidecars/dotnet) and is not bundled in the npm package. Build it once with `dotnet build sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj -c Release` and set `PERF_LAB_DOTNET_BIN`. See **[docs/dotnet.md](./docs/dotnet.md)**.
+>
+> **Cargo / Rust note:** The optional `perf-lab-cargo` build-profiling sidecar lives in [`sidecars/cargo/`](./sidecars/cargo) (`cargo-build`, `cargo-deps`, `cargo-ci-cache`, accessible via `--only cargo` or `--only rust`). See **[docs/cargo.md](./docs/cargo.md)**.
 
 ---
 
@@ -110,6 +112,7 @@ perf-lab . --format markdown --out perf-report.md
 | Guide                                                               | Contents                                                                                                           |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | **[CLI Reference](./docs/cli-reference.md)**                        | Every CLI flag, all 30 analyzer IDs, exit codes, baselines, GitHub Actions SARIF workflow, and per-package scripts |
+| **[Cargo / Rust Guide](./docs/cargo.md)**                           | Cargo build-profiling sidecar (`cargo-build`, `cargo-deps`, `cargo-ci-cache`), trace profiling & CI cache audit    |
 | **[.NET / C# Guide](./docs/dotnet.md)**                             | Sidecar architecture, all 155 Roslyn/IL/Symbolic rules, Roslyn IDE Analyzer (`PLAB001`–`PLAB066`), and local build |
 | **[Symbolic & V8 Guide](./docs/symbolic-and-v8.md)**                | Concolic `.cpuprofile` projection, Flow/CJS/ESM/React hardening, V8 Ignition bytecode scanning, and deopt mining   |
 | **[Flywheel Skill](./skills/perf-lab-ecosystem-flywheel/SKILL.md)** | The 4-round ecosystem hardening & commit-mining methodology + 28 TS/JS & 15 .NET target ecosystems                 |

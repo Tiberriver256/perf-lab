@@ -1,0 +1,295 @@
+namespace rustprof
+
+// Bridge rules translating CargoAuditReport findings into Build Doctor checks.
+
+priv fn doc_push_test_only_dep_check(
+  workspace_dir: str,
+  f: DepFinding,
+  m: DoctorTraceMetrics,
+  mut checks: Vec<DoctorCheck>,
+) {
+  let time_note = if f.exclusive_time_us > 0 {
+    ", ~${format_duration_us(f.exclusive_time_us)} compile time"
+  } else {
+    ""
+  }
+  let rel_manifest = if !f.manifest_path.is_empty() {
+    doc_strip_ws_prefix(f.manifest_path, workspace_dir)
+  } else {
+    "${f.workspace_crate}/Cargo.toml"
+  }
+  let loc_header = if f.manifest_line > 0 { "${rel_manifest}:${f.manifest_line}" } else { rel_manifest.clone() }
+  let dep_line = if !f.manifest_entry.is_empty() { f.manifest_entry.clone() } else { "${f.dependency} = { workspace = true }" }
+  let est_save = if f.exclusive_time_us > 0 {
+    if m.effective_wall_us > 0 && f.exclusive_time_us > m.effective_wall_us {
+      (m.effective_wall_us * 25) / 100
+    } else {
+      f.exclusive_time_us
+    }
+  } else {
+    0
+  }
+  let est_pct = if m.effective_wall_us > 0 { (est_save * 100) / m.effective_wall_us } else { 0 }
+  let fix_b = std.bytes.Bytes.new()
+  fix_b.push_str("# File: ${loc_header}\n")
+  fix_b.push_str("# Move from [dependencies] to [dev-dependencies]:\n")
+  fix_b.push_str("- ${dep_line}\n")
+  fix_b.push_str("+ [dev-dependencies]\n")
+  fix_b.push_str("+ ${dep_line}")
+  if !f.ref_locations.is_empty() {
+    fix_b.push_str("\n\n# Test-only references found in source:")
+    for rloc in f.ref_locations {
+      fix_b.push_str("\n#   ${doc_strip_ws_prefix(rloc, workspace_dir)}")
+    }
+  }
+  checks.push(DoctorCheck {
+    severity: "HIGH",
+    category: "dependencies",
+    id: "MISPLACED_TEST_ONLY_DEP",
+    title: "Test-only dependency in [dependencies]: ${f.workspace_crate} -> ${f.dependency}",
+    evidence: "${loc_header} declares `${dep_line}` under [dependencies], but it has 0 prod refs and ${f.test_refs} test refs (drops ${f.exclusive_crates} unique transitive crates, ${f.subtree_crates} subtree${time_note}).",
+    impact: "Non-test builds compile ${f.exclusive_crates} unnecessary transitive crates, slowing builds and raising peak memory.",
+    fix_snippet: bytes_to_str(fix_b),
+    est_wall_saved_us: est_save,
+    est_savings_pct: est_pct,
+    action_cmd: "Move `${f.dependency}` to [dev-dependencies] in ${rel_manifest}",
+    risk: "LOW",
+    effort: "TRIVIAL",
+    risk_note: "0 prod refs found; verify with cargo check --lib and cargo test.",
+  })
+}
+
+priv fn doc_push_derive_bloat_check(
+  workspace_dir: str,
+  f: DepFinding,
+  m: DoctorTraceMetrics,
+  mut checks: Vec<DoctorCheck>,
+) {
+  let ident = crate_name_to_ident(f.workspace_crate)
+  let c_time_opt: Option<u64> = try m.crate_time_by_ident.get(ident)
+  let c_time = c_time_opt ?? 0
+  let est_save = if c_time > 0 {
+    (c_time * 30) / 100
+  } else if m.effective_wall_us > 0 {
+    (m.effective_wall_us * 25) / 100
+  } else {
+    0
+  }
+  let est_pct = if m.effective_wall_us > 0 { (est_save * 100) / m.effective_wall_us } else { 0 }
+  let rel_m = if !f.manifest_path.is_empty() {
+    doc_strip_ws_prefix(f.manifest_path, workspace_dir)
+  } else {
+    "${f.workspace_crate}/Cargo.toml"
+  }
+  let snippet = "#[cfg_attr(feature = \"json-schema\", derive(schemars::JsonSchema))]"
+  let fix_b = std.bytes.Bytes.new()
+  fix_b.push_str("# Gate unconditional JsonSchema derives in ${rel_m} behind an optional feature:\n")
+  fix_b.push_str(snippet)
+  checks.push(DoctorCheck {
+    severity: "HIGH",
+    category: "macros",
+    id: "HEAVY_DERIVE_BLOAT",
+    title: "Heavy derive macro bloat in `${f.workspace_crate}` (${f.dependency})",
+    evidence: f.recommendation.clone(),
+    impact: "Unconditional proc-macro derives (especially JsonSchema) expand into large ASTs that inflate frontend compile time and peak RSS.",
+    fix_snippet: bytes_to_str(fix_b),
+    est_wall_saved_us: est_save,
+    est_savings_pct: est_pct,
+    action_cmd: snippet,
+    risk: "MEDIUM",
+    effort: "MEDIUM",
+    risk_note: "Feature-gating JsonSchema derives cuts frontend time and peak RSS dramatically; keep json-schema enabled for CLI/MCP schema commands.",
+  })
+}
+
+priv fn doc_eval_audit_findings(
+  workspace_dir: str,
+  rep: CargoAuditReport,
+  m: DoctorTraceMetrics,
+  mut checks: Vec<DoctorCheck>,
+) {
+  let emitted_audit_stub = false
+  for f in rep.findings {
+    if f.kind == "TEST_ONLY_DEP" {
+      doc_push_test_only_dep_check(workspace_dir, f, m, mut checks)
+    } else if f.kind == "FEATURE_GATE_BYPASS" && !emitted_audit_stub && m.stub_feat.is_empty() && f.dependency.contains("stub") {
+      emitted_audit_stub = true
+      let est_save = if m.effective_wall_us > 0 { (m.effective_wall_us * 60) / 100 } else { 0 }
+      let est_pct: u64 = if m.effective_wall_us > 0 { 60 } else { 0 }
+      let cmd = "cargo check -p ${f.workspace_crate} --no-default-features --features ${f.dependency}"
+      checks.push(DoctorCheck {
+        severity: "CRITICAL",
+        category: "features",
+        id: "FEATURE_GATE_BYPASS",
+        title: "Fast stub feature `${f.dependency}` available in `${f.workspace_crate}`",
+        evidence: f.recommendation.clone(),
+        impact: "Bypassing the heavy default kernel/subsystem during dev checks eliminates the dominant frontend monolith.",
+        fix_snippet: "# Run fast dev check with stub feature:\n${cmd}",
+        est_wall_saved_us: est_save,
+        est_savings_pct: est_pct,
+        action_cmd: cmd,
+        risk: "MEDIUM",
+        effort: "LOW",
+        risk_note: "Fastest dev loop, but skips stubbed subsystem code; run full features before merging.",
+      })
+    } else if f.kind == "PHANTOM_BUILD_DEPS" {
+      let est_save = if m.effective_wall_us > 0 { (m.effective_wall_us * 12) / 100 } else { 3_000_000 }
+      let est_pct: u64 = if m.effective_wall_us > 0 { 12 } else { 0 }
+      let rel_m = doc_strip_ws_prefix(f.manifest_path, workspace_dir)
+      checks.push(DoctorCheck {
+        severity: "HIGH",
+        category: "dependencies",
+        id: "PHANTOM_BUILD_DEPS",
+        title: "Phantom [build-dependencies] with no build.rs in `${f.workspace_crate}`",
+        evidence: f.recommendation.clone(),
+        impact: "Cargo compiles declared [build-dependencies] (syn/serde/proc-macros) even when no build.rs exists.",
+        fix_snippet: "# Remove unused [build-dependencies] from ${rel_m}",
+        est_wall_saved_us: est_save,
+        est_savings_pct: est_pct,
+        action_cmd: "Remove unused [build-dependencies] from ${rel_m}",
+        risk: "MEDIUM",
+        effort: "TRIVIAL",
+        risk_note: "Cuts cold targeted builds, but check if build-deps intentionally aligned features in a shared target dir.",
+      })
+    } else if f.kind == "HEAVY_DERIVE_BLOAT" {
+      doc_push_derive_bloat_check(workspace_dir, f, m, mut checks)
+    }
+  }
+}
+
+priv fn doc_eval_duplicate_versions(rep: CargoAuditReport, mut checks: Vec<DoctorCheck>) {
+  let has_triple = for dup in rep.duplicates {
+    if dup.version_count >= 3 {
+      break true
+    }
+  } else {
+    false
+  }
+  if rep.duplicates.len() < 10 && !has_triple {
+    return
+  }
+  let sev = if has_triple || rep.duplicates.len() >= 20 { "HIGH" } else { "MEDIUM" }
+  let top_items: Vec<str> = []
+  let limit = if rep.duplicates.len() < 5 { rep.duplicates.len() } else { 5 }
+  for i in 0..limit {
+    let d = rep.duplicates[i]
+    top_items.push("${d.name} (${d.version_count}x)")
+  }
+  let top_str = join_strs(top_items, ", ")
+
+  let fix_b = std.bytes.Bytes.new()
+  fix_b.push_str("# Top duplicate crates in this workspace (version <- workspace callers):\n")
+  let detail_limit = if rep.duplicates.len() < 8 { rep.duplicates.len() } else { 8 }
+  for i in 0..detail_limit {
+    let d = rep.duplicates[i]
+    if !d.version_users.is_empty() {
+      fix_b.push_str("# ${d.name} (${d.version_count}x):\n")
+      for vu in d.version_users {
+        fix_b.push_str("#   ${vu}\n")
+      }
+    } else {
+      fix_b.push_str("# ${d.name} (${d.version_count}x): ${join_strs(d.versions, ", ")}\n")
+    }
+  }
+  fix_b.push_str("\n# Try unifying older copies with Cargo.lock updates:\n")
+  let cmd_limit = if rep.duplicates.len() < 4 { rep.duplicates.len() } else { 4 }
+  let first_cmd = ""
+  for i in 0..cmd_limit {
+    let d = rep.duplicates[i]
+    if !d.versions.is_empty() {
+      let c = "cargo update -p ${d.name}@${d.versions[0]}"
+      if first_cmd.is_empty() {
+        first_cmd = c.clone()
+      }
+      fix_b.push_str("${c}\n")
+    }
+  }
+  checks.push(DoctorCheck {
+    severity: sev,
+    category: "dependencies",
+    id: "DUPLICATE_CRATE_VERSIONS",
+    title: "Duplicate crate versions bloating build graph (${rep.duplicates.len()} crates)",
+    evidence: "Top offenders: ${top_str}.",
+    impact: "Compiling multiple semver versions of the same crate multiplies rustc work, disk usage, and binary size.",
+    fix_snippet: bytes_to_str(fix_b).trim(),
+    action_cmd: first_cmd,
+    risk: "LOW",
+    effort: "MEDIUM",
+    risk_note: "Requires Cargo.lock update or feature alignment; verify no semver breakage.",
+  })
+}
+
+priv fn doc_eval_serialization_bottlenecks(rep: CargoAuditReport, m: DoctorTraceMetrics, mut checks: Vec<DoctorCheck>) {
+  if rep.bottlenecks.is_empty() || rep.bottlenecks[0].downstream_crates < 100 {
+    return
+  }
+  let feat_counts: Map<str, u64> = Map.new()
+  for fb in rep.feature_bloat {
+    feat_counts.insert(fb.name.clone(), fb.feature_count)
+  }
+  let top_items: Vec<str> = []
+  let limit = if rep.bottlenecks.len() < 5 { rep.bottlenecks.len() } else { 5 }
+  for i in 0..limit {
+    let bn = rep.bottlenecks[i]
+    let ident = crate_name_to_ident(bn.name)
+    let t_opt: Option<u64> = try m.crate_time_by_ident.get(ident)
+    let t_us = t_opt ?? 0
+    if t_us > 0 {
+      top_items.push("${bn.name} (${bn.kind}, ${bn.downstream_crates} downstream, ${format_duration_us(t_us)})")
+    } else {
+      top_items.push("${bn.name} (${bn.kind}, ${bn.downstream_crates} downstream)")
+    }
+  }
+  let top_str = join_strs(top_items, ", ")
+
+  let fix_b = std.bytes.Bytes.new()
+  fix_b.push_str("# Top serialization bottlenecks measured in this workspace:\n")
+  let detail_limit = if rep.bottlenecks.len() < 8 { rep.bottlenecks.len() } else { 8 }
+  for i in 0..detail_limit {
+    let bn = rep.bottlenecks[i]
+    let ident = crate_name_to_ident(bn.name)
+    let t_opt: Option<u64> = try m.crate_time_by_ident.get(ident)
+    let r_opt: Option<u64> = try m.crate_rss_by_ident.get(ident)
+    let f_opt: Option<u64> = try feat_counts.get(bn.name)
+    let t_us = t_opt ?? 0
+    let r_kb = r_opt ?? 0
+    let f_cnt = f_opt ?? 0
+    fix_b.push_str("# ${i + 1}. ${bn.name} ${bn.version} [${bn.kind}] -> blocks ${bn.downstream_crates} crates")
+    if t_us > 0 {
+      fix_b.push_str(" | ${format_duration_us(t_us)}")
+    }
+    if r_kb > 0 {
+      fix_b.push_str(" | ${format_rss_kb(r_kb)}")
+    }
+    if f_cnt > 0 {
+      fix_b.push_str(" | ${f_cnt} features")
+    }
+    fix_b.push_byte('\n')
+  }
+  fix_b.push_str("\n# Trim unused features in ${m.toml_display} (e.g. default-features = false) or split heavy derive macros from core type crates.")
+  checks.push(DoctorCheck {
+    severity: "MEDIUM",
+    category: "parallelism",
+    id: "SERIALIZATION_BOTTLENECK",
+    title: "Proc-macro/build.rs serialization bottlenecks (${rep.bottlenecks[0].downstream_crates} downstream)",
+    evidence: "Top bottlenecks: ${top_str}.",
+    impact: "Downstream crates must wait on single-threaded proc-macro and build.rs compilation, creating wide build stalls.",
+    fix_snippet: bytes_to_str(fix_b),
+    risk: "HIGH",
+    effort: "HIGH",
+    risk_note: "Architectural crate splitting or macro refactoring; high code churn.",
+  })
+}
+
+pub fn doc_eval_audit_bridge_rules(
+  workspace_dir: str,
+  audit: Option<CargoAuditReport>,
+  m: DoctorTraceMetrics,
+  mut checks: Vec<DoctorCheck>,
+) {
+  if audit is .Some(rep) {
+    doc_eval_audit_findings(workspace_dir, rep, m, mut checks)
+    doc_eval_duplicate_versions(rep, mut checks)
+    doc_eval_serialization_bottlenecks(rep, m, mut checks)
+  }
+}
