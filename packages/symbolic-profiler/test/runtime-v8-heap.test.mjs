@@ -260,10 +260,10 @@ test("#9 captureV8HeapProfile captures live V8 per-function allocations and comp
 
   // 2. Multi-N live HeapProfiler scaling: linear vs quadratic
   const linearScaling = await captureV8HeapProfile(linearAllocator, {
-    smallNs: [400, 800, 1600],
+    smallNs: [800, 2400, 7200],
     largeN: 50000,
-    samplingInterval: 4096,
-    minDurationMs: 90,
+    samplingInterval: 2048,
+    minDurationMs: 100,
   });
   assert.ok(
     linearScaling.allocAlpha >= 0.6 && linearScaling.allocAlpha <= 1.45,

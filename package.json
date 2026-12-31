@@ -66,7 +66,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck",
     "prepublishOnly": "pnpm check && pnpm test",
-    "test": "pnpm -r test",
+    "test": "pnpm -r --workspace-concurrency=1 test",
     "scan": "node packages/cli/src/cli.mjs",
     "ast-scan": "node packages/ast-path-profiler/src/cli.mjs",
     "regex-scan": "node packages/perffuzz/src/cli-regex.mjs",

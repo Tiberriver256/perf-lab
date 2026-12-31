@@ -54,22 +54,29 @@ test("profileStatefulSequence: O(1) bounded LRU-like cache has linear alpha_seq 
 });
 
 test("profileStatefulSequence: detects O(K^2) CPU growth and unbounded array retention", async () => {
+  const stepFn = (state, step) => {
+    // Unbounded push + O(k) scan on every step => O(K^2) total CPU
+    state.history.push({ id: step.id, value: step.value });
+    let sum = 0;
+    for (let i = 0; i < state.history.length; i++) {
+      for (let j = 0; j < 600; j++) {
+        sum += (state.history[i].value + j) & 15;
+      }
+    }
+    state.checksum = sum;
+  };
+  // Warm up V8 JIT so early steps do not pay unoptimized interpreter overhead
+  const warmState = { history: [], checksum: 0 };
+  for (let w = 0; w < 20; w++) {
+    stepFn(warmState, { id: w, value: w * 3 });
+  }
+
   const res = await profileStatefulSequence({
     createState: () => ({ history: [], checksum: 0 }),
     steps: [{ payload: "evt" }],
     scaleStep: (base, k) => ({ ...base, id: k, value: k * 3 }),
     largeK: 140,
-    fn: (state, step) => {
-      // Unbounded push + O(k) scan on every step => O(K^2) total CPU
-      state.history.push({ id: step.id, value: step.value });
-      let sum = 0;
-      for (let i = 0; i < state.history.length; i++) {
-        for (let j = 0; j < 250; j++) {
-          sum += (state.history[i].value + j) & 15;
-        }
-      }
-      state.checksum = sum;
-    },
+    fn: stepFn,
   });
 
   assert.equal(res.completedSteps, 140);
