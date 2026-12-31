@@ -2274,6 +2274,7 @@ export function createWorkspaceModuleLoader({
   // instead of re-evaluated 10,000+ times across 1,500 targets.
   let sharedRawCtx = null;
   const sharedRawModules = new Map(); // absFile -> { exports }
+  const sharedFallbackModules = new Set(); // absFile whose init fell back after uninstalled dep stubbing
 
   // Monotonic ID allocator so every instrumented file in this loader has disjoint IDs
   const loaderIdState = { nextBranchId: 1, nextLoopId: 1, nextAwaitId: 1 };
@@ -3044,7 +3045,7 @@ export function createWorkspaceModuleLoader({
     }
   }
 
-  function loadSharedRawModule(absFile, root, activeStubs) {
+  function loadSharedRawModule(absFile, root, activeStubs, isDependency = false) {
     const cached = sharedRawModules.get(absFile);
     if (cached) {
       stats.sharedModuleHits++;
@@ -3100,6 +3101,7 @@ export function createWorkspaceModuleLoader({
       return reqFn;
     };
 
+    let usedUninstalledFallback = false;
     const sharedRequire = attachRequireHelpers((spec) => {
       const stubRes = resolveStubOrAsset(spec, activeStubs);
       if (stubRes.hit) return stubRes.value;
@@ -3114,7 +3116,9 @@ export function createWorkspaceModuleLoader({
 
       const resolved = resolveCached(spec, dir, root);
       if (resolved) {
-        return loadSharedRawModule(resolved, root, activeStubs);
+        const res = loadSharedRawModule(resolved, root, activeStubs, true);
+        if (sharedFallbackModules.has(resolved)) usedUninstalledFallback = true;
+        return res;
       }
 
       // Ambient/build-generated relative modules that only ship a `.d.ts` in source tree.
@@ -3135,7 +3139,11 @@ export function createWorkspaceModuleLoader({
         } catch (err) {
           if (err?.code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
             const esmSub = tryResolveEsmPackageSubpath(spec, absFile);
-            if (esmSub) return loadSharedRawModule(esmSub, root, activeStubs);
+            if (esmSub) {
+              const res = loadSharedRawModule(esmSub, root, activeStubs, true);
+              if (sharedFallbackModules.has(esmSub)) usedUninstalledFallback = true;
+              return res;
+            }
           }
           try {
             return hostRequire(spec);
@@ -3143,7 +3151,10 @@ export function createWorkspaceModuleLoader({
             const reactFallback = getFallbackReactModule(spec);
             if (reactFallback) return reactFallback;
             const uninstalledFallback = getFallbackUninstalledModule(spec, err, root);
-            if (uninstalledFallback) return uninstalledFallback;
+            if (uninstalledFallback) {
+              usedUninstalledFallback = true;
+              return uninstalledFallback;
+            }
             throw err;
           }
         }
@@ -3154,7 +3165,10 @@ export function createWorkspaceModuleLoader({
         const reactFallback = getFallbackReactModule(spec);
         if (reactFallback) return reactFallback;
         const uninstalledFallback = getFallbackUninstalledModule(spec, err, root);
-        if (uninstalledFallback) return uninstalledFallback;
+        if (uninstalledFallback) {
+          usedUninstalledFallback = true;
+          return uninstalledFallback;
+        }
         throw err;
       }
     });
@@ -3197,6 +3211,11 @@ export function createWorkspaceModuleLoader({
           ensureHostBrowserGlobals(absFile, { force: true });
           mod.exports = {};
           invokeShared();
+        } else if (isDependency && usedUninstalledFallback) {
+          const fallback = createMacroStubObject();
+          sharedFallbackModules.add(absFile);
+          mod.exports = fallback;
+          return fallback;
         } else {
           throw modErr;
         }
@@ -3342,7 +3361,12 @@ export function createWorkspaceModuleLoader({
           !rawEntry.hasBuildDefines &&
           (!ioBoundary || !usesIoBuiltinsTransitive(absFile, root))
         ) {
-          const sharedExports = loadSharedRawModule(absFile, root, activeStubs);
+          const sharedExports = loadSharedRawModule(
+            absFile,
+            root,
+            activeStubs,
+            absFile !== absEntryFile,
+          );
           sandboxModules.set(absFile, { exports: sharedExports });
           loadedFiles.push(rawEntry.relFile);
           return sharedExports;
@@ -3372,6 +3396,7 @@ export function createWorkspaceModuleLoader({
       }
 
       const dir = path.dirname(absFile);
+      let usedUninstalledFallback = false;
       const childRequire = (spec) => {
         if (mergedMocks && Object.prototype.hasOwnProperty.call(mergedMocks, spec)) {
           return mergedMocks[spec];
@@ -3419,7 +3444,10 @@ export function createWorkspaceModuleLoader({
               const reactFallback = getFallbackReactModule(spec);
               if (reactFallback) return reactFallback;
               const uninstalledFallback = getFallbackUninstalledModule(spec, err, root);
-              if (uninstalledFallback) return uninstalledFallback;
+              if (uninstalledFallback) {
+                usedUninstalledFallback = true;
+                return uninstalledFallback;
+              }
               throw err;
             }
           }
@@ -3430,7 +3458,10 @@ export function createWorkspaceModuleLoader({
           const reactFallback = getFallbackReactModule(spec);
           if (reactFallback) return reactFallback;
           const uninstalledFallback = getFallbackUninstalledModule(spec, err, root);
-          if (uninstalledFallback) return uninstalledFallback;
+          if (uninstalledFallback) {
+            usedUninstalledFallback = true;
+            return uninstalledFallback;
+          }
           throw err;
         }
       };
@@ -3513,6 +3544,8 @@ export function createWorkspaceModuleLoader({
             ensureHostBrowserGlobals(absFile, { force: true });
             mod.exports = {};
             invokeModule();
+          } else if (absFile !== absEntryFile && usedUninstalledFallback) {
+            mod.exports = createMacroStubObject();
           } else {
             throw modErr;
           }

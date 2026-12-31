@@ -3600,7 +3600,13 @@ function generateValueFromSchema(
             if (retSchema.kind === "map") return new Map();
             if (retSchema.kind === "set") return new Set();
             if (retSchema.iterable) return { *[Symbol.iterator]() {} };
-            if (retSchema.optional || retSchema.nullable) return undefined;
+            if (
+              retSchema.optional ||
+              retSchema.nullable ||
+              (propName && /(?:parent|ancestor)/i.test(propName))
+            ) {
+              return undefined;
+            }
             const val = generateValueFromSchema(retSchema, {
               mode,
               propName,
