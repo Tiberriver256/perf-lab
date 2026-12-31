@@ -119,6 +119,13 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-list-in-then-index", AST_TOOL, "collections", "high", "Checking 'in lst' then calling 'lst.index(...)' inside a loop performs two O(N) linear scans per hit"),
     RuleDescriptor("py-np-isin-in-loop", AST_TOOL, "data-science", "high", "Calling np.isin()/np.in1d() inside a loop sorts or hashes the lookup array every iteration"),
     RuleDescriptor("py-re-fstring-in-loop", AST_TOOL, "regex", "high", "Calling re.search/match/sub(f'...', ...) inside a loop recompiles dynamic regexes and thrashes re._cache"),
+    # Waves 13-15 Deep Flywheel AST rules (6) — HF Datasets, TorchVision, LangChain, Gradio, Streamlit, Prefect
+    RuleDescriptor("py-redundant-list-dict-view-in-for", AST_TOOL, "collections", "medium", "Iterating 'for x in list(d.keys()/values()/items()):' copies the dict view even when d is never mutated"),
+    RuleDescriptor("py-async-io-or-sleep-under-lock", AST_TOOL, "concurrency", "critical", "Awaiting asyncio.sleep() or async network/DB I/O while holding an asyncio.Lock serializes contending coroutines"),
+    RuleDescriptor("py-async-orm-commit-in-loop", AST_TOOL, "orm", "high", "Calling 'await session.commit()/flush()' inside a loop commits a separate DB transaction per iteration"),
+    RuleDescriptor("py-str-join-genexpr-in-loop", AST_TOOL, "strings", "medium", "str.join(genexpr) inside a loop is 1.3-1.4x slower than str.join([listcomp]) in CPython 3.12"),
+    RuleDescriptor("py-loop-invariant-json-loads", AST_TOOL, "serialization", "high", "Calling json.loads(outer_str) inside a loop re-parses the exact same JSON string every iteration"),
+    RuleDescriptor("py-subprocess-spawn-in-loop", AST_TOOL, "io", "high", "Spawning subprocess.run/check_output/Popen inside a loop forks an OS process per iteration"),
     # CPython Bytecode CFG Natural-Loop rules (20)
     RuleDescriptor("pybc-closure-or-func-alloc-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython MAKE_FUNCTION inside a natural loop allocates a function/closure object per iteration"),
     RuleDescriptor("pybc-class-def-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython LOAD_BUILD_CLASS inside a natural loop dynamically creates a class per iteration"),

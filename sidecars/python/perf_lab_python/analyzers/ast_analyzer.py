@@ -76,6 +76,12 @@ from .ast_wave10_12_rules import (
     check_wave10_12_if,
     check_wave10_12_subscript,
 )
+from .ast_wave13_15_rules import (
+    check_wave13_15_async_with,
+    check_wave13_15_await,
+    check_wave13_15_call,
+    check_wave13_15_for,
+)
 
 
 @dataclass(slots=True)
@@ -453,6 +459,10 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave3_with(self, node)
         self.generic_visit(node)
 
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        check_wave13_15_async_with(self, node)
+        self.generic_visit(node)
+
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         check_wave3_boolop(self, node)
         self.generic_visit(node)
@@ -465,6 +475,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave3_for(self, node)
         check_wave4_6_for(self, node)
         check_wave7_9_loop_body(self, node)
+        check_wave13_15_for(self, node)
         added_vars: list[str] = []
         added_range_vars: list[str] = []
         is_range_iter = (
@@ -498,6 +509,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave3_for(self, node)
         check_wave4_6_for(self, node)
         check_wave7_9_loop_body(self, node)
+        check_wave13_15_for(self, node)
         added_vars: list[str] = []
         if isinstance(node.target, ast.Name) and node.target.id not in self.active_loop_vars:
             self.active_loop_vars.add(node.target.id)
@@ -570,6 +582,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
 
     def visit_Await(self, node: ast.Await) -> None:
         check_wave1_await(self, node)
+        check_wave13_15_await(self, node)
         self.generic_visit(node)
 
     def visit_Compare(self, node: ast.Compare) -> None:
@@ -618,6 +631,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave4_6_call(self, node)
         check_wave7_9_call(self, node)
         check_wave10_12_call(self, node)
+        check_wave13_15_call(self, node)
         self.generic_visit(node)
 
 

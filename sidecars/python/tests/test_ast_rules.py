@@ -744,6 +744,57 @@ def good_waves10_12(df: pd.DataFrame, headers: list[str], names: list[str], expr
         good_rules = {f.rule for f in analyze_source(good, "good_w1012.py")}
         self.assertEqual(good_rules & expected, set())
 
+    def test_waves13_15_rules_detect_and_clean(self) -> None:
+        bad = """
+import asyncio
+import json
+import subprocess
+
+async def bad_waves13_15(d: dict[str, int], items: list[str], raw_json: str, lock, db_session):
+    for k in list(d.keys()):
+        _ = k
+    async with lock:
+        await asyncio.sleep(0.1)
+    for x in items:
+        await db_session.commit()
+        joined = ",".join(c.upper() for c in x)
+        parsed = json.loads(raw_json)
+        subprocess.run(["echo", x])
+        _ = (joined, parsed)
+"""
+        rules = {f.rule for f in analyze_source(bad, "bad_w1315.py")}
+        expected = {
+            "py-redundant-list-dict-view-in-for",
+            "py-async-io-or-sleep-under-lock",
+            "py-async-orm-commit-in-loop",
+            "py-str-join-genexpr-in-loop",
+            "py-loop-invariant-json-loads",
+            "py-subprocess-spawn-in-loop",
+        }
+        for rid in expected:
+            self.assertIn(rid, rules, f"Missing Waves 13-15 rule: {rid}")
+
+        good = """
+import asyncio
+import json
+import subprocess
+
+async def good_waves13_15(d: dict[str, int], items: list[str], raw_json: str, lock, db_session):
+    for k in list(d.keys()):
+        del d[k]
+    async with lock:
+        val = 1
+    await asyncio.sleep(0.1)
+    parsed = json.loads(raw_json)
+    for x in items:
+        joined = ",".join([c.upper() for c in x])
+        _ = (joined, parsed, val)
+    await db_session.commit()
+    subprocess.run(["echo", *items])
+"""
+        good_rules = {f.rule for f in analyze_source(good, "good_w1315.py")}
+        self.assertEqual(good_rules & expected, set())
+
 
 if __name__ == "__main__":
     unittest.main()

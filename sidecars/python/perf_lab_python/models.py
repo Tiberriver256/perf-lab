@@ -124,6 +124,7 @@ class PathFilters:
             ".hypothesis",
             "htmlcov",
             "migrations",
+            "_migrations",
             "alembic",
             "benchmarks",
             "bench",
