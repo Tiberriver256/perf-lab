@@ -6229,3 +6229,147 @@ export function useTrackSessionGood(useEffect: any, mediaSession: any, duration:
     },
   );
 });
+
+test("Round 7 rules (255-264): rendering, layout thrashing, and React reconciliation", () => {
+  withTempRepo(
+    {
+      "r7-bad.tsx": `
+export function repositionAll(annotations: any[]) {
+  for (const a of annotations) {
+    const rect = a.element.getBoundingClientRect();
+    a.pin.style.left = rect.left + "px";
+    a.pin.style.top = rect.top + "px";
+  }
+}
+
+export function readColors(names: string[]) {
+  const probe = document.createElement("span");
+  document.body.appendChild(probe);
+  const resolved = getComputedStyle(probe);
+  return names.map((name) => {
+    probe.style.color = name;
+    return [name, resolved.color];
+  });
+}
+
+export function mountObserver(observeSharedResize: any, el: HTMLElement, spacer: HTMLElement) {
+  const measure = () => {
+    spacer.style.height = el.offsetHeight + "px";
+  };
+  return observeSharedResize([el], { read: () => undefined, write: measure });
+}
+
+export function resolveActiveSectionOnScroll(targets: any[]) {
+  let active = null;
+  for (const t of targets) {
+    if (t.el.getBoundingClientRect().top <= 80) active = t.id;
+  }
+  return active;
+}
+
+export function measureCell(el: HTMLElement) {
+  const probe = document.createElement("span");
+  el.append(probe);
+  const box = probe.getBoundingClientRect();
+  probe.remove();
+  return box.width;
+}
+
+export function useFoldTitle(useLayoutEffect: any, layRef: any) {
+  useLayoutEffect(() => layRef.current());
+}
+
+export function watchDom(onChange: () => void) {
+  const mo = new MutationObserver(onChange);
+  mo.observe(document.body, { childList: true, subtree: true });
+  return mo;
+}
+
+export function useMigrationMap(useEffect: any, MapLibreMap: any, host: HTMLElement, defaultBounds: any) {
+  useEffect(() => {
+    const map = new MapLibreMap({ container: host, bounds: defaultBounds });
+    return () => map.remove();
+  }, [host, defaultBounds]);
+}
+
+export function Sidebar({ SidebarHeaderActionsProvider, onNew, pending, children }: any) {
+  return (
+    <SidebarHeaderActionsProvider value={{ onNew, pending }}>
+      <div className="[:not(:has([data-info-section]))>&]:border-b">{children}</div>
+    </SidebarHeaderActionsProvider>
+  );
+}
+`,
+      "r7-good.tsx": `
+export function repositionAllGood(annotations: any[]) {
+  const rects = annotations.map((a) => a.element.getBoundingClientRect());
+  for (let i = 0; i < annotations.length; i++) {
+    annotations[i].pin.style.transform = \`translate3d(\${rects[i].left}px, \${rects[i].top}px, 0)\`;
+  }
+}
+
+export function mountObserverGood(observeSharedResize: any, el: HTMLElement, spacer: HTMLElement) {
+  return observeSharedResize([el], {
+    read: () => el.offsetHeight,
+    write: (h: number) => {
+      spacer.style.height = h + "px";
+    },
+  });
+}
+
+export function useRefMirrorGood(useLayoutEffect: any, ref: any, val: any) {
+  useLayoutEffect(() => {
+    ref.current = val;
+  });
+}
+
+export function watchLocalContainerGood(container: HTMLElement, onChange: () => void) {
+  const mo = new MutationObserver(onChange);
+  mo.observe(container, { childList: true, subtree: true });
+  return mo;
+}
+
+export function useMigrationMapGood(useEffect: any, MapLibreMap: any, host: HTMLElement, boundsRef: any) {
+  useEffect(() => {
+    const map = new MapLibreMap({ container: host, bounds: boundsRef.current });
+    return () => map.remove();
+  }, [host]);
+}
+
+export function SidebarGood({ SidebarHeaderActionsProvider, value, children }: any) {
+  return (
+    <SidebarHeaderActionsProvider value={value}>
+      <div className="info-card">{children}</div>
+    </SidebarHeaderActionsProvider>
+  );
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r7-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r7-good."));
+      for (const expected of [
+        "raf-interleaved-layout-thrash",
+        "loop-style-write-getcomputedstyle-thrash",
+        "phased-observer-read-in-write",
+        "scroll-spy-rect-loop-on-scroll",
+        "resize-observer-dom-probe-thrash",
+        "layout-effect-no-deps-dom-read-write",
+        "global-body-subtree-mutation-observer",
+        "imperative-webgl-map-effect-volatile-dep",
+        "unmemoized-context-provider-object-literal",
+        "unanchored-universal-css-has",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r7-good.tsx, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

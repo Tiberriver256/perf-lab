@@ -20005,6 +20005,431 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanMediaSessionChurn(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 255: raf-interleaved-layout-thrash (Round 7 BB #1:
+  // plugins/agent-annotations/page-script.ts:307-335)
+  // Flags loops that interleave DOM layout reads (`getBoundingClientRect`,
+  // `offsetHeight`, etc.) with layout-mutating `.style.{left,top,width,height,display}`
+  // writes in the same iteration, causing N forced synchronous reflows per frame.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".style.") &&
+    /(?:getBoundingClientRect|offsetHeight|offsetWidth|clientHeight|clientWidth|scrollHeight|scrollWidth)/.test(
+      sourceText,
+    )
+  ) {
+    const LAYOUT_READ_RE =
+      /\.(?:getBoundingClientRect\s*\(|(?:offset|client|scroll)(?:Width|Height|Top|Left)\b)/;
+    const LAYOUT_STYLE_WRITE_RE =
+      /\.style\.(?:left|top|right|bottom|width|height|display|margin|padding)\s*=/;
+    const scanInterleavedLoopThrash = (node) => {
+      if (ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node)) {
+        const bodyText = node.statement.getText(sf);
+        if (LAYOUT_READ_RE.test(bodyText) && LAYOUT_STYLE_WRITE_RE.test(bodyText)) {
+          push(
+            "raf-interleaved-layout-thrash",
+            "high",
+            node,
+            "Loop interleaves DOM layout reads (`getBoundingClientRect`/`offset*`) with layout-invalidating `.style.*` writes in the same iteration, forcing N synchronous layout reflows.",
+            "Batch all DOM reads into an array in a first loop, then apply `.style.*` (or compositor-only `transform`) writes in a second loop.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanInterleavedLoopThrash);
+    };
+    scanInterleavedLoopThrash(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 256: loop-style-write-getcomputedstyle-thrash (Round 7 BB #9:
+  // apps/app/src/components/thread/terminal/terminal-appearance.ts:38-87)
+  // Flags loops that write `.style.<prop> = ...` and read `getComputedStyle`
+  // (or a live CSSStyleDeclaration from `getComputedStyle`) in the same iteration.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("getComputedStyle(") && sourceText.includes(".style.")) {
+    const computedVars = new Set();
+    const collectComputed = (n) => {
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        /\bgetComputedStyle\s*\(/.test(n.initializer.getText(sf))
+      ) {
+        computedVars.add(n.name.text);
+      }
+      ts.forEachChild(n, collectComputed);
+    };
+    collectComputed(sf);
+    const scanComputedLoop = (node) => {
+      const isLoopOrCb =
+        ts.isForOfStatement(node) ||
+        ts.isForStatement(node) ||
+        (ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          (node.expression.name.text === "map" || node.expression.name.text === "forEach") &&
+          node.arguments.length >= 1);
+      if (isLoopOrCb) {
+        const bodyText = ts.isCallExpression(node)
+          ? node.arguments[0].getText(sf)
+          : node.statement.getText(sf);
+        const writeMatch = bodyText.match(/\.style\.[A-Za-z_$][\w$]*\s*=/);
+        if (writeMatch && writeMatch.index !== undefined) {
+          const afterWrite = bodyText
+            .slice(writeMatch.index + writeMatch[0].length)
+            .replace(/^[^;\n]*/, "");
+          let hasComputedReadAfterWrite = /\bgetComputedStyle\s*\(/.test(afterWrite);
+          if (!hasComputedReadAfterWrite && computedVars.size > 0) {
+            for (const v of computedVars) {
+              if (new RegExp(`\\b${v}\\.[A-Za-z_$]`).test(afterWrite)) {
+                hasComputedReadAfterWrite = true;
+                break;
+              }
+            }
+          }
+          if (hasComputedReadAfterWrite) {
+            push(
+              "loop-style-write-getcomputedstyle-thrash",
+              "high",
+              node,
+              "Writing `.style.*` and reading `getComputedStyle()` inside a loop forces a synchronous style recalculation on every iteration.",
+              "Batch all probe elements into a single `DocumentFragment` append before reading computed styles in a separate pass, and cache results per theme epoch.",
+            );
+            return;
+          }
+        }
+      }
+      ts.forEachChild(node, scanComputedLoop);
+    };
+    scanComputedLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 257: phased-observer-read-in-write (Round 7 BB #2:
+  // apps/app/src/views/RootComposeHome.tsx:76-101, QueuedMessagesList.tsx:1476)
+  // Flags phased read/write observer registrations (`observeSharedResize`) that
+  // pass a no-op `read: () => undefined` while performing DOM layout reads in `write`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("observeSharedResize(")) {
+    const localFnsWithLayoutReads = new Set();
+    const LAYOUT_READ_RE =
+      /\.(?:getBoundingClientRect\s*\(|(?:offset|client|scroll)(?:Width|Height|Top|Left)\b)|\bgetComputedStyle\s*\(/;
+    const collectLayoutFns = (n) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+        if (LAYOUT_READ_RE.test(n.initializer.getText(sf)))
+          localFnsWithLayoutReads.add(n.name.text);
+      } else if (ts.isFunctionDeclaration(n) && n.name && n.body) {
+        if (LAYOUT_READ_RE.test(n.body.getText(sf))) localFnsWithLayoutReads.add(n.name.text);
+      }
+      ts.forEachChild(n, collectLayoutFns);
+    };
+    collectLayoutFns(sf);
+    const scanPhasedObserver = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "observeSharedResize"
+      ) {
+        for (const arg of node.arguments) {
+          if (ts.isObjectLiteralExpression(arg)) {
+            let readNoop = false;
+            let writeReadsLayout = false;
+            for (const prop of arg.properties) {
+              if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name)) continue;
+              const initText = prop.initializer.getText(sf).trim();
+              if (
+                prop.name.text === "read" &&
+                /^\(\s*\)\s*=>\s*(?:undefined|\{\s*\})$/.test(initText)
+              ) {
+                readNoop = true;
+              }
+              if (prop.name.text === "write") {
+                if (
+                  LAYOUT_READ_RE.test(initText) ||
+                  (ts.isIdentifier(prop.initializer) &&
+                    localFnsWithLayoutReads.has(prop.initializer.text))
+                ) {
+                  writeReadsLayout = true;
+                }
+              }
+            }
+            if (readNoop && writeReadsLayout) {
+              push(
+                "phased-observer-read-in-write",
+                "high",
+                node,
+                "`observeSharedResize` passes a no-op `read: () => undefined` while running DOM layout reads inside `write`, sabotaging the shared read/write batching barrier and causing cascading reflows.",
+                "Move all DOM layout measurements (`getBoundingClientRect`/`offset*`/`client*`) into the `read` callback and pass the measured values to `write`.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanPhasedObserver);
+    };
+    scanPhasedObserver(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 258: scroll-spy-rect-loop-on-scroll (Round 7 Kinloom #6:
+  // packages/ui/src/components/atoms/DirectoryJumpStrip.tsx:42-87)
+  // Flags scroll-spy functions that loop over sections calling `getBoundingClientRect()`
+  // on every scroll tick, forcing layout across `content-visibility: auto` subtrees.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("getBoundingClientRect(") && /scroll|ActiveSection/i.test(sourceText)) {
+    const scanScrollSpy = (node, inScrollCtx) => {
+      let nextInScroll = inScrollCtx;
+      if (
+        (ts.isFunctionDeclaration(node) &&
+          node.name &&
+          /scroll|activeSection/i.test(node.name.text)) ||
+        (ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          /scroll|activeSection/i.test(node.name.text))
+      ) {
+        nextInScroll = true;
+      }
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "addEventListener" &&
+        node.arguments.length >= 2 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text === "scroll"
+      ) {
+        nextInScroll = true;
+      }
+      if (
+        nextInScroll &&
+        (ts.isForOfStatement(node) || ts.isForStatement(node)) &&
+        node.statement.getText(sf).includes("getBoundingClientRect(")
+      ) {
+        push(
+          "scroll-spy-rect-loop-on-scroll",
+          "high",
+          node,
+          "Looping over sections with `getBoundingClientRect()` inside a scroll-spy handler forces layout across off-screen `content-visibility: auto` subtrees on every scroll frame.",
+          "Use `IntersectionObserver` to track active sections without per-frame DOM geometry queries.",
+        );
+        return;
+      }
+      ts.forEachChild(node, (child) => scanScrollSpy(child, nextInScroll));
+    };
+    scanScrollSpy(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 259: resize-observer-dom-probe-thrash (Round 7 Pi #8:
+  // apps/roam/plugins/terminals/screen.ts:192-202)
+  // Flags DOM probe functions that `createElement` -> `append` ->
+  // `getBoundingClientRect` -> `remove` synchronously, forcing layout reflows.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("createElement(") &&
+    sourceText.includes("getBoundingClientRect(") &&
+    sourceText.includes(".remove(")
+  ) {
+    const scanDomProbe = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\bcreateElement\s*\(/.test(bodyText) &&
+          /\.append(?:Child)?\s*\(/.test(bodyText) &&
+          /\.getBoundingClientRect\s*\(/.test(bodyText) &&
+          /\.remove(?:Child)?\s*\(/.test(bodyText)
+        ) {
+          push(
+            "resize-observer-dom-probe-thrash",
+            "high",
+            node,
+            "Appending a temporary DOM probe element, calling `getBoundingClientRect()`, and removing it forces synchronous layout recalculation (especially costly inside `ResizeObserver` or render).",
+            "Cache font/cell metrics per font family & size (or use `CanvasRenderingContext2D.measureText()`) instead of inserting/measuring/removing a live DOM probe.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanDomProbe);
+    };
+    scanDomProbe(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 260: layout-effect-no-deps-dom-read-write (Round 7 Pi #9:
+  // apps/roam/plugins/chrome/title-bar-fold.ts:51)
+  // Flags `useLayoutEffect(fn)` with NO dependency array that calls layout/DOM/setState
+  // work on every single render (skipping pure `ref.current = x` mirror effects).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("useLayoutEffect(")) {
+    const scanLayoutEffectNoDeps = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "useLayoutEffect" &&
+        node.arguments.length === 1
+      ) {
+        const cbText = node.arguments[0].getText(sf);
+        if (
+          /\b(?:getBoundingClientRect|getComputedStyle|set[A-Z]\w*|\w+\.current)\s*\(/.test(cbText)
+        ) {
+          push(
+            "layout-effect-no-deps-dom-read-write",
+            "high",
+            node,
+            "`useLayoutEffect` without a dependency array executes DOM measurement or state updates synchronously before paint on every render.",
+            "Pass an explicit dependency array to `useLayoutEffect` and drive resize-based layout from `ResizeObserver`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanLayoutEffectNoDeps);
+    };
+    scanLayoutEffectNoDeps(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 261: global-body-subtree-mutation-observer (Round 7 Kinloom #10:
+  // packages/ui/src/components/topBar/useTopBarBehavior.ts:453)
+  // Flags `MutationObserver.observe(document.body, { childList: true, subtree: true })`,
+  // which fires microtask MutationRecord callbacks on every DOM mutation in the app.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".observe(") && sourceText.includes("subtree")) {
+    const scanGlobalMutationObserver = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "observe" &&
+        node.arguments.length >= 2
+      ) {
+        const targetText = node.arguments[0].getText(sf).trim();
+        const optsText = node.arguments[1].getText(sf);
+        if (
+          (targetText === "document.body" || targetText === "document.documentElement") &&
+          /\bsubtree\s*:\s*true\b/.test(optsText) &&
+          /\bchildList\s*:\s*true\b/.test(optsText)
+        ) {
+          push(
+            "global-body-subtree-mutation-observer",
+            "high",
+            node,
+            `Observing \`${targetText}\` with \`{ childList: true, subtree: true }\` triggers MutationObserver callbacks on every DOM insertion/removal across the entire application.`,
+            "Scope the `MutationObserver` to a specific local container ref or gate it behind an active feature/media-query check.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanGlobalMutationObserver);
+    };
+    scanGlobalMutationObserver(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 262: imperative-webgl-map-effect-volatile-dep (Round 7 Kinloom #1:
+  // packages/ui/src/pages/map/useMigrationMapController.ts:386-771)
+  // Flags `useEffect` that constructs `MapLibreMap`/`mapboxgl.Map` (with `.remove()`
+  // cleanup) while listing volatile filter/selection/bounds state in its dep array,
+  // tearing down and recreating the entire WebGL context on every filter change.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("useEffect(") &&
+    /(?:MapLibreMap|mapboxgl\.Map|maplibregl\.Map)\s*\(/.test(sourceText)
+  ) {
+    const scanWebglMapEffect = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "useEffect" &&
+        node.arguments.length >= 2 &&
+        ts.isArrayLiteralExpression(node.arguments[1])
+      ) {
+        const cbText = node.arguments[0].getText(sf);
+        if (/(?:MapLibreMap|mapboxgl\.Map|maplibregl\.Map)\s*\(/.test(cbText)) {
+          const volatileDep = node.arguments[1].elements.find((el) =>
+            /bounds|filter|selected|search|query/i.test(el.getText(sf)),
+          );
+          if (volatileDep) {
+            push(
+              "imperative-webgl-map-effect-volatile-dep",
+              "high",
+              node,
+              `WebGL map initialization \`useEffect\` depends on volatile \`${volatileDep.getText(sf)}\`, destroying and recreating the entire WebGL context and tile cache whenever that state changes.`,
+              "Read initial bounds/options from a ref on mount and update camera/layers in a separate lightweight effect.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanWebglMapEffect);
+    };
+    scanWebglMapEffect(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 263: unmemoized-context-provider-object-literal (Round 7 BB #10:
+  // plugins/thread-list/app/list/ProjectList.tsx:1713)
+  // Flags `<*Provider value={{ a, b, ... }}>` inline object literals with >= 2
+  // properties passed directly to a Context Provider, re-rendering all consumers
+  // on every parent render.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Provider") && sourceText.includes("value={{")) {
+    const scanUnmemoizedProvider = (node) => {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tagText = node.tagName.getText(sf);
+        if (tagText.endsWith("Provider")) {
+          for (const attr of node.attributes.properties) {
+            if (
+              ts.isJsxAttribute(attr) &&
+              ts.isIdentifier(attr.name) &&
+              attr.name.text === "value" &&
+              attr.initializer &&
+              ts.isJsxExpression(attr.initializer) &&
+              attr.initializer.expression &&
+              ts.isObjectLiteralExpression(attr.initializer.expression) &&
+              attr.initializer.expression.properties.length >= 2
+            ) {
+              push(
+                "unmemoized-context-provider-object-literal",
+                "high",
+                attr,
+                `Passing an inline object literal directly to \`<${tagText} value={{ ... }}>\` allocates a new reference on every parent render, forcing all context consumers to re-render.`,
+                "Memoize the provider value object with `useMemo` (or split fast-changing state from stable actions into separate contexts).",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanUnmemoizedProvider);
+    };
+    scanUnmemoizedProvider(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 264: unanchored-universal-css-has (Round 7 BB #7:
+  // apps/app/src/components/secondary-panel/info/ThreadInfo.tsx:85-92)
+  // Flags unanchored Tailwind arbitrary `:has()` / `:not(:has())` variants
+  // (`[:not(:has(...))>&]` / `[:has(...)>&]`) that emit universal `*:has(...)`
+  // CSS selectors and trigger Blink subtree style-recalc cliffs on DOM mutations.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(":has(")) {
+    const scanUnanchoredHas = (node) => {
+      if (
+        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+        /\[:(?:not\()?:has\(/.test(node.text)
+      ) {
+        push(
+          "unanchored-universal-css-has",
+          "high",
+          node,
+          "Unanchored arbitrary Tailwind `[:has(...)]` / `[:not(:has(...))]` variant compiles to a universal subject `:has()` CSS selector, triggering Blink subtree style invalidations on DOM mutations.",
+          "Anchor the `:has()` selector to an explicit parent class/data-attribute or toggle an explicit state class in React.",
+        );
+      }
+      ts.forEachChild(node, scanUnanchoredHas);
+    };
+    scanUnanchoredHas(sf);
+  }
+
   return findings;
 }
 
