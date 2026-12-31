@@ -452,6 +452,124 @@ def good_wave2(A, b, df: pd.DataFrame, lfs, ds, optimizer, device, blocks, items
         good_rules = {f.rule for f in analyze_source(good, "good_wave2.py")}
         self.assertEqual(good_rules & expected, set())
 
+    def test_wave3_systems_15_rules_detect_and_clean(self) -> None:
+        bad = """
+import functools
+import glob
+import json
+import os
+import re
+import struct
+import threading
+import time
+from pathlib import Path
+
+EVIL_RE = re.compile(r"(a+)+$")
+
+class LeakyService:
+    @functools.lru_cache(maxsize=128)
+    def compute(self, x: int) -> int:
+        return x * 2
+
+def bad_wave3(chunks: list[bytes], sets: list[set[int]], dicts: list[dict], items: list[int], cfg_path: Path, lock: threading.Lock, s: str):
+    buf = b""
+    acc_set = set()
+    acc_dict = {}
+    out_list = [3, 1, 2]
+    set_a = {1, 2}
+    set_b = {3, 4}
+    first_match = [x for x in items if x > 5][0]
+    has_prefix = s.startswith("http:") or s.startswith("https:") or s.startswith("/")
+    with lock:
+        time.sleep(0.05)
+    for x in items[:]:
+        _ = x
+    for i, c in enumerate(chunks):
+        buf += c
+        acc_set = acc_set | sets[i]
+        acc_dict = {**acc_dict, **dicts[i]}
+        if i in (set_a | set_b):
+            pass
+        packed = struct.pack("<I", i)
+        pretty = json.dumps({"i": i}, indent=2)
+        text = cfg_path.read_text()
+        found = glob.glob("*.py")
+        out_list.sort()
+        _ = (packed, pretty, text, found)
+    return buf, acc_set, acc_dict, out_list, first_match, has_prefix
+"""
+        rules = {f.rule for f in analyze_source(bad, "bad_wave3.py")}
+        expected = {
+            "py-bytes-concat-in-loop",
+            "py-set-union-in-loop",
+            "py-dict-merge-copy-in-loop",
+            "py-set-literal-union-in-loop",
+            "py-struct-pack-unpack-in-loop",
+            "py-lru-cache-on-method",
+            "py-re-catastrophic-backtracking",
+            "py-json-dumps-indent-in-loop",
+            "py-chained-startswith-endswith",
+            "py-loop-invariant-file-read",
+            "py-filesystem-walk-in-loop",
+            "py-blocking-io-under-lock",
+            "py-redundant-slice-copy-in-loop",
+            "py-listcomp-index-zero",
+            "py-list-sort-in-loop",
+        }
+        for rid in expected:
+            self.assertIn(rid, rules, f"Missing expected Wave 3 rule: {rid}")
+
+        good = """
+import functools
+import json
+import re
+import struct
+import threading
+import time
+from pathlib import Path
+
+SAFE_RE = re.compile(r"[a-z]+$")
+PACK_UINT = struct.Struct("<I")
+COMBINED_SET = frozenset({1, 2, 3, 4})
+
+class CleanService:
+    @functools.cached_property
+    def expensive(self) -> int:
+        return 42
+
+    @staticmethod
+    @functools.lru_cache(maxsize=128)
+    def helper(x: int) -> int:
+        return x * 2
+
+def good_wave3(chunks: list[bytes], sets: list[set[int]], dicts: list[dict], items: list[int], cfg_path: Path, lock: threading.Lock, s: str):
+    buf = bytearray()
+    acc_set = set()
+    acc_dict = {}
+    out_list = [3, 1, 2]
+    text = cfg_path.read_text()
+    first_match = next((x for x in items if x > 5), None)
+    has_prefix = s.startswith(("http:", "https:", "/"))
+    with lock:
+        val = 1
+    time.sleep(0.05)
+    for x in items[:]:
+        items.remove(x)
+    for i, c in enumerate(chunks):
+        buf.extend(c)
+        acc_set |= sets[i]
+        acc_dict.update(dicts[i])
+        if i in COMBINED_SET:
+            pass
+        packed = PACK_UINT.pack(i)
+        raw = json.dumps({"i": i})
+        _ = (packed, raw, val)
+    out_list.sort()
+    return bytes(buf), acc_set, acc_dict, out_list, first_match, has_prefix, text
+"""
+        good_rules = {f.rule for f in analyze_source(good, "good_wave3.py")}
+        self.assertEqual(good_rules & expected, set())
+
 
 if __name__ == "__main__":
     unittest.main()

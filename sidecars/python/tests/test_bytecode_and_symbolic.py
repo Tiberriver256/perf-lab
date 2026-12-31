@@ -15,11 +15,12 @@ from perf_lab_python.symbolic_profiler import profile_source
 
 
 class TestBytecodeAndSymbolic(unittest.TestCase):
-    def test_all_15_bytecode_rules_detect_real_issues(self) -> None:
+    def test_all_18_bytecode_rules_detect_real_issues(self) -> None:
         bad = """
 import copy
 import numpy as np
 import re
+import struct
 import time
 import torch
 from datetime import datetime
@@ -31,6 +32,8 @@ def bad_loops(items, df):
     s = ""
     groups = {}
     arr = np.zeros(1)
+    out_list = [3, 1, 2]
+    acc_set = set()
     for x in items:
         def helper(v):
             return v + 1
@@ -47,10 +50,13 @@ def bad_loops(items, df):
         datetime.strptime(str(x), "%Y-%m-%d")
         arr = np.append(arr, 1)
         torch.cuda.synchronize()
-        _ = (helper, DynBox, math, arr)
+        packed = struct.pack("<I", 1)
+        out_list.sort()
+        acc_set = acc_set | {x}
+        _ = (helper, DynBox, math, arr, packed)
     for _, row in df.iterrows():
         _ = row
-    return s
+    return s, out_list, acc_set
 """
         findings = analyze_source_bytecode(bad, "bad_bc.py")
         rules = {f.rule for f in findings}
@@ -70,6 +76,9 @@ def bad_loops(items, df):
             "pybc-strptime-in-loop",
             "pybc-numpy-append-in-loop",
             "pybc-torch-cuda-sync-in-loop",
+            "pybc-struct-pack-unpack-in-loop",
+            "pybc-list-sort-in-loop",
+            "pybc-set-or-dict-copy-in-loop",
         }
         for rid in expected:
             self.assertIn(rid, rules, f"Missing bytecode rule: {rid}")

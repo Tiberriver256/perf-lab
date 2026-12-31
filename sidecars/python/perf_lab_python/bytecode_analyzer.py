@@ -200,18 +200,29 @@ def _walk_code_object(
     reported: set[tuple[str, int]] = set()
     cur_line = code.co_firstlineno or 1
 
-    # Track local variables initialized as strings (for accurate pybc-string-concat-in-loop)
+    # Track local variables initialized outside loops (strings, lists, sets/dicts)
     str_locals: set[str] = set()
+    outer_list_locals: set[str] = set()
+    outer_set_or_dict_locals: set[str] = set()
     for idx, ins in enumerate(instructions):
-        if (
-            ins.opname == "LOAD_CONST"
-            and isinstance(ins.argval, str)
-            and idx + 1 < len(instructions)
-            and instructions[idx + 1].opname in {"STORE_FAST", "STORE_NAME"}
-        ):
-            # Only track locals declared outside the loop body
-            if ins.offset not in loop_offsets:
-                str_locals.add(str(instructions[idx + 1].argval))
+        if ins.offset in loop_offsets or idx + 1 >= len(instructions):
+            continue
+        nxt = instructions[idx + 1]
+        if nxt.opname not in {"STORE_FAST", "STORE_NAME"}:
+            continue
+        target_name = str(nxt.argval)
+        if ins.opname == "LOAD_CONST" and isinstance(ins.argval, str):
+            str_locals.add(target_name)
+        elif ins.opname in {"BUILD_LIST", "LIST_EXTEND"}:
+            outer_list_locals.add(target_name)
+        elif ins.opname in {"BUILD_SET", "BUILD_MAP", "SET_UPDATE", "DICT_UPDATE"}:
+            outer_set_or_dict_locals.add(target_name)
+        elif ins.opname.startswith("CALL") and idx >= 2:
+            fn_ins = instructions[idx - 1]
+            if fn_ins.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and fn_ins.argval in {"set", "dict"}:
+                outer_set_or_dict_locals.add(target_name)
+            elif idx >= 3 and instructions[idx - 2].opname in {"LOAD_GLOBAL", "LOAD_NAME"} and instructions[idx - 2].argval in {"set", "dict"}:
+                outer_set_or_dict_locals.add(target_name)
 
     def emit(rule: str, severity: str, score: int, line: int, message: str, fix: str) -> None:
         if (rule, line) in reported:
@@ -455,6 +466,49 @@ def _walk_code_object(
                     message="CPython bytecode invokes `cuda.synchronize()` inside a natural loop, stalling GPU/CPU overlap every step.",
                     fix="Remove per-iteration synchronization or synchronize only at epoch/profiling boundaries.",
                 )
+
+        # Rule 16 (bytecode, Wave 3): struct.pack/unpack inside a natural loop
+        elif op in {"LOAD_ATTR", "LOAD_METHOD"} and ins.argval in {"pack", "unpack", "pack_into", "unpack_from"}:
+            prev_op = instructions[idx - 1] if idx > 0 else None
+            if prev_op and prev_op.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and prev_op.argval == "struct":
+                emit(
+                    rule="pybc-struct-pack-unpack-in-loop",
+                    severity="medium",
+                    score=74,
+                    line=cur_line,
+                    message=f"CPython bytecode invokes `struct.{ins.argval}(...)` inside a natural loop.",
+                    fix="Hoist `STRUCT = struct.Struct(fmt)` outside the loop.",
+                )
+
+        # Rule 17 (bytecode, Wave 3): outer_list.sort() inside a natural loop
+        elif op in {"LOAD_ATTR", "LOAD_METHOD"} and ins.argval == "sort":
+            prev_op = instructions[idx - 1] if idx > 0 else None
+            if prev_op and prev_op.opname == "LOAD_FAST" and str(prev_op.argval) in outer_list_locals:
+                emit(
+                    rule="pybc-list-sort-in-loop",
+                    severity="high",
+                    score=86,
+                    line=cur_line,
+                    message=f"CPython bytecode calls `{prev_op.argval}.sort()` inside a natural loop (O(N^2 log N)).",
+                    fix="Sort once after the loop or maintain order with `heapq` / `bisect`.",
+                )
+
+        # Rule 18 (bytecode, Wave 3): x = x | y (non-inplace set/dict copy union) inside a natural loop
+        elif op == "BINARY_OP" and ins.argrepr == "|":
+            if idx + 1 < len(instructions) and instructions[idx + 1].opname in {"STORE_FAST", "STORE_NAME"}:
+                var_name = str(instructions[idx + 1].argval)
+                if var_name in outer_set_or_dict_locals and any(
+                    instructions[k].opname in {"LOAD_FAST", "LOAD_NAME"} and str(instructions[k].argval) == var_name
+                    for k in range(max(0, idx - 6), idx)
+                ):
+                    emit(
+                        rule="pybc-set-or-dict-copy-in-loop",
+                        severity="high",
+                        score=86,
+                        line=cur_line,
+                        message=f"CPython bytecode `BINARY_OP (|)` copies `{var_name}` on every loop iteration (O(N^2)).",
+                        fix=f"Use in-place `{var_name} |= ...` / `.update(...)`.",
+                    )
 
     # Recursively inspect nested compiled code objects (functions, methods, classes)
     for const in code.co_consts:

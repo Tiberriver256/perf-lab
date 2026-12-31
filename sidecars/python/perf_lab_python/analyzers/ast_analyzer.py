@@ -47,6 +47,17 @@ from .ast_wave2_ds_rules import (
     check_wave2_binop,
     check_wave2_call,
 )
+from .ast_wave3_systems_rules import (
+    check_wave3_assign,
+    check_wave3_aug_assign,
+    check_wave3_boolop,
+    check_wave3_call,
+    check_wave3_compare,
+    check_wave3_for,
+    check_wave3_func,
+    check_wave3_subscript,
+    check_wave3_with,
+)
 
 
 @dataclass(slots=True)
@@ -55,6 +66,8 @@ class ScopeContext:
     fn_node: ast.AST | None = None
     str_vars: set[str] = field(default_factory=set)
     non_str_vars: set[str] = field(default_factory=set)
+    bytes_vars: set[str] = field(default_factory=set)
+    bytearray_vars: set[str] = field(default_factory=set)
     list_vars: set[str] = field(default_factory=set)
     dict_vars: set[str] = field(default_factory=set)
     set_vars: set[str] = field(default_factory=set)
@@ -63,6 +76,7 @@ class ScopeContext:
     tensor_vars: set[str] = field(default_factory=set)
     var_decl_loop_depth: dict[str, int] = field(default_factory=dict)
     reported_str_concat_vars: set[str] = field(default_factory=set)
+    reported_bytes_concat_vars: set[str] = field(default_factory=set)
 
 
 class UnifiedPerfAstVisitor(ast.NodeVisitor):
@@ -140,6 +154,26 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
                 return True
         return False
 
+    def is_known_set(self, name: str) -> bool:
+        for sc in reversed(self.scope_stack):
+            if name in sc.set_vars:
+                return True
+        return False
+
+    def is_known_bytes(self, name: str) -> bool:
+        for sc in reversed(self.scope_stack):
+            if name in sc.bytes_vars:
+                return True
+            if name in sc.bytearray_vars or name in sc.str_vars:
+                return False
+        return False
+
+    def is_known_bytearray(self, name: str) -> bool:
+        for sc in reversed(self.scope_stack):
+            if name in sc.bytearray_vars:
+                return True
+        return False
+
     def is_known_non_list(self, name: str) -> bool:
         for sc in reversed(self.scope_stack):
             if name in sc.dict_vars or name in sc.set_vars or name in sc.str_vars:
@@ -188,7 +222,13 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         text = ast.unparse(ann) if hasattr(ast, "unparse") else ""
         if text in {"str", "Optional[str]", "str | None"}:
             scope.str_vars.add(name)
-        elif text in {"int", "float", "bool", "bytes", "bytearray"}:
+        elif text in {"bytes", "Optional[bytes]", "bytes | None"}:
+            scope.bytes_vars.add(name)
+            scope.non_str_vars.add(name)
+        elif text in {"bytearray", "Optional[bytearray]", "bytearray | None"}:
+            scope.bytearray_vars.add(name)
+            scope.non_str_vars.add(name)
+        elif text in {"int", "float", "bool"}:
             scope.non_str_vars.add(name)
         elif text.startswith(("list[", "List[")) or text in {"list", "List"}:
             scope.list_vars.add(name)
@@ -215,7 +255,10 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         scope.var_decl_loop_depth.setdefault(name, self.loop_depth)
         if isinstance(value, (ast.JoinedStr,)) or (isinstance(value, ast.Constant) and isinstance(value.value, str)):
             scope.str_vars.add(name)
-        elif isinstance(value, ast.Constant) and isinstance(value.value, (int, float, bool, bytes)):
+        elif isinstance(value, ast.Constant) and isinstance(value.value, bytes):
+            scope.bytes_vars.add(name)
+            scope.non_str_vars.add(name)
+        elif isinstance(value, ast.Constant) and isinstance(value.value, (int, float, bool)):
             scope.non_str_vars.add(name)
         elif isinstance(value, (ast.List, ast.ListComp)):
             scope.list_vars.add(name)
@@ -240,7 +283,13 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
                     scope.non_str_vars.add(name)
                 elif fn == "str":
                     scope.str_vars.add(name)
-                elif fn in {"int", "float", "bool", "bytes", "bytearray"}:
+                elif fn == "bytes":
+                    scope.bytes_vars.add(name)
+                    scope.non_str_vars.add(name)
+                elif fn == "bytearray":
+                    scope.bytearray_vars.add(name)
+                    scope.non_str_vars.add(name)
+                elif fn in {"int", "float", "bool"}:
                     scope.non_str_vars.add(name)
             elif isinstance(value.func, ast.Attribute):
                 attr = value.func.attr
@@ -320,6 +369,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         scope = ScopeContext(name=node.name, fn_node=node)
         all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
         for arg in all_args:
+            scope.var_decl_loop_depth[arg.arg] = 0
             self._record_type_from_annotation(scope, arg.arg, arg.annotation)
 
         self.scope_stack.append(scope)
@@ -329,6 +379,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
             self.async_fn_depth += 1
 
         check_data_science_func(self, node)
+        check_wave3_func(self, node)
         self.generic_visit(node)
 
         if is_async:
@@ -379,11 +430,20 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self.cold_depth -= 1
 
+    def visit_With(self, node: ast.With) -> None:
+        check_wave3_with(self, node)
+        self.generic_visit(node)
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        check_wave3_boolop(self, node)
+        self.generic_visit(node)
+
     def visit_For(self, node: ast.For) -> None:
         self.visit(node.iter)
         check_core_for(self, node)
         check_async_io_for(self, node)
         check_wave1_loop_body(self, node)
+        check_wave3_for(self, node)
         added_vars: list[str] = []
         added_range_vars: list[str] = []
         is_range_iter = (
@@ -414,6 +474,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_core_for(self, node)
         check_async_io_for(self, node)
         check_wave1_loop_body(self, node)
+        check_wave3_for(self, node)
         added_vars: list[str] = []
         if isinstance(node.target, ast.Name) and node.target.id not in self.active_loop_vars:
             self.active_loop_vars.add(node.target.id)
@@ -449,6 +510,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_async_io_assign(self, node)
         check_data_science_assign(self, node)
         check_wave2_assign(self, node)
+        check_wave3_assign(self, node)
         self._assign_target_stack.append(target_names)
         try:
             self.generic_visit(node)
@@ -469,6 +531,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         check_core_aug_assign(self, node)
+        check_wave3_aug_assign(self, node)
         self.generic_visit(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
@@ -487,11 +550,13 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_core_compare(self, node)
         check_web_orm_compare(self, node)
         check_wave1_compare(self, node)
+        check_wave3_compare(self, node)
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
         check_core_subscript(self, node)
         check_web_orm_subscript(self, node)
+        check_wave3_subscript(self, node)
         self.generic_visit(node)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
@@ -517,6 +582,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_web_orm_call(self, node)
         check_wave1_call(self, node)
         check_wave2_call(self, node)
+        check_wave3_call(self, node)
         self.generic_visit(node)
 
 

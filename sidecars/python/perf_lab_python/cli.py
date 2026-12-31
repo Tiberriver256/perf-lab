@@ -56,6 +56,12 @@ def _canonical_bucket(rule: str) -> str:
         return "numpy-append-in-loop"
     if rule in {"py-torch-cuda-sync-in-loop", "pybc-torch-cuda-sync-in-loop"}:
         return "torch-cuda-sync-in-loop"
+    if rule in {"py-struct-pack-unpack-in-loop", "pybc-struct-pack-unpack-in-loop"}:
+        return "struct-in-loop"
+    if rule in {"py-list-sort-in-loop", "pybc-list-sort-in-loop"}:
+        return "list-sort-in-loop"
+    if rule in {"py-set-union-in-loop", "py-dict-merge-copy-in-loop", "pybc-set-or-dict-copy-in-loop"}:
+        return "set-dict-copy-in-loop"
     return rule
 
 
