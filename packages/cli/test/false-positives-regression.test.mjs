@@ -1220,3 +1220,182 @@ export function ThemeSwitch({ initialTheme }: { initialTheme: string }) {
     },
   );
 });
+
+test("Blind Batch 4 FPs (Solid, Undici, Kysely, Valibot)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "blind-batch4-fp-repro" }),
+      // Solid: querySelectorAll in separate fn, toWellFormed fallback, switch formData/arrayBuffer,
+      // reader.cancel in catch, cleared Map, DFS unshift+shift, splice insert, loose == .some(), writeFileSync(path.join), dense for (j = 0)
+      "src/solid.ts": `import fs from "node:fs";
+import path from "node:path";
+export function otherFn(doc: any) {
+  const nodes = doc.querySelectorAll("a");
+  return nodes.length;
+}
+export function findMeta(doc: any, selector: string) {
+  for (const root of [doc.head || doc, doc]) {
+    const nodes = root.querySelectorAll(selector);
+    for (let i = 0; i < nodes.length; i++) {
+      if (nodes[i]) return nodes[i];
+    }
+  }
+  return null;
+}
+export function sanitizeHeader(stripped: string) {
+  if (typeof (stripped as any).toWellFormed === "function") {
+    stripped = (stripped as any).toWellFormed();
+  } else {
+    stripped = stripped.replace(/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/g, "\\uFFFD");
+  }
+  return encodeURIComponent(stripped);
+}
+export async function extractBody(source: any, format: number) {
+  switch (format) {
+    case 1: {
+      const fd = await source.formData();
+      return fd.get("f");
+    }
+    case 2:
+      return await source.arrayBuffer();
+  }
+}
+export async function readLimited(body: ReadableStream) {
+  const reader = body.getReader();
+  try {
+    const { done, value } = await reader.read();
+    if (done) return null;
+    return value;
+  } catch (err) {
+    reader.cancel(err).catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+}
+export class PerfTracks {
+  private readonly names = new Map<number, string>();
+  record(id: number, name: string, expiresAt: number) {
+    if (expiresAt > 0) this.names.set(id, name);
+  }
+  drain() {
+    this.names.clear();
+  }
+}
+export function derivedPath(causes: any[], pathArr: string[]): boolean {
+  for (const c of causes) {
+    pathArr.unshift(c.name);
+    if (c.ok) return true;
+    pathArr.shift();
+  }
+  return false;
+}
+export function applyPatches(current: any[], patches: Array<[number, any]>) {
+  for (const [key, val] of patches) {
+    current.splice(key, 0, val);
+  }
+}
+export function selectOptions(options: Array<{ selected: boolean; value: string }>, values: Array<string | number>) {
+  for (let i = 0; i < options.length; i++) {
+    options[i].selected = values.some((x) => x == options[i].value);
+  }
+}
+export function writeFixtures(cases: Array<{ dir: string; code: string }>) {
+  for (const c of cases) {
+    const caseDir = c.dir;
+    fs.writeFileSync(path.join(caseDir, "out.js"), c.code + "\\n");
+  }
+}
+export function mapDense(newLen: number, items: any[]) {
+  const nodes = new Array(newLen);
+  let j: number;
+  for (j = 0; j < newLen; j++) {
+    nodes[j] = items[j];
+  }
+  return nodes;
+}
+`,
+      // Undici: instanceof RegExp + new TypeError, socket.unshift + return, __proto__ defineProperty guard
+      "src/undici.js": `export function validateOrigins(origins) {
+  for (let i = 0; i < origins.length; i++) {
+    const origin = origins[i];
+    if (typeof origin !== "string" && !(origin instanceof RegExp)) {
+      throw new TypeError("expected string or RegExp");
+    }
+  }
+}
+export function parseChunks(chunks, socket) {
+  for (const chunk of chunks) {
+    if (chunk.length > 0) {
+      socket.unshift(chunk);
+      const waiting = chunk.length;
+      return waiting > 0;
+    }
+  }
+  return true;
+}
+export function copyTrailers(target, trailers) {
+  for (const key of Object.keys(trailers)) {
+    if (key === "__proto__") {
+      Object.defineProperty(target, key, {
+        value: trailers[key],
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    } else {
+      target[key] = trailers[key];
+    }
+  }
+}
+`,
+      // Valibot: per-item issue.path.unshift, break after findIndex, vitest helper dir
+      "src/valibot.ts": `export function prependPath(issues: Array<{ path?: string[] }>, pathItem: string) {
+  for (const issue of issues) {
+    if (issue.path) {
+      issue.path.unshift(pathItem);
+    } else {
+      issue.path = [pathItem];
+    }
+  }
+}
+export function findActiveHeading(entries: Array<{ top: number; id: string }>, headings: Array<{ id: string }>) {
+  let active = "";
+  for (const entry of entries) {
+    if (entry.top > 0) {
+      active = headings[headings.findIndex((h) => h.id === entry.id) - 1]?.id ?? "";
+      break;
+    }
+  }
+  return active;
+}
+`,
+      "src/vitest/expectAsync.ts": `export async function expectNoIssueAsync(values: any[], fn: (v: any) => Promise<any>) {
+  for (const v of values) {
+    await fn(v);
+  }
+}
+`,
+      // Kysely: skipped top-level site/src/ should NOT be scanned when include=["src"]
+      "site/src/Marketing.ts": `export function slowSite(arr: number[]) {
+  for (let i = 0; i < arr.length; i++) arr.splice(0, 1);
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["v8-bytecode", "quadratic-scans", "commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings
+          .filter((f) => f.rule !== "algo-insertion-splice-in-loop")
+          .filter((f) => !(f.rule === "bytecode-loop-closure-alloc" && f.fn === "selectOptions"))
+          .map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 4 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

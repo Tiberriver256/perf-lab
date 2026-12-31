@@ -920,7 +920,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         /\bObject\.defineProperty\s*\(/.test(bodyText) &&
         /\bwritable\s*:\s*true\b/.test(bodyText) &&
         /\benumerable\s*:\s*true\b/.test(bodyText) &&
-        /\bconfigurable\s*:\s*true\b/.test(bodyText)
+        /\bconfigurable\s*:\s*true\b/.test(bodyText) &&
+        !/__proto__/.test(bodyText)
       ) {
         push(
           "define-property-copy-loop",
@@ -3330,13 +3331,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isPropertyAccessExpression(n.arguments[1]) &&
           n.arguments[1].name.text === "length" &&
           n.arguments[1].expression.getText(sf) === recv.getText(sf);
+        // Skip pure insertions `arr.splice(idx, 0, item)` (two-pointer compaction only applies to deletions)
+        const isPureInsert =
+          ts.isNumericLiteral(n.arguments[1]) && Number(n.arguments[1].text) === 0;
         // Skip O(1) tail splices: `splice(-1, ...)`, `splice(-k, arr.length)`, or `splice(arr.length - 1, ...)`
         const idxArgText = n.arguments[0].getText(sf).trim();
         const isTailSplice =
           idxArgText === "-1" ||
           idxArgText === `${recv.getText(sf)}.length - 1` ||
           (idxArgText.startsWith("-") && n.arguments.length === 2);
-        if (!isDeclaredInsideLoop && !isFullClear && !isTailSplice && !hasExitInSameBlock(n)) {
+        if (
+          !isDeclaredInsideLoop &&
+          !isFullClear &&
+          !isPureInsert &&
+          !isTailSplice &&
+          !hasExitInSameBlock(n)
+        ) {
           push(
             "array-splice-in-loop",
             "high",
@@ -3981,12 +3991,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const ALL_DOM_COLLECTION_METHODS = new Set([...LIVE_COLLECTION_METHODS, "querySelectorAll"]);
 
     const domCollectionVars = new Map(); // varName -> loopDepth where declared
+    const domCollectionDeclNodes = new Map(); // varName -> declNode
     const isLoopStmt = (n) =>
       ts.isForStatement(n) ||
       ts.isForOfStatement(n) ||
       ts.isForInStatement(n) ||
       ts.isWhileStatement(n) ||
       ts.isDoStatement(n);
+
+    const lookupOuterDomVarDepth = (node, name) => {
+      let cur = node;
+      while (cur) {
+        if (ts.isFunctionLike(cur) || cur === sf) {
+          const k = `${cur.pos}:${name}`;
+          if (domCollectionVars.has(k)) return domCollectionVars.get(k);
+        }
+        cur = cur.parent;
+      }
+      return undefined;
+    };
 
     const collectDomVars = (n, depth) => {
       if (!n) return;
@@ -3998,7 +4021,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isPropertyAccessExpression(n.initializer.expression) &&
         ALL_DOM_COLLECTION_METHODS.has(n.initializer.expression.name.text)
       ) {
-        domCollectionVars.set(n.name.text, depth);
+        const ownerFn = (() => {
+          let cur = n?.parent;
+          while (cur) {
+            if (ts.isFunctionLike(cur)) return cur;
+            cur = cur.parent;
+          }
+          return sf;
+        })();
+        const key = `${ownerFn.pos}:${n.name.text}`;
+        domCollectionVars.set(key, depth);
+        domCollectionDeclNodes.set(key, n);
       }
       if (isLoopStmt(n)) {
         ts.forEachChild(n, (c) => collectDomVars(c, depth + 1));
@@ -4028,8 +4061,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isPropertyAccessExpression(c) &&
           c.name.text === "length" &&
           ts.isIdentifier(c.expression) &&
-          domCollectionVars.has(c.expression.text) &&
-          domCollectionVars.get(c.expression.text) < currentDepth
+          (() => {
+            const d = lookupOuterDomVarDepth(c, c.expression.text);
+            return d !== undefined && d < currentDepth;
+          })()
         ) {
           hit = c.expression.text;
           return;
@@ -4059,8 +4094,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         } else if (
           ts.isForOfStatement(n) &&
           ts.isIdentifier(n.expression) &&
-          domCollectionVars.has(n.expression.text) &&
-          domCollectionVars.get(n.expression.text) < loopDepth
+          (() => {
+            const d = lookupOuterDomVarDepth(n, n.expression.text);
+            return d !== undefined && d < loopDepth;
+          })()
         ) {
           push(
             "live-html-collection-scan-in-loop",
@@ -12727,12 +12764,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               lastAwaitIdx < i &&
               !hasEnclosingReleaseTry(node, rel.targetText)
             ) {
+              const relCallText = rel.node.getText(sf).replace(/;\s*$/, "");
               push(
                 "unreleased-connection-on-throw",
                 "high",
                 rel.node,
-                `\`${rel.targetText}()\` runs after an unguarded \`await\` outside \`try/finally\`, leaking the pooled connection if the awaited call throws.`,
-                `Wrap the awaited operation in \`try { ... } finally { ${rel.targetText}(); }\` so the connection is always released.`,
+                `\`${relCallText}\` runs after an unguarded \`await\` outside \`try/finally\`, leaking the pooled connection if the awaited call throws.`,
+                `Wrap the awaited operation in \`try { ... } finally { ${relCallText}; }\` so the connection is always released.`,
               );
               lastAwaitStmt = null;
             }
@@ -12753,8 +12791,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                       "unreleased-connection-on-throw",
                       "high",
                       stmt,
-                      `Pooled connection \`${varName}\` is held across an unguarded \`await\` outside \`try/catch\` or \`try/finally\`, leaking the connection on throw.`,
-                      `Wrap the post-acquire \`await\` in \`try { ... } catch (err) { ${varName}.release(); throw err; }\` (or \`try/finally\`).`,
+                      `Pooled connection \`${varName}\` is held across an unguarded \`await\` outside \`try/catch\`, leaking the connection on throw.`,
+                      `Wrap the post-acquire \`await\` in \`try { ... } catch (err) { ${varName}.release(); throw err; }\` so the connection is released on failure without releasing on the success return path.`,
                     );
                     acquiredVars.delete(varName);
                   }
@@ -17992,17 +18030,36 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // `break`/`return`/`throw`, causing O(K^2) right-shifting of all elements.
   // -------------------------------------------------------------------------
   if (sourceText.includes(".unshift(")) {
-    const collectLoopLocals = (stmt) => {
+    const collectLoopVarsAndLocals = (loopNode) => {
       const names = new Set();
+      const iterVars = new Set();
+      if (
+        (ts.isForOfStatement(loopNode) || ts.isForInStatement(loopNode)) &&
+        ts.isVariableDeclarationList(loopNode.initializer)
+      ) {
+        for (const d of loopNode.initializer.declarations) {
+          if (ts.isIdentifier(d.name)) {
+            iterVars.add(d.name.text);
+            names.add(d.name.text);
+          }
+        }
+      }
       const walk = (n) => {
         if (!n || ts.isFunctionLike(n)) return;
         if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) names.add(n.name.text);
         ts.forEachChild(n, walk);
       };
-      walk(stmt);
-      return names;
+      walk(loopNode.statement);
+      return { names, iterVars, bodyText: loopNode.statement.getText(sf) };
     };
-    const scanUnshiftInLoop = (node, loopLocalsStack) => {
+    const getRootIdent = (expr) => {
+      let cur = expr;
+      while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+        cur = cur.expression;
+      }
+      return ts.isIdentifier(cur) ? cur.text : null;
+    };
+    const scanUnshiftInLoop = (node, loopStack) => {
       const isLoop =
         ts.isForStatement(node) ||
         ts.isForOfStatement(node) ||
@@ -18010,36 +18067,54 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isWhileStatement(node) ||
         ts.isDoStatement(node);
       if (isLoop) {
-        loopLocalsStack.push(collectLoopLocals(node.statement));
-        ts.forEachChild(node, (c) => scanUnshiftInLoop(c, loopLocalsStack));
-        loopLocalsStack.pop();
+        loopStack.push(collectLoopVarsAndLocals(node));
+        ts.forEachChild(node, (c) => scanUnshiftInLoop(c, loopStack));
+        loopStack.pop();
         return;
       }
       if (
-        loopLocalsStack.length > 0 &&
+        loopStack.length > 0 &&
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "unshift"
       ) {
-        // Skip arrays created fresh inside the loop (at most one unshift per array)
         const recv = node.expression.expression;
-        if (ts.isIdentifier(recv) && loopLocalsStack.some((set) => set.has(recv.text))) {
+        const recvText = recv.getText(sf);
+        const rootId = getRootIdent(recv);
+        // Skip Node.js Readable/net.Socket stream `.unshift(chunk)` calls
+        if (rootId && /^(?:socket|stream|readable|req|res)$/i.test(rootId)) return;
+        // Skip arrays created fresh inside the loop OR per-item properties like `issue.path.unshift(...)`
+        if (
+          rootId &&
+          loopStack.some((entry) => entry.names.has(rootId) || entry.iterVars.has(rootId))
+        ) {
           return;
         }
-        // Check if immediately followed by break/return/throw in the same block
+        // Skip DFS backtracking where `arr.unshift(...)` is paired with `arr.shift()` in the same loop
+        const topLoop = loopStack[loopStack.length - 1];
+        const escRecv = recvText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`\\b${escRecv}\\.shift\\s*\\(`).test(topLoop.bodyText)) {
+          return;
+        }
+        // Check if followed by break/return/throw anywhere later in the same block
         const stmt = node.parent;
-        let exitsImmediately = false;
+        let exitsBlock = false;
         if (stmt && ts.isExpressionStatement(stmt) && stmt.parent && ts.isBlock(stmt.parent)) {
-          const idx = stmt.parent.statements.indexOf(stmt);
-          const next = stmt.parent.statements[idx + 1];
-          if (
-            next &&
-            (ts.isBreakStatement(next) || ts.isReturnStatement(next) || ts.isThrowStatement(next))
-          ) {
-            exitsImmediately = true;
+          const stmts = stmt.parent.statements;
+          const idx = stmts.indexOf(stmt);
+          for (let k = idx + 1; k < stmts.length; k++) {
+            const next = stmts[k];
+            if (
+              ts.isBreakStatement(next) ||
+              ts.isReturnStatement(next) ||
+              ts.isThrowStatement(next)
+            ) {
+              exitsBlock = true;
+              break;
+            }
           }
         }
-        if (!exitsImmediately) {
+        if (!exitsBlock) {
           push(
             "array-unshift-in-loop",
             "high",
@@ -18049,7 +18124,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           );
         }
       }
-      ts.forEachChild(node, (c) => scanUnshiftInLoop(c, loopLocalsStack));
+      ts.forEachChild(node, (c) => scanUnshiftInLoop(c, loopStack));
     };
     scanUnshiftInLoop(sf, []);
   }
@@ -19055,6 +19130,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               const esc = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               if (
                 new RegExp(`this\\.${esc}\\.set\\s*\\(`).test(classText) &&
+                !new RegExp(`this\\.${esc}\\.clear\\s*\\(`).test(classText) &&
                 /\b(?:expires|expiresAt|cutoff|now\s*-\s*\w+\.from)\b/.test(classText)
               ) {
                 push(
@@ -19252,8 +19328,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const readerName = relMatch[1];
           const esc = readerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           const hasEarlyExit = /\b(?:throw|return|yield)\b/.test(tryText);
+          const catchText = node.catchClause ? node.catchClause.getText(sf) : "";
           const hasCancel =
             new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(finallyText) ||
+            new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(catchText) ||
             /\.body\??\.cancel\s*\(/.test(finallyText);
           if (hasEarlyExit && !hasCancel && new RegExp(`\\b${esc}\\.read\\s*\\(`).test(tryText)) {
             push(
@@ -20475,8 +20553,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const fdIdx = bodyText.indexOf(".formData(");
         const abIdx = bodyText.indexOf(".arrayBuffer(");
         if (fdIdx >= 0 && abIdx > fdIdx) {
+          const between = bodyText.slice(fdIdx, abIdx);
+          // Skip mutually exclusive switch/case branches (e.g. `case File: return formData(); case ArrayBuffer: return source.arrayBuffer();`)
+          const inDifferentCases = /\bcase\b[\s\S]*?:/.test(between);
           const beforeAb = bodyText.slice(0, abIdx);
-          if (!/content-length|\.size\b/i.test(beforeAb)) {
+          if (!inDifferentCases && !/content-length|\.size\b/i.test(beforeAb)) {
             push(
               "multipart-upload-full-arraybuffer-copy",
               "high",
@@ -22204,7 +22285,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         findDecls(node.body);
         for (const { node: declNode, name } of holeyDecls) {
           const denseInitRe = new RegExp(
-            `for\\s*\\(\\s*let\\s+(\\w+)\\s*=\\s*0[^{]*\\{[\\s\\S]*?\\b${name}\\[\\1\\]\\s*=`,
+            `for\\s*\\(\\s*(?:let\\s+|var\\s+)?(\\w+)\\s*=\\s*0[^{]*\\{[\\s\\S]*?\\b${name}\\[\\1\\]\\s*=`,
           );
           // Skip dense sequential fill `arr[idx++] = ...` where every slot is written before any read
           const denseCursorFillRe = new RegExp(`\\b${name}\\[\\w+\\+\\+\\]\\s*=`);
@@ -23938,7 +24019,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const bodyText = node.body.getText(sf);
         if (
           /\.replace\s*\(\s*\/[^/\n]*\\uD800[^/\n]*\\uDFFF[^/\n]*\/[gimsuy]*/i.test(bodyText) &&
-          !bodyText.includes("isWellFormed(")
+          !bodyText.includes("isWellFormed(") &&
+          !bodyText.includes("toWellFormed")
         ) {
           push(
             "surrogate-regex-without-is-well-formed",
@@ -26638,11 +26720,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         (node.arguments[1].getText(sf).includes("JSON.stringify") ||
           node.arguments[1].getText(sf).includes("\\n"))
       ) {
-        // Skip writeFileSync writing a different file path per loop iteration
+        // Skip writeFileSync writing a different file path per loop iteration (including loop-local `caseDir`)
         const pathArgText = node.arguments[0].getText(sf);
         const isDistinctFilePerIter =
           node.expression.getText(sf).endsWith("writeFileSync") &&
-          nextStack.some((set) => [...set].some((v) => new RegExp(`\\b${v}\\b`).test(pathArgText)));
+          (nextStack.some((set) =>
+            [...set].some((v) => new RegExp(`\\b${v}\\b`).test(pathArgText)),
+          ) ||
+            /path\.join\s*\(/.test(pathArgText));
         if (!isDistinctFilePerIter) {
           push(
             "write-syscall-per-line-in-loop",

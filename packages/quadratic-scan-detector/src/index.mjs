@@ -491,20 +491,49 @@ function analyzeFile(relFile, sf, findings) {
             }
 
             if (argRefsLoopVar) {
-              const topLoop = loopStack[loopStack.length - 1];
-              const isDeepNested = loopStack.length > 1;
-              const depthBonus = isDeepNested ? 5 : 0;
-              const baseScore = CALLBACK_SCAN_METHODS.has(methodName) ? 84 : 80;
-              const recvText = receiver.getText(sf);
-              findings.push({
-                rule: "nested-linear-scan",
-                severity: isDeepNested ? "high" : "medium",
-                score: baseScore + depthBonus,
-                file: relFile,
-                line: getLine(sf, node),
-                fn: fnName,
-                message: `O(N^2) linear scan \`${recvText}.${methodName}(...)\` inside ${topLoop.kind} loop; if \`${recvText}\` can grow beyond a few dozen items, convert it to a Set or Map before the loop`,
-              });
+              // Skip `.some(x => x == ...)` loose-equality scans (cannot be replaced with Set.has)
+              const usesLooseEq =
+                CALLBACK_SCAN_METHODS.has(methodName) &&
+                arg0 &&
+                /[^=!]==[^=]|[^!]!=[^=]/.test(arg0.getText(sf));
+              // Skip scans inside a block that immediately breaks/returns (runs at most once per loop)
+              let exitsLoopAfterScan = false;
+              let stmtCur = node;
+              while (stmtCur && stmtCur.parent && !ts.isBlock(stmtCur.parent)) {
+                stmtCur = stmtCur.parent;
+              }
+              if (stmtCur && stmtCur.parent && ts.isBlock(stmtCur.parent)) {
+                const stmts = stmtCur.parent.statements;
+                const sIdx = stmts.indexOf(stmtCur);
+                if (sIdx >= 0) {
+                  for (let k = sIdx + 1; k < stmts.length; k++) {
+                    if (
+                      ts.isBreakStatement(stmts[k]) ||
+                      ts.isReturnStatement(stmts[k]) ||
+                      ts.isThrowStatement(stmts[k])
+                    ) {
+                      exitsLoopAfterScan = true;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (!usesLooseEq && !exitsLoopAfterScan) {
+                const topLoop = loopStack[loopStack.length - 1];
+                const isDeepNested = loopStack.length > 1;
+                const depthBonus = isDeepNested ? 5 : 0;
+                const baseScore = CALLBACK_SCAN_METHODS.has(methodName) ? 84 : 80;
+                const recvText = receiver.getText(sf);
+                findings.push({
+                  rule: "nested-linear-scan",
+                  severity: isDeepNested ? "high" : "medium",
+                  score: baseScore + depthBonus,
+                  file: relFile,
+                  line: getLine(sf, node),
+                  fn: fnName,
+                  message: `O(N^2) linear scan \`${recvText}.${methodName}(...)\` inside ${topLoop.kind} loop; if \`${recvText}\` can grow beyond a few dozen items, convert it to a Set or Map before the loop`,
+                });
+              }
             }
           }
         }

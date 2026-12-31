@@ -44,7 +44,7 @@ const SKIP_DIRS = new Set(["node_modules", "dist", "build", ".git", ".next", "co
 
 const SOURCE_EXT_RE = /\.(ts|tsx|js|jsx|mjs)$/i;
 const TEST_FILE_RE =
-  /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:ContractSuite|ContractTests)\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|testing|test-utils|test-helpers|e2e|__fixtures__|fixtures)\/)/i;
+  /(?:\.(?:test|spec|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:ContractSuite|ContractTests)\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|__mocks__|tests?|testing|test-utils|test-helpers|test-fixtures|e2e|__fixtures__|fixtures|vitest|jest\/mocks|graveyard)\/)/i;
 const SCRIPT_FILE_RE = /(?:^|\/)scripts\//i;
 const CLI_ENTRYPOINT_RE =
   /^(?:main|cmd[A-Z].*|runCli|run[A-Z].*(?:Command|Subcommand|Cli)|(?:try)?[Dd]ispatch[A-Z].*Command|start[A-Z].*Server)$/;
@@ -77,7 +77,7 @@ function matchesAny(relPath, matchers) {
   return matchers.some((m) => {
     if (m instanceof RegExp) return m.test(norm);
     if (m.endsWith("/") && !m.startsWith("/")) {
-      return lower.startsWith(m) || lower.includes(`/${m}`);
+      return lower.startsWith(m);
     }
     return lower.includes(m);
   });

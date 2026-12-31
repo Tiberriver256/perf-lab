@@ -1195,7 +1195,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:\.(?:test|spec|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|testassets|test-fixtures|e2e|fixtures|jest\/mocks|graveyard|benchmarks?|microbenchmarks)\/)/i.test(
+    /(?:\.(?:test|spec|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|graveyard|benchmarks?|microbenchmarks)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -1513,7 +1513,7 @@ export async function runFullPerfLabScan(options) {
         if (
           !options.includeTests &&
           !options.testsOnly &&
-          /(?:\.(?:test|spec|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|testassets|test-fixtures|e2e|fixtures|jest\/mocks|graveyard|benchmarks?|microbenchmarks)\/)/i.test(
+          /(?:\.(?:test|spec|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|graveyard|benchmarks?|microbenchmarks)\/)/i.test(
             String(f.file ?? "").replaceAll("\\", "/"),
           )
         ) {

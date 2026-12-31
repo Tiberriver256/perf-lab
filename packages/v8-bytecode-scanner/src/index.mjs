@@ -480,9 +480,18 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
         );
       }
 
-      // Track LdaGlobal ["RegExp"] + Construct
+      // Track LdaGlobal ["RegExp"] + Construct (skip `x instanceof RegExp` which is followed by TestInstanceOf)
       if (m === "LdaGlobal" && /"RegExp"/.test(inst.operands)) {
-        regExpGlobalIndices.push(idx);
+        let isInstanceOfCheck = false;
+        for (let k = idx + 1; k <= Math.min(instructions.length - 1, idx + 3); k++) {
+          if (instructions[k].mnemonic === "TestInstanceOf") {
+            isInstanceOfCheck = true;
+            break;
+          }
+        }
+        if (!isInstanceOfCheck) {
+          regExpGlobalIndices.push(idx);
+        }
       }
       if (m === "Construct" || m === "ConstructWithSpread") {
         hasConstruct = true;
@@ -522,8 +531,10 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     }
 
     // Rule: bytecode-loop-closure-alloc (CreateClosure + CreateBlockContext in same loop)
+    // Ignore closures whose CFG paths all exit the loop (Return/Throw/break) without reaching JumpLoop.
     if (hasBlockContext && closureIndices.length > 0) {
       for (const idx of closureIndices) {
+        if (!canReachLoopBackEdge(idx)) continue;
         emit(
           "bytecode-loop-closure-alloc",
           "high",
