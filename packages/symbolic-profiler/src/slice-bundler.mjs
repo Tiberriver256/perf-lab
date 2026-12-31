@@ -2839,8 +2839,18 @@ export function createWorkspaceModuleLoader({
       };
     }
 
-    // Define standard bundler compile-time feature flags when absent (React, Relay, Vite, Webpack).
-    for (const flag of ["__DEV__", "__EXPERIMENTAL__", "__PROFILE__", "__UMD__", "__VARIANT__"]) {
+    // Define standard bundler compile-time feature flags when absent (React, Relay, Angular, Vite, Webpack).
+    for (const flag of [
+      "__DEV__",
+      "__EXPERIMENTAL__",
+      "__PROFILE__",
+      "__UMD__",
+      "__VARIANT__",
+      "ngDevMode",
+      "ngJitMode",
+      "ngI18nClosureMode",
+      "ngServerMode",
+    ]) {
       if (typeof globalThis[flag] === "undefined") {
         globalThis[flag] = false;
       }

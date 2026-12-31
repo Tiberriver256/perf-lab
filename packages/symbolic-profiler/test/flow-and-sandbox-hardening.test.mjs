@@ -122,3 +122,36 @@ test("scanDirectory handles uninstalled fluent schema builders like z.map(...).d
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("scanDirectory defines Angular compile-time flags (ngDevMode, ngJitMode, ngI18nClosureMode, ngServerMode)", async () => {
+  const dir = makeTempDir("perf-lab-ng-flags-");
+  try {
+    fs.writeFileSync(
+      path.join(dir, "outlet.ts"),
+      [
+        "declare const ngDevMode: boolean;",
+        "declare const ngJitMode: boolean;",
+        "declare const ngI18nClosureMode: boolean;",
+        "declare const ngServerMode: boolean;",
+        "export function activateRoutes(routes: string[]): number {",
+        "  if (ngDevMode && routes.length === 0) {",
+        "    throw new Error('empty');",
+        "  }",
+        "  if (ngJitMode || ngI18nClosureMode || ngServerMode) {",
+        "    return -1;",
+        "  }",
+        "  let total = 0;",
+        "  for (let i = 0; i < routes.length; i++) total += routes[i].length;",
+        "  return total;",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = await scanDirectory({ dir, maxTargets: 10 });
+    assert.equal(res.targetsFailed, 0, JSON.stringify(res.summary.failures));
+    assert.equal(res.targetsProfiled, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
