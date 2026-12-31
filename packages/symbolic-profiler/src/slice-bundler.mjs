@@ -1669,10 +1669,20 @@ const NON_CALLBACK_STUB_METHODS = new Set([
   "define",
 ]);
 
+const FLUENT_COLOR_HELPERS = new Set([
+  "darken",
+  "lighten",
+  "tint",
+  "shade",
+  "mix",
+  "transparentize",
+  "opacify",
+]);
+
 function createMacroStubObject() {
-  const makeStub = (propName = "") => {
+  const makeStub = (propName = "", depth = 0) => {
     const fn = function () {
-      return makeStub();
+      return makeStub("", depth + 1);
     };
     return new Proxy(fn, {
       get(target, prop) {
@@ -1695,6 +1705,11 @@ function createMacroStubObject() {
           typeof prop === "string" &&
           Object.prototype.hasOwnProperty.call(UNINSTALLED_TYPE_GUARDS, prop)
         ) {
+          if (FLUENT_COLOR_HELPERS.has(prop)) {
+            const helper = UNINSTALLED_TYPE_GUARDS[prop];
+            return (...args) =>
+              depth > 0 || args.length < 2 ? makeStub(prop, depth + 1) : helper(...args);
+          }
           return UNINSTALLED_TYPE_GUARDS[prop];
         }
         if (prop === "files" || prop === "docs" || prop === "meta" || prop === "toc") return [];
@@ -1727,7 +1742,7 @@ function createMacroStubObject() {
         ) {
           return target[prop];
         }
-        return makeStub(typeof prop === "string" ? prop : "");
+        return makeStub(typeof prop === "string" ? prop : "", depth + 1);
       },
       apply(_target, _thisArg, args) {
         if (Array.isArray(args) && args.length > 0 && !NON_CALLBACK_STUB_METHODS.has(propName)) {
@@ -1735,21 +1750,21 @@ function createMacroStubObject() {
           if (typeof lastArg === "function" && lastArg.length >= 2) {
             queueMicrotask(() => {
               try {
-                lastArg(null, makeStub());
+                lastArg(null, makeStub("", depth + 1));
               } catch {
                 // Ignore callback errors if the function was not a Node error-first callback.
               }
             });
           }
         }
-        return makeStub();
+        return makeStub("", depth + 1);
       },
       construct() {
-        return makeStub();
+        return makeStub("", depth + 1);
       },
     });
   };
-  const root = makeStub();
+  const root = makeStub("", 0);
   root.default = root;
   root.defineDocs = root;
   root.defineCollections = root;
