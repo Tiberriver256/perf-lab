@@ -293,6 +293,45 @@ def _walk_code_object(
                         fix="Use non-blocking async equivalents (`asyncio.sleep`, `httpx.AsyncClient`, `asyncio.create_subprocess_exec`).",
                     )
 
+        # Rule 27 (bytecode, Escalation Round 4): `len("".join(chunks))` / `len(b"".join(chunks))`
+        if op.startswith("CALL") and idx >= 4:
+            prev_call = instructions[idx - 1]
+            if prev_call.opname.startswith("CALL"):
+                saw_len = False
+                saw_empty_join = False
+                for back in range(max(0, idx - 8), idx - 1):
+                    bi = instructions[back]
+                    if bi.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and bi.argval == "len":
+                        saw_len = True
+                    elif bi.opname in {"LOAD_ATTR", "LOAD_METHOD"} and bi.argval == "join":
+                        if back >= 1 and instructions[back - 1].opname == "LOAD_CONST" and instructions[back - 1].argval in {"", b""}:
+                            saw_empty_join = True
+                if saw_len and saw_empty_join:
+                    emit(
+                        rule="pybc-len-of-join",
+                        severity="high",
+                        score=88,
+                        line=cur_line,
+                        message="CPython bytecode invokes `len(''.join(...))` / `len(b''.join(...))`, allocating the entire buffer solely to count length.",
+                        fix="Use `sum(map(len, chunks))` for zero-allocation O(N) length calculation.",
+                    )
+
+        # Rule 28 (bytecode, Escalation Round 4): `frozenset(...)` or `sorted(...)` inside compiled `__hash__`
+        if name == "__hash__" and op in {"LOAD_GLOBAL", "LOAD_NAME"} and ins.argval in {"frozenset", "sorted"}:
+            has_hash_cache = any(
+                i.opname in {"LOAD_ATTR", "STORE_ATTR"} and "hash" in str(i.argval).lower()
+                for i in instructions
+            )
+            if not has_hash_cache:
+                emit(
+                    rule="pybc-hash-method-alloc-frozenset",
+                    severity="high",
+                    score=84,
+                    line=cur_line,
+                    message=f"Compiled `__hash__` bytecode invokes `{ins.argval}(...)` on every dict/set lookup without caching.",
+                    fix="Cache the computed hash on `self._hash` or hash pre-normalized immutable tuples directly.",
+                )
+
         if not in_loop:
             continue
 

@@ -167,7 +167,18 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-re-split-uncompiled-in-loop", AST_TOOL, "regex", "high", "Calling uncompiled re.split/findall/finditer() with a regex pattern inside a loop repeats regex lookup per iteration"),
     RuleDescriptor("py-bfs-while-without-visited", AST_TOOL, "algorithms", "critical", "Worklist traversal 'while stack/queue:' expanding children via .extend() without a seen/visited set blows up O(2^D) on DAGs"),
     RuleDescriptor("py-queryset-filter-in-loop", AST_TOOL, "orm", "high", "Calling queryset.filter(...) inside a loop clones Query/WhereNode trees per iteration; batch with __in="),
-    # CPython Bytecode CFG Natural-Loop rules (26)
+    # Escalation Round 4 AST rules (10) — Django, SQLAlchemy, Mypy, Pandas
+    RuleDescriptor("py-len-of-join", AST_TOOL, "allocations", "high", "len(''.join(chunks)) / len(b''.join(chunks)) allocates and copies the entire buffer solely to compute length; use sum(map(len, chunks))"),
+    RuleDescriptor("py-builtin-any-all-on-array-expr", AST_TOOL, "data-science", "critical", "Python built-in any()/all() on a NumPy/Pandas boolean array expression boxes every bool element (~200x slower than .any()/.all())"),
+    RuleDescriptor("py-sequence-isinstance-missing-bytes", AST_TOOL, "algorithms", "high", "isinstance(x, Sequence/Iterable) and not isinstance(x, str) forgets bytes/bytearray, causing O(N) byte-by-byte traversal on blobs"),
+    RuleDescriptor("py-loop-del-subscript-rebuild", AST_TOOL, "data-science", "high", "Deleting DataFrame columns one-by-one (del df[c]) in a loop rebuilds BlockManager per column (O(K*M)); use df.drop(columns=cols)"),
+    RuleDescriptor("py-list-pop-mid-in-loop", AST_TOOL, "collections", "high", "list.pop(idx) at a non-tail index inside a loop shifts O(N) elements per iteration (O(N^2))"),
+    RuleDescriptor("py-hash-method-alloc-frozenset", AST_TOOL, "allocations", "high", "Allocating frozenset(...) or sorted(...) inside __hash__ without caching causes per-lookup GC churn"),
+    RuleDescriptor("py-re-split-slice-without-maxsplit", AST_TOOL, "regex", "high", "re.split(pat, text)[:k] without maxsplit splits the entire string solely for the first k tokens; pass maxsplit=k"),
+    RuleDescriptor("py-np-argsort-permutation-invert", AST_TOOL, "data-science", "high", "Inverting a known permutation via np.argsort(perm) sorts O(N log N) instead of O(N) scatter assignment"),
+    RuleDescriptor("py-double-list-copy-in-return", AST_TOOL, "allocations", "medium", "Nested list(list(...)) / tuple(list(...)) allocates and copies the entire sequence twice"),
+    RuleDescriptor("py-self-class-drops-cache-in-recursion", AST_TOOL, "algorithms", "critical", "Instantiating fresh self.__class__() inside a memoized method discards self.cache, risking O(2^D) DAG blowup"),
+    # CPython Bytecode CFG Natural-Loop rules (28)
     RuleDescriptor("pybc-closure-or-func-alloc-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython MAKE_FUNCTION inside a natural loop allocates a function/closure object per iteration"),
     RuleDescriptor("pybc-class-def-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython LOAD_BUILD_CLASS inside a natural loop dynamically creates a class per iteration"),
     RuleDescriptor("pybc-import-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython IMPORT_NAME inside a natural loop repeats module import lookup per iteration"),
@@ -194,6 +205,8 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("pybc-front-slice-delete-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython bytecode executing DELETE_SUBSCR at index 0 inside a natural loop (O(N^2) list shift)"),
     RuleDescriptor("pybc-tuple-concat-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode BUILD_TUPLE followed by BINARY_OP (+=) inside a natural loop copies tuples O(N^2)"),
     RuleDescriptor("pybc-argsort-index-extremum", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking .argsort() followed by [0] or [-1] BINARY_SUBSCR; use argmin()/argmax()"),
+    RuleDescriptor("pybc-len-of-join", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking .join(...) directly inside len(...) copies the entire buffer solely to count length"),
+    RuleDescriptor("pybc-hash-method-alloc-frozenset", BYTECODE_TOOL, "bytecode", "high", "Compiled __hash__ bytecode invoking frozenset() or sorted() on every hash lookup"),
     # Symbolic CPU & tracemalloc Allocation Scaling rules (2)
     RuleDescriptor("py-symbolic-superlinear-cpu", SYMBOLIC_TOOL, "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),
     RuleDescriptor("py-symbolic-superlinear-alloc", SYMBOLIC_TOOL, "scaling", "critical", "Measured tracemalloc heap allocation scaling exponent alpha_alloc >= 1.75 (superlinear)"),

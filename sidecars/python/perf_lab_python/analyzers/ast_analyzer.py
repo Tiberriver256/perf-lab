@@ -114,6 +114,13 @@ from .ast_escalation_r3_rules import (
     check_r3_func,
     check_r3_subscript,
 )
+from .ast_escalation_r4_rules import (
+    check_r4_boolop,
+    check_r4_call,
+    check_r4_delete,
+    check_r4_func,
+    check_r4_subscript,
+)
 
 
 @dataclass(slots=True)
@@ -438,6 +445,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave3_func(self, node)
         check_r2_func(self, node)
         check_r3_func(self, node)
+        check_r4_func(self, node)
         self.generic_visit(node)
 
         if is_async:
@@ -501,10 +509,12 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         check_wave3_boolop(self, node)
         check_r3_boolop(self, node)
+        check_r4_boolop(self, node)
         self.generic_visit(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:
         check_r2_delete(self, node)
+        check_r4_delete(self, node)
         self.generic_visit(node)
 
     def visit_For(self, node: ast.For) -> None:
@@ -652,6 +662,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave16_18_subscript(self, node)
         check_r2_subscript(self, node)
         check_r3_subscript(self, node)
+        check_r4_subscript(self, node)
         self.generic_visit(node)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
@@ -706,6 +717,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_r1_call(self, node)
         check_r2_call(self, node)
         check_r3_call(self, node)
+        check_r4_call(self, node)
         self.generic_visit(node)
 
 

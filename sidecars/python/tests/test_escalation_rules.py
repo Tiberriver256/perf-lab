@@ -516,6 +516,145 @@ def good_bc_r3(items, arr):
         self.assertNotIn("pybc-tuple-concat-in-loop", good_rules)
         self.assertNotIn("pybc-argsort-index-extremum", good_rules)
 
+    def test_round4_ast_rules_positive(self) -> None:
+        code = """
+import re
+import numpy as np
+import pandas as pd
+from collections.abc import Sequence
+
+class UnionT:
+    def __hash__(self):
+        return hash(frozenset(self.items))
+
+class Comparator:
+    def compare(self, a, b):
+        if (a, b) in self.cache:
+            return self.cache[(a, b)]
+        return self.__class__().compare(a.left, b.left)
+
+def bad_r4(chunks, mask_a, mask_b, elem, cols, text, sorter, seq):
+    # 1. py-len-of-join (Django HttpResponse.tell)
+    n = len(b"".join(chunks))
+
+    # 2. py-builtin-any-all-on-array-expr (Pandas DataFrame.update / read_json)
+    overlap = any(mask_a & mask_b)
+
+    # 3. py-sequence-isinstance-missing-bytes (SQLAlchemy _deep_is_literal)
+    is_seq = isinstance(elem, Sequence) and not isinstance(elem, str)
+
+    # 4. py-loop-del-subscript-rebuild (Pandas DataFrame.set_index)
+    df = pd.DataFrame()
+    for c in cols:
+        del df[c]
+
+    # 5. py-list-pop-mid-in-loop (Pandas StringFormatter)
+    widths = list(cols)
+    while len(widths) > 4:
+        widths.pop(len(widths) // 2)
+
+    # 7. py-re-split-slice-without-maxsplit (Django TruncateWordsHTMLParser)
+    words = re.split(r"\\s+", text)[:20]
+
+    # 8. py-np-argsort-permutation-invert (Pandas GroupBy)
+    inv = np.argsort(sorter)
+
+    # 9. py-double-list-copy-in-return (SQLAlchemy PG ARRAY)
+    copied = list(list(seq))
+
+    return n, overlap, is_seq, words, inv, copied
+"""
+        findings = analyze_source(code, "r4_bad.py")
+        rules = {f.rule for f in findings}
+        expected = {
+            "py-len-of-join",
+            "py-builtin-any-all-on-array-expr",
+            "py-sequence-isinstance-missing-bytes",
+            "py-loop-del-subscript-rebuild",
+            "py-list-pop-mid-in-loop",
+            "py-hash-method-alloc-frozenset",
+            "py-re-split-slice-without-maxsplit",
+            "py-np-argsort-permutation-invert",
+            "py-double-list-copy-in-return",
+            "py-self-class-drops-cache-in-recursion",
+        }
+        for rule in expected:
+            self.assertIn(rule, rules, f"Expected Round 4 AST rule {rule} to fire; got {sorted(rules)}")
+
+    def test_round4_ast_rules_zero_fp(self) -> None:
+        code = """
+import re
+import numpy as np
+import pandas as pd
+from collections.abc import Sequence
+
+class CleanUnionT:
+    def __hash__(self):
+        if self._hash is None:
+            self._hash = hash(frozenset(self.items))
+        return self._hash
+
+class CleanComparator:
+    def compare(self, a, b):
+        if (a, b) in self.cache:
+            return self.cache[(a, b)]
+        return self.__class__(cache=self.cache).compare(a.left, b.left)
+
+def clean_r4(chunks, mask_a, mask_b, elem, cols, text, values, seq):
+    n = sum(map(len, chunks))
+    overlap = (mask_a & mask_b).any()
+    is_seq = isinstance(elem, Sequence) and not isinstance(elem, (str, bytes, bytearray))
+    df = pd.DataFrame().drop(columns=cols)
+    widths = list(cols)
+    while len(widths) > 4:
+        widths.pop()
+    words = re.split(r"\\s+", text, maxsplit=20)[:20]
+    order = np.argsort(values)
+    copied = list(seq)
+    return n, overlap, is_seq, df, words, order, copied
+"""
+        findings = analyze_source(code, "r4_clean.py")
+        r4_rules = {
+            "py-len-of-join",
+            "py-builtin-any-all-on-array-expr",
+            "py-sequence-isinstance-missing-bytes",
+            "py-loop-del-subscript-rebuild",
+            "py-list-pop-mid-in-loop",
+            "py-hash-method-alloc-frozenset",
+            "py-re-split-slice-without-maxsplit",
+            "py-np-argsort-permutation-invert",
+            "py-double-list-copy-in-return",
+            "py-self-class-drops-cache-in-recursion",
+        }
+        triggered = {f.rule for f in findings} & r4_rules
+        self.assertEqual(triggered, set(), f"False positives on clean R4 code: {triggered}")
+
+    def test_round4_bytecode_rules(self) -> None:
+        bad = """
+class BadHash:
+    def __hash__(self):
+        return hash(frozenset(self.items))
+
+def bad_bc_r4(chunks):
+    return len(b"".join(chunks))
+"""
+        good = """
+class GoodHash:
+    def __hash__(self):
+        if self._hash is None:
+            self._hash = hash(frozenset(self.items))
+        return self._hash
+
+def good_bc_r4(chunks):
+    return sum(map(len, chunks))
+"""
+        bad_rules = {f.rule for f in analyze_source_bytecode(bad, "bc_r4_bad.py")}
+        good_rules = {f.rule for f in analyze_source_bytecode(good, "bc_r4_good.py")}
+        self.assertIn("pybc-len-of-join", bad_rules)
+        self.assertIn("pybc-hash-method-alloc-frozenset", bad_rules)
+        self.assertNotIn("pybc-len-of-join", good_rules)
+        self.assertNotIn("pybc-hash-method-alloc-frozenset", good_rules)
+
 
 if __name__ == "__main__":
     unittest.main()
