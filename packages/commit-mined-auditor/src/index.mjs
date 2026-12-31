@@ -18795,6 +18795,330 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanOffscreenCanvas(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 225: sqlite-wal-missing-synchronous-normal (Round 4 BB #1: plugin-api.ts:860)
+  // Flags SQLite `journal_mode = WAL` initialization when `synchronous` is never
+  // configured on the handle (leaving `synchronous = FULL`, which forces per-commit
+  // fsync / F_FULLFSYNC blocking the event loop).
+  // -------------------------------------------------------------------------
+  if (/journal_mode\s*=\s*WAL/i.test(sourceText) && !/\bsynchronous\s*=/i.test(sourceText)) {
+    const scanWalSync = (node) => {
+      if (
+        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+        /journal_mode\s*=\s*WAL/i.test(node.text)
+      ) {
+        push(
+          "sqlite-wal-missing-synchronous-normal",
+          "high",
+          node,
+          "SQLite enables `journal_mode = WAL` without setting `PRAGMA synchronous = NORMAL`, leaving `synchronous = FULL` (blocking `fsync`/`F_FULLFSYNC` on every write transaction).",
+          "Set `PRAGMA synchronous = NORMAL` alongside `journal_mode = WAL` (crash-safe in WAL mode without per-commit fsync stalls).",
+        );
+      }
+      ts.forEachChild(node, scanWalSync);
+    };
+    scanWalSync(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 226: drizzle-pg-unindexed-cascade-fk (Round 4 BB #3: connect-db/src/schema.ts)
+  // Flags Drizzle `pgTable(...)` foreign-key columns with `onDelete: "cascade"`
+  // or `"set null"` that have no matching `index(...)`/`uniqueIndex(...)` leading
+  // on that column (PostgreSQL never auto-indexes FKs -> full Seq Scan on parent DELETE).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("pgTable(") &&
+    /onDelete\s*:\s*["'](?:cascade|set null)["']/.test(sourceText)
+  ) {
+    const scanPgTableFks = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "pgTable" &&
+        node.arguments.length >= 2 &&
+        ts.isObjectLiteralExpression(node.arguments[1])
+      ) {
+        const colsObj = node.arguments[1];
+        const indexesArg = node.arguments[2];
+        const indexesText = indexesArg ? indexesArg.getText(sf) : "";
+        for (const prop of colsObj.properties) {
+          if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name)) continue;
+          const colName = prop.name.text;
+          const initText = prop.initializer.getText(sf);
+          if (
+            /\.references\s*\([\s\S]*onDelete\s*:\s*["'](?:cascade|set null)["']/.test(initText) &&
+            !/\.(?:primaryKey|unique)\s*\(/.test(initText)
+          ) {
+            const esc = colName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const isLeadingIndexed = new RegExp(
+              `(?:uniqueIndex|index)\\s*\\([^)]*\\)\\s*\\.on\\s*\\(\\s*\\w+\\.${esc}\\b`,
+            ).test(indexesText);
+            if (!isLeadingIndexed) {
+              push(
+                "drizzle-pg-unindexed-cascade-fk",
+                "high",
+                prop,
+                `PostgreSQL foreign key \`${colName}\` has \`onDelete: cascade/set null\` with no leading index, causing a full \`Seq Scan\` whenever a parent row is deleted.`,
+                `Add \`index("...").on(table.${colName})\` to the \`pgTable\` index list.`,
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanPgTableFks);
+    };
+    scanPgTableFks(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 227: sql-unbounded-cte-groupby-before-limit (Round 4 Pi #1: telemetry-sqlite/store.ts:121)
+  // Flags `WITH <cte> AS (SELECT ... GROUP BY ...)` (with no inner WHERE/LIMIT)
+  // followed by an outer `SELECT ... FROM <cte> ... ORDER BY ... LIMIT`.
+  // -------------------------------------------------------------------------
+  if (
+    /\bWITH\b/i.test(sourceText) &&
+    /\bGROUP\s+BY\b/i.test(sourceText) &&
+    /\bLIMIT\b/i.test(sourceText)
+  ) {
+    const scanUnboundedCte = (node) => {
+      if (
+        ts.isStringLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateExpression(node)
+      ) {
+        const text = node.getText(sf);
+        const cteMatch = text.match(
+          /\bWITH\s+(\w+)\s+AS\s*\(\s*SELECT\b([\s\S]*?)\bGROUP\s+BY\b([\s\S]*?)\)\s*SELECT\b([\s\S]*)\bORDER\s+BY\b[\s\S]*\bLIMIT\b/i,
+        );
+        if (cteMatch) {
+          const innerBody = cteMatch[2] + cteMatch[3];
+          if (!/\bWHERE\b/i.test(innerBody) && !/\bLIMIT\b/i.test(innerBody)) {
+            push(
+              "sql-unbounded-cte-groupby-before-limit",
+              "high",
+              node,
+              `Unbounded CTE \`${cteMatch[1]}\` runs \`GROUP BY\` over the entire table before the outer \`ORDER BY ... LIMIT\`, preventing SQLite from pushing filters or limits down into the index.`,
+              "Filter the base table inside the CTE (or pre-aggregate / index the outer sort key) before running `GROUP BY`.",
+            );
+            return;
+          }
+        }
+      }
+      ts.forEachChild(node, scanUnboundedCte);
+    };
+    scanUnboundedCte(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 228: sql-or-equality-disables-index-seek (Round 4 Kinloom #1: sqlRecipesRepository.ts:238)
+  // Flags `WHERE ... (colA = ? OR colB = ?) ... ORDER BY CASE WHEN colA = ? ... LIMIT 1`
+  // which causes SQLite to abandon index seeks and full-scan the table instead of UNION ALL.
+  // -------------------------------------------------------------------------
+  if (/\bORDER\s+BY\s+CASE\s+WHEN\b/i.test(sourceText) && /\bOR\b/i.test(sourceText)) {
+    const scanOrCaseLimit = (node) => {
+      if (
+        ts.isStringLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateExpression(node)
+      ) {
+        const text = node.getText(sf);
+        const m = text.match(
+          /\(\s*([a-zA-Z_][\w.]*)\s*=\s*\?\s+OR\s+([a-zA-Z_][\w.]*)\s*=\s*\?\s*\)[\s\S]*\bORDER\s+BY\s+CASE\s+WHEN\b[\s\S]*\bLIMIT\s+1\b/i,
+        );
+        if (m && m[1] !== m[2]) {
+          push(
+            "sql-or-equality-disables-index-seek",
+            "high",
+            node,
+            `\`(${m[1]} = ? OR ${m[2]} = ?)\` combined with \`ORDER BY CASE WHEN ... LIMIT 1\` defeats SQLite index seeks and forces a full-table scan + temp B-tree sort.`,
+            `Rewrite as two indexed point seeks joined by \`UNION ALL\` (or query \`${m[1]} = ?\` first and fall back to \`${m[2]} = ?\`).`,
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanOrCaseLimit);
+    };
+    scanOrCaseLimit(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 229: sql-offset-pagination-loop (Round 4 Kinloom #5: memberCompileEpub.ts:81)
+  // Flags `while`/`for` loops that increment `offset += ...` while awaiting a
+  // paginated DB/repo call passing `offset` (O(P * N) OFFSET skip amplification).
+  // -------------------------------------------------------------------------
+  if (/\boffset\s*\+=/i.test(sourceText) && sourceText.includes("await")) {
+    const scanOffsetLoop = (node) => {
+      if (ts.isWhileStatement(node) || ts.isForStatement(node) || ts.isDoStatement(node)) {
+        const bodyText = node.statement.getText(sf);
+        if (
+          /\boffset\s*\+=/i.test(bodyText) &&
+          /\bawait\b[\s\S]*\boffset\b/.test(bodyText) &&
+          !/\bcursor\b/i.test(bodyText)
+        ) {
+          push(
+            "sql-offset-pagination-loop",
+            "high",
+            node,
+            "Paginating a database query in a loop by incrementing `offset += ...` scans and discards O(P * N) rows across pages.",
+            "Use keyset/cursor pagination (`WHERE id > ? ORDER BY id LIMIT ?`) or fetch only the needed scalar columns in a single bounded query.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanOffsetLoop);
+    };
+    scanOffsetLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 230: sql-non-sargable-lower-like (Round 4 Kinloom #6, BB #4)
+  // Flags SQL `LOWER(col) LIKE ?` predicates which prevent B-tree index usage.
+  // -------------------------------------------------------------------------
+  if (/\bLOWER\s*\([^)]+\)\s+LIKE\s+\?/i.test(sourceText)) {
+    const scanLowerLike = (node) => {
+      if (
+        ts.isStringLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateExpression(node)
+      ) {
+        const text = node.getText(sf);
+        if (/\bLOWER\s*\(\s*[a-zA-Z_][\w.]*\s*\)\s+LIKE\s+\?/i.test(text)) {
+          push(
+            "sql-non-sargable-lower-like",
+            "medium",
+            node,
+            "Non-sargable `LOWER(col) LIKE ?` predicate defeats B-tree indexes and forces a full-table scan.",
+            "Use an FTS5 virtual table for substring search, or a `COLLATE NOCASE` / normalized column index for prefix search.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanLowerLike);
+    };
+    scanLowerLike(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 231: fs-path-append-in-for-await-stream (Round 4 Pi #7: sync/filesystem.ts:360)
+  // Flags `for await (const chunk of stream)` calling `appendFile(path, chunk)`
+  // per chunk (open + write + close syscalls on every stream chunk).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("appendFile(") && /for\s+await\s*\(/.test(sourceText)) {
+    const scanStreamAppend = (node) => {
+      if (ts.isForOfStatement(node) && node.awaitModifier) {
+        const bodyText = node.statement.getText(sf);
+        if (/\bappendFile\s*\(/.test(bodyText)) {
+          push(
+            "fs-path-append-in-for-await-stream",
+            "high",
+            node,
+            "Calling path-based `appendFile(path, chunk)` inside `for await (const chunk of stream)` opens, writes, and closes the file on every chunk.",
+            "Open a single `FileHandle` (`fs.promises.open`) or `createWriteStream(path)` before the loop and write chunks through the open descriptor.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanStreamAppend);
+    };
+    scanStreamAppend(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 232: localstorage-keyscan-in-read (Round 4 BB #9: last-known-cache.ts:54-110)
+  // Flags `localStorage.key(i)` loops inside a cache `read`/`get` method or
+  // invoked unconditionally from a `read:` property handler.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("localStorage.key(") && sourceText.includes("localStorage.length")) {
+    const scanLsKeyScan = (node) => {
+      if (
+        ts.isPropertyAssignment(node) &&
+        ts.isIdentifier(node.name) &&
+        (node.name.text === "read" || node.name.text === "get") &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+      ) {
+        const fnText = node.initializer.getText(sf);
+        if (
+          /\b(?:prune|trim|sweep|cleanup)\w*\s*\(/.test(fnText) ||
+          /localStorage\.key\s*\(/.test(fnText)
+        ) {
+          push(
+            "localstorage-keyscan-in-read",
+            "high",
+            node,
+            "Cache `read`/`get` path triggers a synchronous O(N) `localStorage.key(i)` full keyspace scan on every lookup.",
+            "Move `localStorage` pruning to `write()` (only when inserting a new key past `maxEntries`) and keep reads O(1).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanLsKeyScan);
+    };
+    scanLsKeyScan(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 233: idb-full-keys-scan-prefix-filter (Round 4 BB #10: voice-recording-store.ts:103)
+  // Flags `(await keys(store)).filter(...)` / `(await store.getAllKeys()).filter(...)`
+  // filtering IndexedDB keys in JS by prefix/tuple instead of `IDBKeyRange.bound`.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("keys(") || sourceText.includes("getAllKeys(")) &&
+    sourceText.includes(".filter(")
+  ) {
+    const scanIdbKeysFilter = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "filter" &&
+        node.arguments.length >= 1
+      ) {
+        const recvText = node.expression.expression.getText(sf);
+        const cbText = node.arguments[0].getText(sf);
+        const isIdbKeys = /\bawait\s+(?:keys\s*\([^)]*store|[\w$.]+\.getAllKeys\s*\(\s*\))/i.test(
+          recvText,
+        );
+        const isPrefixFilter = /\[\s*0\s*\]\s*===|\.startsWith\s*\(/.test(cbText);
+        if (isIdbKeys && isPrefixFilter) {
+          push(
+            "idb-full-keys-scan-prefix-filter",
+            "high",
+            node,
+            "Scanning all IndexedDB keys via `keys(store)` / `getAllKeys()` and filtering by prefix/tuple in JS performs a full object-store scan on every lookup.",
+            'Query a bounded B-tree range using `IDBKeyRange.bound([prefix, ""], [prefix, "\\uffff"])` (or hydrate once globally).',
+          );
+        }
+      }
+      ts.forEachChild(node, scanIdbKeysFilter);
+    };
+    scanIdbKeysFilter(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 234: sqlite-select-one-before-insert-in-loop (Round 4 Pi #5: host-data.ts:464)
+  // Flags `for` loops that `await step.get(exists, ...)` (`SELECT 1 ...`) before
+  // inserting each row, doubling SQL round-trips inside a write transaction.
+  // -------------------------------------------------------------------------
+  if (/\bSELECT\s+1\b/i.test(sourceText) && sourceText.includes("await")) {
+    const scanSelectBeforeInsert = (node) => {
+      if (ts.isForOfStatement(node) || ts.isForStatement(node)) {
+        const bodyText = node.statement.getText(sf);
+        if (
+          /\bawait\s+[\w$.]+\.get\s*\(\s*(?:exists\b|["'`]\s*SELECT\s+1\b)/i.test(bodyText) &&
+          /\bawait\s+(?:applyWrite|[\w$.]+\.(?:run|put|insert))\s*\(/i.test(bodyText)
+        ) {
+          push(
+            "sqlite-select-one-before-insert-in-loop",
+            "high",
+            node,
+            "Running a per-row `SELECT 1` existence probe before each `INSERT` inside a loop doubles SQL round-trips while holding the write transaction lock.",
+            "Let SQLite's `PRIMARY KEY` / `UNIQUE` constraint enforce uniqueness (or batch-check keys once with `json_each(?)` before the loop).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSelectBeforeInsert);
+    };
+    scanSelectBeforeInsert(sf);
+  }
+
   return findings;
 }
 

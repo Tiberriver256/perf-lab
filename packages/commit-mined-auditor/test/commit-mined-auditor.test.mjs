@@ -5779,3 +5779,141 @@ export function exportCanvasClean(img: any, w: number, h: number) {
     },
   );
 });
+
+test("Rules 225-234: Round 4 DB & persistence rules across bb/kinloom/pi detect all 10 patterns with 0 FPs", () => {
+  withTempRepo(
+    {
+      "r4-bad.ts": `
+export function openPluginDb(Database: any, p: string) {
+  const db = new Database(p);
+  db.pragma("journal_mode = WAL");
+  return db;
+}
+
+export const aiRequestLog = pgTable(
+  "ai_request_log",
+  {
+    id: text("id").primaryKey(),
+    serverId: text("server_id").references(() => server.id, { onDelete: "set null" }),
+  },
+  (table: any) => [index("created_idx").on(table.createdAt)],
+);
+
+export function findTraces(tx: any, limit: number) {
+  return tx.all(
+    "WITH heads AS (SELECT trace_id, min(started_us) started_us FROM telemetry_spans GROUP BY trace_id) SELECT * FROM heads ORDER BY started_us DESC LIMIT ?",
+    limit,
+  );
+}
+
+export function getBySlugOrId(db: any, v: string) {
+  return db.first(
+    "SELECT id, title FROM recipes WHERE deleted_at IS NULL AND (id = ? OR slug = ?) ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END ASC LIMIT 1",
+    [v, v, v],
+  );
+}
+
+export async function drainOffset(repo: any) {
+  const out: any[] = [];
+  let offset = 0;
+  while (out.length < 500) {
+    const page = await repo.list({ limit: 100, offset });
+    if (page.length === 0) break;
+    out.push(...page);
+    offset += page.length;
+  }
+  return out;
+}
+
+export function searchRecipes(db: any, q: string) {
+  return db.query("SELECT id FROM recipes WHERE LOWER(title) LIKE ?", [q]);
+}
+
+export async function writeStream(fs: any, tmp: string, body: AsyncIterable<Uint8Array>) {
+  for await (const chunk of body) {
+    await fs.appendFile(tmp, chunk);
+  }
+}
+
+export function makeCache(pruneExcess: (k: string) => void) {
+  for (let i = 0; i < window.localStorage.length; i++) void window.localStorage.key(i);
+  return {
+    read: (key: string) => {
+      pruneExcess(key);
+      return window.localStorage.getItem(key);
+    },
+  };
+}
+
+export async function hydrateKey(store: any, keys: any, key: string) {
+  return (await keys(store)).filter((k: any) => Array.isArray(k) && k[0] === key);
+}
+
+export async function importRows(step: any, rows: any[]) {
+  const exists = "SELECT 1 FROM items WHERE id = ?";
+  for (const row of rows) {
+    if ((await step.get(exists, row.id)) !== undefined) throw new Error("dup");
+    await step.run("INSERT INTO items VALUES (?)", row.id);
+  }
+}
+`,
+      "r4-good.ts": `
+export function openPluginDbGood(Database: any, p: string) {
+  const db = new Database(p);
+  db.pragma("journal_mode = WAL");
+  db.pragma("synchronous = NORMAL");
+  return db;
+}
+
+export const aiRequestLogGood = pgTable(
+  "ai_request_log",
+  {
+    id: text("id").primaryKey(),
+    serverId: text("server_id").references(() => server.id, { onDelete: "set null" }),
+  },
+  (table: any) => [index("server_idx").on(table.serverId)],
+);
+
+export function findTracesGood(tx: any, since: number, limit: number) {
+  return tx.all(
+    "WITH heads AS (SELECT trace_id, min(started_us) started_us FROM telemetry_spans WHERE started_us >= ? GROUP BY trace_id) SELECT * FROM heads ORDER BY started_us DESC LIMIT ?",
+    since,
+    limit,
+  );
+}
+
+export async function writeStreamGood(fh: any, body: AsyncIterable<Uint8Array>) {
+  for await (const chunk of body) {
+    await fh.write(chunk);
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r4-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r4-good."));
+      for (const expected of [
+        "sqlite-wal-missing-synchronous-normal",
+        "drizzle-pg-unindexed-cascade-fk",
+        "sql-unbounded-cte-groupby-before-limit",
+        "sql-or-equality-disables-index-seek",
+        "sql-offset-pagination-loop",
+        "sql-non-sargable-lower-like",
+        "fs-path-append-in-for-await-stream",
+        "localstorage-keyscan-in-read",
+        "idb-full-keys-scan-prefix-filter",
+        "sqlite-select-one-before-insert-in-loop",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r4-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
