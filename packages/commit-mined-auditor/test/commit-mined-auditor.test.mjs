@@ -4591,3 +4591,152 @@ export { getLastMarkdownPartGood, hasFollowingContentGood, MenuRegistryGood, ani
     },
   );
 });
+
+test("VS Code search/debug-mined zero-FP rules (Rules 167-171)", () => {
+  withTempRepo(
+    {
+      "vscode-w3-bad.ts": `
+// Rule 167: disposed-collection-not-cleared (VS Code #354299)
+interface DisposableItem { dispose(): void; }
+export class SearchFolderBad {
+  private _fileMatches = new Map<string, DisposableItem>();
+  private _unDisposedFileMatches = new Map<string, DisposableItem>();
+  disposeMatches(): void {
+    [...this._fileMatches.values()].forEach((m) => m.dispose());
+    [...this._unDisposedFileMatches.values()].forEach((m) => m.dispose());
+    this._fileMatches.clear();
+  }
+}
+
+// Rule 168: glob-match-in-loop (VS Code #352206)
+declare const glob: { match(pattern: string, path: string, opts?: unknown): boolean };
+export function filterMatchingPathsBad(paths: string[], pattern: string): string[] {
+  const out: string[] = [];
+  for (const p of paths) {
+    if (glob.match(pattern, p, { ignoreCase: true })) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+// Rule 169: filter-array-includes (VS Code #354108)
+export function filterActiveBreakpointsBad(all: string[], removed: string[]): string[] {
+  return all.filter((bp) => !removed.includes(bp));
+}
+
+// Rule 170: string-match-in-boolean-context (VS Code debugANSIHandling.ts)
+export function countEscapeEndCharsBad(chars: string[]): number {
+  let count = 0;
+  for (const ch of chars) {
+    if (ch.match(/^[ABCDHIJKfhmpsu]$/)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+// Rule 171: invariant-url-parse-in-callback (VS Code #352206)
+declare const URI: { file(path: string): { path: string } };
+export function matchesAnyFolderBad(folders: string[], filePath: string): boolean {
+  return folders.some((folder) => {
+    const uri = URI.file(filePath);
+    return uri.path.startsWith(folder);
+  });
+}
+`,
+      "vscode-w3-good.ts": `
+// Rule 167 fixed: clear both collections after disposing
+interface DisposableItem { dispose(): void; }
+export class SearchFolderGood {
+  private _fileMatches = new Map<string, DisposableItem>();
+  private _unDisposedFileMatches = new Map<string, DisposableItem>();
+  disposeMatches(): void {
+    [...this._fileMatches.values()].forEach((m) => m.dispose());
+    [...this._unDisposedFileMatches.values()].forEach((m) => m.dispose());
+    this._fileMatches.clear();
+    this._unDisposedFileMatches.clear();
+  }
+  dispose(): void {
+    for (const m of this._fileMatches.values()) {
+      m.dispose();
+    }
+  }
+}
+
+// Rule 168 fixed: precompile glob matcher before loop
+declare const glob: { parse(pattern: string, opts?: unknown): (path: string) => boolean };
+export function filterMatchingPathsGood(paths: string[], pattern: string): string[] {
+  const matcher = glob.parse(pattern, { ignoreCase: true });
+  const out: string[] = [];
+  for (const p of paths) {
+    if (matcher(p)) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+// Rule 169 fixed: Set lookup, plus small ALL_CAPS enum list and index-using indexOf
+const ALLOWED_MODES = ["a", "b", "c"] as const;
+export function filterActiveBreakpointsGood(all: string[], removed: string[]): string[] {
+  const removedSet = new Set(removed);
+  return all.filter((bp) => !removedSet.has(bp));
+}
+export function filterModesGood(selected: string[]): string[] {
+  return ALLOWED_MODES.filter((m) => selected.includes(m));
+}
+export function consumeOnceGood(rows: string[], arrived: string[]): string[] {
+  return rows.filter((row) => {
+    const idx = arrived.indexOf(row);
+    if (idx === -1) return true;
+    arrived.splice(idx, 1);
+    return false;
+  });
+}
+
+// Rule 170 fixed: use RegExp.prototype.test in loop boolean condition
+const ESCAPE_END_RE = /^[ABCDHIJKfhmpsu]$/;
+export function countEscapeEndCharsGood(chars: string[]): number {
+  let count = 0;
+  for (const ch of chars) {
+    if (ESCAPE_END_RE.test(ch)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+// Rule 171 fixed: hoist URI.file outside callback, plus mutated new URL inside callback
+declare const URI: { file(path: string): { path: string } };
+export function matchesAnyFolderGood(folders: string[], filePath: string): boolean {
+  const uri = URI.file(filePath);
+  return folders.some((folder) => uri.path.startsWith(folder));
+}
+export function buildUrlsGood(paths: string[], base: string): string[] {
+  return paths.map((p) => {
+    const u = new URL(base);
+    u.pathname = p;
+    return u.toString();
+  });
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("vscode-w3-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("vscode-w3-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("disposed-collection-not-cleared"), true);
+      assert.equal(rules.has("glob-match-in-loop"), true);
+      assert.equal(rules.has("filter-array-includes"), true);
+      assert.equal(rules.has("string-match-in-boolean-context"), true);
+      assert.equal(rules.has("invariant-url-parse-in-callback"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

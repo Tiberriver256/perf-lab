@@ -15390,6 +15390,886 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanForcedReflow(sf, false);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 167: disposed-collection-not-cleared (VS Code #354299 38f5fa23)
+  // Iterating a class-field Map/Set (`this._items`) in a non-dispose method
+  // to call `.dispose()` / `.close()` / `.destroy()` on every value without
+  // calling `.clear()` or `.delete()` retains disposed objects and causes
+  // double-disposal on the next reset.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("this.") &&
+    (sourceText.includes(".dispose()") ||
+      sourceText.includes(".close()") ||
+      sourceText.includes(".destroy()")) &&
+    (sourceText.includes(".values()") || sourceText.includes(".forEach("))
+  ) {
+    const DISPOSE_METHODS = new Set(["dispose", "close", "destroy"]);
+    const TEARDOWN_METHOD_NAMES = new Set(["dispose", "destroy", "close"]);
+
+    const getThisFieldFromIterated = (expr) => {
+      if (!expr) return null;
+      // this.foo.values() / this.foo.entries()
+      if (
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        (expr.expression.name.text === "values" || expr.expression.name.text === "entries") &&
+        expr.arguments.length === 0 &&
+        ts.isPropertyAccessExpression(expr.expression.expression) &&
+        expr.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        return expr.expression.expression.name.text;
+      }
+      // [...this.foo.values()]
+      if (
+        ts.isArrayLiteralExpression(expr) &&
+        expr.elements.length === 1 &&
+        ts.isSpreadElement(expr.elements[0])
+      ) {
+        return getThisFieldFromIterated(expr.elements[0].expression);
+      }
+      // Array.from(this.foo.values())
+      if (
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        ts.isIdentifier(expr.expression.expression) &&
+        expr.expression.expression.text === "Array" &&
+        expr.expression.name.text === "from" &&
+        expr.arguments.length === 1
+      ) {
+        return getThisFieldFromIterated(expr.arguments[0]);
+      }
+      return null;
+    };
+
+    const callbackUnconditionallyDisposesParam = (fn, paramName) => {
+      if (!fn || !paramName) return false;
+      const body = fn.body;
+      const isDisposeCall = (expr) =>
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        DISPOSE_METHODS.has(expr.expression.name.text) &&
+        expr.arguments.length === 0 &&
+        ts.isIdentifier(expr.expression.expression) &&
+        expr.expression.expression.text === paramName;
+      if (!ts.isBlock(body)) return isDisposeCall(body);
+      for (const stmt of body.statements) {
+        if (ts.isExpressionStatement(stmt) && isDisposeCall(stmt.expression)) return true;
+      }
+      return false;
+    };
+
+    const methodClearsThisField = (methodBody, fieldName) => {
+      let cleared = false;
+      const walk = (n) => {
+        if (!n || cleared) return;
+        if (ts.isCallExpression(n)) {
+          if (
+            ts.isPropertyAccessExpression(n.expression) &&
+            (n.expression.name.text === "clear" || n.expression.name.text === "delete") &&
+            ts.isPropertyAccessExpression(n.expression.expression) &&
+            n.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword &&
+            n.expression.expression.name.text === fieldName
+          ) {
+            cleared = true;
+            return;
+          }
+          if (
+            ts.isIdentifier(n.expression) &&
+            n.expression.text === "dispose" &&
+            n.arguments.some(
+              (a) =>
+                ts.isPropertyAccessExpression(a) &&
+                a.expression.kind === ts.SyntaxKind.ThisKeyword &&
+                a.name.text === fieldName,
+            )
+          ) {
+            cleared = true;
+            return;
+          }
+        }
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isPropertyAccessExpression(n.left) &&
+          n.left.expression.kind === ts.SyntaxKind.ThisKeyword &&
+          n.left.name.text === fieldName
+        ) {
+          cleared = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(methodBody);
+      return cleared;
+    };
+
+    const scanDisposedCollection = (node) => {
+      if (ts.isMethodDeclaration(node) && node.body && node.name && ts.isIdentifier(node.name)) {
+        if (!TEARDOWN_METHOD_NAMES.has(node.name.text)) {
+          const flaggedFields = new Set();
+          const walkMethod = (n) => {
+            if (!n) return;
+            if (n !== node && ts.isFunctionLike(n)) return;
+            // Pattern A: [...this.foo.values()].forEach(x => x.dispose()) or this.foo.forEach(x => x.dispose())
+            if (
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "forEach" &&
+              n.arguments.length >= 1 &&
+              (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+            ) {
+              const recv = n.expression.expression;
+              let fieldName = getThisFieldFromIterated(recv);
+              if (
+                !fieldName &&
+                ts.isPropertyAccessExpression(recv) &&
+                recv.expression.kind === ts.SyntaxKind.ThisKeyword
+              ) {
+                fieldName = recv.name.text;
+              }
+              const cb = n.arguments[0];
+              const param = cb.parameters[0];
+              const paramName = param && ts.isIdentifier(param.name) ? param.name.text : null;
+              if (
+                fieldName &&
+                !flaggedFields.has(fieldName) &&
+                callbackUnconditionallyDisposesParam(cb, paramName) &&
+                !methodClearsThisField(node.body, fieldName)
+              ) {
+                flaggedFields.add(fieldName);
+                push(
+                  "disposed-collection-not-cleared",
+                  "high",
+                  n,
+                  `Method \`${node.name.text}\` disposes every element of \`this.${fieldName}\` without calling \`this.${fieldName}.clear()\`, retaining disposed objects and risking double-disposal.`,
+                  `Call \`this.${fieldName}.clear()\` after disposing its elements.`,
+                );
+              }
+            }
+            // Pattern B: for (const x of this.foo.values()) { x.dispose(); }
+            if (ts.isForOfStatement(n)) {
+              const fieldName = getThisFieldFromIterated(n.expression);
+              let paramName = null;
+              if (
+                ts.isVariableDeclarationList(n.initializer) &&
+                n.initializer.declarations.length === 1 &&
+                ts.isIdentifier(n.initializer.declarations[0].name)
+              ) {
+                paramName = n.initializer.declarations[0].name.text;
+              }
+              if (fieldName && paramName && !flaggedFields.has(fieldName)) {
+                const stmts = ts.isBlock(n.statement) ? n.statement.statements : [n.statement];
+                const disposes = stmts.some(
+                  (s) =>
+                    ts.isExpressionStatement(s) &&
+                    ts.isCallExpression(s.expression) &&
+                    ts.isPropertyAccessExpression(s.expression.expression) &&
+                    DISPOSE_METHODS.has(s.expression.expression.name.text) &&
+                    s.expression.arguments.length === 0 &&
+                    ts.isIdentifier(s.expression.expression.expression) &&
+                    s.expression.expression.expression.text === paramName,
+                );
+                if (disposes && !methodClearsThisField(node.body, fieldName)) {
+                  flaggedFields.add(fieldName);
+                  push(
+                    "disposed-collection-not-cleared",
+                    "high",
+                    n,
+                    `Method \`${node.name.text}\` disposes every element of \`this.${fieldName}\` without calling \`this.${fieldName}.clear()\`, retaining disposed objects and risking double-disposal.`,
+                    `Call \`this.${fieldName}.clear()\` after disposing its elements.`,
+                  );
+                }
+              }
+            }
+            ts.forEachChild(n, walkMethod);
+          };
+          walkMethod(node.body);
+        }
+      }
+      ts.forEachChild(node, scanDisposedCollection);
+    };
+    scanDisposedCollection(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 168: glob-match-in-loop (VS Code #352206 1700b5ec)
+  // Calling `glob.match(pattern, path)`, `minimatch(path, pattern)`, or
+  // `picomatch.isMatch`/`micromatch.isMatch` inside a loop or array callback
+  // with a loop-invariant pattern recompiles the glob on every iteration.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("glob.match(") ||
+    sourceText.includes("minimatch(") ||
+    sourceText.includes("picomatch.isMatch(") ||
+    sourceText.includes("micromatch.isMatch(")
+  ) {
+    const ITER_CALLBACKS = new Set([
+      "forEach",
+      "map",
+      "filter",
+      "some",
+      "every",
+      "find",
+      "findIndex",
+      "flatMap",
+      "reduce",
+    ]);
+
+    const collectPatternBound = (nameNode, out) => {
+      if (!nameNode) return;
+      if (ts.isIdentifier(nameNode)) out.add(nameNode.text);
+      else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+        for (const el of nameNode.elements) {
+          if (ts.isBindingElement(el)) collectPatternBound(el.name, out);
+        }
+      }
+    };
+
+    const exprDependsOnLocalsOrCalls = (expr, locals) => {
+      let dep = false;
+      const walk = (n) => {
+        if (!n || dep) return;
+        if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
+          dep = true;
+          return;
+        }
+        if (ts.isIdentifier(n)) {
+          if (
+            !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) &&
+            locals.has(n.text)
+          ) {
+            dep = true;
+            return;
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(expr);
+      return dep;
+    };
+
+    const getGlobPatternArg = (callNode) => {
+      const callee = callNode.expression;
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "glob" &&
+        callee.name.text === "match" &&
+        callNode.arguments.length >= 2
+      ) {
+        return {
+          label: "glob.match",
+          patternArg: callNode.arguments[0],
+          alt: "glob.parse(pattern)",
+        };
+      }
+      if (
+        ts.isIdentifier(callee) &&
+        callee.text === "minimatch" &&
+        callNode.arguments.length >= 2
+      ) {
+        return {
+          label: "minimatch",
+          patternArg: callNode.arguments[1],
+          alt: "new Minimatch(pattern)",
+        };
+      }
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        (callee.expression.text === "picomatch" || callee.expression.text === "micromatch") &&
+        callee.name.text === "isMatch" &&
+        callNode.arguments.length >= 2
+      ) {
+        return {
+          label: `${callee.expression.text}.isMatch`,
+          patternArg: callNode.arguments[1],
+          alt: `${callee.expression.text}(pattern)`,
+        };
+      }
+      return null;
+    };
+
+    const scanGlobInLoop = (node, loopDepth, loopLocals) => {
+      if (!node) return;
+      if (
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node)
+      ) {
+        const nextLocals = new Set(loopLocals);
+        if (
+          ts.isForStatement(node) &&
+          node.initializer &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) collectPatternBound(d.name, nextLocals);
+        }
+        if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+          if (ts.isVariableDeclarationList(node.initializer)) {
+            for (const d of node.initializer.declarations) collectPatternBound(d.name, nextLocals);
+          } else if (ts.isIdentifier(node.initializer)) {
+            nextLocals.add(node.initializer.text);
+          }
+        }
+        if (node.statement && ts.isBlock(node.statement)) {
+          for (const stmt of node.statement.statements) {
+            if (ts.isVariableStatement(stmt)) {
+              for (const d of stmt.declarationList.declarations)
+                collectPatternBound(d.name, nextLocals);
+            }
+          }
+        }
+        scanGlobInLoop(node.statement, loopDepth + 1, nextLocals);
+        return;
+      }
+
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ITER_CALLBACKS.has(node.expression.name.text) &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        const cb = node.arguments[0];
+        const nextLocals = new Set(loopLocals);
+        for (const p of cb.parameters) collectPatternBound(p.name, nextLocals);
+        if (ts.isBlock(cb.body)) {
+          for (const stmt of cb.body.statements) {
+            if (ts.isVariableStatement(stmt)) {
+              for (const d of stmt.declarationList.declarations)
+                collectPatternBound(d.name, nextLocals);
+            }
+          }
+        }
+        scanGlobInLoop(node.expression, loopDepth, loopLocals);
+        scanGlobInLoop(cb.body, loopDepth + 1, nextLocals);
+        return;
+      }
+
+      if (loopDepth > 0 && ts.isCallExpression(node)) {
+        const info = getGlobPatternArg(node);
+        if (info && !exprDependsOnLocalsOrCalls(info.patternArg, loopLocals)) {
+          push(
+            "glob-match-in-loop",
+            "high",
+            node,
+            `\`${info.label}(...)\` is called inside a loop with a loop-invariant glob pattern, recompiling the pattern on every iteration.`,
+            `Pre-compile the glob matcher outside the loop with \`${info.alt}\` and invoke the compiled matcher inside the loop.`,
+          );
+        }
+      }
+
+      ts.forEachChild(node, (child) => scanGlobInLoop(child, loopDepth, loopLocals));
+    };
+    scanGlobInLoop(sf, 0, new Set());
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 169: filter-array-includes (VS Code #354108 97d8ab30)
+  // Calling `arrA.filter(x => arrB.includes(x))` (or `!arrB.includes(x)` /
+  // `arrB.indexOf(x)`) where `arrB` is syntactically proven to be a non-literal
+  // Array performs an O(N*M) linear scan; build a `Set` before `.filter()`.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".filter(") &&
+    (sourceText.includes(".includes(") || sourceText.includes(".indexOf("))
+  ) {
+    const ARRAY_PRODUCING_METHODS = new Set([
+      "filter",
+      "map",
+      "slice",
+      "concat",
+      "flatMap",
+      "flat",
+      "split",
+      "keys",
+      "values",
+      "entries",
+      "from",
+    ]);
+
+    const isArrayTypeNode = (typeNode) => {
+      if (!typeNode) return false;
+      if (ts.isArrayTypeNode(typeNode)) return true;
+      if (
+        ts.isTypeOperatorNode(typeNode) &&
+        typeNode.operator === ts.SyntaxKind.ReadonlyKeyword &&
+        ts.isArrayTypeNode(typeNode.type)
+      ) {
+        return true;
+      }
+      if (
+        ts.isTypeReferenceNode(typeNode) &&
+        ts.isIdentifier(typeNode.typeName) &&
+        (typeNode.typeName.text === "Array" || typeNode.typeName.text === "ReadonlyArray")
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const isSmallConstArrayLiteral = (init) =>
+      Boolean(
+        init &&
+        ts.isArrayLiteralExpression(init) &&
+        init.elements.length > 0 &&
+        init.elements.length <= 10,
+      );
+
+    const isArrayInitExpr = (init) => {
+      if (!init) return false;
+      if (ts.isArrayLiteralExpression(init))
+        return init.elements.length === 0 || init.elements.length > 10;
+      if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression)) {
+        const method = init.expression.name.text;
+        const recv = init.expression.expression;
+        if (method === "from" && ts.isIdentifier(recv) && recv.text === "Array") return true;
+        if (
+          (method === "keys" || method === "values" || method === "entries") &&
+          ts.isIdentifier(recv) &&
+          recv.text === "Object"
+        ) {
+          return true;
+        }
+        if (
+          method === "filter" ||
+          method === "map" ||
+          method === "slice" ||
+          method === "concat" ||
+          method === "flatMap" ||
+          method === "flat" ||
+          method === "split"
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const provenArrays = new Set();
+    const smallLiteralArrays = new Set();
+    const provenThisArrays = new Set();
+
+    const collectProvenArrays = (n) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+        if (isSmallConstArrayLiteral(n.initializer)) {
+          smallLiteralArrays.add(n.name.text);
+        } else if (isArrayTypeNode(n.type) || isArrayInitExpr(n.initializer)) {
+          provenArrays.add(n.name.text);
+        }
+      } else if (ts.isParameter(n) && ts.isIdentifier(n.name) && isArrayTypeNode(n.type)) {
+        provenArrays.add(n.name.text);
+      } else if (ts.isPropertyDeclaration(n) && ts.isIdentifier(n.name)) {
+        if (
+          !isSmallConstArrayLiteral(n.initializer) &&
+          (isArrayTypeNode(n.type) || isArrayInitExpr(n.initializer))
+        ) {
+          provenThisArrays.add(n.name.text);
+        }
+      }
+      ts.forEachChild(n, collectProvenArrays);
+    };
+    collectProvenArrays(sf);
+
+    const exprUsesParam = (expr, paramName) => {
+      let uses = false;
+      const walk = (n) => {
+        if (!n || uses) return;
+        if (
+          ts.isIdentifier(n) &&
+          n.text === paramName &&
+          !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)
+        ) {
+          uses = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(expr);
+      return uses;
+    };
+
+    const isIndexOfMembershipComparison = (callNode) => {
+      const p = callNode.parent;
+      if (!p || !ts.isBinaryExpression(p)) return false;
+      const op = p.operatorToken.kind;
+      const other = p.left === callNode ? p.right : p.left;
+      const text = other.getText(sf).trim();
+      if (
+        (op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          op === ts.SyntaxKind.EqualsEqualsToken ||
+          op === ts.SyntaxKind.ExclamationEqualsToken) &&
+        text === "-1"
+      ) {
+        return true;
+      }
+      if (
+        (op === ts.SyntaxKind.GreaterThanEqualsToken || op === ts.SyntaxKind.LessThanToken) &&
+        text === "0"
+      ) {
+        return true;
+      }
+      if (op === ts.SyntaxKind.GreaterThanToken && text === "-1") return true;
+      return false;
+    };
+
+    const isAllCapsConstant = (expr) =>
+      Boolean(ts.isIdentifier(expr) && /^[A-Z][A-Z0-9_]{1,}$/.test(expr.text));
+
+    const scanFilterIncludes = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "filter" &&
+        !isAllCapsConstant(node.expression.expression) &&
+        !(
+          ts.isIdentifier(node.expression.expression) &&
+          smallLiteralArrays.has(node.expression.expression.text)
+        ) &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        const cb = node.arguments[0];
+        const param = cb.parameters[0];
+        const paramName = param && ts.isIdentifier(param.name) ? param.name.text : null;
+        if (paramName) {
+          let hit = null;
+          const walkCb = (n) => {
+            if (!n || hit) return;
+            if (n !== cb && ts.isFunctionLike(n)) return;
+            if (
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              (n.expression.name.text === "includes" ||
+                (n.expression.name.text === "indexOf" && isIndexOfMembershipComparison(n))) &&
+              n.arguments.length >= 1 &&
+              exprUsesParam(n.arguments[0], paramName)
+            ) {
+              const recv = n.expression.expression;
+              let targetLabel = null;
+              if (
+                ts.isIdentifier(recv) &&
+                provenArrays.has(recv.text) &&
+                !smallLiteralArrays.has(recv.text)
+              ) {
+                targetLabel = recv.text;
+              } else if (
+                ts.isPropertyAccessExpression(recv) &&
+                recv.expression.kind === ts.SyntaxKind.ThisKeyword &&
+                provenThisArrays.has(recv.name.text)
+              ) {
+                targetLabel = `this.${recv.name.text}`;
+              }
+              if (targetLabel) {
+                hit = { node: n, targetLabel, method: n.expression.name.text };
+                return;
+              }
+            }
+            ts.forEachChild(n, walkCb);
+          };
+          walkCb(cb.body);
+          if (hit) {
+            push(
+              "filter-array-includes",
+              "high",
+              hit.node,
+              `\`${hit.targetLabel}.${hit.method}(...)\` inside \`.filter()\` performs an O(N*M) linear scan on every element.`,
+              `Convert \`${hit.targetLabel}\` to a \`Set\` before \`.filter()\` and use \`set.has(...)\` for O(1) lookups.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanFilterIncludes);
+    };
+    scanFilterIncludes(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 170: string-match-in-boolean-context (VS Code debugANSIHandling.ts)
+  // Calling `str.match(/.../)` directly as a boolean condition inside a loop
+  // allocates a `RegExpMatchArray` on every match instead of using `/.../.test(str)`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".match(")) {
+    const LOOP_CBS = new Set([
+      "forEach",
+      "map",
+      "filter",
+      "some",
+      "every",
+      "find",
+      "findIndex",
+      "flatMap",
+    ]);
+
+    const isBooleanContext = (node) => {
+      let cur = node;
+      while (cur && cur.parent) {
+        const p = cur.parent;
+        if (ts.isParenthesizedExpression(p)) {
+          cur = p;
+          continue;
+        }
+        if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) {
+          return true;
+        }
+        if (ts.isIfStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p)) {
+          return p.expression === cur;
+        }
+        if (ts.isForStatement(p)) {
+          return p.condition === cur;
+        }
+        if (ts.isConditionalExpression(p)) {
+          return p.condition === cur;
+        }
+        if (
+          ts.isCallExpression(p) &&
+          ts.isIdentifier(p.expression) &&
+          p.expression.text === "Boolean" &&
+          p.arguments.length === 1 &&
+          p.arguments[0] === cur
+        ) {
+          return true;
+        }
+        if (
+          ts.isBinaryExpression(p) &&
+          (p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+            p.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+        ) {
+          cur = p;
+          continue;
+        }
+        return false;
+      }
+      return false;
+    };
+
+    const scanMatchBool = (node, loopDepth) => {
+      if (!node) return;
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (isLoop) {
+        ts.forEachChild(node, (c) => scanMatchBool(c, loopDepth + 1));
+        return;
+      }
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        LOOP_CBS.has(node.expression.name.text) &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        scanMatchBool(node.expression, loopDepth);
+        scanMatchBool(node.arguments[0].body, loopDepth + 1);
+        return;
+      }
+      if (
+        loopDepth > 0 &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "match" &&
+        node.arguments.length === 1
+      ) {
+        const arg0 = node.arguments[0];
+        const isRegexArg =
+          ts.isRegularExpressionLiteral(arg0) ||
+          (ts.isNewExpression(arg0) &&
+            ts.isIdentifier(arg0.expression) &&
+            arg0.expression.text === "RegExp");
+        if (isRegexArg && isBooleanContext(node)) {
+          push(
+            "string-match-in-boolean-context",
+            "medium",
+            node,
+            `\`${node.expression.expression.getText(sf)}.match(${arg0.getText(sf)})\` in a boolean condition inside a loop allocates a \`RegExpMatchArray\` on every match.`,
+            `Use \`${arg0.getText(sf)}.test(${node.expression.expression.getText(sf)})\` (without \`/g\` flag) to test without allocating a match array.`,
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanMatchBool(c, loopDepth));
+    };
+    scanMatchBool(sf, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 171: invariant-url-parse-in-callback (VS Code #352206 1700b5ec)
+  // Constructing `new URL(...)`, `URI.file(...)`, or `URI.parse(...)` inside
+  // an array iteration callback (`.some`/`.filter`/`.map`/`.find`/`.every`/`.forEach`)
+  // with callback-invariant arguments reparses the same URL/URI on every element.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("new URL(") ||
+      sourceText.includes("URI.file(") ||
+      sourceText.includes("URI.parse(")) &&
+    (sourceText.includes(".some(") ||
+      sourceText.includes(".every(") ||
+      sourceText.includes(".filter(") ||
+      sourceText.includes(".find(") ||
+      sourceText.includes(".map(") ||
+      sourceText.includes(".forEach("))
+  ) {
+    const CB_METHODS = new Set(["some", "every", "filter", "find", "map", "forEach"]);
+    const URL_MUTATING_PROPS = new Set([
+      "href",
+      "protocol",
+      "username",
+      "password",
+      "host",
+      "hostname",
+      "port",
+      "pathname",
+      "search",
+      "hash",
+    ]);
+
+    const collectBound = (nameNode, out) => {
+      if (!nameNode) return;
+      if (ts.isIdentifier(nameNode)) out.add(nameNode.text);
+      else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+        for (const el of nameNode.elements) {
+          if (ts.isBindingElement(el)) collectBound(el.name, out);
+        }
+      }
+    };
+
+    const isPureInvariantArg = (expr, locals) => {
+      let ok = true;
+      const walk = (n) => {
+        if (!n || !ok) return;
+        if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
+          ok = false;
+          return;
+        }
+        if (
+          ts.isIdentifier(n) &&
+          !(ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) &&
+          locals.has(n.text)
+        ) {
+          ok = false;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(expr);
+      return ok;
+    };
+
+    const isUrlMutatedOrReturned = (callNode, cbBody) => {
+      // If directly returned from .map() callback, caller may expect distinct mutable instances
+      if (ts.isReturnStatement(callNode.parent)) return true;
+      if (!ts.isVariableDeclaration(callNode.parent) || !ts.isIdentifier(callNode.parent.name)) {
+        return false;
+      }
+      const varName = callNode.parent.name.text;
+      let escaped = false;
+      const walk = (n) => {
+        if (!n || escaped) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isPropertyAccessExpression(n.left) &&
+          ts.isIdentifier(n.left.expression) &&
+          n.left.expression.text === varName &&
+          URL_MUTATING_PROPS.has(n.left.name.text)
+        ) {
+          escaped = true;
+          return;
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          ts.isPropertyAccessExpression(n.expression.expression) &&
+          n.expression.expression.name.text === "searchParams" &&
+          ts.isIdentifier(n.expression.expression.expression) &&
+          n.expression.expression.expression.text === varName &&
+          (n.expression.name.text === "set" ||
+            n.expression.name.text === "append" ||
+            n.expression.name.text === "delete" ||
+            n.expression.name.text === "sort")
+        ) {
+          escaped = true;
+          return;
+        }
+        if (
+          ts.isReturnStatement(n) &&
+          n.expression &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === varName
+        ) {
+          escaped = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(cbBody);
+      return escaped;
+    };
+
+    const scanUrlInCallback = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        CB_METHODS.has(node.expression.name.text) &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        const cb = node.arguments[0];
+        const locals = new Set();
+        for (const p of cb.parameters) collectBound(p.name, locals);
+        if (ts.isBlock(cb.body)) {
+          for (const stmt of cb.body.statements) {
+            if (ts.isVariableStatement(stmt)) {
+              for (const d of stmt.declarationList.declarations) collectBound(d.name, locals);
+            }
+          }
+        }
+        const walkCb = (n) => {
+          if (!n) return;
+          if (n !== cb && ts.isFunctionLike(n)) return;
+          const isNewUrl =
+            ts.isNewExpression(n) &&
+            ts.isIdentifier(n.expression) &&
+            n.expression.text === "URL" &&
+            n.arguments &&
+            n.arguments.length >= 1;
+          const isUriParse =
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            ts.isIdentifier(n.expression.expression) &&
+            n.expression.expression.text === "URI" &&
+            (n.expression.name.text === "file" || n.expression.name.text === "parse") &&
+            n.arguments.length >= 1;
+          if (
+            (isNewUrl || isUriParse) &&
+            n.arguments.every((a) => isPureInvariantArg(a, locals)) &&
+            !(isNewUrl && isUrlMutatedOrReturned(n, cb.body))
+          ) {
+            const label = isNewUrl ? "new URL(...)" : `URI.${n.expression.name.text}(...)`;
+            push(
+              "invariant-url-parse-in-callback",
+              "medium",
+              n,
+              `\`${label}\` is called inside \`.${node.expression.name.text}()\` with callback-invariant arguments, reparsing the same URL/URI on every element.`,
+              `Hoist \`${label}\` outside the \`.${node.expression.name.text}()\` callback so it is parsed once.`,
+            );
+          }
+          ts.forEachChild(n, walkCb);
+        };
+        walkCb(cb.body);
+      }
+      ts.forEachChild(node, scanUrlInCallback);
+    };
+    scanUrlInCallback(sf);
+  }
+
   return findings;
 }
 
