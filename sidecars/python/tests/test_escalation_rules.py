@@ -357,6 +357,165 @@ def good_bc_r2(items, queue):
         self.assertNotIn("pybc-list-count-in-loop", good_rules)
         self.assertNotIn("pybc-front-slice-delete-in-loop", good_rules)
 
+    def test_round3_ast_rules_positive(self) -> None:
+        code = """
+import re
+from collections import deque
+
+class State:
+    def __del__(self):
+        self.fields_cache.clear()
+
+def walk_dag(root):
+    stack = [root]
+    out = []
+    while stack:
+        node = stack.pop()
+        out.append(node)
+        stack.extend(node.children)
+    return out
+
+def bad_r3(items, arr, df, idx, queryset, seen_aliases=None):
+    # 1. py-falsy-mutable-default-or (Mypy deps.py)
+    seen = seen_aliases or set()
+
+    # 2. py-tuple-concat-in-loop (SQLAlchemy Select.where)
+    criteria = ()
+    for x in items:
+        criteria += (x,)
+
+    # 3. py-argsort-index-extremum (Pandas IntervalArray.min/max)
+    first = arr.argsort()[0]
+
+    # 5. py-membership-on-deque-in-loop (SQLAlchemy _ClsLevelDispatch)
+    dq = deque()
+    for x in items:
+        if x not in dq:
+            dq.append(x)
+
+    # 6. py-immutable-union-rebind-in-loop (Pandas union_indexes / SQLAlchemy immutabledict)
+    merged = idx
+    for other in items:
+        merged = merged.union(other)
+
+    # 7. py-repeated-property-in-comp (Pandas combine_first & groupby plotting)
+    col_types = {c: df.dtypes[c] for c in items}
+    for g in items:
+        vals = idx.get_level_values(0)
+
+    # 8. py-re-split-uncompiled-in-loop (Django dateformat)
+    for text in items:
+        parts = re.split(r"(?<!\\\\)([a-zA-Z])", text)
+
+    # 10. py-queryset-filter-in-loop (Django ModelMultipleChoiceField)
+    for pk in items:
+        sub = queryset.filter(pk=pk)
+
+    return seen, criteria, first, merged, col_types
+"""
+        findings = analyze_source(code, "r3_bad.py")
+        rules = {f.rule for f in findings}
+        expected = {
+            "py-falsy-mutable-default-or",
+            "py-tuple-concat-in-loop",
+            "py-argsort-index-extremum",
+            "py-del-method-lazy-attr-clear",
+            "py-membership-on-deque-in-loop",
+            "py-immutable-union-rebind-in-loop",
+            "py-repeated-property-in-comp",
+            "py-re-split-uncompiled-in-loop",
+            "py-bfs-while-without-visited",
+            "py-queryset-filter-in-loop",
+        }
+        for rule in expected:
+            self.assertIn(rule, rules, f"Expected Round 3 AST rule {rule} to fire; got {sorted(rules)}")
+
+    def test_round3_ast_rules_zero_fp(self) -> None:
+        code = """
+import re
+from collections import deque
+
+PATTERN = re.compile(r"(?<!\\\\)([a-zA-Z])")
+
+class CleanState:
+    def __del__(self):
+        if "fields_cache" in self.__dict__:
+            self.__dict__["fields_cache"].clear()
+
+def clean_walk_dag(root):
+    stack = [root]
+    seen = set()
+    out = []
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        out.append(node)
+        stack.extend(node.children)
+    return out
+
+def clean_r3(items, arr, df, idx, queryset, seen_aliases=None):
+    seen = set() if seen_aliases is None else seen_aliases
+    buf = []
+    for x in items:
+        buf.append(x)
+    criteria = tuple(buf)
+    first = arr.argmin()
+    dq = deque()
+    dq_set = set()
+    for x in items:
+        if x not in dq_set:
+            dq_set.add(x)
+            dq.append(x)
+    dtypes = df.dtypes
+    col_types = {c: dtypes[c] for c in items}
+    level_vals = idx.get_level_values(0)
+    for text in items:
+        parts = PATTERN.split(text)
+    sub = queryset.filter(pk__in=items)
+    return seen, criteria, first, col_types, level_vals, sub
+"""
+        findings = analyze_source(code, "r3_clean.py")
+        r3_rules = {
+            "py-falsy-mutable-default-or",
+            "py-tuple-concat-in-loop",
+            "py-argsort-index-extremum",
+            "py-del-method-lazy-attr-clear",
+            "py-membership-on-deque-in-loop",
+            "py-immutable-union-rebind-in-loop",
+            "py-repeated-property-in-comp",
+            "py-re-split-uncompiled-in-loop",
+            "py-bfs-while-without-visited",
+            "py-queryset-filter-in-loop",
+        }
+        triggered = {f.rule for f in findings} & r3_rules
+        self.assertEqual(triggered, set(), f"False positives on clean R3 code: {triggered}")
+
+    def test_round3_bytecode_rules(self) -> None:
+        bad = """
+def bad_bc_r3(items, arr):
+    acc = ()
+    for x in items:
+        acc += (x,)
+        best = arr.argsort()[0]
+    return acc, best
+"""
+        good = """
+def good_bc_r3(items, arr):
+    buf = []
+    for x in items:
+        buf.append(x)
+    best = arr.argmin()
+    return tuple(buf), best
+"""
+        bad_rules = {f.rule for f in analyze_source_bytecode(bad, "bc_r3_bad.py")}
+        good_rules = {f.rule for f in analyze_source_bytecode(good, "bc_r3_good.py")}
+        self.assertIn("pybc-tuple-concat-in-loop", bad_rules)
+        self.assertIn("pybc-argsort-index-extremum", bad_rules)
+        self.assertNotIn("pybc-tuple-concat-in-loop", good_rules)
+        self.assertNotIn("pybc-argsort-index-extremum", good_rules)
+
 
 if __name__ == "__main__":
     unittest.main()

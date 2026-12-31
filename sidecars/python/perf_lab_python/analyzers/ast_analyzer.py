@@ -105,6 +105,15 @@ from .ast_escalation_r2_rules import (
     check_r2_loop_body,
     check_r2_subscript,
 )
+from .ast_escalation_r3_rules import (
+    check_r3_assign,
+    check_r3_aug_assign,
+    check_r3_boolop,
+    check_r3_call,
+    check_r3_comprehension,
+    check_r3_func,
+    check_r3_subscript,
+)
 
 
 @dataclass(slots=True)
@@ -428,6 +437,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_data_science_func(self, node)
         check_wave3_func(self, node)
         check_r2_func(self, node)
+        check_r3_func(self, node)
         self.generic_visit(node)
 
         if is_async:
@@ -490,6 +500,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
 
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         check_wave3_boolop(self, node)
+        check_r3_boolop(self, node)
         self.generic_visit(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:
@@ -585,6 +596,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave4_6_assign(self, node)
         check_wave10_12_assign(self, node)
         check_r2_assign(self, node)
+        check_r3_assign(self, node)
         self._assign_target_stack.append(target_names)
         try:
             self.generic_visit(node)
@@ -606,6 +618,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         check_core_aug_assign(self, node)
         check_wave3_aug_assign(self, node)
+        check_r3_aug_assign(self, node)
         self.generic_visit(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
@@ -638,6 +651,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave10_12_subscript(self, node)
         check_wave16_18_subscript(self, node)
         check_r2_subscript(self, node)
+        check_r3_subscript(self, node)
         self.generic_visit(node)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
@@ -646,6 +660,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave16_18_comprehension(self, node)
         check_r1_comprehension(self, node)
         check_r2_comprehension(self, node)
+        check_r3_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_SetComp(self, node: ast.SetComp) -> None:
@@ -654,6 +669,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave16_18_comprehension(self, node)
         check_r1_comprehension(self, node)
         check_r2_comprehension(self, node)
+        check_r3_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
@@ -662,6 +678,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave16_18_comprehension(self, node)
         check_r1_comprehension(self, node)
         check_r2_comprehension(self, node)
+        check_r3_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
@@ -670,6 +687,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave16_18_comprehension(self, node)
         check_r1_comprehension(self, node)
         check_r2_comprehension(self, node)
+        check_r3_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -687,6 +705,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave16_18_call(self, node)
         check_r1_call(self, node)
         check_r2_call(self, node)
+        check_r3_call(self, node)
         self.generic_visit(node)
 
 

@@ -614,6 +614,43 @@ def _walk_code_object(
                     fix="Use `collections.deque.popleft()` or an index cursor instead of deleting index 0.",
                 )
 
+        # Rule 25 (bytecode, Escalation Round 3): `acc += (x,)` via BUILD_TUPLE + BINARY_OP (+=) inside a natural loop
+        elif op == "BUILD_TUPLE" and idx + 1 < len(instructions):
+            nxt = instructions[idx + 1]
+            if nxt.opname == "BINARY_OP" and str(nxt.argrepr) in {"+=", "+"}:
+                emit(
+                    rule="pybc-tuple-concat-in-loop",
+                    severity="high",
+                    score=86,
+                    line=cur_line,
+                    message="CPython bytecode `BUILD_TUPLE` followed by `BINARY_OP (+=)` inside a natural loop copies tuples on every iteration (O(N^2)).",
+                    fix="Accumulate into a `list` and convert with `tuple(...)` once after the loop.",
+                )
+
+        # Rule 26 (bytecode, Escalation Round 3): `arr.argsort()[0]` or `[-1]` (O(N log N) sort for single extremum)
+        elif op == "BINARY_SUBSCR" and idx >= 3:
+            idx_ins = instructions[idx - 1]
+            call_ins = instructions[idx - 2]
+            if (
+                idx_ins.opname == "LOAD_CONST"
+                and type(idx_ins.argval) is int
+                and idx_ins.argval in {0, -1}
+                and call_ins.opname.startswith("CALL")
+                and any(
+                    instructions[k].opname in {"LOAD_ATTR", "LOAD_METHOD", "LOAD_GLOBAL"}
+                    and instructions[k].argval == "argsort"
+                    for k in range(max(0, idx - 6), idx - 2)
+                )
+            ):
+                emit(
+                    rule="pybc-argsort-index-extremum",
+                    severity="high",
+                    score=86,
+                    line=cur_line,
+                    message=f"CPython bytecode invokes `argsort()` followed by `[{idx_ins.argval}]` subscript (O(N log N) sort + O(N) alloc).",
+                    fix="Use O(N) `argmin()` / `argmax()` instead of sorting the entire array.",
+                )
+
     # Recursively inspect nested compiled code objects (functions, methods, classes)
     for const in code.co_consts:
         if isinstance(const, types.CodeType):

@@ -156,7 +156,18 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-nested-loop-del-by-index", AST_TOOL, "collections", "high", "del list_var[idx] inside nested loops shifts tail elements O(N) per match (O(N^2)-O(N^3)); use a set/Counter"),
     RuleDescriptor("py-noop-regex-sub-identity", AST_TOOL, "regex", "high", "Calling regex .sub(...) as a standalone statement discards the allocated output string; use .finditer()"),
     RuleDescriptor("py-loop-invariant-collection-clear-rebuild", AST_TOOL, "collections", "high", "Clearing an outer container with .clear() and repopulating it inside a loop rebuilds O(N^2); update incrementally"),
-    # CPython Bytecode CFG Natural-Loop rules (24)
+    # Escalation Round 3 AST rules (10) — Django, SQLAlchemy, Mypy, Pandas
+    RuleDescriptor("py-falsy-mutable-default-or", AST_TOOL, "algorithms", "critical", "Expression 'seen or set()' / 'memo or {}' treats empty shared containers as falsy and replaces them with disconnected copies"),
+    RuleDescriptor("py-tuple-concat-in-loop", AST_TOOL, "collections", "high", "Tuple += (...) concatenation inside a loop copies the entire immutable tuple on every iteration (O(N^2))"),
+    RuleDescriptor("py-argsort-index-extremum", AST_TOOL, "data-science", "high", "Indexing .argsort()[0]/[-1] runs O(N log N) sort and allocates an O(N) int64 array solely to find a single extremum; use argmin/argmax"),
+    RuleDescriptor("py-del-method-lazy-attr-clear", AST_TOOL, "allocations", "high", "Calling self.<attr>.clear() unconditionally inside __del__ triggers lazy descriptors to allocate containers during GC teardown"),
+    RuleDescriptor("py-membership-on-deque-in-loop", AST_TOOL, "collections", "high", "Membership test 'x in deque_var' inside a loop performs O(N) linear scans (O(N^2)); keep a companion set"),
+    RuleDescriptor("py-immutable-union-rebind-in-loop", AST_TOOL, "algorithms", "high", "Left-folding 'acc = acc.union(...)' inside a loop copies the growing immutable collection per step (O(K^2*N))"),
+    RuleDescriptor("py-repeated-property-in-comp", AST_TOOL, "allocations", "high", "Accessing .dtypes[...] or loop-invariant .get_level_values(...) inside a loop/comprehension reconstructs Series/Index per step"),
+    RuleDescriptor("py-re-split-uncompiled-in-loop", AST_TOOL, "regex", "high", "Calling uncompiled re.split/findall/finditer() with a regex pattern inside a loop repeats regex lookup per iteration"),
+    RuleDescriptor("py-bfs-while-without-visited", AST_TOOL, "algorithms", "critical", "Worklist traversal 'while stack/queue:' expanding children via .extend() without a seen/visited set blows up O(2^D) on DAGs"),
+    RuleDescriptor("py-queryset-filter-in-loop", AST_TOOL, "orm", "high", "Calling queryset.filter(...) inside a loop clones Query/WhereNode trees per iteration; batch with __in="),
+    # CPython Bytecode CFG Natural-Loop rules (26)
     RuleDescriptor("pybc-closure-or-func-alloc-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython MAKE_FUNCTION inside a natural loop allocates a function/closure object per iteration"),
     RuleDescriptor("pybc-class-def-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython LOAD_BUILD_CLASS inside a natural loop dynamically creates a class per iteration"),
     RuleDescriptor("pybc-import-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython IMPORT_NAME inside a natural loop repeats module import lookup per iteration"),
@@ -181,6 +192,8 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("pybc-set-construct-in-loop-membership", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode calling set()/frozenset() immediately before CONTAINS_OP inside a natural loop (O(N*M))"),
     RuleDescriptor("pybc-list-count-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking .count(...) inside a natural loop (O(N^2) linear scan)"),
     RuleDescriptor("pybc-front-slice-delete-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython bytecode executing DELETE_SUBSCR at index 0 inside a natural loop (O(N^2) list shift)"),
+    RuleDescriptor("pybc-tuple-concat-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode BUILD_TUPLE followed by BINARY_OP (+=) inside a natural loop copies tuples O(N^2)"),
+    RuleDescriptor("pybc-argsort-index-extremum", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking .argsort() followed by [0] or [-1] BINARY_SUBSCR; use argmin()/argmax()"),
     # Symbolic CPU & tracemalloc Allocation Scaling rules (2)
     RuleDescriptor("py-symbolic-superlinear-cpu", SYMBOLIC_TOOL, "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),
     RuleDescriptor("py-symbolic-superlinear-alloc", SYMBOLIC_TOOL, "scaling", "critical", "Measured tracemalloc heap allocation scaling exponent alpha_alloc >= 1.75 (superlinear)"),
