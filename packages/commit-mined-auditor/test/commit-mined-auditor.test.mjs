@@ -6053,3 +6053,179 @@ export function probeDirectGood(bin: string) {
     },
   );
 });
+
+test("Round 6 rules (245-254): streaming, real-time, WebSocket, PTY, and media storms", () => {
+  withTempRepo(
+    {
+      "r6-bad.tsx": `
+export function forwardChunk(entry: any, chunk: Uint8Array) {
+  entry.writeChain = entry.writeChain.then(() => entry.writer.write(chunk)).catch(() => {});
+}
+
+export function broadcast(sockets: Set<any>, payload: string) {
+  for (const socket of sockets) {
+    socket.send(payload);
+  }
+}
+
+export function relayFrame(data: Buffer) {
+  return Buffer.from(data.toString());
+}
+
+export function pipeChild(stdout: any, fileStream: any) {
+  stdout.on("data", (chunk: Buffer) => {
+    fileStream.write(chunk);
+  });
+}
+
+export function extractSeqs(buffer: string) {
+  const out: string[] = [];
+  let pos = 0;
+  while (pos < buffer.length) {
+    const remaining = buffer.slice(pos);
+    out.push(remaining[0]);
+    pos++;
+  }
+  return out;
+}
+
+export function renderBlocks(state: any) {
+  const blocks = new Map();
+  blocks.set("a", 1);
+  state.blocks = new WeakRef(blocks);
+}
+
+export async function handleUpload(req: any) {
+  const fd = await req.formData();
+  const file = fd.get("file");
+  const ab = await file.arrayBuffer();
+  return ab.byteLength;
+}
+
+export function buildPdfResponse(emitPdfBytes: () => Uint8Array) {
+  const bytes = emitPdfBytes();
+  return new Response(new Uint8Array(bytes));
+}
+
+export function DragOverlay({ elRef }: any) {
+  return (
+    <div
+      onPointerMove={(e: any) => {
+        const rect = elRef.current.getBoundingClientRect();
+        void (e.clientX - rect.left);
+      }}
+    />
+  );
+}
+
+export function useTrackSession(useEffect: any, mediaSession: any, duration: number, position: number) {
+  useEffect(() => {
+    mediaSession.setPositionState({ duration, position });
+  }, [duration, position]);
+}
+`,
+      "r6-good.tsx": `
+export function forwardChunkGood(entry: any, chunk: Uint8Array) {
+  if (entry.writer.desiredSize !== null && entry.writer.desiredSize <= 0) return;
+  entry.writeChain = entry.writeChain.then(() => entry.writer.write(chunk)).catch(() => {});
+}
+
+export function broadcastGood(sockets: Set<any>, payload: string) {
+  for (const socket of sockets) {
+    if (socket.bufferedAmount > 1024 * 1024) continue;
+    try {
+      socket.send(payload);
+    } catch {}
+  }
+}
+
+export function relayFrameGood(data: Buffer) {
+  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+}
+
+export function pipeChildGood(stdout: any, fileStream: any) {
+  stdout.on("data", (chunk: Buffer) => {
+    if (!fileStream.write(chunk)) {
+      stdout.pause();
+      fileStream.once("drain", () => stdout.resume());
+    }
+  });
+}
+
+export function extractSeqsGood(buffer: string) {
+  const out: string[] = [];
+  let pos = 0;
+  while (pos < buffer.length) {
+    const nl = buffer.indexOf("\\n", pos);
+    if (nl < 0) break;
+    out.push(buffer.slice(pos, nl));
+    pos = nl + 1;
+  }
+  return out;
+}
+
+export function renderBlocksGood(state: any) {
+  const blocks = new Map();
+  blocks.set("a", 1);
+  state.strongBlocks = blocks;
+  state.blocks = new WeakRef(blocks);
+}
+
+export async function handleUploadGood(req: any) {
+  const fd = await req.formData();
+  const file = fd.get("file");
+  if (file.size > 10 * 1024 * 1024) throw new Error("too big");
+  return await file.arrayBuffer();
+}
+
+export function buildPdfResponseGood(emitPdfBytes: () => Uint8Array) {
+  const bytes = emitPdfBytes();
+  return new Response(bytes);
+}
+
+export function DragOverlayGood({ rectRef }: any) {
+  return (
+    <div
+      onPointerMove={(e: any) => {
+        const rect = rectRef.current;
+        if (rect) void (e.clientX - rect.left);
+      }}
+    />
+  );
+}
+
+export function useTrackSessionGood(useEffect: any, mediaSession: any, duration: number, playbackRate: number) {
+  useEffect(() => {
+    mediaSession.setPositionState({ duration, playbackRate });
+  }, [duration, playbackRate]);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r6-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r6-good."));
+      for (const expected of [
+        "unbounded-push-stream-no-backpressure",
+        "ws-fanout-unguarded-send",
+        "ws-relay-redundant-buffer-transcode",
+        "ignored-writestream-backpressure-on-data",
+        "framing-scanner-quadratic-prefix-slice",
+        "unanchored-weakref-local-cache",
+        "multipart-upload-full-arraybuffer-copy",
+        "response-redundant-uint8array-clone",
+        "unthrottled-pointermove-layout-reflow",
+        "timeupdate-mediasession-position-churn",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r6-good.tsx, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

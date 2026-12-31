@@ -19533,6 +19533,478 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanLoginShell(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 245: unbounded-push-stream-no-backpressure (Round 6 BB #3:
+  // apps/connect/src/tunnel-do.ts:815-824)
+  // Flags unbounded `writeChain = writeChain.then(() => writer.write(chunk))`
+  // promise queues that ignore `writer.desiredSize` and have no pending-byte cap,
+  // causing OOM crashes under slow consumers (e.g. 128 MB Worker/DO isolates).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".then(") && sourceText.includes(".write(")) {
+    const scanUnboundedWriteChain = (node) => {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isCallExpression(node.right)
+      ) {
+        const lhsText = node.left.getText(sf);
+        const rhsText = node.right.getText(sf);
+        if (
+          rhsText.startsWith(`${lhsText}.then(`) &&
+          /\.write\s*\(/.test(rhsText) &&
+          !/desiredSize|pendingBytes|maxPending|MAX_PENDING|highWater/i.test(
+            node.parent?.parent?.getText(sf) ?? "",
+          )
+        ) {
+          push(
+            "unbounded-push-stream-no-backpressure",
+            "high",
+            node,
+            `Unbounded promise-chain stream write (\`${lhsText} = ${lhsText}.then(() => ...write(...))\`) buffers incoming chunks without checking \`desiredSize\` or capping pending bytes, risking OOM under slow consumers.`,
+            "Check `writer.desiredSize` / track pending bytes against a high-water mark and pause or abort the upstream producer when exceeded.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnboundedWriteChain);
+    };
+    scanUnboundedWriteChain(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 246: ws-fanout-unguarded-send (Round 6 BB #8:
+  // apps/server/src/ws/hub.ts:1465-1472)
+  // Flags WebSocket broadcast loops (`for (const socket of sockets) { socket.send(...); }`)
+  // with neither a `bufferedAmount` backpressure guard nor per-socket `try/catch`,
+  // letting one closed socket abort fan-out or one slow client OOM the server.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".send(") && sourceText.includes("for")) {
+    const scanWsFanout = (node) => {
+      if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
+        const decl = node.initializer.declarations[0];
+        if (decl && ts.isIdentifier(decl.name)) {
+          const sockVar = decl.name.text;
+          const iterText = node.expression.getText(sf);
+          const bodyText = node.statement.getText(sf);
+          const isSocketVar =
+            /sock|client|ws|conn|peer|sub/i.test(sockVar) ||
+            /sock|client|ws|conn|peer|sub/i.test(iterText);
+          if (
+            isSocketVar &&
+            new RegExp(`\\b${sockVar}\\.send\\s*\\(`).test(bodyText) &&
+            !/\btry\s*\{/.test(bodyText) &&
+            !/bufferedAmount/.test(bodyText)
+          ) {
+            push(
+              "ws-fanout-unguarded-send",
+              "high",
+              node,
+              `WebSocket fan-out loop calls \`${sockVar}.send()\` without \`try/catch\` or a \`bufferedAmount\` backpressure guard; one errored socket aborts delivery to remaining subscribers and a slow client can grow buffers unboundedly.`,
+              "Guard each send with a `bufferedAmount` high-water check and wrap `socket.send()` in per-socket `try/catch`.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanWsFanout);
+    };
+    scanWsFanout(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 247: ws-relay-redundant-buffer-transcode (Round 6 BB #4:
+  // packages/tunnel-client/src/session.ts:615)
+  // Flags `Buffer.from(buf.toString())` (UTF-8 -> UTF-16 -> UTF-8 round-trip),
+  // which performs two redundant transcodes and a full buffer copy per frame.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Buffer.from(") && sourceText.includes(".toString(")) {
+    const scanRedundantTranscode = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.expression.getText(sf) === "Buffer" &&
+        node.expression.name.text === "from" &&
+        node.arguments.length >= 1 &&
+        ts.isCallExpression(node.arguments[0]) &&
+        ts.isPropertyAccessExpression(node.arguments[0].expression) &&
+        node.arguments[0].expression.name.text === "toString" &&
+        node.arguments[0].arguments.length === 0 &&
+        (node.arguments.length === 1 ||
+          (ts.isStringLiteral(node.arguments[1]) && /^utf-?8$/i.test(node.arguments[1].text)))
+      ) {
+        push(
+          "ws-relay-redundant-buffer-transcode",
+          "high",
+          node,
+          "`Buffer.from(x.toString())` decodes UTF-8 into a UTF-16 JS string and immediately re-encodes it back to UTF-8, wasting CPU and allocating extra copies on every message.",
+          "Forward the `Buffer` / `Uint8Array` bytes directly (or create a zero-copy `Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)` view).",
+        );
+      }
+      ts.forEachChild(node, scanRedundantTranscode);
+    };
+    scanRedundantTranscode(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 248: ignored-writestream-backpressure-on-data (Round 6 Pi #6:
+  // packages/coding-agent/src/utils/output-files.ts:68-71, bash.ts:176)
+  // Flags `.on("data", ...)` handlers calling `writeStream.write(chunk)` while
+  // discarding its boolean return value and never pausing / awaiting `"drain"`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".on(") && sourceText.includes(".write(")) {
+    const scanIgnoredWriteBackpressure = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "on" &&
+        node.arguments.length >= 2 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text === "data" &&
+        (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1]))
+      ) {
+        const cbBody = node.arguments[1].body;
+        const cbText = cbBody.getText(sf);
+        if (!/\.pause\s*\(|["']drain["']/.test(cbText)) {
+          const findBareWrite = (n) => {
+            if (
+              ts.isExpressionStatement(n) &&
+              ts.isCallExpression(n.expression) &&
+              ts.isPropertyAccessExpression(n.expression.expression) &&
+              n.expression.expression.name.text === "write"
+            ) {
+              const recv = n.expression.expression.expression.getText(sf);
+              if (
+                /(?:write|file|out|dest|sink|temp)/i.test(recv) &&
+                !/process\.(?:stdout|stderr)/.test(recv)
+              ) {
+                push(
+                  "ignored-writestream-backpressure-on-data",
+                  "high",
+                  n,
+                  `Discarding the boolean return value of \`${recv}.write()\` inside a flowing \`"data"\` listener disables backpressure and can buffer unbounded chunks in RAM.`,
+                  "Check `if (!writable.write(chunk)) { readable.pause(); writable.once('drain', () => readable.resume()); }` or use `stream.pipeline()`.",
+                );
+              }
+            }
+            ts.forEachChild(n, findBareWrite);
+          };
+          findBareWrite(cbBody);
+        }
+      }
+      ts.forEachChild(node, scanIgnoredWriteBackpressure);
+    };
+    scanIgnoredWriteBackpressure(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 249: framing-scanner-quadratic-prefix-slice (Round 6 Pi #7:
+  // packages/tui/src/stdin-buffer.ts:196-276)
+  // Flags `while (pos < buffer.length)` loops that call `buffer.slice(pos)` and
+  // advance `pos++` one character at a time, causing O(N^2) substring allocations.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("while") && sourceText.includes(".slice(")) {
+    const scanQuadraticSliceLoop = (node) => {
+      if (ts.isWhileStatement(node) && ts.isBinaryExpression(node.expression)) {
+        const condText = node.expression.getText(sf);
+        const m = condText.match(/^\s*([A-Za-z_$][\w$]*)\s*<\s*([A-Za-z_$][\w$.]*)\.length\s*$/);
+        if (m) {
+          const idxVar = m[1];
+          const bufExpr = m[2];
+          const bodyText = node.statement.getText(sf);
+          const escapedBuf = bufExpr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (
+            new RegExp(`\\b${escapedBuf}\\.slice\\s*\\(\\s*${idxVar}\\s*\\)`).test(bodyText) &&
+            new RegExp(`(?:\\b${idxVar}\\s*\\+\\+|\\b${idxVar}\\s*\\+=\\s*1\\b)`).test(bodyText) &&
+            !/\.indexOf\s*\(/.test(bodyText)
+          ) {
+            push(
+              "framing-scanner-quadratic-prefix-slice",
+              "high",
+              node,
+              `Calling \`${bufExpr}.slice(${idxVar})\` inside a \`while (${idxVar} < ${bufExpr}.length)\` loop that steps \`${idxVar}\` by 1 causes O(N^2) substring allocations on large stream chunks.`,
+              "Index directly via `charCodeAt(pos)` / `indexOf()` and slice only once when extracting a complete token or final remainder.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanQuadraticSliceLoop);
+    };
+    scanQuadraticSliceLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 250: unanchored-weakref-local-cache (Round 6 Pi #2:
+  // packages/tui/src/components/markdown.ts:505-507)
+  // Flags `new WeakRef(localObj)` where `localObj` is a newly allocated local
+  // `Map`/`Set`/object literal with no strong reference escaping the function,
+  // making it immediately eligible for V8 young-gen GC eviction.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("WeakRef(")) {
+    const scanUnanchoredWeakRef = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body && ts.isBlock(node.body)) {
+        const localAllocs = new Set();
+        const weakRefCalls = [];
+        const escapedVars = new Set();
+        const collectLocals = (n) => {
+          if (
+            n !== node &&
+            (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n))
+          ) {
+            return;
+          }
+          if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+            if (
+              ts.isObjectLiteralExpression(n.initializer) ||
+              (ts.isNewExpression(n.initializer) &&
+                ts.isIdentifier(n.initializer.expression) &&
+                (n.initializer.expression.text === "Map" ||
+                  n.initializer.expression.text === "Set"))
+            ) {
+              localAllocs.add(n.name.text);
+            }
+          }
+          if (
+            ts.isNewExpression(n) &&
+            ts.isIdentifier(n.expression) &&
+            n.expression.text === "WeakRef" &&
+            n.arguments &&
+            n.arguments.length >= 1 &&
+            ts.isIdentifier(n.arguments[0])
+          ) {
+            weakRefCalls.push({ node: n, name: n.arguments[0].text });
+          }
+          if (ts.isReturnStatement(n) && n.expression) {
+            const retText = n.expression.getText(sf);
+            for (const v of localAllocs) {
+              if (new RegExp(`\\b${v}\\b`).test(retText)) escapedVars.add(v);
+            }
+          }
+          if (
+            ts.isBinaryExpression(n) &&
+            n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(n.right) &&
+            localAllocs.has(n.right.text)
+          ) {
+            escapedVars.add(n.right.text);
+          }
+          ts.forEachChild(n, collectLocals);
+        };
+        collectLocals(node.body);
+        for (const { node: wrNode, name } of weakRefCalls) {
+          if (localAllocs.has(name) && !escapedVars.has(name)) {
+            push(
+              "unanchored-weakref-local-cache",
+              "high",
+              wrNode,
+              `\`new WeakRef(${name})\` wraps a freshly allocated local object with no strong reference escaping the function, allowing V8 young-gen GC to evict the cache immediately.`,
+              "Hold the cache in a bounded strong LRU/Map (or keep a strong reference for the active lifecycle) instead of an unanchored `WeakRef`.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanUnanchoredWeakRef);
+    };
+    scanUnanchoredWeakRef(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 251: multipart-upload-full-arraybuffer-copy (Round 6 Kinloom #1:
+  // packages/server/src/http/routes/mediaAndTalkRoutes.ts:64,135,154)
+  // Flags HTTP upload handlers that call `await req.formData()` AND
+  // `await file.arrayBuffer()` without checking `content-length` or `.size`
+  // first, double-buffering large uploads in RAM (OOM on 128 MB Workers).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".formData(") && sourceText.includes(".arrayBuffer(")) {
+    const scanMultipartDoubleBuffer = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const bodyText = node.body.getText(sf);
+        const fdIdx = bodyText.indexOf(".formData(");
+        const abIdx = bodyText.indexOf(".arrayBuffer(");
+        if (fdIdx >= 0 && abIdx > fdIdx) {
+          const beforeAb = bodyText.slice(0, abIdx);
+          if (!/content-length|\.size\b/i.test(beforeAb)) {
+            push(
+              "multipart-upload-full-arraybuffer-copy",
+              "high",
+              node,
+              "Calling `formData()` followed by `file.arrayBuffer()` without a prior `Content-Length` or `file.size` cap double-buffers the entire upload in memory and risks OOM on large files.",
+              "Enforce a strict `Content-Length` / `file.size` limit before reading, or stream `file.stream()` directly to multipart object storage.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanMultipartDoubleBuffer);
+    };
+    scanMultipartDoubleBuffer(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 252: response-redundant-uint8array-clone (Round 6 Kinloom #4:
+  // packages/server/src/plugins/recipes/cookbookExportRoutes.ts:421,439)
+  // Flags `new Response(new Uint8Array(bytes), ...)` when `bytes` is already a
+  // `Uint8Array`, performing an unnecessary full-payload byte-for-byte copy.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Response(") && sourceText.includes("new Uint8Array(")) {
+    const uint8Vars = new Set();
+    const collectUint8 = (n) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+        const typeText = n.type?.getText(sf) ?? "";
+        const initText = n.initializer?.getText(sf) ?? "";
+        if (
+          /\bUint8Array\b/.test(typeText) ||
+          /\b(?:new\s+Uint8Array|readStreamToBytes|emit\w*Bytes|render\w*Bytes)\s*\(/.test(initText)
+        ) {
+          uint8Vars.add(n.name.text);
+        }
+      }
+      if (
+        ts.isParameter(n) &&
+        ts.isIdentifier(n.name) &&
+        /\bUint8Array\b/.test(n.type?.getText(sf) ?? "")
+      ) {
+        uint8Vars.add(n.name.text);
+      }
+      ts.forEachChild(n, collectUint8);
+    };
+    collectUint8(sf);
+    if (uint8Vars.size > 0) {
+      const scanRespClone = (node) => {
+        if (
+          ts.isNewExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "Response" &&
+          node.arguments &&
+          node.arguments.length >= 1 &&
+          ts.isNewExpression(node.arguments[0]) &&
+          ts.isIdentifier(node.arguments[0].expression) &&
+          node.arguments[0].expression.text === "Uint8Array" &&
+          node.arguments[0].arguments &&
+          node.arguments[0].arguments.length === 1 &&
+          ts.isIdentifier(node.arguments[0].arguments[0]) &&
+          uint8Vars.has(node.arguments[0].arguments[0].text)
+        ) {
+          const argName = node.arguments[0].arguments[0].text;
+          push(
+            "response-redundant-uint8array-clone",
+            "high",
+            node,
+            `\`new Response(new Uint8Array(${argName}))\` clones an existing \`Uint8Array\` byte-for-byte right at response creation, doubling peak memory for large exports.`,
+            `Pass \`${argName}\` directly (or stream chunks via \`ReadableStream\`) without cloning.`,
+          );
+        }
+        ts.forEachChild(node, scanRespClone);
+      };
+      scanRespClone(sf);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 253: unthrottled-pointermove-layout-reflow (Round 6 Kinloom #7:
+  // packages/ui/src/components/discussions/LightboxRegionAnnotator.tsx:134,155)
+  // Flags `pointermove` / `mousemove` handlers that synchronously call
+  // `.getBoundingClientRect()` on every 120-240 Hz pointer event without rAF.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("getBoundingClientRect(") &&
+    /(?:pointermove|mousemove|onPointerMove|onMouseMove)/i.test(sourceText)
+  ) {
+    const scanPointerMoveReflow = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "addEventListener" &&
+        node.arguments.length >= 2 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        (node.arguments[0].text === "pointermove" || node.arguments[0].text === "mousemove")
+      ) {
+        const cbText = node.arguments[1].getText(sf);
+        if (
+          cbText.includes("getBoundingClientRect(") &&
+          !cbText.includes("requestAnimationFrame")
+        ) {
+          push(
+            "unthrottled-pointermove-layout-reflow",
+            "high",
+            node,
+            `Calling \`getBoundingClientRect()\` synchronously inside a \`${node.arguments[0].text}\` listener forces layout reflow at 120–240 Hz.`,
+            "Cache the element rect on `pointerdown` and coalesce pointer updates with `requestAnimationFrame`.",
+          );
+        }
+      }
+      if (
+        ts.isJsxAttribute(node) &&
+        ts.isIdentifier(node.name) &&
+        (node.name.text === "onPointerMove" || node.name.text === "onMouseMove") &&
+        node.initializer &&
+        ts.isJsxExpression(node.initializer) &&
+        node.initializer.expression
+      ) {
+        const exprText = node.initializer.expression.getText(sf);
+        if (
+          exprText.includes("getBoundingClientRect(") &&
+          !exprText.includes("requestAnimationFrame")
+        ) {
+          push(
+            "unthrottled-pointermove-layout-reflow",
+            "high",
+            node,
+            `Calling \`getBoundingClientRect()\` synchronously inside \`${node.name.text}\` forces layout reflow on every pointer pixel.`,
+            "Cache the bounding rect in `onPointerDown` and coalesce drag updates with `requestAnimationFrame`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanPointerMoveReflow);
+    };
+    scanPointerMoveReflow(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 254: timeupdate-mediasession-position-churn (Round 6 Kinloom #5:
+  // packages/ui/src/hooks/useMediaSession.ts:192-222)
+  // Flags `useEffect` hooks that call `mediaSession.setPositionState(...)` with
+  // a continuously-updating `position`/`currentTime`/`elapsedMs` dependency,
+  // firing OS MediaSession IPC 4-60x/sec instead of letting browsers extrapolate.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("setPositionState(") && sourceText.includes("useEffect(")) {
+    const scanMediaSessionChurn = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "useEffect" &&
+        node.arguments.length >= 2 &&
+        ts.isArrayLiteralExpression(node.arguments[1])
+      ) {
+        const cbText = node.arguments[0].getText(sf);
+        if (cbText.includes("setPositionState(")) {
+          const hasPositionDep = node.arguments[1].elements.some(
+            (el) =>
+              ts.isIdentifier(el) &&
+              /^(?:position|currentTime|elapsedMs|timeMs|playbackPosition)$/i.test(el.text),
+          );
+          if (hasPositionDep) {
+            push(
+              "timeupdate-mediasession-position-churn",
+              "medium",
+              node,
+              "`useEffect` calls `mediaSession.setPositionState()` on every `position`/`currentTime` tick, causing continuous browser/OS IPC churn.",
+              "Only call `setPositionState()` on discrete transport events (`play`, `pause`, `seeked`, `ratechange`); browsers extrapolate position automatically via `playbackRate`.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanMediaSessionChurn);
+    };
+    scanMediaSessionChurn(sf);
+  }
+
   return findings;
 }
 
