@@ -163,14 +163,19 @@ internal static class SyntaxNodeHelpers
 
     public static bool IsInsideLazyNullGuard(SyntaxNode node)
     {
-        if (node.Parent is AssignmentExpressionSyntax assign && assign.IsKind(SyntaxKind.CoalesceAssignmentExpression))
+        SyntaxNode cur = node;
+        while (cur.Parent is MemberAccessExpressionSyntax or InvocationExpressionSyntax)
+        {
+            cur = cur.Parent;
+        }
+        if (cur.Parent is AssignmentExpressionSyntax assign && assign.IsKind(SyntaxKind.CoalesceAssignmentExpression))
         {
             return true;
         }
-        if (node.Parent is AssignmentExpressionSyntax simpleAssign && simpleAssign.Left is IdentifierNameSyntax lhs)
+        if (cur.Parent is AssignmentExpressionSyntax simpleAssign && simpleAssign.Left is IdentifierNameSyntax lhs)
         {
             var varName = lhs.Identifier.Text;
-            foreach (var anc in node.Ancestors())
+            foreach (var anc in cur.Ancestors())
             {
                 if (anc is MethodDeclarationSyntax or ConstructorDeclarationSyntax or AccessorDeclarationSyntax) break;
                 if (anc is IfStatementSyntax ifStmt && ConditionChecksNullFor(ifStmt.Condition, varName))

@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 60 .NET sidecar performance rules (49 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 76 .NET sidecar performance rules (65 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -82,6 +82,16 @@ public static class RuleCatalog
         new("cs-ui-event-subscribe-in-loop", "dotnet-roslyn", "ui", "high", "Subscribing an inline lambda via += inside a loop leaks delegates and visual trees"),
         new("cs-ui-unconditional-eventargs-alloc", "dotnet-roslyn", "ui", "medium", "Allocating EventArgs before null-conditional Event?.Invoke allocates when zero subscribers exist"),
         new("cs-wpf-maui-observablecollection-add-in-loop", "dotnet-roslyn", "ui", "high", "ObservableCollection.Add/Remove inside a loop fires UI CollectionChanged per item"),
+
+        // Waves 2 & 3 .NET Core, Graphics & High-Throughput Infra rules (8)
+        new("cs-new-list-then-toarray", "dotnet-roslyn", "allocations", "medium", "new List<T>(source).ToArray() copies sequence twice"),
+        new("cs-string-join-toarray", "dotnet-roslyn", "strings", "medium", "string.Join(sep, seq.ToArray()/ToList()) allocates unnecessary copy"),
+        new("cs-linq-orderby-then-first", "dotnet-roslyn", "linq", "medium", ".OrderBy().First() sorts O(N log N) instead of O(N) MinBy/MaxBy"),
+        new("cs-linq-concat-in-loop", "dotnet-roslyn", "linq", "high", "Chaining seq = seq.Concat/Union/Append inside a loop nests O(N) iterators"),
+        new("cs-stringbuilder-new-in-loop", "dotnet-roslyn", "strings", "medium", "Allocating new StringBuilder() per loop iteration instead of hoisting + Clear()"),
+        new("cs-culture-string-compare-in-loop", "dotnet-roslyn", "strings", "medium", "Culture-sensitive string.StartsWith/EndsWith/IndexOf without StringComparison.Ordinal in a loop"),
+        new("cs-semaphore-wait-without-finally-release", "dotnet-roslyn", "concurrency", "high", "SemaphoreSlim Wait/WaitAsync released outside a finally block leaks permits on exception"),
+        new("cs-linq-redundant-transform-before-terminal", "dotnet-roslyn", "linq", "medium", "Redundant .Distinct().Any() or .Reverse().First() materialization"),
 
         // ECMA-335 IL bytecode rules (9)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),

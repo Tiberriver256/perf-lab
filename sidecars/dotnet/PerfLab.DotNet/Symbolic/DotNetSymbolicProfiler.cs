@@ -353,9 +353,9 @@ public static class DotNetSymbolicProfiler
 
         try
         {
-            // JIT warmup at smallest size
+            // JIT warmup past .NET TieredCompilation's 30-call threshold so all scale points run at Tier1
             var warmArgs = SynthesizeArgs(parameters, ScaleSizes[0]);
-            for (var w = 0; w < 5; w++)
+            for (var w = 0; w < 40; w++)
             {
                 method.Invoke(null, warmArgs);
             }
@@ -376,16 +376,22 @@ public static class DotNetSymbolicProfiler
                 var b1 = GC.GetAllocatedBytesForCurrentThread();
                 var bytesPerCall = Math.Max(1L, (b1 - b0) / allocRuns);
 
-                // Adaptive timing iterations so fast calls still get stable microsecond readings
-                var sw = Stopwatch.StartNew();
-                var iters = 0;
-                while (sw.Elapsed.TotalMilliseconds < 12.0 && iters < 400)
+                // Take the minimum across 3 short bursts to reject single-burst OS preemption or GC pauses
+                var bestMsPerCall = double.MaxValue;
+                for (var burst = 0; burst < 3; burst++)
                 {
-                    method.Invoke(null, args);
-                    iters++;
+                    var sw = Stopwatch.StartNew();
+                    var iters = 0;
+                    while (sw.Elapsed.TotalMilliseconds < 6.0 && iters < 200)
+                    {
+                        method.Invoke(null, args);
+                        iters++;
+                    }
+                    sw.Stop();
+                    var candidate = sw.Elapsed.TotalMilliseconds / Math.Max(1, iters);
+                    if (candidate < bestMsPerCall) bestMsPerCall = candidate;
                 }
-                sw.Stop();
-                var msPerCall = sw.Elapsed.TotalMilliseconds / Math.Max(1, iters);
+                var msPerCall = bestMsPerCall;
 
                 xs[s] = Math.Log(n);
                 cpuYs[s] = Math.Log(Math.Max(1e-6, msPerCall));
@@ -406,8 +412,8 @@ public static class DotNetSymbolicProfiler
         var (cpuAlpha, cpuR2) = FitLinearRegression(xs, cpuYs);
         var (allocAlpha, allocR2) = FitLinearRegression(xs, allocYs);
 
-        var isSuperlinearAlloc = allocAlpha >= 1.65 && allocR2 >= 0.90 && maxNBytes >= 8192;
-        var isSuperlinearCpu = cpuAlpha >= 1.65 && cpuR2 >= 0.90 && maxNMs >= 0.05;
+        var isSuperlinearAlloc = allocAlpha >= 1.60 && allocR2 >= 0.90 && maxNBytes >= 8192;
+        var isSuperlinearCpu = cpuAlpha >= 1.75 && cpuR2 >= 0.92 && maxNMs >= 0.05;
 
         return new SymbolicTargetReport(
             File: fileLabel,

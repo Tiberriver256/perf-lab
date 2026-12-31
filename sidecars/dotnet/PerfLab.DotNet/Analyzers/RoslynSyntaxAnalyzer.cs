@@ -106,6 +106,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
         public HashSet<string> LinearListMembers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> DbContextMembers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> ObservableCollectionMembers { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> SemaphoreMembers { get; } = new(StringComparer.Ordinal);
     }
 
     private sealed class MethodContext
@@ -129,6 +130,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
         public HashSet<string> ValueTaskLocals { get; } = new(StringComparer.Ordinal);
         public HashSet<string> DbContextLocals { get; } = new(StringComparer.Ordinal);
         public HashSet<string> ObservableCollectionLocals { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> SemaphoreLocals { get; } = new(StringComparer.Ordinal);
     }
 
     private string CurrentFn
@@ -170,6 +172,12 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             || clean.Contains(".ObservableCollection<", StringComparison.Ordinal);
     }
 
+    private static bool IsSemaphoreType(string t)
+    {
+        var clean = t.TrimEnd('?');
+        return clean is "SemaphoreSlim" or "System.Threading.SemaphoreSlim" or "Semaphore" or "System.Threading.Semaphore";
+    }
+
     private static TypeContext BuildTypeContext(TypeDeclarationSyntax node)
     {
         var tc = new TypeContext();
@@ -187,6 +195,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
                     else if (SyntaxNodeHelpers.IsStringBuilderType(typeStr)) tc.StringBuilderMembers.Add(name);
                     else if (SyntaxNodeHelpers.IsDbContextType(typeStr)) tc.DbContextMembers.Add(name);
                     else if (IsObservableCollectionType(typeStr)) tc.ObservableCollectionMembers.Add(name);
+                    else if (IsSemaphoreType(typeStr)) tc.SemaphoreMembers.Add(name);
                     else if (SyntaxNodeHelpers.IsLinearListType(typeStr) && !(isStatic && SyntaxNodeHelpers.IsSmallInlineCollection(v.Initializer?.Value)))
                     {
                         tc.LinearListMembers.Add(name);
@@ -202,6 +211,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
                 else if (SyntaxNodeHelpers.IsStringBuilderType(typeStr)) tc.StringBuilderMembers.Add(name);
                 else if (SyntaxNodeHelpers.IsDbContextType(typeStr)) tc.DbContextMembers.Add(name);
                 else if (IsObservableCollectionType(typeStr)) tc.ObservableCollectionMembers.Add(name);
+                else if (IsSemaphoreType(typeStr)) tc.SemaphoreMembers.Add(name);
                 else if (SyntaxNodeHelpers.IsLinearListType(typeStr)) tc.LinearListMembers.Add(name);
             }
         }
@@ -352,6 +362,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             CheckArrayPoolRentWithoutReturn(body, ctx);
             CheckEcosystemValueTaskMultipleAwait(body, ctx);
             CheckUiEventArgsBeforeNullConditional(body);
+            CheckPerfPatternsMethodBody(body, ctx);
             Visit(body);
         }
         else if (exprBody != null)
@@ -417,6 +428,12 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
         if (IsObservableCollectionType(clean))
         {
             ctx.ObservableCollectionLocals.Add(name);
+            return;
+        }
+
+        if (IsSemaphoreType(clean))
+        {
+            ctx.SemaphoreLocals.Add(name);
             return;
         }
 
@@ -807,6 +824,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
         }
 
         CheckUiAssignment(node);
+        CheckPerfPatternsAssignment(node);
         base.VisitAssignmentExpression(node);
     }
 
@@ -850,6 +868,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             {
                 CheckDeepObjectCreation(node, simpleType);
                 CheckUiObjectCreation(node, simpleType);
+                CheckPerfPatternsObjectCreation(node, simpleType);
             }
         }
 
@@ -1041,6 +1060,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             CheckEcosystemInvocation(node, ma, methodName);
             // WPF / MAUI / Blazor UI Rules
             CheckUiInvocation(node, ma, methodName);
+            // Waves 2 & 3 .NET Core / Infra Rules
+            CheckPerfPatternsInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")
