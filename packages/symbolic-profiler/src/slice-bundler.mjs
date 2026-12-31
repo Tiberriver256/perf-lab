@@ -26,7 +26,7 @@ import {
 const hostRequire = createRequire(import.meta.url);
 
 const DISK_AST_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-ast-cache-v2");
-const DISK_CJS_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-cjs-swc-v4");
+const DISK_CJS_CACHE_DIR = path.join(os.tmpdir(), "perf-lab-cjs-swc-v3");
 let diskAstCacheReady = false;
 let diskCjsCacheReady = false;
 let diskAstCacheHits = 0;
@@ -1800,7 +1800,7 @@ const SAFE_HOST_PROCESS = new Proxy(globalThis.process, {
 });
 
 const MISSING_BROWSER_GLOBAL_RE =
-  /\b(?:window|document|navigator|localStorage|sessionStorage|HTMLElement|SVGElement|Element|Node|CustomEvent|UIEvent|MouseEvent|KeyboardEvent|PointerEvent|FocusEvent|WheelEvent|DragEvent|InputEvent|ClipboardEvent|EventTarget|customElements|DOMParser|CSSStyleSheet|DocumentFragment|ShadowRoot|Range|MutationObserver|ResizeObserver|IntersectionObserver|HTML(?:Canvas|Input|TextArea|Anchor|Image|Button|Div|Span|IFrame)Element)\b.*is not defined/i;
+  /\b(?:window|document|navigator|localStorage|sessionStorage|HTMLElement|Element|Node|CustomEvent|MutationObserver|ResizeObserver|IntersectionObserver|customElements)\b.*is not defined/i;
 
 export function isMissingBrowserGlobalError(err) {
   return Boolean(
@@ -2439,15 +2439,10 @@ export function createWorkspaceModuleLoader({
       });
       cjsCode = out.code;
       // Guard SWC's generated `Object.defineProperty(exports, "...", { get: function() { return X; } })`
-      // and es2022 `_export(exports, { get X () { return X; } })` getters against circular-dependency
-      // TDZ ReferenceErrors during module evaluation.
+      // getters against circular-dependency TDZ ReferenceErrors during module evaluation.
       cjsCode = cjsCode.replace(
         /get:\s*function\(\)\s*\{\s*return\s+([A-Za-z0-9_$]+);\s*\}/g,
         "get: function() { try { return $1; } catch { return undefined; } }",
-      );
-      cjsCode = cjsCode.replace(
-        /\bget\s+([A-Za-z0-9_$]+)\s*\(\)\s*\{\s*return\s+([A-Za-z0-9_$]+);\s*\}/g,
-        "get $1() { try { return $2; } catch { return undefined; } }",
       );
       // Strip top-level (column-0) `await` statements left in CJS-transpiled ESM files (e.g. `const x = await fn();`)
       cjsCode = cjsCode.replace(
@@ -3016,123 +3011,6 @@ export function createWorkspaceModuleLoader({
           }
         };
       }
-      const BaseDomEvent =
-        typeof globalThis.Event === "function"
-          ? globalThis.Event
-          : class Event {
-              constructor(type, init = {}) {
-                this.type = type;
-                if (init && typeof init === "object") Object.assign(this, init);
-              }
-              preventDefault() {}
-              stopPropagation() {}
-            };
-      if (typeof globalThis.UIEvent === "undefined") {
-        globalThis.UIEvent = class UIEvent extends BaseDomEvent {
-          constructor(type, init = {}) {
-            super(type, init);
-            this.detail = init?.detail ?? 0;
-            this.view = init?.view ?? null;
-          }
-        };
-      }
-      for (const evtName of [
-        "MouseEvent",
-        "KeyboardEvent",
-        "PointerEvent",
-        "FocusEvent",
-        "WheelEvent",
-        "DragEvent",
-        "InputEvent",
-        "ClipboardEvent",
-      ]) {
-        if (typeof globalThis[evtName] === "undefined") {
-          globalThis[evtName] = class extends globalThis.UIEvent {
-            constructor(type, init = {}) {
-              super(type, init);
-              if (init && typeof init === "object") {
-                for (const [k, v] of Object.entries(init)) {
-                  if (!(k in this)) this[k] = v;
-                }
-              }
-            }
-          };
-          Object.defineProperty(globalThis[evtName], "name", { value: evtName });
-        }
-        if (typeof globalThis.window[evtName] === "undefined") {
-          globalThis.window[evtName] = globalThis[evtName];
-        }
-      }
-      if (typeof globalThis.customElements === "undefined") {
-        const registry = new Map();
-        globalThis.customElements = {
-          define(name, ctor) {
-            registry.set(String(name), ctor);
-          },
-          get(name) {
-            return registry.get(String(name));
-          },
-          whenDefined(name) {
-            return Promise.resolve(registry.get(String(name)));
-          },
-          upgrade() {},
-        };
-      }
-      if (typeof globalThis.window.customElements === "undefined") {
-        globalThis.window.customElements = globalThis.customElements;
-      }
-      if (typeof globalThis.DOMParser === "undefined") {
-        globalThis.DOMParser = class DOMParser {
-          parseFromString() {
-            return globalThis.document ?? createLightweightDocumentStub();
-          }
-        };
-      }
-      if (typeof globalThis.CSSStyleSheet === "undefined") {
-        globalThis.CSSStyleSheet = class CSSStyleSheet {
-          cssRules = [];
-          replaceSync() {}
-          replace() {
-            return Promise.resolve(this);
-          }
-          insertRule() {
-            return 0;
-          }
-          deleteRule() {}
-        };
-      }
-      if (typeof globalThis.DocumentFragment === "undefined") {
-        globalThis.DocumentFragment = class DocumentFragment extends globalThis.Node {};
-      }
-      if (typeof globalThis.ShadowRoot === "undefined") {
-        globalThis.ShadowRoot = class ShadowRoot extends globalThis.DocumentFragment {};
-      }
-      if (typeof globalThis.Range === "undefined") {
-        globalThis.Range = class Range {
-          setStart() {}
-          setEnd() {}
-          selectNodeContents() {}
-          getBoundingClientRect() {
-            return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 };
-          }
-        };
-      }
-      for (const elName of [
-        "HTMLCanvasElement",
-        "HTMLInputElement",
-        "HTMLTextAreaElement",
-        "HTMLAnchorElement",
-        "HTMLImageElement",
-        "HTMLButtonElement",
-        "HTMLDivElement",
-        "HTMLSpanElement",
-        "HTMLIFrameElement",
-      ]) {
-        if (typeof globalThis[elName] === "undefined") {
-          globalThis[elName] = class extends globalThis.HTMLElement {};
-          Object.defineProperty(globalThis[elName], "name", { value: elName });
-        }
-      }
       if (typeof globalThis.MutationObserver === "undefined") {
         globalThis.MutationObserver = class MutationObserver {
           observe() {}
@@ -3373,17 +3251,7 @@ export function createWorkspaceModuleLoader({
                 lazy: false,
               });
               mod.exports = {};
-              try {
-                invokeShared(eagerScript);
-              } catch (eagerErr) {
-                if (isMissingBrowserGlobalError(eagerErr)) {
-                  ensureHostBrowserGlobals(absFile, { force: true });
-                  mod.exports = {};
-                  invokeShared(eagerScript);
-                } else {
-                  throw eagerErr;
-                }
-              }
+              invokeShared(eagerScript);
               entry.script = eagerScript;
               entry.isEager = true;
               recovered = true;
@@ -3736,17 +3604,7 @@ export function createWorkspaceModuleLoader({
                   lazy: false,
                 });
                 mod.exports = {};
-                try {
-                  invokeModule(eagerScript);
-                } catch (eagerErr) {
-                  if (isMissingBrowserGlobalError(eagerErr)) {
-                    ensureHostBrowserGlobals(absFile, { force: true });
-                    mod.exports = {};
-                    invokeModule(eagerScript);
-                  } else {
-                    throw eagerErr;
-                  }
-                }
+                invokeModule(eagerScript);
                 entry.script = eagerScript;
                 entry.isEager = true;
                 recovered = true;

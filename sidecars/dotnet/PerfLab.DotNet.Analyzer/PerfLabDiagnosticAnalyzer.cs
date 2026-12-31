@@ -208,54 +208,6 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
-    public static readonly DiagnosticDescriptor NewRandomPerCall = new(
-        id: "PLAB025",
-        title: "Avoid allocating new Random() per call",
-        messageFormat: "Instantiating new Random() inside a method allocates a seed table per call; use Random.Shared instead",
-        category: Category,
-        defaultSeverity: DiagnosticSeverity.Warning,
-        isEnabledByDefault: true);
-
-    public static readonly DiagnosticDescriptor DoubleOrderBy = new(
-        id: "PLAB026",
-        title: "Avoid chaining OrderBy after OrderBy",
-        messageFormat: "Chaining .{0}().{1}() sorts the entire sequence twice and overwrites the first ordering; use ThenBy/ThenByDescending",
-        category: Category,
-        defaultSeverity: DiagnosticSeverity.Warning,
-        isEnabledByDefault: true);
-
-    public static readonly DiagnosticDescriptor ToListForEach = new(
-        id: "PLAB027",
-        title: "Avoid .ToList().ForEach() allocation solely for iteration",
-        messageFormat: "Calling .ToList().ForEach() allocates a full List<T> and delegate; use a foreach loop instead",
-        category: Category,
-        defaultSeverity: DiagnosticSeverity.Warning,
-        isEnabledByDefault: true);
-
-    public static readonly DiagnosticDescriptor StringConcatMaterialized = new(
-        id: "PLAB028",
-        title: "Avoid unnecessary ToArray/ToList inside string.Concat",
-        messageFormat: "string.Concat already accepts IEnumerable<T>; remove the redundant .{0}() allocation",
-        category: Category,
-        defaultSeverity: DiagnosticSeverity.Warning,
-        isEnabledByDefault: true);
-
-    public static readonly DiagnosticDescriptor RegexReplacePlainLiteral = new(
-        id: "PLAB029",
-        title: "Avoid static Regex.Replace for plain literal strings",
-        messageFormat: "Regex.Replace() on a plain literal string invokes the regex engine unnecessarily; use string.Replace() instead",
-        category: Category,
-        defaultSeverity: DiagnosticSeverity.Warning,
-        isEnabledByDefault: true);
-
-    public static readonly DiagnosticDescriptor ExpressionCompileInHotPath = new(
-        id: "PLAB030",
-        title: "Avoid calling Expression.Compile() inside loops or per-element lambdas",
-        messageFormat: "LambdaExpression.Compile() emits and JIT-compiles dynamic IL on every iteration; compile once and cache the delegate",
-        category: Category,
-        defaultSeverity: DiagnosticSeverity.Warning,
-        isEnabledByDefault: true);
-
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -280,13 +232,7 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         HashSetDoubleLookup,
         DictionaryContainsKeyThenRemove,
         SyncStreamReadInAsync,
-        MaterializeJustForCount,
-        NewRandomPerCall,
-        DoubleOrderBy,
-        ToListForEach,
-        StringConcatMaterialized,
-        RegexReplacePlainLiteral,
-        ExpressionCompileInHotPath);
+        MaterializeJustForCount);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -322,9 +268,7 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 DictGeneric: c.GetTypeByMetadataName("System.Collections.Generic.Dictionary`2"),
                 Stream: c.GetTypeByMetadataName("System.IO.Stream"),
                 TextReader: c.GetTypeByMetadataName("System.IO.TextReader"),
-                StringReader: c.GetTypeByMetadataName("System.IO.StringReader"),
-                Random: c.GetTypeByMetadataName("System.Random"),
-                LambdaExpression: c.GetTypeByMetadataName("System.Linq.Expressions.LambdaExpression"));
+                StringReader: c.GetTypeByMetadataName("System.IO.StringReader"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
@@ -360,9 +304,7 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? DictGeneric,
         INamedTypeSymbol? Stream,
         INamedTypeSymbol? TextReader,
-        INamedTypeSymbol? StringReader,
-        INamedTypeSymbol? Random,
-        INamedTypeSymbol? LambdaExpression)
+        INamedTypeSymbol? StringReader)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -390,8 +332,6 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? Stream { get; } = Stream;
         public INamedTypeSymbol? TextReader { get; } = TextReader;
         public INamedTypeSymbol? StringReader { get; } = StringReader;
-        public INamedTypeSymbol? Random { get; } = Random;
-        public INamedTypeSymbol? LambdaExpression { get; } = LambdaExpression;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -506,16 +446,6 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && creation.Parent is not IArgumentOperation)
         {
             ctx.ReportDiagnostic(Diagnostic.Create(StringBuilderInLoop, creation.Syntax.GetLocation()));
-            return;
-        }
-
-        // PLAB025: parameterless new Random() inside an ordinary method
-        if (SymbolEqualityComparer.Default.Equals(type, s.Random)
-            && creation.Arguments.Length == 0
-            && ctx.ContainingSymbol is IMethodSymbol { MethodKind: MethodKind.Ordinary }
-            && creation.Parent is not ISimpleAssignmentOperation { Target: IFieldReferenceOperation or IPropertyReferenceOperation })
-        {
-            ctx.ReportDiagnostic(Diagnostic.Create(NewRandomPerCall, creation.Syntax.GetLocation()));
         }
     }
 
@@ -749,80 +679,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 && !DerivesFrom(instType, s.MemoryStream))
             {
                 ctx.ReportDiagnostic(Diagnostic.Create(SyncStreamReadInAsync, inv.Syntax.GetLocation(), method.Name));
-                return;
             }
         }
-
-        // PLAB026: seq.OrderBy(...).OrderBy(...)
-        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
-            && method.Name is "OrderBy" or "OrderByDescending"
-            && inv.Arguments.Length >= 1
-            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation prevSortInv
-            && SymbolEqualityComparer.Default.Equals(prevSortInv.TargetMethod.ContainingType, s.Enumerable)
-            && prevSortInv.TargetMethod.Name is "OrderBy" or "OrderByDescending")
-        {
-            ctx.ReportDiagnostic(Diagnostic.Create(DoubleOrderBy, inv.Syntax.GetLocation(), prevSortInv.TargetMethod.Name, method.Name));
-            return;
-        }
-
-        // PLAB027: seq.ToList().ForEach(...)
-        if (method.Name == "ForEach"
-            && SymbolEqualityComparer.Default.Equals(containingType.OriginalDefinition, s.ListGeneric)
-            && inv.Instance != null
-            && UnwrapConversion(inv.Instance) is IInvocationOperation toListInv
-            && SymbolEqualityComparer.Default.Equals(toListInv.TargetMethod.ContainingType, s.Enumerable)
-            && toListInv.TargetMethod.Name == "ToList")
-        {
-            ctx.ReportDiagnostic(Diagnostic.Create(ToListForEach, inv.Syntax.GetLocation()));
-            return;
-        }
-
-        // PLAB028: string.Concat(seq.ToArray()/ToList())
-        if (method.IsStatic
-            && method.Name == "Concat"
-            && containingType.SpecialType == SpecialType.System_String
-            && inv.Arguments.Length == 1
-            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation concatMatInv
-            && SymbolEqualityComparer.Default.Equals(concatMatInv.TargetMethod.ContainingType, s.Enumerable)
-            && concatMatInv.TargetMethod.Name is "ToArray" or "ToList")
-        {
-            ctx.ReportDiagnostic(Diagnostic.Create(StringConcatMaterialized, inv.Syntax.GetLocation(), concatMatInv.TargetMethod.Name));
-            return;
-        }
-
-        // PLAB029: static Regex.Replace(input, "plainLiteral", repl) with no regex metacharacters
-        if (method.IsStatic
-            && method.Name == "Replace"
-            && SymbolEqualityComparer.Default.Equals(containingType, s.Regex)
-            && inv.Arguments.Length == 3
-            && inv.Arguments[1].Value.ConstantValue is { HasValue: true, Value: string pat }
-            && IsPlainLiteralPattern(pat))
-        {
-            ctx.ReportDiagnostic(Diagnostic.Create(RegexReplacePlainLiteral, inv.Syntax.GetLocation()));
-            return;
-        }
-
-        // PLAB030: LambdaExpression.Compile() inside a loop
-        if (method.Name == "Compile"
-            && inv.Instance?.Type is INamedTypeSymbol exprInstType
-            && DerivesFrom(exprInstType, s.LambdaExpression)
-            && IsInsideLoop(inv))
-        {
-            ctx.ReportDiagnostic(Diagnostic.Create(ExpressionCompileInHotPath, inv.Syntax.GetLocation()));
-        }
-    }
-
-    private static bool IsPlainLiteralPattern(string pattern)
-    {
-        if (pattern.Length == 0 || pattern.Length > 64) return false;
-        foreach (var ch in pattern)
-        {
-            if (ch is '\\' or '.' or '*' or '+' or '?' or '[' or ']' or '(' or ')' or '{' or '}' or '^' or '$' or '|')
-            {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static void AnalyzeConditional(OperationAnalysisContext ctx, WellKnownSymbols s)

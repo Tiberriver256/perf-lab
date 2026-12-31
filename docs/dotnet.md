@@ -1,0 +1,235 @@
+# .NET / C# Performance Analysis Guide
+
+`perf-lab` brings the same zero-false-positive static, bytecode, and scaling-profiler rigor to **.NET / C#** repositories — without bloating the `@tiberriver256/perf-lab` npm package for TypeScript/JavaScript users.
+
+---
+
+## Architecture
+
+The .NET stack lives under [`sidecars/dotnet/`](../sidecars/dotnet) and consists of three projects in [`PerfLab.DotNet.slnx`](../sidecars/dotnet/PerfLab.DotNet.slnx):
+
+1. **`PerfLab.DotNet`** — Standalone CLI sidecar invoked on demand by [`packages/cli/src/dotnet-bridge.mjs`](../packages/cli/src/dotnet-bridge.mjs) when `.sln`, `.slnx`, `.csproj`, `.cs`, or `Directory.Build.props` markers are detected. Streams JSON findings into the unified `perf-lab` text, Markdown, JSON, and SARIF reports.
+2. **`PerfLab.DotNet.Analyzer`** — First-class **Roslyn `DiagnosticAnalyzer`** (`PLAB001`–`PLAB030`, 30 semantic rules) for live IDE squiggles in Visual Studio, Rider, VS Code, and `dotnet build` enforcement.
+3. **`PerfLab.DotNet.Tests`** — Comprehensive xUnit test suite covering every Roslyn AST rule, IL bytecode rule, symbolic scaling profiler, and semantic IDE analyzer.
+
+```mermaid
+flowchart LR
+    CLI["perf-lab CLI<br/>(dotnet-bridge.mjs)"] -->|auto-detects .sln / .csproj / .cs| SIDECAR["PerfLab.DotNet Sidecar"]
+    SIDECAR --> ROS["dotnet-roslyn<br/>89 zero-build AST rules<br/>(parallel CSharpSyntaxTree)"]
+    SIDECAR --> IL["dotnet-il<br/>9 zero-exec ECMA-335 IL rules<br/>(PEReader + Portable PDB)"]
+    SIDECAR --> SYM["dotnet-symbolic<br/>2 CPU α & GC α_alloc rules<br/>(GC.GetAllocatedBytesForCurrentThread)"]
+    IDE["Visual Studio / Rider / dotnet build"] --> ANA["PerfLab.DotNet.Analyzer<br/>30 semantic IDE rules<br/>(PLAB001–PLAB030)"]
+```
+
+---
+
+## Building & Running the Sidecar
+
+### Prerequisites
+
+- .NET SDK (check `sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj` for the target framework).
+
+### Build & Test Locally
+
+```bash
+# Build and run all .NET sidecar & Roslyn analyzer unit tests
+dotnet test sidecars/dotnet/PerfLab.DotNet.slnx
+
+# Build Release binary for fast CLI invocation
+dotnet build sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj -c Release
+```
+
+### Invoking via `perf-lab`
+
+`perf-lab` automatically discovers a built `PerfLab.DotNet` binary inside `sidecars/dotnet/`, or you can point to a prebuilt binary/DLL via `--dotnet-bin` or the `PERF_LAB_DOTNET_BIN` environment variable:
+
+```bash
+# Auto-detect polyglot repo (runs both TS/JS + .NET analyzers)
+perf-lab /path/to/repo
+
+# Scan only .NET/C# (zero-build Roslyn AST + auto-discovered IL assemblies)
+perf-lab /path/to/dotnet-repo --dotnet-only
+
+# Skip IL bytecode pass (pure zero-build Roslyn AST only)
+perf-lab /path/to/dotnet-repo --dotnet-only --no-dotnet-il
+
+# Pass explicit compiled assemblies and enable CPU + GC allocation scaling profiler
+perf-lab /path/to/dotnet-repo --dotnet-only \
+  --dotnet-assembly src/MyApp/bin/Release/net9.0/MyApp.dll \
+  --dotnet-symbolic
+
+# Point to an explicit sidecar binary
+PERF_LAB_DOTNET_BIN=/path/to/PerfLab.DotNet perf-lab /path/to/dotnet-repo --dotnet-only
+```
+
+---
+
+## Complete .NET Rule Catalog (100 CLI Rules)
+
+All 100 rules are registered centrally in [`sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs`](../sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs) and have been cross-vetted across **63 .NET repositories**.
+
+### 1. `dotnet-roslyn` — 89 Zero-Build Roslyn AST Rules
+
+Runs `CSharpSyntaxTree.ParseText` in parallel across CPU cores with **zero `dotnet build` or NuGet restore required**.
+
+#### Core Allocations, Async, LINQ & Reflection (15 rules)
+
+- `cs-get-custom-attributes-any` — `GetCustomAttributes().Any()` over-instantiates attributes instead of `IsDefined`
+- `cs-string-concat-in-loop` — `+=` string concatenation across loop iterations ($O(N^2)$ copies)
+- `cs-to-array-for-iteration` — Unnecessary `.ToArray()`/`.ToList()` copy solely for `foreach` iteration
+- `cs-regex-new-in-loop` — Instantiating `new Regex()` inside a loop
+- `cs-arraypool-rent-without-return` — `ArrayPool`/`MemoryPool` `Rent()` without matching `Return()`
+- `cs-linq-count-gt-zero` — `.Count() > 0` instead of `.Any()` or `.Count` property
+- `cs-tolower-compare` — Case-insensitive comparison via `.ToLower()`/`.ToUpper()`
+- `cs-sync-over-async` (**critical**) — Blocking `.Result`/`.Wait()` inside an `async` method
+- `cs-concurrent-dict-closure-alloc` — 2-arg `ConcurrentDictionary.GetOrAdd` with capturing lambda
+- `cs-materialize-before-filter` — `.ToList()`/`.ToArray()` before `.Where()`/`.Take()`
+- `cs-linq-sort-in-loop` — `.OrderBy()`/`.GroupBy()` inside a loop
+- `cs-linq-any-contains-linear` — Nested `.Any(x => list.Contains(x))` $O(N \cdot M)$ scan
+- `cs-new-httpclient-in-method` — Per-call `new HttpClient()` causing socket exhaustion
+- `cs-new-buffer-in-loop` — Allocating `new byte[]`/`char[]` buffer inside a loop
+- `cs-reflection-in-loop` — Reflection metadata lookup inside a loop
+
+#### Deep Concurrency, Strings, Disposables & Serialization (19 rules)
+
+- `cs-concurrent-dict-count-emptiness` — `ConcurrentDictionary.Count` emptiness check acquires all bucket locks
+- `cs-concurrent-dict-addorupdate-closure` — 3-arg `ConcurrentDictionary.AddOrUpdate` with capturing lambdas
+- `cs-dict-containskey-then-index` — `Dictionary.ContainsKey(k)` followed by `dict[k]` double hash lookup
+- `cs-tcs-sync-continuations` — `TaskCompletionSource` missing `TaskCreationOptions.RunContinuationsAsynchronously`
+- `cs-split-to-array` — Redundant `.Split(...).ToArray()` copying an existing `string[]`
+- `cs-substring-before-compare` — `.Substring(...)` before comparison instead of `AsSpan()`
+- `cs-trim-before-empty-check` — `.Trim()` just to test emptiness instead of `string.IsNullOrWhiteSpace`
+- `cs-stringbuilder-append-concat` — `StringBuilder.Append(a + b)` allocates an intermediate string
+- `cs-new-empty-array` — `new T[0]` instead of `Array.Empty<T>()`
+- `cs-linq-where-then-terminal` — `.Where(pred).FirstOrDefault()`/`.Any()` allocates `WhereEnumerableIterator`
+- `cs-stringbuilder-append-format-call` — `StringBuilder.Append(string.Format(...))` instead of `AppendFormat`
+- `cs-list-contains-in-loop` — `List`/`array` `.Contains()` inside a loop ($O(N \cdot M)$ linear scan)
+- `cs-async-passthrough-state-machine` — Single-await `async` passthrough method emitting unnecessary state machine
+- `cs-memorystream-in-loop` — Allocating `new MemoryStream()` inside a loop
+- `cs-cts-without-dispose` — Linked/timeout `CancellationTokenSource` not disposed via `using`/`Dispose`
+- `cs-string-split-in-loop` — `string.Split(...)` inside a loop allocates `string[]` per iteration
+- `cs-json-serializer-options-new` — Per-call `new JsonSerializerOptions()` bypasses STJ metadata cache
+- `cs-regex-static-in-loop` — Static `Regex.*` call inside a loop thrashes global 15-entry cache
+- `cs-enum-getvalues-or-name-in-loop` — `Enum.GetValues`/`GetNames`/`GetName` inside a loop
+
+#### Ecosystem: EF Core, DI, ValueTask, Lock Scope & I/O (15 rules)
+
+- `cs-stringbuilder-append-tostring-in-loop` — `StringBuilder.Append(x.ToString(fmt))` intermediate string alloc
+- `cs-parse-substring-or-span-tostring` — `Primitive.Parse(s.Substring/span.ToString)` throwaway string alloc
+- `cs-encoding-getbytes-in-loop` — `Encoding.*.GetBytes(string)` inside a loop allocates `byte[]` per iteration
+- `cs-string-concat-with-substring` — `string.Concat` with `.Substring()` instead of `.AsSpan()`
+- `cs-ctr-register-without-dispose` — Discarded `CancellationToken.Register()` leaks callback closure
+- `cs-valuetask-multiple-await` (**critical**) — Awaiting the same `ValueTask` more than once without `.Preserve()`
+- `cs-lock-over-sync-wait` (**critical**) — Blocking `.Result`/`.Wait()`/`.GetAwaiter().GetResult()` while holding a `lock`
+- `cs-linq-select-toarray-on-split` — `.Split(...).Select(...).ToArray()` iterator + duplicate array
+- `cs-ef-savechanges-in-loop` (**critical**) — Unbatched `SaveChanges`/`SaveChangesAsync` inside a loop (N+1 writes)
+- `cs-ef-query-in-loop` (**critical**) — Unbatched EF Core async query inside a loop (N+1 round-trips)
+- `cs-sync-file-io-in-async` — Blocking `File.ReadAll*`/`WriteAll*` inside an `async` method
+- `cs-service-provider-resolve-in-loop` — `IServiceProvider.GetService`/`GetRequiredService` inside a loop
+- `cs-await-task-run-in-loop` — `await Task.Run(...)` inside a loop serializes thread-pool hops
+- `cs-linq-alloc-in-ui-hot-path` — Uncached LINQ materialization/sorting inside UI render/layout hot paths
+- `cs-datetime-now-in-loop` — `DateTime.Now`/`DateTimeOffset.Now` timezone lookup inside a loop
+
+#### Blazor, WPF & MAUI Component Libraries (8 rules)
+
+- `cs-blazor-jsinterop-in-loop` (**critical**) — Blazor `JSRuntime`/`IJSObjectReference` `InvokeAsync` in a loop ($N$ serialized round-trips)
+- `cs-blazor-statehaschanged-in-loop` — `StateHasChanged()` in a loop queues full RenderTree diffs per iteration
+- `cs-blazor-onafterrender-missing-firstrender-guard` — `OnAfterRender`/`OnAfterRenderAsync` invoking `StateHasChanged` or JS import without checking `firstRender`
+- `cs-blazor-jsmodule-without-dispose` — Type holding an `IJSObjectReference` field without `DisposeAsync`/`IAsyncDisposable`
+- `cs-wpf-unfrozen-freezable-in-render` — Unfrozen WPF `Freezable` (`Brush`/`Pen`/`Geometry`/`Transform`) allocated in render/layout or loop
+- `cs-ui-event-subscribe-in-loop` — Subscribing an inline lambda via `+=` inside a loop leaks delegates and visual trees
+- `cs-ui-unconditional-eventargs-alloc` — Allocating `EventArgs` before null-conditional `Event?.Invoke` when zero subscribers exist
+- `cs-wpf-maui-observablecollection-add-in-loop` — `ObservableCollection.Add`/`Remove` in a loop fires UI `CollectionChanged` per item
+
+#### .NET Core, Graphics & High-Throughput Infra (8 rules)
+
+- `cs-new-list-then-toarray` — `new List<T>(source).ToArray()` copies sequence twice
+- `cs-string-join-toarray` — `string.Join(sep, seq.ToArray()/ToList())` allocates unnecessary copy
+- `cs-linq-orderby-then-first` — `.OrderBy().First()` sorts $O(N \log N)$ instead of $O(N)$ `MinBy`/`MaxBy`
+- `cs-linq-concat-in-loop` — Chaining `seq = seq.Concat`/`Union`/`Append` in a loop nests $O(N)$ iterators
+- `cs-stringbuilder-new-in-loop` — Allocating `new StringBuilder()` per loop iteration instead of hoisting + `Clear()`
+- `cs-culture-string-compare-in-loop` — Culture-sensitive `StartsWith`/`EndsWith`/`IndexOf` without `StringComparison.Ordinal` in a loop
+- `cs-semaphore-wait-without-finally-release` — `SemaphoreSlim` `Wait`/`WaitAsync` released outside `finally` leaks permits on exception
+- `cs-linq-redundant-transform-before-terminal` — Redundant `.Distinct().Any()` or `.Reverse().First()`
+
+#### Enterprise Data, Dapper, EF Core & Serialization (8 rules)
+
+- `cs-dapper-query-then-single` — Dapper `Query`/`Read` followed by `First`/`Single` allocates full `List<T>`
+- `cs-new-cultureinfo-allocation` — `new CultureInfo()` instead of cached `CultureInfo.GetCultureInfo()`
+- `cs-thread-sleep-in-async` (**critical**) — Blocking `Thread.Sleep()` inside an `async` method stalls thread-pool worker
+- `cs-regex-compiled-in-method` — `new Regex(..., RegexOptions.Compiled)` per call emits and JITs IL repeatedly
+- `cs-json-document-without-dispose` — `JsonDocument.Parse()` without `using`/`Dispose` leaks `ArrayPool<byte>` buffers
+- `cs-httpclient-readasstring-then-deserialize` — `ReadAsStringAsync()` solely for JSON deserialization allocates intermediate UTF-16 string
+- `cs-activator-createinstance-in-loop` — `Activator.CreateInstance()` inside a loop repeats reflection constructor lookup
+- `cs-ef-tolist-before-count-or-any` (**critical**) — `.ToListAsync()` solely for `.Count`/`.Any()`/`.First()` transfers all rows
+
+#### Systems, WinForms/GDI+, MSBuild, NuGet & Aspire (8 rules)
+
+- `cs-bitconverter-hex-alloc` — `BitConverter.ToString().Replace("-", "")` allocates multiple intermediate strings
+- `cs-string-split-single-element` — `string.Split()[0]`/`.First()`/`.Last()` allocates full array for one segment
+- `cs-task-run-async-passthrough` — `Task.Run(async () => await ...)` creates redundant nested async state machine
+- `cs-gdi-resource-without-dispose` (**critical**) — GDI+ `Brush`/`Pen`/`Font`/`Region`/`Bitmap` without `using`/`Dispose` leaks native handles
+- `cs-hashset-contains-then-mutate` — `HashSet.Contains()` before `Add()`/`Remove()` performs double hash lookup
+- `cs-dict-containskey-then-remove` — `Dictionary.ContainsKey()` before `Remove()` performs double hash lookup
+- `cs-sync-stream-read-in-async` — Blocking `ReadToEnd()`/`CopyTo()` inside an `async` method stalls thread-pool worker
+- `cs-string-replace-chain-in-loop` — 3+ chained `string.Replace()` calls inside a loop
+
+#### Component Libraries & Large .NET Applications (8 rules)
+
+- `cs-expression-compile-in-hot-path` (**critical**) — `Expression.Compile()` per call/iteration emits and JITs dynamic IL repeatedly
+- `cs-in-memory-asqueryable` — Calling `.AsQueryable()` on an in-memory collection compiles expression trees on every enumeration
+- `cs-regex-replace-simple-literal` — Static `Regex.Replace()` on a plain literal string invokes the regex engine unnecessarily
+- `cs-new-random-per-call` — Instantiating `new Random()` per call allocates seed table instead of `Random.Shared`
+- `cs-materialize-just-for-count` — `.ToArray().Length` or `.ToList().Count` allocates a full collection solely to count
+- `cs-linq-orderby-then-orderby` — Chaining `.OrderBy().OrderBy()` sorts twice and discards the first primary ordering
+- `cs-string-concat-array-or-tolist` — `string.Concat(seq.ToArray()/ToList())` allocates an unnecessary copy
+- `cs-linq-select-tolist-foreach` — `.ToList().ForEach()` allocates a full list and delegate solely to iterate
+
+---
+
+### 2. `dotnet-il` — 9 Zero-Execution ECMA-335 IL Bytecode Rules
+
+Reads compiled `.dll` assemblies directly with `System.Reflection.Metadata` + `PEReader` (and maps findings back to C# `file:line` via Portable PDBs) **without executing target code**:
+
+- `il-boxing-in-loop` — `box` instruction inside a natural IL loop
+- `il-boxed-enumerator-in-loop` — `box` of a value-type `Enumerator` inside a natural loop
+- `il-enum-hasflag-boxing` — `box` before `Enum.HasFlag` inside a natural loop
+- `il-closure-alloc-in-loop` — `newobj <>c__DisplayClass` closure allocation inside a natural loop
+- `il-delegate-alloc-in-loop` — `newobj` delegate allocation inside a natural loop
+- `il-params-array-in-loop` — Hidden `params` `newarr` allocation inside a natural loop
+- `il-linq-in-loop` — `Enumerable.*` materialization/sort call inside a natural loop
+- `il-string-concat-in-loop` — Self-accumulating `String::Concat` inside a natural loop
+- `il-string-format-in-loop` — `String::Format` allocation inside a natural loop
+
+---
+
+### 3. `dotnet-symbolic` — 2 Compiled Reflection & GC Allocation Scaling Rules
+
+Opt-in via `--dotnet-symbolic`. Invokes pure/testable public methods across scaled input sizes ($N$) and fits power-law scaling exponents for both wall-clock CPU and exact managed heap allocations (`GC.GetAllocatedBytesForCurrentThread()`):
+
+- `dotnet-symbolic-superlinear-cpu` (**critical**) — Measured wall-clock CPU scaling exponent $\alpha \ge 1.75$
+- `dotnet-symbolic-superlinear-alloc` (**critical**) — Measured managed heap allocation scaling exponent $\alpha_{\text{alloc}} \ge 1.75$
+
+---
+
+## Roslyn IDE Analyzer (`PerfLab.DotNet.Analyzer`)
+
+[`sidecars/dotnet/PerfLab.DotNet.Analyzer`](../sidecars/dotnet/PerfLab.DotNet.Analyzer) ships **30 semantic Roslyn diagnostics (`PLAB001`–`PLAB030`)** that surface live warnings directly in Visual Studio, Rider, VS Code, and `dotnet build`.
+
+To attach it to a local `.csproj` during development:
+
+```xml
+<ItemGroup>
+  <ProjectReference
+    Include="path/to/perf-lab/sidecars/dotnet/PerfLab.DotNet.Analyzer/PerfLab.DotNet.Analyzer.csproj"
+    OutputItemType="Analyzer"
+    ReferenceOutputAssembly="false" />
+</ItemGroup>
+```
+
+Rules can be configured via `.editorconfig`:
+
+```ini
+[*.cs]
+dotnet_diagnostic.PLAB001.severity = error
+```

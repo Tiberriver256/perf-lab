@@ -930,7 +930,6 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
                 CheckUiObjectCreation(node, simpleType);
                 CheckPerfPatternsObjectCreation(node, simpleType);
                 CheckEnterpriseObjectCreation(node, simpleType);
-                CheckMilestoneObjectCreation(node, simpleType);
             }
         }
 
@@ -1088,7 +1087,6 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
 
             CheckEcosystemMemberAccess(node, memberName);
             CheckEnterpriseMemberAccess(node, memberName);
-            CheckMilestoneMemberAccess(node, memberName);
         }
 
         base.VisitMemberAccessExpression(node);
@@ -1130,8 +1128,6 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckEnterpriseInvocation(node, ma, methodName);
             // Wave 5 Systems / WinForms / MSBuild / NuGet / Aspire Rules
             CheckSystemsInvocation(node, ma, methodName);
-            // Waves 6 & 7 Milestone Rules (rules 93-100)
-            CheckMilestoneInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

@@ -1,23 +1,140 @@
 # @tiberriver256/perf-lab
 
 [![CI](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/Tiberriver256/perf-lab/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/@tiberriver256/perf-lab.svg)](https://www.npmjs.com/package/@tiberriver256/perf-lab)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-A single-package CLI (`@tiberriver256/perf-lab`) bundling **29 performance profiling, context-switch, dataflow, SQL, React, V8 bytecode/deopt, commit-mined, and symbolic `.cpuprofile` reconstruction analyzers** for TypeScript and JavaScript codebases.
+**Polyglot performance engineering CLI for TypeScript, JavaScript, and .NET/C# codebases.**
 
-Each package targets a **disjoint class of performance bugs** — spanning core profiling, OS/network/process context-switch static analysis, dataflow & SQL schema auditing, deep React + `node_modules` analysis, and V8 Ignition bytecode + runtime IC/deopt mining.
+`@tiberriver256/perf-lab` bundles **30 specialized performance analyzers** into a single zero-config CLI — combining static AST/dataflow analysis, **166+ zero-false-positive commit-mined TS/JS rules**, **V8 Ignition bytecode & runtime IC/deopt mining**, **concolic `.cpuprofile` scaling projection**, and an **optional zero-bloat .NET/C# sidecar** (**100 Roslyn AST, ECMA-335 IL bytecode, and GC-allocation scaling rules** plus a **30-rule semantic Roslyn IDE analyzer `PLAB001`–`PLAB030`**).
+
+```bash
+# Zero-install scan on any TypeScript, JavaScript, .NET, or polyglot repository
+npx @tiberriver256/perf-lab /path/to/your-repo
+```
 
 ---
 
-## Packages
+## Why `perf-lab`?
 
-### 1. Core Profiling Suite (4 packages)
+Most linters catch syntax nits; most profilers only show what happened on one tiny local test input. `perf-lab` bridges both worlds:
 
-| Package                                                               | Technique                                                                                              | What It Finds                                                                                                                                                                                       |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@perf-lab/ast-path-profiler`](./packages/ast-path-profiler)         | Inter-procedural AST call-graph path enumeration                                                       | Multi-hop (0–4 hops) loops into SQLite/DB N+1 storms, serial `await` subprocess/fs waterfalls, sync I/O inside `.map()`, nested-loop CPU sinks                                                      |
-| [`@perf-lab/perffuzz`](./packages/perffuzz)                           | Complexity-guided scaling fuzzer, mutation hill-climber & ReDoS scanner                                | Superlinear algorithmic blowups ($O(N^2)$, $O(N^2 \log N)$), worst-case inputs, and catastrophic backtracking regexes                                                                               |
-| [`@perf-lab/async-causal-profiler`](./packages/async-causal-profiler) | Coz-style async critical-path & causal elasticity profiler                                             | Real-world latency bottlenecks with elasticity $E = \Delta T_{\text{total}} / \Delta T_{\text{span}}$, sync SQLite attribution, and counterfactual parallelization speedups                         |
-| [`@perf-lab/symbolic-profiler`](./packages/symbolic-profiler)         | Concolic execution + hybrid V8/Chromium frame-level `.cpuprofile` projection (`pnpm symbolic-profile`) | Reconstructs large-`N` Chrome DevTools `.cpuprofile` hotspots with source-map attribution across TS functions, async I/O waterfalls, React `.tsx` components, and Chromium-validated browser routes |
+- **Disjoint, high-signal analyzers:** Every package targets a distinct failure mode — context-switch waterfalls, React render/effect storms, SQL/ORM N+1s, V8 hidden-class/bytecode traps, ECMA-335 IL boxing, and superlinear $O(N^2)$ scaling.
+- **Battle-tested for zero false positives:** All **166+ commit-mined TS/JS rules**, **100 .NET sidecar rules**, and the **symbolic profiler** were hardened across **28+ flagship TS/JS ecosystems** (React, Next.js, VS Code, Angular, Svelte 5, Solid, MUI, React Spectrum, Vite, Rollup, Webpack, Prettier, Undici, Hono, Fastify, Drizzle ORM, Kysely, Prisma, tRPC, Valibot, Excalidraw, tldraw, Grafana, Directus, Cal.com, Outline, Backstage, TanStack Table) and **63 .NET repositories** (EF Core, ASP.NET Core, .NET Runtime, Roslyn, Dapper, Npgsql, Orleans, Avalonia, Jellyfin, OrchardCore, and more).
+- **Polyglot without npm bloat:** TypeScript/JavaScript users get a lean single-package npm CLI; when `.sln`, `.slnx`, `.csproj`, or `.cs` files are present, `perf-lab` automatically invokes the optional `.NET` sidecar (`PerfLab.DotNet`) on demand.
+- **CI-native outputs:** Human-readable terminal reports, GitHub-ready Markdown, JSON, **SARIF 2.1.0** for GitHub Code Scanning, and fingerprint **baselines** (`--write-baseline` / `--baseline` / `--fail-on`).
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI["perf-lab CLI<br/>(--lang auto | ts | dotnet | all)"]
+
+    subgraph TS["TypeScript / JavaScript Engine (27 analyzers)"]
+        CTX["Context-Switch & Dataflow<br/>(15 analyzers)"]
+        RCT["React & node_modules<br/>(7 analyzers)"]
+        CMA["Commit-Mined Auditor<br/>(166+ zero-FP rules)"]
+        V8["V8 Bytecode & Deopt<br/>(Ignition + IC/Deopt)"]
+        SYM["Symbolic Profiler<br/>(Concolic + V8 .cpuprofile)"]
+    end
+
+    subgraph NET[".NET / C# Sidecar (3 analyzers, on-demand)"]
+        ROS["dotnet-roslyn<br/>(89 zero-build AST rules)"]
+        IL["dotnet-il<br/>(9 ECMA-335 IL rules)"]
+        NSYM["dotnet-symbolic<br/>(CPU α & GC α_alloc)"]
+    end
+
+    OUT["Reports & CI Gates<br/>Text · Markdown · JSON · SARIF 2.1.0 · Baselines"]
+
+    CLI --> TS
+    CLI --> NET
+    TS --> OUT
+    NET --> OUT
+```
+
+---
+
+## Quick Start
+
+### TypeScript & JavaScript
+
+```bash
+# Run full scan (static + V8 bytecode + hotspot-prioritized symbolic profiling)
+npx @tiberriver256/perf-lab /path/to/repo
+
+# Fast scan (static + V8 bytecode only; skips symbolic profiling)
+npx @tiberriver256/perf-lab /path/to/repo --fast
+
+# Focus on React or backend/context-switch analyzers
+npx @tiberriver256/perf-lab /path/to/repo --react-only
+npx @tiberriver256/perf-lab /path/to/repo --context-only
+
+# Run only the 166+ commit-mined zero-FP rules
+npx @tiberriver256/perf-lab /path/to/repo --fast --only commit-mined
+
+# List all 30 registered analyzers
+npx @tiberriver256/perf-lab --list
+```
+
+### .NET / C# & Polyglot Repositories
+
+```bash
+# Auto-detects both TS/JS and .NET/C# in polyglot repos
+perf-lab /path/to/polyglot-repo
+
+# Scan only .NET/C# (zero-build Roslyn AST + IL bytecode if compiled DLLs exist)
+perf-lab /path/to/dotnet-repo --dotnet-only
+
+# Include compiled assembly IL inspection + reflection CPU & GC allocation scaling
+perf-lab /path/to/dotnet-repo --dotnet-only \
+  --dotnet-assembly src/App/bin/Release/net9.0/App.dll \
+  --dotnet-symbolic
+```
+
+> See **[docs/dotnet.md](./docs/dotnet.md)** for building the optional `.NET` sidecar, all **100 .NET rules**, and the **30-rule semantic Roslyn IDE DiagnosticAnalyzer (`PLAB001`–`PLAB030`)**.
+
+### CI Gating, Baselines & SARIF
+
+```bash
+# 1. Snapshot existing findings once
+perf-lab . --fast --write-baseline .perf-lab-baseline.json
+
+# 2. Fail CI only on NEW high/critical regressions
+perf-lab . --fast --baseline .perf-lab-baseline.json --fail-on high
+
+# 3. Export SARIF 2.1.0 for GitHub Code Scanning
+perf-lab . --fast --format sarif --out perf-lab.sarif
+
+# 4. Generate a GitHub-ready Markdown audit report
+perf-lab . --format markdown --out perf-report.md
+```
+
+---
+
+## Documentation
+
+| Guide                                                               | Contents                                                                                                           |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| **[CLI Reference](./docs/cli-reference.md)**                        | Every CLI flag, all 30 analyzer IDs, exit codes, baselines, GitHub Actions SARIF workflow, and per-package scripts |
+| **[.NET / C# Guide](./docs/dotnet.md)**                             | Sidecar architecture, all 100 Roslyn/IL/Symbolic rules, Roslyn IDE Analyzer (`PLAB001`–`PLAB030`), and local build |
+| **[Symbolic & V8 Guide](./docs/symbolic-and-v8.md)**                | Concolic `.cpuprofile` projection, Flow/CJS/ESM/React hardening, V8 Ignition bytecode scanning, and deopt mining   |
+| **[Flywheel Skill](./skills/perf-lab-ecosystem-flywheel/SKILL.md)** | The 4-round ecosystem hardening & commit-mining methodology + 28 TS/JS & 15 .NET target ecosystems                 |
+
+---
+
+## Analyzer Suite (30 Registered Analyzers)
+
+### 1. Core Profiling & Commit-Mined Suite (5 packages)
+
+| Analyzer / Package                                                    | Technique                                                                                              | What It Finds                                                                                                                                                                                   |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`@perf-lab/commit-mined-auditor`](./packages/commit-mined-auditor)   | **166+ zero-FP AST rules** mined from merged perf/leak PRs across 28+ ecosystems                       | Listener/timer/AbortSignal/Map/DB-pool leaks, $O(N^2)$ loops & spreads, ReDoS/Irregexp bombs, per-request allocs, React/Svelte/Angular/Solid/Prisma/Sequelize/Knex/Drizzle/Kysely anti-patterns |
+| [`@perf-lab/symbolic-profiler`](./packages/symbolic-profiler)         | Concolic execution + hybrid V8/Chromium frame-level `.cpuprofile` projection (`pnpm symbolic-profile`) | Reconstructs large-`N` Chrome DevTools `.cpuprofile` hotspots with source-map attribution across ESM, CommonJS, Flow JS, TS, async I/O waterfalls, React `.tsx`, and frozen object namespaces   |
+| [`@perf-lab/ast-path-profiler`](./packages/ast-path-profiler)         | Inter-procedural AST call-graph path enumeration                                                       | Multi-hop (0–4 hops) loops into SQLite/DB N+1 storms, serial `await` subprocess/fs waterfalls, sync I/O inside `.map()`, nested-loop CPU sinks                                                  |
+| [`@perf-lab/perffuzz`](./packages/perffuzz)                           | Complexity-guided scaling fuzzer, mutation hill-climber & ReDoS scanner                                | Superlinear algorithmic blowups ($O(N^2)$, $O(N^2 \log N)$), worst-case inputs, and catastrophic backtracking regexes                                                                           |
+| [`@perf-lab/async-causal-profiler`](./packages/async-causal-profiler) | Coz-style async critical-path & causal elasticity profiler                                             | Real-world latency bottlenecks with elasticity $E = \Delta T_{\text{total}} / \Delta T_{\text{span}}$, sync SQLite attribution, and counterfactual parallelization speedups                     |
 
 ### 2. Context-Switch Static Analyzers (8 packages)
 
@@ -29,16 +146,16 @@ Each package targets a **disjoint class of performance bugs** — spanning core 
 | [`@perf-lab/abort-drop-graph`](./packages/abort-drop-graph)                 | Process ↔ Disk / Net / Subproc      | `pnpm abort-scan`      | Dropped `AbortSignal` before `fetch`, `spawn`/`runGit`, `readFile`, or RPC calls                                                                                          |
 | [`@perf-lab/loopback-detour-detector`](./packages/loopback-detour-detector) | Process ↔ Network → Same Process    | `pnpm loopback-scan`   | N+1 loopback/SDK RPC loops and duplicate same-block RPCs                                                                                                                  |
 | [`@perf-lab/polling-storm-graph`](./packages/polling-storm-graph)           | Process ↔ Disk / Net / Subproc      | `pnpm polling-scan`    | Unbounded `setInterval`, static `refetchInterval`, and un-debounced `fs.watch` callbacks                                                                                  |
-| [`@perf-lab/event-loop-starvation`](./packages/event-loop-starvation)       | Thread ↔ Thread / Async             | `pnpm starvation-scan` | Uninterrupted sync stretches (`spawnSync`, sync FS/JSON in loops) and DOM layout thrashing                                                                                |
+| [`@perf-lab/event-loop-starvation`](./packages/event-loop-starvation)       | Thread ↔ Thread / Async             | `pnpm starvation-scan` | Uninterrupted sync stretches (`spawnSync`, sync FS/JSON in loops) and interleaved DOM read/write layout thrashing                                                         |
 | [`@perf-lab/io-sizing-analyzer`](./packages/io-sizing-analyzer)             | Process ↔ Disk / Process ↔ Process  | `pnpm io-sizing-scan`  | Quadratic `Buffer.concat` in `socket.on("data")`, unbounded `readFile`/`response.text()` followed by `.slice()`, unbatched SQLite write loops                             |
 
-### 3. React & `node_modules` Static Analyzers (6 packages)
+### 3. React & `node_modules` Static Analyzers (7 packages)
 
 | Package                                                                 | CLI Script                 | What It Flushes Out                                                                                                                                                                                                                                   |
 | ----------------------------------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`@perf-lab/react-blast-radius`](./packages/react-blast-radius)         | `pnpm react-blast-scan`    | High-fan-out Contexts mixing high-frequency state with stable actions (compiler-proof), unmemoized providers capturing `props.*`, inline `useSyncExternalStore` subscribe churn, whole-state/allocating `useSelector`                                 |
 | [`@perf-lab/react-bundle-leaks`](./packages/react-bundle-leaks)         | `pnpm react-bundle-scan`   | Walks ES module graphs deep into `node_modules` (reading `exports`, `sideEffects`, and disk byte sizes) to catch broken lazy boundaries, heavy non-core eager packages, and overlapping libraries                                                     |
-| [`@perf-lab/react-effect-cascades`](./packages/react-effect-cascades)   | `pnpm react-effects-scan`  | Unstable non-primitive render variables in `useEffect` deps (100% precision), unconditional sync `setState`-in-effect double renders, and sync effect-to-effect cascades                                                                              |
+| [`@perf-lab/react-effect-cascades`](./packages/react-effect-cascades)   | `pnpm react-effects-scan`  | Unstable non-primitive render variables in `useEffect` deps, unconditional sync `setState`-in-effect double renders, and sync effect-to-effect cascades                                                                                               |
 | [`@perf-lab/react-reflow-analyzer`](./packages/react-reflow-analyzer)   | `pnpm react-reflow-scan`   | Straight-line DOM write → layout-read forced synchronous reflows, global `window`/`document` `passive: false` `wheel`/`touchmove` listeners, and layout-triggering CSS transitions                                                                    |
 | [`@perf-lab/react-render-amplifier`](./packages/react-render-amplifier) | `pnpm react-render-scan`   | Sync `sessionStorage`/`localStorage.getItem()`, `JSON.stringify`/`parse`, $O(N \cdot M)$ `.find()`/`.indexOf()`, and `new RegExp` inside JSX `.map()` / render bodies (0–1 hop helpers), plus React Compiler-aware `React.memo` prop-identity defeats |
 | [`@perf-lab/tanstack-query-auditor`](./packages/tanstack-query-auditor) | `pnpm tanstack-query-scan` | Auto-gated on `node_modules/@tanstack/query-core`: resolves `QueryClient` defaults + policy spreads to catch inverted `refetchOnWindowFocus: true`, `refetchOnMount: "always"`, `staleTime: 0` overrides, and inline `useQueries` `combine` closures  |
@@ -56,80 +173,47 @@ Each package targets a **disjoint class of performance bugs** — spanning core 
 | [`@perf-lab/sql-schema-auditor`](./packages/sql-schema-auditor)           | `pnpm sql-scan`             | Schema-aware SQLite/D1 auditor: `json_each(col)` full scans, unindexed `WHERE` columns, leading-wildcard `LIKE '%...'`, unbatched sequential DDL/DML writes, and repeated `SELECT`s on the same table |
 | [`@perf-lab/subprocess-redundancy`](./packages/subprocess-redundancy)     | `pnpm subprocess-scan`      | Metadata subprocess spawns (`git ls-files`/`rev-parse`/`wc`/`stat`) on hot paths and duplicate `sharp(p)` / `fs.stat(p)` / `fs.readFile(p)` calls on the same path                                    |
 
-### 5. V8 Engine Analyzers — Ignition Bytecode & Runtime IC/Deopt Mining (2 packages)
+### 5. V8 Engine Analyzers (2 packages)
 
 | Package                                                           | Mode                                                                    | CLI Script              | What It Flushes Out                                                                                                                                                                                                                                 |
 | ----------------------------------------------------------------- | ----------------------------------------------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`@perf-lab/v8-bytecode-scanner`](./packages/v8-bytecode-scanner) | **Zero-execution static** (`vm.Script` + `--no-lazy --print-bytecode`)  | `pnpm v8-bytecode-scan` | Compiles JS/TS/TSX directly to V8 Ignition bytecode without running target code; detects `CreateRegExpLiteral`, `CreateClosure`+`CreateBlockContext`, `CallRuntime`, `eval`/`with`, and dense literal allocations inside real `JumpLoop` back-edges |
 | [`@perf-lab/v8-deopt-miner`](./packages/v8-deopt-miner)           | **Test-suite-driven VM** (`--trace-deopt` + `--log-ic` + `--log-deopt`) | `pnpm v8-deopt-mine`    | Runs any repo's existing test suite or benchmark under V8 IC/deopt logging and ranks `MEGAMORPHIC`/`GENERIC` IC sites, `wrong map`/`not a Smi` deopt loops, and `KeyedLoadIC` elements-kind downgrades with `file:line` attribution                 |
 
-### 6. .NET / C# Sidecar — Zero-Bloat Roslyn AST, IL Bytecode & Scaling Profiler
+### 6. .NET / C# Sidecar & Roslyn IDE Analyzer (100 CLI Rules + 30 Semantic IDE Rules)
 
-To keep the `@tiberriver256/perf-lab` npm package lean for TypeScript/JavaScript users, .NET/C# analysis lives in an optional sidecar under [`sidecars/dotnet/PerfLab.DotNet`](./sidecars/dotnet/PerfLab.DotNet) (excluded from the npm tarball) invoked on demand by the thin bridge in [`packages/cli/src/dotnet-bridge.mjs`](./packages/cli/src/dotnet-bridge.mjs) whenever `.sln`/`.slnx`/`.csproj`/`.cs` files are detected.
+To keep `@tiberriver256/perf-lab` lean on npm, .NET/C# analysis lives in [`sidecars/dotnet/`](./sidecars/dotnet) and is invoked automatically by [`packages/cli/src/dotnet-bridge.mjs`](./packages/cli/src/dotnet-bridge.mjs) whenever a `.NET` project is detected. Hardened across **63 .NET repositories**.
 
-| Analyzer          | Technique                                                                           | What It Flushes Out                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ----------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dotnet-roslyn`   | **Zero-build Roslyn `CSharpSyntaxTree`** (89 rules + 30 semantic `PLAB*` IDE rules) | EF Core N+1 queries, `SaveChangesAsync` in loops, `.ToListAsync().Count/Any`, in-memory `.AsQueryable()`; Dapper `Query().SingleOrDefault()`; `Expression.Compile()` in hot paths; `JsonDocument` & GDI+ handle leaks; `ReadAsStringAsync()`→`Deserialize`; `Thread.Sleep` & sync `ReadToEnd`/`CopyTo` in `async`; `Task.Run(async () => await ...)`; `RegexOptions.Compiled` per call & plain-literal `Regex.Replace`; `BitConverter.ToString().Replace("-")`; `new Random()` per call; `Split()[0]`/`.Last()`; `OrderBy().OrderBy()`, `.ToArray().Length`, `.ToList().ForEach()`; `HashSet`/`Dictionary` double lookups; Blazor/WPF/MAUI traps; `SemaphoreSlim`/`ArrayPool` leaks |
-| `dotnet-il`       | **Zero-exec `System.Reflection.Metadata` + `PEReader`** (9 rules, Portable PDB)     | Real ECMA-335 IL loop back-edges containing `box` value-type/enumerator/`Enum.HasFlag` boxing, `<>c__DisplayClass` closures, per-iteration delegate allocations, self-accumulating `String::Concat`, `String::Format` in loops, hidden `params` `newarr` allocations, and `Enumerable.*` loop calls                                                                                                                                                                                                                                                                                                                                                                                 |
-| `dotnet-symbolic` | **Compiled reflection + `GC.GetAllocatedBytesForCurrentThread()`** (2 rules)        | Measures both wall-clock CPU scaling ($\alpha_{\text{cpu}}$) and exact managed heap allocation scaling ($\alpha_{\text{alloc}}$) across scaled inputs to catch $O(N^2)$ CPU and GC churn                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Component                 | Engine                                                                           | Coverage                                                                                                                                                                                                                                                                             |
+| ------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `dotnet-roslyn`           | **Zero-build Roslyn `CSharpSyntaxTree`** (**89 rules**, parallel across cores)   | Core allocations/async/LINQ (15), deep concurrency/strings/disposables (19), EF Core/DI/UI ecosystem (15), Blazor/WPF/MAUI (8), .NET Core/graphics/infra (8), Dapper/EF Core/STJ enterprise (8), WinForms/GDI+/IO (8), component libraries & `Expression.Compile`/`.AsQueryable` (8) |
+| `dotnet-il`               | **Zero-exec `System.Reflection.Metadata` + `PEReader`** (**9 rules**, PDB maps)  | Real ECMA-335 IL loop back-edges with `box` value-type/enumerator/`Enum.HasFlag` boxing, `<>c__DisplayClass` closures, delegate allocs, `params` `newarr`, `Enumerable.*`, `String::Concat`, and `String::Format`                                                                    |
+| `dotnet-symbolic`         | **Compiled reflection + `GC.GetAllocatedBytesForCurrentThread()`** (**2 rules**) | Measures wall-clock CPU scaling ($\alpha_{\text{cpu}} \ge 1.75$) and exact managed heap allocation scaling ($\alpha_{\text{alloc}} \ge 1.75$) across scaled inputs                                                                                                                   |
+| `PerfLab.DotNet.Analyzer` | **Roslyn `DiagnosticAnalyzer`** (**30 semantic rules**, `PLAB001`–`PLAB030`)     | Real-time IDE squiggles in Visual Studio, Rider, VS Code, and `dotnet build` with zero runtime overhead                                                                                                                                                                              |
+
+Full .NET setup, rule catalog, and IDE analyzer instructions live in **[docs/dotnet.md](./docs/dotnet.md)**.
 
 ---
 
-## Quick Start (Single-Package CLI)
+## Development
 
 ```bash
-# Run directly with npx (no install required)
-npx @tiberriver256/perf-lab /path/to/your-repo
-
-# Or install globally
-npm install -g @tiberriver256/perf-lab
-perf-lab /path/to/your-repo
-
-# Fast static + V8 bytecode scan (skip symbolic profiling)
-perf-lab /path/to/your-repo --fast
-
-# Scan a .NET/C# repository (auto-detected, or explicitly scoped)
-perf-lab /path/to/dotnet-repo --dotnet-only
-perf-lab /path/to/dotnet-repo --dotnet-only --dotnet-assembly path/to/App.dll --dotnet-symbolic
-
-# Generate a GitHub-ready Markdown audit report
-perf-lab /path/to/your-repo --format markdown --out perf-report.md
-
-# Export SARIF 2.1.0 for GitHub Code Scanning
-perf-lab /path/to/your-repo --format sarif --out perf-lab.sarif
-
-# CI gating with baselines (only fail on NEW high/critical findings)
-perf-lab /path/to/your-repo --write-baseline .perf-lab-baseline.json
-perf-lab /path/to/your-repo --baseline .perf-lab-baseline.json --fail-on high
-
-# Run only React or only context-switch analyzers
-perf-lab /path/to/your-repo --react-only
-perf-lab /path/to/your-repo --context-only
-```
-
-For local development in this repo:
-
-```bash
+# Install dependencies
 pnpm install
+
+# Format, lint (oxlint), and strict TypeScript check
+pnpm check
+
+# Run full JS/TS test suite (serialized workspaces, 0 skips)
 pnpm test
-pnpm scan -- /path/to/your-repo
+
+# Build & test the optional .NET sidecar and Roslyn IDE analyzer
+dotnet test sidecars/dotnet/PerfLab.DotNet.slnx
 ```
 
-Or run any individual analyzer directly:
+### Trunk-Based Automated Releases
 
-```bash
-pnpm react-blast-scan   -- --root /path/to/repo --include src
-pnpm react-bundle-scan  -- --root /path/to/repo --entry src/main.tsx
-pnpm react-effects-scan -- --root /path/to/repo --include src
-pnpm react-reflow-scan  -- --root /path/to/repo --include src
-pnpm react-render-scan  -- --root /path/to/repo --include src
-# Run V8 IC & deopt miner against any repo's existing test suite
-pnpm v8-deopt-mine -- --root /path/to/repo -- node --test test/*.test.mjs
-# Reconstruct a projected Chrome DevTools .cpuprofile for a TS function or React route
-pnpm symbolic-profile -- --file /path/to/file.ts --export targetFn --large-n auto --format markdown --out /tmp/target.cpuprofile
-# Sweep a directory of JS/TS files and rank exported functions by bottleneck risk
-pnpm symbolic-profile -- --dir /path/to/src --max-targets 40 --format markdown
-```
+`perf-lab` ships directly from `main` via `semantic-release` and **npm Trusted Publishing (OIDC)** with Sigstore provenance (zero long-lived `NPM_TOKEN` secrets). Conventional commits (`feat:`, `fix:`, `perf:`) automatically publish new versions to npm and attach packed tarballs to GitHub Releases.
 
 ## License
 

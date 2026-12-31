@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(100, RuleCatalog.All.Count);
-        Assert.Equal(100, RuleCatalog.ById.Count);
-        Assert.Equal(89, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(92, RuleCatalog.All.Count);
+        Assert.Equal(92, RuleCatalog.ById.Count);
+        Assert.Equal(81, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
         Assert.Equal(9, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(100, roundTrip!.Count);
+        Assert.Equal(92, roundTrip!.Count);
     }
 
     [Fact]
@@ -371,77 +371,6 @@ public class ArchitectureAndSemanticTests
                 var body = await reader.ReadToEndAsync();
                 var n = seq.Count();
                 return hex + t + mem + body + n;
-            }
-        }
-        """;
-
-        var goodDiags = await RunSemanticAnalyzerAsync(good);
-        Assert.Empty(goodDiags);
-    }
-
-    [Fact]
-    public async Task SemanticDiagnosticAnalyzer_Waves6And7_PLAB025_Through_PLAB030()
-    {
-        var bad = """
-        using System;
-        using System.Collections.Generic;
-        using System.Linq;
-        using System.Linq.Expressions;
-        using System.Text.RegularExpressions;
-
-        public class Waves6And7SemanticBad
-        {
-            public string Run(IEnumerable<string> items, Expression<Func<string, bool>> pred)
-            {
-                var r = new Random().Next();
-                var sorted = items.OrderBy(x => x.Length).OrderBy(x => x);
-                sorted.ToList().ForEach(x => Console.WriteLine(x));
-                var joined = string.Concat(items.ToArray());
-                var replaced = Regex.Replace(joined, "plain", "other");
-                var matches = 0;
-                foreach (var item in items)
-                {
-                    if (pred.Compile()(item)) matches++;
-                }
-                return replaced + r + matches;
-            }
-        }
-        """;
-
-        var badDiags = await RunSemanticAnalyzerAsync(bad);
-        var ids = badDiags.Select(d => d.Id).ToHashSet();
-        Assert.Contains("PLAB025", ids);
-        Assert.Contains("PLAB026", ids);
-        Assert.Contains("PLAB027", ids);
-        Assert.Contains("PLAB028", ids);
-        Assert.Contains("PLAB029", ids);
-        Assert.Contains("PLAB030", ids);
-
-        var good = """
-        using System;
-        using System.Collections.Generic;
-        using System.Linq;
-        using System.Linq.Expressions;
-        using System.Text.RegularExpressions;
-
-        public class Waves6And7SemanticGood
-        {
-            private readonly Random _seeded = new Random();
-
-            public string Run(IEnumerable<string> items, Expression<Func<string, bool>> pred)
-            {
-                var r = Random.Shared.Next() + _seeded.Next();
-                var sorted = items.OrderBy(x => x.Length).ThenBy(x => x);
-                foreach (var x in sorted) Console.WriteLine(x);
-                var joined = string.Concat(items);
-                var replaced = Regex.Replace(joined, @"\d+", "0");
-                var fn = pred.Compile();
-                var matches = 0;
-                foreach (var item in items)
-                {
-                    if (fn(item)) matches++;
-                }
-                return replaced + r + matches;
             }
         }
         """;
