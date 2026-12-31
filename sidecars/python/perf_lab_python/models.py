@@ -1,0 +1,253 @@
+"""Core data models, JSON serialization helpers, and path filters for perf-lab-python."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    tool: str
+    rule: str
+    severity: str
+    score: int
+    file: str
+    line: int
+    fn: str
+    message: str
+    fix: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class RuleDescriptor:
+    id: str
+    tool: str
+    category: str
+    severity: str
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class RunSummary:
+    id: str
+    group: str
+    status: str
+    ms: int
+    count: int
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        if data["error"] is None:
+            del data["error"]
+        return data
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolicTargetResult:
+    file: str
+    fn: str
+    status: str
+    cpu_alpha: float | None = None
+    alloc_alpha: float | None = None
+    max_ms: float | None = None
+    max_bytes: int | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file": self.file,
+            "fn": self.fn,
+            "status": self.status,
+            "cpuAlpha": self.cpu_alpha,
+            "allocAlpha": self.alloc_alpha,
+            "maxMs": self.max_ms,
+            "maxBytes": self.max_bytes,
+            **({"error": self.error} if self.error else {}),
+        }
+
+
+@dataclass(slots=True)
+class ScanReport:
+    python_version: str
+    root_dir: str
+    files_scanned: int
+    runs: list[RunSummary] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    symbolic_targets: list[SymbolicTargetResult] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pythonVersion": self.python_version,
+            "rootDir": self.root_dir,
+            "filesScanned": self.files_scanned,
+            "runs": [r.to_dict() for r in self.runs],
+            "findings": [f.to_dict() for f in self.findings],
+            "symbolicTargets": [t.to_dict() for t in self.symbolic_targets],
+        }
+
+
+class PathFilters:
+    """Fast directory and file filters matching real-world Python repo layouts."""
+
+    IGNORED_DIRS: frozenset[str] = frozenset(
+        {
+            ".git",
+            ".hg",
+            ".svn",
+            ".venv",
+            "venv",
+            "env",
+            ".env",
+            "__pycache__",
+            "site-packages",
+            "dist-packages",
+            "node_modules",
+            "build",
+            "dist",
+            "eggs",
+            ".eggs",
+            ".tox",
+            ".nox",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".pytest_cache",
+            ".hypothesis",
+            "htmlcov",
+            "migrations",
+            "alembic",
+            "benchmarks",
+            "bench",
+            "benchmark",
+            "examples",
+            "samples",
+            "docs",
+            "doc",
+            "third_party",
+            "vendor",
+            "vendored",
+            "_vendor",
+            "extern",
+            "external",
+            "stubs",
+            "typeshed",
+            "scripts",
+        }
+    )
+
+    TEST_DIR_NAMES: frozenset[str] = frozenset(
+        {
+            "test",
+            "tests",
+            "testing",
+            "unittest",
+            "unittests",
+            "pytest",
+            "spec",
+            "specs",
+            "fixtures",
+            "__tests__",
+        }
+    )
+
+    @classmethod
+    def is_ignored_dir(cls, name: str) -> bool:
+        if not name:
+            return True
+        if name.startswith("."):
+            return True
+        if name.endswith(".egg-info"):
+            return True
+        return name.lower() in cls.IGNORED_DIRS
+
+    @classmethod
+    def is_test_path(cls, rel_path: str) -> bool:
+        norm = rel_path.replace("\\", "/")
+        parts = norm.split("/")
+        for segment in parts[:-1]:
+            low = segment.lower()
+            if low in cls.TEST_DIR_NAMES or low.startswith("test_") or low.endswith("_tests"):
+                return True
+        filename = parts[-1].lower()
+        return (
+            filename.startswith("test_")
+            or filename.endswith("_test.py")
+            or filename.endswith("_tests.py")
+            or filename == "conftest.py"
+            or filename == "tests.py"
+            or filename == "test.py"
+        )
+
+    @classmethod
+    def is_generated_source(cls, source: str) -> bool:
+        head = source[:512].lower()
+        return (
+            "auto-generated" in head
+            or "autogenerated" in head
+            or "generated by the protocol buffer compiler" in head
+            or "do not edit" in head
+            or "generated automatically" in head
+        )
+
+    @classmethod
+    def collect_python_files(
+        cls,
+        root_dir: str,
+        include: list[str] | None = None,
+        include_tests: bool = False,
+        tests_only: bool = False,
+    ) -> list[tuple[str, str]]:
+        """Collects (abs_path, rel_posix_path) for Python files under root_dir."""
+        abs_root = os.path.abspath(root_dir)
+        search_roots: list[str] = []
+        if include:
+            for inc in include:
+                cand = os.path.abspath(os.path.join(abs_root, inc))
+                if os.path.exists(cand):
+                    search_roots.append(cand)
+        else:
+            search_roots.append(abs_root)
+
+        seen: set[str] = set()
+        results: list[tuple[str, str]] = []
+
+        for base in search_roots:
+            if os.path.isfile(base):
+                if base.endswith(".py") and base not in seen:
+                    seen.add(base)
+                    rel = Path(os.path.relpath(base, abs_root)).as_posix()
+                    results.append((base, rel))
+                continue
+
+            for dirpath, dirnames, filenames in os.walk(base, topdown=True):
+                dirnames[:] = sorted(
+                    d
+                    for d in dirnames
+                    if not cls.is_ignored_dir(d)
+                    and (include_tests or tests_only or d.lower() not in cls.TEST_DIR_NAMES)
+                )
+                for fname in sorted(filenames):
+                    if not fname.endswith(".py"):
+                        continue
+                    abs_file = os.path.join(dirpath, fname)
+                    if abs_file in seen:
+                        continue
+                    rel = Path(os.path.relpath(abs_file, abs_root)).as_posix()
+                    is_test = cls.is_test_path(rel)
+                    if tests_only and not is_test:
+                        continue
+                    if not include_tests and not tests_only and is_test:
+                        continue
+                    seen.add(abs_file)
+                    results.append((abs_file, rel))
+
+        return results

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perf-lab-python"
+version = "0.1.0"
+description = "Zero-dependency Python AST, CPython bytecode CFG, and tracemalloc symbolic scaling performance analyzer sidecar for perf-lab"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+perf-lab-python = "perf_lab_python.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["perf_lab_python*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

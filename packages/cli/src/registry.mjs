@@ -133,6 +133,23 @@ export const ANALYZER_REGISTRY = [
     description: "Compiled .NET reflection CPU (α) & GC allocation (α_alloc) scaling profiler",
   },
   {
+    id: "python-ast",
+    group: "python",
+    description: "Zero-dependency parallel Python AST perf, async, ORM & data-science analyzer",
+  },
+  {
+    id: "python-bytecode",
+    group: "python",
+    description:
+      "Zero-exec CPython bytecode CFG natural-loop allocation, closure & blocking scanner",
+  },
+  {
+    id: "python-symbolic",
+    group: "python",
+    description:
+      "Isolated-subprocess Python CPU (α) & tracemalloc allocation (α_alloc) scaling profiler",
+  },
+  {
     id: "symbolic-profiler",
     group: "symbolic",
     description: "Concolic + V8-calibrated scaling exponent (α) & serial I/O waterfall profiler",

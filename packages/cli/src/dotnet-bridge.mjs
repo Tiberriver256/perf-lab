@@ -14,10 +14,23 @@ const DOTNET_ROOT_MARKERS = new Set([
   "global.json",
 ]);
 
+const PYTHON_ROOT_MARKERS = new Set([
+  "pyproject.toml",
+  "setup.py",
+  "setup.cfg",
+  "requirements.txt",
+  "Pipfile",
+  "poetry.lock",
+  "uv.lock",
+]);
+
 const SKIP_DIRS = new Set([
   ".git",
   ".vs",
   ".vscode",
+  ".venv",
+  "venv",
+  "__pycache__",
   "node_modules",
   "bin",
   "obj",
@@ -31,16 +44,17 @@ const SKIP_DIRS = new Set([
 ]);
 
 /**
- * Fast shallow detection of .NET/C# and JS/TS ecosystems in `rootDir`.
+ * Fast shallow detection of .NET/C#, Python, and JS/TS ecosystems in `rootDir`.
  * Avoids traversing deep trees so CLI startup stays <10ms even on giant monorepos.
  */
 export function detectLanguageEcosystems(rootDir) {
   const absRoot = path.resolve(rootDir);
   let hasDotnet = false;
+  let hasPython = false;
   let hasJsTs = false;
 
   const inspectDir = (dir, depth) => {
-    if (hasDotnet && hasJsTs) return;
+    if (hasDotnet && hasPython && hasJsTs) return;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -70,6 +84,12 @@ export function detectLanguageEcosystems(rootDir) {
         }
       }
 
+      if (!hasPython) {
+        if (PYTHON_ROOT_MARKERS.has(name) || name.endsWith(".py")) {
+          hasPython = true;
+        }
+      }
+
       if (!hasJsTs) {
         if (
           name === "package.json" ||
@@ -86,15 +106,15 @@ export function detectLanguageEcosystems(rootDir) {
       }
     }
 
-    if (hasDotnet && hasJsTs) return;
+    if (hasDotnet && hasPython && hasJsTs) return;
     for (const sub of subdirs) {
       inspectDir(sub, depth + 1);
-      if (hasDotnet && hasJsTs) return;
+      if (hasDotnet && hasPython && hasJsTs) return;
     }
   };
 
   inspectDir(absRoot, 0);
-  return { hasDotnet, hasJsTs };
+  return { hasDotnet, hasPython, hasJsTs };
 }
 
 function commandExists(cmd) {

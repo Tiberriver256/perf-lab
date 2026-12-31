@@ -18,11 +18,19 @@ test("detectLanguageEcosystems distinguishes pure .NET, pure JS/TS, and polyglot
     fs.writeFileSync(path.join(dotnetDir, "App.sln"), "");
     fs.writeFileSync(path.join(dotnetDir, "src/Program.cs"), "class P {}");
 
-    assert.deepEqual(detectLanguageEcosystems(dotnetDir), { hasDotnet: true, hasJsTs: false });
+    assert.deepEqual(detectLanguageEcosystems(dotnetDir), {
+      hasDotnet: true,
+      hasPython: false,
+      hasJsTs: false,
+    });
 
     fs.writeFileSync(path.join(polyDir, "App.csproj"), "<Project />");
     fs.writeFileSync(path.join(polyDir, "package.json"), "{}");
-    assert.deepEqual(detectLanguageEcosystems(polyDir), { hasDotnet: true, hasJsTs: true });
+    assert.deepEqual(detectLanguageEcosystems(polyDir), {
+      hasDotnet: true,
+      hasPython: false,
+      hasJsTs: true,
+    });
   } finally {
     fs.rmSync(dotnetDir, { recursive: true, force: true });
     fs.rmSync(polyDir, { recursive: true, force: true });

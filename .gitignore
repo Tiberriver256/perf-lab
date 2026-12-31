@@ -7,3 +7,5 @@ results.json
 dist-pack/
 sidecars/dotnet/**/bin/
 sidecars/dotnet/**/obj/
+__pycache__/
+*.py[cod]

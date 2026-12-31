@@ -4,7 +4,7 @@ import path from "node:path";
 import { ANALYZER_REGISTRY } from "./registry.mjs";
 
 const SEVERITY_RANK = { critical: 3, high: 2, medium: 1, low: 0 };
-const GROUP_NAMES = new Set(["context", "react", "v8", "core", "dotnet", "symbolic"]);
+const GROUP_NAMES = new Set(["context", "react", "v8", "core", "dotnet", "python", "symbolic"]);
 
 const argv = process.argv.slice(2);
 const opts = {
@@ -40,11 +40,11 @@ for (let i = 0; i < argv.length; i++) {
 if (opts.help) {
   console.log(`Usage: perf-lab [dir] [options]
 
-Auto-detects TS/JS, React, and .NET/C# in [dir] (default: cwd) and runs the
+Auto-detects TS/JS, React, .NET/C#, and Python in [dir] (default: cwd) and runs the
 full performance audit (static + bytecode + symbolic profiling).
 
 Options:
-  --only <id|group,...>     Run only specific analyzers or groups (react, context, dotnet, symbolic, v8)
+  --only <id|group,...>     Run only specific analyzers or groups (react, context, dotnet, python, symbolic, v8)
   --format <fmt>            Output format: text | markdown | json | sarif (default: text)
   --out <file>              Write report to a file instead of stdout
   --fail-on <sev>           Exit 1 if any finding >= severity (critical | high | medium | low)
@@ -62,7 +62,7 @@ if (opts.listTools) {
   process.exit(0);
 }
 
-// Expand group names passed via --only (e.g. --only react, --only dotnet, --only symbolic)
+// Expand group names passed via --only (e.g. --only react, --only dotnet, --only python, --only symbolic)
 const expandedOnly = [];
 for (const token of opts.only) {
   if (GROUP_NAMES.has(token)) {
@@ -77,8 +77,9 @@ for (const token of opts.only) {
 const onlySet = expandedOnly.length > 0 ? new Set(expandedOnly) : null;
 const isSymbolicOnly = Boolean(onlySet && onlySet.size === 1 && onlySet.has("symbolic-profiler"));
 const isDotnetOnly = Boolean(onlySet && [...onlySet].every((id) => id.startsWith("dotnet-")));
+const isPythonOnly = Boolean(onlySet && [...onlySet].every((id) => id.startsWith("python-")));
 const runSymbolic = onlySet ? onlySet.has("symbolic-profiler") : true;
-const lang = isDotnetOnly ? "dotnet" : "auto";
+const lang = isDotnetOnly ? "dotnet" : isPythonOnly ? "python" : "auto";
 
 let baselineFingerprints = [];
 if (opts.baseline && fs.existsSync(path.resolve(opts.baseline))) {
@@ -91,7 +92,8 @@ const [
   { createProgressReporter },
 ] = await Promise.all([import("./index.mjs"), import("./progress.mjs")]);
 const profile = detectRepoProfile(resolvedRoot);
-const enableJsTs = !isDotnetOnly && (profile.hasJsTs || !profile.hasDotnet);
+const enableJsTs =
+  !isDotnetOnly && !isPythonOnly && (profile.hasJsTs || (!profile.hasDotnet && !profile.hasPython));
 const willRunStatic = !isSymbolicOnly;
 const willRunSymbolic = runSymbolic && enableJsTs;
 
@@ -118,6 +120,7 @@ progress.startScan({
   include: profile.include,
   hasReact: profile.hasReact,
   hasDotnet: profile.hasDotnet,
+  hasPython: profile.hasPython,
   runStatic: willRunStatic,
   runSymbolic: willRunSymbolic,
 });
@@ -166,6 +169,14 @@ if (report.dotnet && report.dotnet.available === false) {
   const reason = report.dotnet.reason || "perf-lab-dotnet sidecar binary not found";
   console.error(`\n⚠️  .NET analysis skipped: ${reason}`);
   if (isDotnetOnly) {
+    process.exit(1);
+  }
+}
+
+if (report.python && report.python.available === false) {
+  const reason = report.python.reason || "perf-lab-python sidecar not found";
+  console.error(`\n⚠️  Python analysis skipped: ${reason}`);
+  if (isPythonOnly) {
     process.exit(1);
   }
 }

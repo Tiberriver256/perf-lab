@@ -29,6 +29,7 @@ import { analyzeTanstackQueries } from "../../tanstack-query-auditor/src/index.m
 import { analyzeUiMountAndMotion } from "../../ui-mount-and-motion/src/index.mjs";
 import { analyzeV8Bytecode } from "../../v8-bytecode-scanner/src/index.mjs";
 import { detectLanguageEcosystems, runDotnetSidecarScan } from "./dotnet-bridge.mjs";
+import { runPythonSidecarScan } from "./python-bridge.mjs";
 import { ANALYZER_REGISTRY } from "./registry.mjs";
 
 export { ANALYZER_REGISTRY };
@@ -295,9 +296,9 @@ export function detectRepoProfile(rootDir) {
   const detectedEntry =
     entryCandidates.find((rel) => fs.existsSync(path.join(absRoot, rel))) ?? null;
 
-  const { hasDotnet, hasJsTs } = detectLanguageEcosystems(absRoot);
+  const { hasDotnet, hasPython, hasJsTs } = detectLanguageEcosystems(absRoot);
 
-  return { include, hasReact, hasTanstackQuery, hasDotnet, hasJsTs, detectedEntry };
+  return { include, hasReact, hasTanstackQuery, hasDotnet, hasPython, hasJsTs, detectedEntry };
 }
 
 function normalizeSeverity(sev, score) {
@@ -333,13 +334,21 @@ export function runPerfLabScan(options) {
   const minSevRank = SEVERITY_RANK[minSeverity] ?? 0;
 
   const enableJsTs =
-    lang === "ts" || lang === "all" || (lang === "auto" && (profile.hasJsTs || !profile.hasDotnet));
+    lang === "ts" ||
+    lang === "all" ||
+    (lang === "auto" && (profile.hasJsTs || (!profile.hasDotnet && !profile.hasPython)));
   const enableDotnet =
     lang === "dotnet" ||
     lang === "all" ||
     groupFilter === "dotnet" ||
     Boolean(only && [...only].some((id) => id.startsWith("dotnet-"))) ||
     (lang === "auto" && profile.hasDotnet);
+  const enablePython =
+    lang === "python" ||
+    lang === "all" ||
+    groupFilter === "python" ||
+    Boolean(only && [...only].some((id) => id.startsWith("python-"))) ||
+    (lang === "auto" && profile.hasPython);
 
   const shouldRun = (id, group) => {
     if (only && !only.has(id)) return false;
@@ -351,6 +360,14 @@ export function runPerfLabScan(options) {
         return false;
       }
       if (id === "dotnet-il" && options.dotnetIl === false) return false;
+      return true;
+    }
+    if (group === "python") {
+      if (!enablePython) return false;
+      if (id === "python-symbolic" && !options.pythonSymbolic && !only?.has("python-symbolic")) {
+        return false;
+      }
+      if (id === "python-bytecode" && options.pythonBytecode === false) return false;
       return true;
     }
     if (!enableJsTs && !only) return false;
@@ -798,8 +815,99 @@ export function runPerfLabScan(options) {
     }
   }
 
+  const wantPythonAst = shouldRun("python-ast", "python");
+  const wantPythonBytecode = shouldRun("python-bytecode", "python");
+  const wantPythonSymbolic = shouldRun("python-symbolic", "python");
+  let pythonMeta = null;
+
+  if (wantPythonAst || wantPythonBytecode || wantPythonSymbolic) {
+    const requestedPythonIds = [
+      ...(wantPythonAst ? ["python-ast"] : []),
+      ...(wantPythonBytecode ? ["python-bytecode"] : []),
+      ...(wantPythonSymbolic ? ["python-symbolic"] : []),
+    ];
+    onProgress?.({
+      phase: "tool:start",
+      id: requestedPythonIds[0],
+      group: "python",
+      completed: completedCount,
+      total: plannedCount,
+    });
+    const t0 = performance.now();
+    try {
+      const sidecar = runPythonSidecarScan({
+        rootDir,
+        include,
+        only: requestedPythonIds,
+        skip: options.skip ?? [],
+        pythonBin: options.pythonBin ?? null,
+        pythonBytecode: wantPythonBytecode,
+        pythonSymbolic: wantPythonSymbolic,
+        includeTests: Boolean(options.includeTests),
+        testsOnly: Boolean(options.testsOnly),
+      });
+      pythonMeta = {
+        available: sidecar.available,
+        source: sidecar.source ?? null,
+        pythonVersion: sidecar.pythonVersion ?? null,
+        filesScanned: sidecar.filesScanned,
+        reason: sidecar.reason ?? null,
+      };
+      for (const r of sidecar.runs) {
+        runs.push(r);
+        if (requestedPythonIds.includes(r.id)) {
+          completedCount++;
+          onProgress?.({
+            phase: "tool:done",
+            id: r.id,
+            group: "python",
+            completed: completedCount,
+            total: plannedCount,
+            count: r.count ?? 0,
+            ms: r.ms ?? 0,
+            error: r.error,
+          });
+        }
+      }
+      for (const f of sidecar.findings) {
+        rawFindings.push({
+          tool: f.tool,
+          rule: f.rule,
+          severity: normalizeSeverity(f.severity, f.score),
+          score: Math.min(98, f.score ?? 75),
+          file: f.file,
+          line: f.line ?? 1,
+          fn: f.fn ?? "<module>",
+          message: f.message,
+          fix: f.fix,
+        });
+      }
+    } catch (err) {
+      const ms = +(performance.now() - t0).toFixed(0);
+      const errMsg = String(err?.message ?? err);
+      for (const id of requestedPythonIds) {
+        completedCount++;
+        runs.push({ id, group: "python", status: "error", ms, count: 0, error: errMsg });
+        onProgress?.({
+          phase: "tool:done",
+          id,
+          group: "python",
+          completed: completedCount,
+          total: plannedCount,
+          count: 0,
+          ms,
+          error: errMsg,
+        });
+      }
+    }
+  } else {
+    for (const id of ["python-ast", "python-bytecode", "python-symbolic"]) {
+      runs.push({ id, group: "python", status: "skipped", ms: 0, count: 0 });
+    }
+  }
+
   const isTestFile = (relFile) =>
-    /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)(?:__tests__|tests?|testassets|e2e|fixtures|benchmarks?|microbenchmarks)\/)/i.test(
+    /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)(?:__tests__|tests?|testassets|e2e|fixtures|benchmarks?|microbenchmarks)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -900,6 +1008,7 @@ export function runPerfLabScan(options) {
     rootDir,
     profile: { ...profile, include, entry },
     ...(dotnetMeta ? { dotnet: dotnetMeta } : {}),
+    ...(pythonMeta ? { python: pythonMeta } : {}),
     runs,
     hotspots,
     summary: {
@@ -967,7 +1076,9 @@ export async function runFullPerfLabScan(options) {
   const lang = options.lang ?? "auto";
 
   const enableJsTs =
-    lang === "ts" || lang === "all" || (lang === "auto" && (profile.hasJsTs || !profile.hasDotnet));
+    lang === "ts" ||
+    lang === "all" ||
+    (lang === "auto" && (profile.hasJsTs || (!profile.hasDotnet && !profile.hasPython)));
 
   const symbolicOnly = Boolean(options.symbolicOnly);
   const runStatic = !symbolicOnly && !(only && only.size === 1 && only.has("symbolic-profiler"));
@@ -1185,7 +1296,7 @@ export function formatMarkdown(report, limit = 30) {
     `# perf-lab Audit Report`,
     ``,
     `- **Root:** \`${report.rootDir}\``,
-    `- **Stack:** include=\`${report.profile.include.join(",")}\` | React=\`${report.profile.hasReact}\` | TanStack Query=\`${report.profile.hasTanstackQuery}\`${report.profile.hasDotnet ? ` | .NET=\`true\`` : ""}${report.profile.entry ? ` | entry=\`${report.profile.entry}\`` : ""}`,
+    `- **Stack:** include=\`${report.profile.include.join(",")}\` | React=\`${report.profile.hasReact}\` | TanStack Query=\`${report.profile.hasTanstackQuery}\`${report.profile.hasDotnet ? ` | .NET=\`true\`` : ""}${report.profile.hasPython ? ` | Python=\`true\`` : ""}${report.profile.entry ? ` | entry=\`${report.profile.entry}\`` : ""}`,
     `- **Findings:** **${totalFindings}** (\`${bySeverity.critical}\` critical, \`${bySeverity.high}\` high, \`${bySeverity.medium}\` medium, \`${bySeverity.low}\` low)${baselinedCount ? ` — ${baselinedCount} baselined` : ""} in \`${totalMs} ms\``,
     ``,
   ];
@@ -1208,6 +1319,13 @@ export function formatMarkdown(report, limit = 30) {
   if (report.dotnet && report.dotnet.available === false) {
     lines.push(
       `> **Warning (.NET sidecar unavailable):** ${report.dotnet.reason || "perf-lab-dotnet sidecar binary not found"}`,
+      ``,
+    );
+  }
+
+  if (report.python && report.python.available === false) {
+    lines.push(
+      `> **Warning (Python sidecar unavailable):** ${report.python.reason || "perf-lab-python sidecar not found"}`,
       ``,
     );
   }
@@ -1280,13 +1398,19 @@ export function formatText(report, limit = 25) {
   const activeRuns = report.runs.filter((r) => r.status === "ok" && r.count > 0);
   const lines = [
     `perf-lab scan: ${report.rootDir}`,
-    `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.hasDotnet ? ` dotnet=true` : ""}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
+    `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.hasDotnet ? ` dotnet=true` : ""}${report.profile.hasPython ? ` python=true` : ""}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
     `  findings: ${totalFindings} (critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}, low=${bySeverity.low})${baselinedCount ? ` | baselined=${baselinedCount}` : ""} | ${totalMs}ms`,
   ];
 
   if (report.dotnet && report.dotnet.available === false) {
     lines.push(
       `  WARNING (.NET sidecar unavailable): ${report.dotnet.reason || "perf-lab-dotnet sidecar binary not found"}`,
+    );
+  }
+
+  if (report.python && report.python.available === false) {
+    lines.push(
+      `  WARNING (Python sidecar unavailable): ${report.python.reason || "perf-lab-python sidecar not found"}`,
     );
   }
 
