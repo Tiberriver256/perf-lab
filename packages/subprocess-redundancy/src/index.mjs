@@ -318,6 +318,13 @@ function classifyPathOp(callNode, sf) {
       opName = name;
       category = "readFile";
     } else if (EXISTS_FNS.has(name)) {
+      if (
+        (name === "access" || name === "accessSync") &&
+        callNode.arguments.length >= 2 &&
+        /\b(?:W_OK|X_OK)\b/.test(callNode.arguments[1].getText(sf))
+      ) {
+        return null;
+      }
       opName = name;
       category = "exists";
     } else if (MUTATE_FS_FNS.has(name)) {
@@ -338,6 +345,13 @@ function classifyPathOp(callNode, sf) {
         opName = `${recv}.${prop}`;
         category = "readFile";
       } else if (EXISTS_FNS.has(prop)) {
+        if (
+          (prop === "access" || prop === "accessSync") &&
+          callNode.arguments.length >= 2 &&
+          /\b(?:W_OK|X_OK)\b/.test(callNode.arguments[1].getText(sf))
+        ) {
+          return null;
+        }
         opName = `${recv}.${prop}`;
         category = "exists";
       } else if (MUTATE_FS_FNS.has(prop)) {

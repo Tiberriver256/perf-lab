@@ -115,7 +115,7 @@ function lineOf(sf, node) {
 
 function isNewlineSplitCall(node) {
   if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) return false;
-  if (node.expression.name.text !== "split" || node.arguments.length === 0) return false;
+  if (node.expression.name.text !== "split" || node.arguments.length !== 1) return false;
   const arg0 = node.arguments[0];
   if (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) {
     return arg0.text === "\n" || arg0.text === "\r\n";
@@ -249,6 +249,90 @@ function collectSmallConstArrays(sf, maxLen = 16) {
   return out;
 }
 
+function isSmallArrayLiteralReturnExpr(expr, maxLen = 8, depth = 0) {
+  if (!expr || depth > 4) return false;
+  const u = unwrapExpr(expr);
+  if (!u) return false;
+  if (ts.isArrayLiteralExpression(u)) {
+    return u.elements.length <= maxLen && !u.elements.some((el) => ts.isSpreadElement(el));
+  }
+  if (ts.isConditionalExpression(u)) {
+    return (
+      isSmallArrayLiteralReturnExpr(u.whenTrue, maxLen, depth + 1) &&
+      isSmallArrayLiteralReturnExpr(u.whenFalse, maxLen, depth + 1)
+    );
+  }
+  return false;
+}
+
+function fnAlwaysReturnsSmallArrayLiteral(fnNode, maxLen = 8) {
+  if (!fnNode || !fnNode.body) return false;
+  if (!ts.isBlock(fnNode.body)) {
+    return isSmallArrayLiteralReturnExpr(fnNode.body, maxLen);
+  }
+  let returnCount = 0;
+  let allSmall = true;
+  function walk(n) {
+    if (!n || !allSmall) return;
+    if (n !== fnNode.body && ts.isFunctionLike(n)) return;
+    if (ts.isReturnStatement(n)) {
+      returnCount++;
+      if (!n.expression || !isSmallArrayLiteralReturnExpr(n.expression, maxLen)) {
+        allSmall = false;
+      }
+      return;
+    }
+    ts.forEachChild(n, walk);
+  }
+  walk(fnNode.body);
+  return returnCount > 0 && allSmall;
+}
+
+function collectSmallArrayReturningFns(sf, maxLen = 8) {
+  const fnNames = new Set();
+  const unsafeFnNames = new Set();
+  const methodNames = new Set();
+  const unsafeMethodNames = new Set();
+
+  function record(name, isSmall, safeSet, unsafeSet) {
+    if (!name) return;
+    if (isSmall) {
+      if (!unsafeSet.has(name)) safeSet.add(name);
+    } else {
+      safeSet.delete(name);
+      unsafeSet.add(name);
+    }
+  }
+
+  function walk(n) {
+    if (ts.isFunctionDeclaration(n) && n.name && n.body) {
+      record(n.name.text, fnAlwaysReturnsSmallArrayLiteral(n, maxLen), fnNames, unsafeFnNames);
+    } else if (ts.isMethodDeclaration(n) && ts.isIdentifier(n.name) && n.body) {
+      record(
+        n.name.text,
+        fnAlwaysReturnsSmallArrayLiteral(n, maxLen),
+        methodNames,
+        unsafeMethodNames,
+      );
+    } else if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      n.initializer &&
+      (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))
+    ) {
+      record(
+        n.name.text,
+        fnAlwaysReturnsSmallArrayLiteral(n.initializer, maxLen),
+        fnNames,
+        unsafeFnNames,
+      );
+    }
+    ts.forEachChild(n, walk);
+  }
+  walk(sf);
+  return { fnNames, methodNames };
+}
+
 function isNewAbortController(expr) {
   const u = unwrapExpr(expr);
   return (
@@ -259,9 +343,21 @@ function isNewAbortController(expr) {
   );
 }
 
+function collectBindingIdentifiers(nameNode, out) {
+  if (!nameNode) return;
+  if (ts.isIdentifier(nameNode)) {
+    out.add(nameNode.text);
+  } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) {
+      if (ts.isBindingElement(el)) collectBindingIdentifiers(el.name, out);
+    }
+  }
+}
+
 /**
  * Returns true when `signal.addEventListener("abort", ...)` attaches to an
- * AbortSignal whose AbortController was instantiated locally in the same function.
+ * AbortSignal whose AbortController was instantiated locally in the same or
+ * an enclosing function scope (stopping if shadowed by an inner parameter/local).
  */
 function isOwnAbortSignal(addCallNode) {
   if (!ts.isPropertyAccessExpression(addCallNode.expression)) return false;
@@ -277,78 +373,124 @@ function isOwnAbortSignal(addCallNode) {
     return true;
   }
 
-  let fnScope = addCallNode.parent;
-  while (fnScope && !ts.isFunctionLike(fnScope) && !ts.isSourceFile(fnScope)) {
-    fnScope = fnScope.parent;
+  let targetSignal = null;
+  let targetController = null;
+  if (ts.isIdentifier(recv)) {
+    targetSignal = recv.text;
+  } else if (
+    ts.isPropertyAccessExpression(recv) &&
+    recv.name.text === "signal" &&
+    ts.isIdentifier(unwrapExpr(recv.expression))
+  ) {
+    targetController = unwrapExpr(recv.expression).text;
+  } else {
+    return false;
   }
-  if (!fnScope || ts.isSourceFile(fnScope)) return false;
 
-  const localControllers = new Set();
-  const localSignals = new Set();
+  let cur = addCallNode.parent;
+  while (cur && !ts.isSourceFile(cur)) {
+    if (ts.isFunctionLike(cur)) {
+      const fnScope = cur;
+      const paramNames = new Set();
+      for (const p of fnScope.parameters ?? []) {
+        collectBindingIdentifiers(p.name, paramNames);
+      }
+      if (
+        (targetSignal && paramNames.has(targetSignal)) ||
+        (targetController && paramNames.has(targetController))
+      ) {
+        return false;
+      }
 
-  function scanDecls(n) {
-    if (!n) return;
-    if (n !== fnScope && ts.isFunctionLike(n)) return;
-    if (ts.isVariableDeclaration(n) && n.initializer) {
-      const init = unwrapExpr(n.initializer);
-      if (isNewAbortController(init)) {
-        if (ts.isIdentifier(n.name)) {
-          localControllers.add(n.name.text);
-        } else if (ts.isObjectBindingPattern(n.name)) {
-          for (const el of n.name.elements) {
-            if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
-              const propName =
-                el.propertyName && ts.isIdentifier(el.propertyName)
-                  ? el.propertyName.text
-                  : el.name.text;
-              if (propName === "signal") localSignals.add(el.name.text);
+      const localControllers = new Set();
+      const localSignals = new Set();
+      const signalAliasToController = new Map();
+      const allLocalDecls = new Set();
+
+      function scanDecls(n) {
+        if (!n) return;
+        if (n !== fnScope && ts.isFunctionLike(n)) return;
+        if (ts.isVariableDeclaration(n)) {
+          collectBindingIdentifiers(n.name, allLocalDecls);
+          if (n.initializer) {
+            const init = unwrapExpr(n.initializer);
+            if (isNewAbortController(init)) {
+              if (ts.isIdentifier(n.name)) {
+                localControllers.add(n.name.text);
+              } else if (ts.isObjectBindingPattern(n.name)) {
+                for (const el of n.name.elements) {
+                  if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+                    const propName =
+                      el.propertyName && ts.isIdentifier(el.propertyName)
+                        ? el.propertyName.text
+                        : el.name.text;
+                    if (propName === "signal") localSignals.add(el.name.text);
+                  }
+                }
+              }
+            } else if (
+              ts.isPropertyAccessExpression(init) &&
+              init.name.text === "signal" &&
+              ts.isIdentifier(unwrapExpr(init.expression))
+            ) {
+              const ctrlName = unwrapExpr(init.expression).text;
+              if (ts.isIdentifier(n.name)) {
+                if (localControllers.has(ctrlName)) {
+                  localSignals.add(n.name.text);
+                } else {
+                  signalAliasToController.set(n.name.text, ctrlName);
+                }
+              }
+            } else if (ts.isIdentifier(init) && ts.isObjectBindingPattern(n.name)) {
+              const ctrlName = init.text;
+              for (const el of n.name.elements) {
+                if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+                  const propName =
+                    el.propertyName && ts.isIdentifier(el.propertyName)
+                      ? el.propertyName.text
+                      : el.name.text;
+                  if (propName === "signal") {
+                    if (localControllers.has(ctrlName)) {
+                      localSignals.add(el.name.text);
+                    } else {
+                      signalAliasToController.set(el.name.text, ctrlName);
+                    }
+                  }
+                }
+              }
+            } else if (
+              ts.isCallExpression(init) &&
+              ts.isPropertyAccessExpression(init.expression) &&
+              ts.isIdentifier(init.expression.expression) &&
+              init.expression.expression.text === "AbortSignal" &&
+              init.expression.name.text === "timeout" &&
+              ts.isIdentifier(n.name)
+            ) {
+              localSignals.add(n.name.text);
             }
           }
         }
-      } else if (
-        ts.isPropertyAccessExpression(init) &&
-        init.name.text === "signal" &&
-        ts.isIdentifier(unwrapExpr(init.expression)) &&
-        localControllers.has(unwrapExpr(init.expression).text)
-      ) {
-        if (ts.isIdentifier(n.name)) localSignals.add(n.name.text);
-      } else if (
-        ts.isIdentifier(init) &&
-        localControllers.has(init.text) &&
-        ts.isObjectBindingPattern(n.name)
-      ) {
-        for (const el of n.name.elements) {
-          if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
-            const propName =
-              el.propertyName && ts.isIdentifier(el.propertyName)
-                ? el.propertyName.text
-                : el.name.text;
-            if (propName === "signal") localSignals.add(el.name.text);
-          }
+        ts.forEachChild(n, scanDecls);
+      }
+      scanDecls(fnScope.body ?? fnScope);
+
+      if (targetSignal) {
+        if (localSignals.has(targetSignal)) return true;
+        if (signalAliasToController.has(targetSignal)) {
+          const aliasedCtrl = signalAliasToController.get(targetSignal);
+          if (localControllers.has(aliasedCtrl)) return true;
+          targetController = aliasedCtrl;
+          targetSignal = null;
+          if (paramNames.has(targetController) || allLocalDecls.has(targetController)) return false;
+        } else if (allLocalDecls.has(targetSignal)) {
+          return false;
         }
-      } else if (
-        ts.isCallExpression(init) &&
-        ts.isPropertyAccessExpression(init.expression) &&
-        ts.isIdentifier(init.expression.expression) &&
-        init.expression.expression.text === "AbortSignal" &&
-        init.expression.name.text === "timeout" &&
-        ts.isIdentifier(n.name)
-      ) {
-        localSignals.add(n.name.text);
+      } else if (targetController) {
+        if (localControllers.has(targetController)) return true;
+        if (allLocalDecls.has(targetController)) return false;
       }
     }
-    ts.forEachChild(n, scanDecls);
-  }
-  scanDecls(fnScope.body ?? fnScope);
-
-  if (ts.isIdentifier(recv) && localSignals.has(recv.text)) return true;
-  if (
-    ts.isPropertyAccessExpression(recv) &&
-    recv.name.text === "signal" &&
-    ts.isIdentifier(unwrapExpr(recv.expression)) &&
-    localControllers.has(unwrapExpr(recv.expression).text)
-  ) {
-    return true;
+    cur = cur.parent;
   }
   return false;
 }
@@ -410,11 +552,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   const sf = getCachedSourceFile(filePath, sourceText, scriptKindForFile(filePath));
   const findings = [];
   const smallConstArrays = collectSmallConstArrays(sf);
+  const smallArrayReturningFns = collectSmallArrayReturningFns(sf);
+  const isSmallArrayReturningCall = (expr) => {
+    const u = unwrapExpr(expr);
+    if (!u || !ts.isCallExpression(u)) return false;
+    if (ts.isIdentifier(u.expression)) {
+      return smallArrayReturningFns.fnNames.has(u.expression.text);
+    }
+    if (
+      ts.isPropertyAccessExpression(u.expression) &&
+      u.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+    ) {
+      return smallArrayReturningFns.methodNames.has(u.expression.name.text);
+    }
+    return false;
+  };
   const push = (rule, severity, node, message, fix) => {
     findings.push({
       rule,
       severity,
-      score: severity === "high" ? 75 : 50,
+      score: severity === "high" ? 75 : severity === "medium" ? 50 : 30,
       file: relPath,
       line: lineOf(sf, node),
       message,
@@ -641,7 +798,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       (node.expression.name.text === "push" || node.expression.name.text === "unshift")
     ) {
       for (const arg of node.arguments) {
-        if (ts.isSpreadElement(arg) && !isBoundedSmallArrayExpr(arg.expression, smallConstArrays)) {
+        if (
+          ts.isSpreadElement(arg) &&
+          !isBoundedSmallArrayExpr(arg.expression, smallConstArrays) &&
+          !isSmallArrayReturningCall(arg.expression)
+        ) {
           push(
             "spread-push-in-loop",
             "medium",
@@ -3600,7 +3761,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       return cur && ts.isIdentifier(cur) ? cur.text : null;
     };
 
-    const scanObjValuesInLoop = (n, loopLocals) => {
+    const scanObjValuesInLoop = (n, loopLocals, loopDepth = 0) => {
       if (!n) return;
 
       if (isLoopStmt(n)) {
@@ -3619,7 +3780,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           for (const d of n.initializer.declarations) collectBindingNames(d.name, nextLocals);
         }
         collectLocalVars(n.statement, nextLocals);
-        ts.forEachChild(n.statement, (c) => scanObjValuesInLoop(c, nextLocals));
+        ts.forEachChild(n.statement, (c) => scanObjValuesInLoop(c, nextLocals, loopDepth + 1));
         return;
       }
 
@@ -3642,7 +3803,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const scanMethod = n.expression.name.text;
           push(
             "object-values-find-in-loop",
-            "high",
+            loopDepth >= 2 ? "high" : "medium",
             n,
             `\`Object.${objMethod}(${objArg.getText(sf)}).${scanMethod}(...)\` inside a loop allocates a full array and linearly scans \`${objArg.getText(sf)}\` on every iteration (O(N*M)).`,
             "Build a `Map` index once before the loop and look up entries in O(1).",
@@ -3658,12 +3819,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
       ) {
         // First scan the receiver in the current loop context
-        scanObjValuesInLoop(n.expression.expression, loopLocals);
+        scanObjValuesInLoop(n.expression.expression, loopLocals, loopDepth);
         const cb = n.arguments[0];
         const nextLocals = new Set(loopLocals ?? []);
         for (const p of cb.parameters) collectBindingNames(p.name, nextLocals);
         collectLocalVars(cb.body, nextLocals);
-        scanObjValuesInLoop(cb.body, nextLocals);
+        scanObjValuesInLoop(cb.body, nextLocals, loopDepth + 1);
         return;
       }
 
@@ -3674,13 +3835,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isArrowFunction(n) ||
         ts.isMethodDeclaration(n)
       ) {
-        ts.forEachChild(n, (c) => scanObjValuesInLoop(c, null));
+        ts.forEachChild(n, (c) => scanObjValuesInLoop(c, null, 0));
         return;
       }
 
-      ts.forEachChild(n, (c) => scanObjValuesInLoop(c, loopLocals));
+      ts.forEachChild(n, (c) => scanObjValuesInLoop(c, loopLocals, loopDepth));
     };
-    scanObjValuesInLoop(sf, null);
+    scanObjValuesInLoop(sf, null, 0);
   }
 
   // -------------------------------------------------------------------------
@@ -11919,13 +12080,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const isIndexNamedArray =
             !isKnownNonArray && INDEX_VAR_RE.test(idxName) && !NON_ARRAY_RECV_RE.test(recvText);
           if (isExplicitArray || isIndexNamedArray) {
-            push(
-              "array-entries-destructure-in-for-of",
-              "medium",
-              node,
-              `\`for (const [${idxName}, ...] of ${recvText}.entries())\` allocates an iterator and a 2-element tuple per element.`,
-              `Use an indexed \`for (let ${idxName} = 0; ${idxName} < ${recvText}.length; ${idxName}++)\` loop to avoid per-iteration iterator and tuple allocations.`,
-            );
+            let hasAwaitInBody = false;
+            const checkAwait = (x) => {
+              if (!x || hasAwaitInBody || ts.isFunctionLike(x)) return;
+              if (ts.isAwaitExpression(x)) {
+                hasAwaitInBody = true;
+                return;
+              }
+              ts.forEachChild(x, checkAwait);
+            };
+            checkAwait(node.statement);
+            if (!hasAwaitInBody) {
+              push(
+                "array-entries-destructure-in-for-of",
+                "low",
+                node,
+                `\`for (const [${idxName}, ...] of ${recvText}.entries())\` allocates an iterator and a 2-element tuple per element.`,
+                `Use an indexed \`for (let ${idxName} = 0; ${idxName} < ${recvText}.length; ${idxName}++)\` loop to avoid per-iteration iterator and tuple allocations.`,
+              );
+            }
           }
         }
       }
@@ -14561,7 +14734,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ) {
           push(
             "string-splice-rewrite-in-loop",
-            "high",
+            loopDepth >= 2 ? "high" : "medium",
             node,
             `\`${node.left.text} = ${node.left.text}.slice(0, ...) + ... + ${node.left.text}.slice(...)\` copies the full string on every loop iteration, causing O(K * L) work.`,
             "Accumulate segments with a moving cursor (`result += text.slice(prevEnd, start) + replacement; prevEnd = end`) and append `text.slice(prevEnd)` once after the loop.",
@@ -16292,7 +16465,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const isAllCapsConstant = (expr) =>
       Boolean(ts.isIdentifier(expr) && /^[A-Z][A-Z0-9_]{1,}$/.test(expr.text));
 
-    const scanFilterIncludes = (node) => {
+    const scanFilterIncludes = (node, loopDepth = 0) => {
+      const nextLoopDepth =
+        isLoopStatement(node) || isLoopHofCall(node) ? loopDepth + 1 : loopDepth;
       if (
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
@@ -16347,7 +16522,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (hit) {
             push(
               "filter-array-includes",
-              "high",
+              loopDepth > 0 ? "high" : "medium",
               hit.node,
               `\`${hit.targetLabel}.${hit.method}(...)\` inside \`.filter()\` performs an O(N*M) linear scan on every element.`,
               `Convert \`${hit.targetLabel}\` to a \`Set\` before \`.filter()\` and use \`set.has(...)\` for O(1) lookups.`,
@@ -16355,9 +16530,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
         }
       }
-      ts.forEachChild(node, scanFilterIncludes);
+      if (ts.isFunctionLike(node) && !isLoopHofCall(node.parent)) {
+        ts.forEachChild(node, (c) => scanFilterIncludes(c, 0));
+      } else {
+        ts.forEachChild(node, (c) => scanFilterIncludes(c, nextLoopDepth));
+      }
     };
-    scanFilterIncludes(sf);
+    scanFilterIncludes(sf, 0);
   }
 
   // -------------------------------------------------------------------------
@@ -21679,7 +21858,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     sourceText.includes("...") &&
     (sourceText.includes("delete ") || sourceText.includes("Reflect.deleteProperty("))
   ) {
-    const scanCloneDelete = (node) => {
+    const DICT_ENV_VAR_RE = /\b(?:env|processEnv|headers|query|cookies|dict|map|record)\b/i;
+    const isDictOrEnvClone = (varName, objLit) => {
+      if (DICT_ENV_VAR_RE.test(varName)) return true;
+      for (const p of objLit.properties) {
+        if (ts.isSpreadAssignment(p)) {
+          const exprText = p.expression.getText(sf).trim();
+          if (/(?:\.env\b|^env$|^process\.env\b|\.headers\b)/i.test(exprText)) return true;
+        }
+      }
+      return false;
+    };
+    const scanCloneDelete = (node, enclosingInLoop = false) => {
       const isFn =
         ts.isFunctionDeclaration(node) ||
         ts.isFunctionExpression(node) ||
@@ -21687,11 +21877,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isMethodDeclaration(node);
       if (isFn && node.body) {
         const clonedVarPos = new Map(); // varName -> earliest spread-clone pos
-        const recordClone = (name, pos) => {
+        const recordClone = (name, pos, objLit) => {
+          if (isDictOrEnvClone(name, objLit)) return;
           const prev = clonedVarPos.get(name);
           if (prev === undefined || pos < prev) clonedVarPos.set(name, pos);
         };
         const findClones = (n) => {
+          if (n !== node.body && ts.isFunctionLike(n)) return;
           if (
             ts.isVariableDeclaration(n) &&
             ts.isIdentifier(n.name) &&
@@ -21699,7 +21891,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ts.isObjectLiteralExpression(n.initializer) &&
             n.initializer.properties.some((p) => ts.isSpreadAssignment(p))
           ) {
-            recordClone(n.name.text, n.getStart(sf));
+            recordClone(n.name.text, n.getStart(sf), n.initializer);
           }
           if (
             ts.isBinaryExpression(n) &&
@@ -21709,13 +21901,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ts.isObjectLiteralExpression(n.right) &&
             n.right.properties.some((p) => ts.isSpreadAssignment(p))
           ) {
-            recordClone(n.left.text, n.getStart(sf));
+            recordClone(n.left.text, n.getStart(sf), n.right);
           }
           ts.forEachChild(n, findClones);
         };
         findClones(node.body);
         if (clonedVarPos.size > 0) {
-          const findDeletes = (n) => {
+          const findDeletes = (n, inLoop = false) => {
+            if (n !== node.body && ts.isFunctionLike(n)) return;
+            const nextInLoop = inLoop || isLoopStatement(n) || isLoopHofCall(n);
             if (
               ts.isDeleteExpression(n) &&
               (ts.isElementAccessExpression(n.expression) ||
@@ -21726,7 +21920,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ) {
               push(
                 "v8-delete-on-cloned-object-dict-mode",
-                "high",
+                inLoop ? "medium" : "low",
                 n,
                 `Running \`delete\` on freshly cloned object \`${n.expression.expression.text}\` transitions it permanently to V8 slow dictionary mode (\`NameDictionary\`).`,
                 "Omit the excluded key while constructing the new object (or assign `undefined` / use a `Map`) so the object keeps V8 fast properties.",
@@ -21743,20 +21937,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ) {
               push(
                 "v8-delete-on-cloned-object-dict-mode",
-                "high",
+                inLoop ? "medium" : "low",
                 n,
                 `Calling \`Reflect.deleteProperty\` on freshly cloned object \`${n.arguments[0].text}\` transitions it permanently to V8 slow dictionary mode.`,
                 "Omit the excluded key while copying the object (or use a `Map`) so downstream readers stay in V8 fast-property mode.",
               );
             }
-            ts.forEachChild(n, findDeletes);
+            ts.forEachChild(n, (c) => findDeletes(c, nextInLoop));
           };
-          findDeletes(node.body);
+          findDeletes(node.body, enclosingInLoop);
         }
       }
-      ts.forEachChild(node, scanCloneDelete);
+      if (isLoopHofCall(node)) {
+        scanCloneDelete(node.expression, enclosingInLoop);
+        for (const arg of node.arguments) scanCloneDelete(arg, true);
+        return;
+      }
+      const childInLoop = isLoopStatement(node) ? true : isFn ? false : enclosingInLoop;
+      ts.forEachChild(node, (c) => scanCloneDelete(c, childInLoop));
     };
-    scanCloneDelete(sf);
+    scanCloneDelete(sf, false);
   }
 
   // -------------------------------------------------------------------------

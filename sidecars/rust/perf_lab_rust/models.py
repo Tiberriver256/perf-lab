@@ -29,6 +29,11 @@ def _is_non_prod_dir(dirname: str) -> bool:
         or low.endswith("_bench")
         or low.endswith("-test-utils")
         or low.endswith("_test_utils")
+        or low.endswith("-test-client")
+        or low.endswith("_test_client")
+        or low.endswith("-test-support")
+        or low.endswith("_test_support")
+        or low.endswith("-testing")
     )
 
 
@@ -103,7 +108,12 @@ class PathFilters:
         if any(_is_non_prod_dir(p) for p in parts[:-1]):
             return True
         name = parts[-1] if parts else ""
-        return name.endswith("_test.rs") or name.endswith("_tests.rs") or name == "tests.rs"
+        return (
+            name.endswith("_test.rs")
+            or name.endswith("_tests.rs")
+            or name.startswith("test_")
+            or name in {"tests.rs", "test_support.rs", "test_utils.rs", "test_helpers.rs"}
+        )
 
     @staticmethod
     def collect_rust_files(

@@ -267,3 +267,42 @@ export function ignoredDir(items: string[]) {
     },
   );
 });
+
+test("loop-invariant-call: skips TypeScript type predicates and statements after if (...) continue guards", () => {
+  withTempRepo(
+    {
+      "src/guards.ts": `
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value != null && typeof value === "object" && !Array.isArray(value);
+}
+
+function version(stat: { dev: number; ino: number }) {
+  return stat.dev + ":" + stat.ino;
+}
+
+export function scanEntries(
+  entries: Array<[string, unknown]>,
+  cfg: unknown,
+  target: { dev: number; ino: number },
+) {
+  const hits: string[] = [];
+  for (const [name, item] of entries) {
+    if (isObject(cfg) && Object.hasOwn(cfg, name)) continue;
+    if (!item) continue;
+    const v = version(target);
+    hits.push(name + ":" + v);
+  }
+  return hits;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeLoopHoist({ rootDir: dir });
+      assert.equal(
+        res.findings.length,
+        0,
+        `expected 0 findings for type predicate and continue-guarded call, got ${JSON.stringify(res.findings)}`,
+      );
+    },
+  );
+});

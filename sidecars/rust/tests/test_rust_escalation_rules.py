@@ -807,6 +807,140 @@ class TestEscalationRustRules(unittest.TestCase):
         """
         self.assertIn("rust-r1-powf-base10-in-loop", self._rules(compressor_process))
 
+    def test_zero_fp_regressions_from_codex_audit(self) -> None:
+        # 1. Unsorted enum/variant `.iter().enumerate().rev().find(...)` must NOT fire rev-linear-find-on-sorted
+        unsorted_rev_find = """
+        fn latest(items: &[Item]) -> Option<usize> {
+            items.iter().enumerate().rev().find_map(|(idx, item)| match item {
+                Item::Settings => Some(idx),
+                _ => None,
+            })
+        }
+        """
+        self.assertNotIn("rust-r5-rev-linear-find-on-sorted", self._rules(unsorted_rev_find))
+
+        # 2. `.chars().count()` followed by outer `value.to_string()` must NOT fire char-to-string-in-loop
+        truncate_helper = """
+        fn truncate_tag_value(value: &str, max: usize) -> String {
+            if value.chars().count() <= max {
+                return value.to_string();
+            }
+            value.chars().take(max).collect()
+        }
+        """
+        self.assertNotIn("rust-r5-char-to-string-in-loop", self._rules(truncate_helper))
+
+        # 3. `impl Drop` spawning async `.recv().await` task must NOT fire blocking-recv-in-drop
+        async_drop = """
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let mut rx = self.rx.take();
+                self.runtime.spawn(async move {
+                    if let Some(mut r) = rx {
+                        let _ = r.recv().await;
+                    }
+                });
+            }
+        }
+        """
+        self.assertNotIn("rust-t3-blocking-recv-in-drop", self._rules(async_drop))
+
+        # 4. Semaphore-bounded detached thread spawn must NOT fire uncapped spawn
+        bounded_spawn = """
+        fn run(permits: Arc<Semaphore>, state: Arc<State>) {
+            if let Some(permit) = permits.try_acquire_arc() {
+                let st = Arc::clone(&state);
+                let _ = std::thread::spawn(move || {
+                    let _permit = permit;
+                    use_state(&st);
+                });
+            }
+        }
+        """
+        self.assertNotIn("rust-t5-detached-thread-spawn-with-arc-state", self._rules(bounded_spawn))
+
+        # 5. Compile-time-bounded `&'static` registry must NOT fire static mutex leak
+        static_registry = """
+        static GAUGES: Mutex<Vec<&'static Gauge>> = Mutex::new(Vec::new());
+        fn register(g: &'static Gauge) {
+            GAUGES.lock().unwrap().push(g);
+        }
+        """
+        self.assertNotIn("rust-t5-unbounded-static-mutex-collection", self._rules(static_registry))
+
+        # 6. Loop-local fresh `Vec` calling `insert(0, _)` once per outer iteration must NOT fire O(N^2)
+        loop_local_insert0 = """
+        fn wrap_lines(lines: &[&str]) -> Vec<Vec<String>> {
+            let mut out = Vec::new();
+            for line in lines {
+                let mut words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+                words.insert(0, String::new());
+                out.push(words);
+            }
+            out
+        }
+        """
+        self.assertNotIn("rust-quad-vec-remove-or-insert-zero-in-loop", self._rules(loop_local_insert0))
+
+        # 7. `BTreeMap::new()` in loop (`.clear()` frees all nodes) must NOT fire local-collection-alloc
+        btreemap_in_loop = """
+        fn build(items: &[&str]) {
+            for item in items {
+                let mut m = std::collections::BTreeMap::new();
+                m.insert(*item, 1usize);
+                inspect(&m);
+            }
+        }
+        """
+        self.assertNotIn("rust-loop-local-collection-alloc", self._rules(btreemap_in_loop))
+
+        # 8. `Ordering` comparator with `left`/`right` must NOT fire duplicate-resampler-phase-call
+        comparator_fn = """
+        fn compare_tools(left: &Tool, right: &Tool, descs: &BTreeMap<String, String>) -> std::cmp::Ordering {
+            let l = namespace_name(left, descs);
+            let r = namespace_name(right, descs);
+            l.cmp(&r)
+        }
+        """
+        self.assertNotIn("rust-r2-duplicate-resampler-phase-call", self._rules(comparator_fn))
+
+        # 9. Probes split across match arms or different receivers (`prev.entries` vs `entries`) must NOT fire
+        split_probes = """
+        fn dispatch(req: Req, prev: &State, entries: &mut HashMap<u64, String>, id: u64) {
+            let _ = prev.entries.get(&id);
+            match req {
+                Req::A => { if entries.contains_key(&id) { return; } entries.insert(id, String::new()); }
+                Req::B => { let _ = entries.get(&id); }
+            }
+        }
+        """
+        self.assertNotIn("rust-r1-redundant-map-double-probe", self._rules(split_probes))
+
+        # 10. BufReader streaming `position` + `consume` must NOT fire quad-linear-find
+        bufreader_scan = """
+        fn scan(reader: &mut BufReader<File>) {
+            for _ in 0..10 {
+                while let Ok(buf) = reader.fill_buf() {
+                    if let Some(pos) = buf.iter().position(|b| *b == b'\\n') {
+                        reader.consume(pos + 1);
+                    }
+                }
+            }
+        }
+        """
+        self.assertNotIn("rust-quad-linear-find-in-loop", self._rules(bufreader_scan))
+
+        # 11. Cold `.map_err(|e| invalid_env(&format!(...)))` and `match Err(...)` must NOT fire format-alloc
+        cold_map_err = """
+        fn spawn_all(items: &[&str]) -> Result<(), String> {
+            for item in items {
+                do_work(item).map_err(|e| invalid_env(&format!("bad {item}: {e}")))?;
+            }
+            Ok(())
+        }
+        """
+        self.assertNotIn("rust-loop-format-alloc", self._rules(cold_map_err))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -97,9 +97,19 @@ def analyze_r2_rules(
                 )
 
         # 2) Duplicate stereo resampling call passing identical position to `left` and `right`
-        if b"left" in braw and b"right" in braw:
+        fn_sig = fraw[:260].decode("utf-8", errors="replace")
+        is_comparator_fn = (
+            "-> Ordering" in fn_sig
+            or "-> std::cmp::Ordering" in fn_sig
+            or "-> cmp::Ordering" in fn_sig
+            or fn_name.startswith("compare_")
+            or fn_name.startswith("cmp_")
+        )
+        if not is_comparator_fn and b"left" in braw and b"right" in braw:
             for m in DUP_STEREO_SAMPLE_RE.finditer(btxt):
                 callee, prefix, pos_var = m.group(1), m.group(2) or "", m.group(3)
+                if any(tok in callee.lower() for tok in ("name", "label", "cmp", "compare", "sort", "key")):
+                    continue
                 right_pat = (
                     rf"\b{re.escape(callee)}\s*\(\s*{re.escape(prefix)}(?:self\.)?right\s*,\s*{re.escape(pos_var)}\s*\)"
                 )

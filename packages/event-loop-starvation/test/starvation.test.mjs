@@ -38,3 +38,47 @@ test("flags spawnSync & sync FS in loops while skipping migrations and time-slic
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("ignores .github and require.main CLI scripts, evaluates loop headers at outer depth, and takes max across mutually exclusive branches", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "starvation-fp-"));
+  try {
+    fs.mkdirSync(path.join(dir, ".github", "actions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".github", "actions", "probe.cjs"),
+      `function main() { spawnSync("node", ["-v"]); }
+       main();`,
+    );
+    fs.writeFileSync(
+      path.join(dir, "standalone.cjs"),
+      `function main() { spawnSync("node", ["-v"]); }
+       if (require.main === module) main();`,
+    );
+    fs.writeFileSync(
+      path.join(dir, "app.ts"),
+      `import fs from "node:fs";
+       export function listOnce(dir: string) {
+         // readdirSync (40) is in header (depth 0), NOT depth 1 (80)
+         const names = [];
+         for (const f of fs.readdirSync(dir)) names.push(f);
+         return names;
+       }
+       export function exclusiveBranches(flag: boolean, p: string) {
+         if (!flag) {
+           fs.unlinkSync(p); // 35
+           return;
+         }
+         try {
+           fs.readFileSync(p, "utf8"); // 45
+         } catch {
+           fs.lstatSync(p); // 30
+           fs.unlinkSync(p); // 35 -> branch max 65 < 75
+         }
+       }`,
+    );
+
+    const res = analyzeStarvationSpans({ rootDir: dir });
+    assert.equal(res.findings.length, 0, `expected 0 FPs, got ${JSON.stringify(res.findings)}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

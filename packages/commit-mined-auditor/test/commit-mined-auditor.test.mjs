@@ -8320,3 +8320,125 @@ export function markScrollGood(list: HTMLElement) {
     },
   );
 });
+
+test("Codex audit FP guards and severity calibrations", () => {
+  withTempRepo(
+    {
+      "src/codex-fp-safe.ts": `
+export function firstHeaderBounded(text: string) {
+  return text.split("\\n", 1)[0];
+}
+
+export async function outerOwnAbortController() {
+  const controller = new AbortController();
+  const cancelled = new Promise<boolean>((resolve) =>
+    controller.signal.addEventListener("abort", () => resolve(false), { once: true }),
+  );
+  return cancelled;
+}
+
+export function scrubEnv(launch: { env: Record<string, string | undefined> }) {
+  const env = { ...launch.env };
+  for (const name of Object.keys(env)) {
+    if (name === "SECRET") delete env[name];
+  }
+  return env;
+}
+
+export class EventBuilder {
+  private smallEvents(x: string) {
+    if (!x) return [];
+    return [{ type: "ok", x }];
+  }
+  collect(items: string[]) {
+    const out: unknown[] = [];
+    for (const item of items) {
+      out.push(...this.smallEvents(item));
+    }
+    return out;
+  }
+}
+
+export async function asyncEntriesLoop(paths: string[], check: (p: string) => Promise<boolean>) {
+  for (const [i, p] of paths.entries()) {
+    if (!(await check(p))) return i;
+  }
+  return -1;
+}
+`,
+      "src/codex-severity.ts": `
+export function deleteOutsideLoop(src: { a?: number; b: number }) {
+  const copy = { ...src };
+  delete copy.a;
+  return copy;
+}
+
+export function deleteInsideLoop(items: Array<{ a?: number; b: number }>) {
+  return items.map((src) => {
+    const copy = { ...src };
+    delete copy.a;
+    return copy;
+  });
+}
+
+export function syncEntriesLoop(left: string[], right: string[]) {
+  for (const [i, a] of left.entries()) {
+    if (a !== right[i]) return i;
+  }
+  return -1;
+}
+
+export function singleFilterIncludes(a: string[], b: string[]) {
+  return a.filter((x) => b.includes(x));
+}
+
+export function singleObjFindInLoop(keys: string[], headers: Record<string, string>) {
+  for (const k of keys) {
+    Object.keys(headers).find((h) => h.toLowerCase() === k.toLowerCase());
+  }
+}
+
+export function singleStringSpliceInLoop(raw: string, edits: Array<[number, number, string]>) {
+  let out = raw;
+  for (const [s, e, rep] of edits) {
+    out = out.slice(0, s) + rep + out.slice(e);
+  }
+  return out;
+}
+
+export function shadowedAbortParam(signal: AbortSignal) {
+  const controller = new AbortController();
+  const run = (controller: AbortController) => {
+    controller.signal.addEventListener("abort", () => {});
+  };
+  return [controller, run, signal];
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const safeFindings = res.findings.filter((f) => f.file.endsWith("codex-fp-safe.ts"));
+      assert.equal(
+        safeFindings.length,
+        0,
+        `Expected 0 FPs on codex-fp-safe.ts, got: ${JSON.stringify(safeFindings)}`,
+      );
+
+      const sevFindings = res.findings.filter((f) => f.file.endsWith("codex-severity.ts"));
+      const byRule = (rule) => sevFindings.filter((f) => f.rule === rule);
+
+      const delFindings = byRule("v8-delete-on-cloned-object-dict-mode");
+      assert.equal(delFindings.length, 2);
+      assert.deepEqual(delFindings.map((f) => f.severity).toSorted(), ["low", "medium"]);
+
+      const entriesFindings = byRule("array-entries-destructure-in-for-of");
+      assert.equal(entriesFindings.length, 1);
+      assert.equal(entriesFindings[0].severity, "low");
+
+      assert.equal(byRule("filter-array-includes")[0]?.severity, "medium");
+      assert.equal(byRule("object-values-find-in-loop")[0]?.severity, "medium");
+      assert.equal(byRule("string-splice-rewrite-in-loop")[0]?.severity, "medium");
+      assert.equal(byRule("abort-signal-listener-leak").length, 1);
+    },
+  );
+});

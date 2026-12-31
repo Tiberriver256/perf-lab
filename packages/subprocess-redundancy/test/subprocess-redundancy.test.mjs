@@ -168,3 +168,39 @@ test("skips ignored directories and test/spec/d.ts files", () => {
     },
   );
 });
+
+test("duplicate-path-decode-or-stat: skips access/accessSync W_OK and X_OK permission checks while flagging F_OK or 1-arg access", () => {
+  withTempDir(
+    {
+      "src/perms.ts": `
+        import fs, { constants } from "node:fs";
+        import { readFile, access } from "node:fs/promises";
+
+        // SAFE: W_OK / X_OK check writability/executability, not mere existence
+        export async function readAndCheckWritable(file: string) {
+          const text = await readFile(file, "utf8");
+          await access(file, constants.W_OK);
+          return text;
+        }
+
+        export function readAndCheckExec(file: string) {
+          const text = fs.readFileSync(file, "utf8");
+          fs.accessSync(file, fs.constants.X_OK);
+          return text;
+        }
+
+        // BUG: 1-arg access and F_OK are existence checks redundant with readFile
+        export async function readAfterExistsCheck(file: string) {
+          await access(file, constants.F_OK);
+          return await readFile(file, "utf8");
+        }
+      `,
+    },
+    (dir) => {
+      const res = analyzeSubprocessRedundancy({ rootDir: dir });
+      const hits = res.findings.filter((f) => f.rule === "duplicate-path-decode-or-stat");
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0].fn, "readAfterExistsCheck");
+    },
+  );
+});

@@ -32,15 +32,116 @@ PAR_COLLECT_REDUCE_RE = re.compile(
 REV_FIND_MAP_RE = re.compile(
     r"\.iter\s*\(\s*\)\s*\.enumerate\s*\(\s*\)\s*\.rev\s*\(\s*\)\s*\.find(?:_map)?\s*\("
 )
-CHAR_RANGE_TO_STRING_RE = re.compile(
-    r"(?:\(\s*'[^']+'\s*\.\.=\s*'[^']+'\s*\)|\.chars\s*\(\s*\))[\s\S]{0,200}?\b([a-zA-Z_]\w*)\.to_string\s*\(\s*\)"
-)
+CHAR_RANGE_LITERAL_RE = re.compile(r"'[^'\\]'\s*\.\.=?\s*'[^'\\]'")
+ORDERING_CMP_RE = re.compile(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*(?:\(\))?)*\s*(?:<=|>=|<|>)\s*[a-zA-Z_]\w*")
+HELPER_CALL_RE = re.compile(r"(?:Self::|self\.)?([a-z_][a-z0-9_]{2,})\s*\(")
 FACE_PARSE_RE = re.compile(r"\b(?:ttf_parser::)?Face::parse\s*\(")
-RETAIN_PUSH_RE = re.compile(r"\.retain\s*\([\s\S]{0,360}?\.push\s*\(")
 
 
 def _nt(node: Node, src: bytes) -> str:
     return src[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _extract_binding_idents(node: Node, src: bytes) -> list[str]:
+    idents: list[str] = []
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if n.type == "identifier":
+            nm = _nt(n, src)
+            if nm != "_" and not nm[0].isupper():
+                idents.append(nm)
+        else:
+            stack.extend(reversed(n.children))
+    return idents
+
+
+def _has_char_to_string_in_body(body_node: Node, src: bytes) -> bool:
+    """Strict AST verification: only returns True when `.to_string()` is called on the
+    exact `char` loop/closure binding inside `.chars()` or `'a'..='z'` iteration."""
+    stack = [body_node]
+    while stack:
+        n = stack.pop()
+        nt = n.type
+        if nt == "for_expression":
+            pat = n.child_by_field_name("pattern")
+            val = n.child_by_field_name("value")
+            bd = n.child_by_field_name("body")
+            if pat is not None and val is not None and bd is not None:
+                vtxt = _nt(val, src).strip()
+                if vtxt.endswith(".chars()") or CHAR_RANGE_LITERAL_RE.search(vtxt):
+                    btxt = _nt(bd, src)
+                    for ident in _extract_binding_idents(pat, src):
+                        if re.search(rf"\b{re.escape(ident)}\.to_string\s*\(\s*\)", btxt):
+                            return True
+        elif nt == "call_expression":
+            fn_part = n.child_by_field_name("function")
+            args_part = n.child_by_field_name("arguments")
+            if fn_part is not None and args_part is not None and fn_part.type == "field_expression":
+                field_node = fn_part.child_by_field_name("field")
+                recv_node = fn_part.child_by_field_name("value")
+                if (
+                    field_node is not None
+                    and recv_node is not None
+                    and _nt(field_node, src) in {"map", "for_each", "filter_map", "flat_map", "try_for_each"}
+                ):
+                    rtxt = _nt(recv_node, src).strip()
+                    if rtxt.endswith(".chars()") or CHAR_RANGE_LITERAL_RE.search(rtxt):
+                        for ch in args_part.children:
+                            if ch.type == "closure_expression":
+                                params = ch.child_by_field_name("parameters")
+                                cbody = ch.child_by_field_name("body")
+                                if params is not None and cbody is not None:
+                                    cbtxt = _nt(cbody, src)
+                                    for ident in _extract_binding_idents(params, src):
+                                        if re.search(rf"\b{re.escape(ident)}\.to_string\s*\(\s*\)", cbtxt):
+                                            return True
+        stack.extend(n.children)
+    return False
+
+
+def _has_monotonic_rev_find(body_node: Node, src: bytes, fn_has_ord_cmp: set[str]) -> bool:
+    """Only match `.iter().enumerate().rev().find/find_map(...)` when the closure predicate
+    (or a directly called same-file helper) performs a monotonic ordering comparison against a
+    query key/variable (not unsorted enum/variant/equality or literal threshold checks)."""
+    stack = [body_node]
+    while stack:
+        n = stack.pop()
+        if n.type == "call_expression":
+            ntxt = _nt(n, src)
+            if REV_FIND_MAP_RE.search(ntxt):
+                fn_part = n.child_by_field_name("function")
+                args_part = n.child_by_field_name("arguments")
+                if fn_part is not None and args_part is not None and fn_part.type == "field_expression":
+                    field_node = fn_part.child_by_field_name("field")
+                    if field_node is not None and _nt(field_node, src) in {"find", "find_map"}:
+                        atxt = _nt(args_part, src)
+                        if "!=" in atxt or "||" in atxt:
+                            continue
+                        if ORDERING_CMP_RE.search(atxt):
+                            return True
+                        for hm in HELPER_CALL_RE.finditer(atxt):
+                            if hm.group(1) in fn_has_ord_cmp:
+                                return True
+        stack.extend(n.children)
+    return False
+
+
+def _has_retain_closure_push(body_node: Node, src: bytes) -> bool:
+    """Verify `.push(...)` actually occurs INSIDE the `.retain(...)` closure argument."""
+    stack = [body_node]
+    while stack:
+        n = stack.pop()
+        if n.type == "call_expression":
+            fn_part = n.child_by_field_name("function")
+            args_part = n.child_by_field_name("arguments")
+            if fn_part is not None and args_part is not None and fn_part.type == "field_expression":
+                field_node = fn_part.child_by_field_name("field")
+                if field_node is not None and _nt(field_node, src) == "retain":
+                    if b".push(" in src[args_part.start_byte : args_part.end_byte]:
+                        return True
+        stack.extend(n.children)
+    return False
 
 
 def analyze_r5_rules(
@@ -54,6 +155,24 @@ def analyze_r5_rules(
 ) -> list[Finding]:
     findings: list[Finding] = []
     seen: set[tuple[str, int]] = set()
+
+    # Pre-index same-file helpers that contain ordering comparisons (`<=`/`>=`/`<`/`>`)
+    fn_has_ord_cmp: set[str] = set()
+
+    def index_ord_helpers(n: Node) -> None:
+        if n.type in {"mod_item", "function_item"} and has_test_attr(n, source):
+            return
+        if n.type == "function_item":
+            nm = n.child_by_field_name("name")
+            bd = n.child_by_field_name("body")
+            if nm is not None and bd is not None:
+                btxt = _nt(bd, source)
+                if ORDERING_CMP_RE.search(btxt):
+                    fn_has_ord_cmp.add(_nt(nm, source))
+        for ch in n.children:
+            index_ord_helpers(ch)
+
+    index_ord_helpers(root)
 
     def emit(rule: str, severity: str, score: int, node: Node, fn_name: str, msg: str, fix: str) -> None:
         line = node.start_point[0] + 1
@@ -92,22 +211,22 @@ def analyze_r5_rules(
                     "Use Rayon `.fold(|| init, ...).reduce(|| init, ...)` (or per-thread accumulator) to cut peak RAM from O(M) to O(threads) and parallelize reduction.",
                 )
 
-        # 2) `.iter().enumerate().rev().find_map(...)` linear backwards scan on sorted slice
+        # 2) `.iter().enumerate().rev().find_map(...)` linear backwards scan on monotonic/sorted slice
         if b".rev()" in braw and (b".find_map(" in braw or b".find(" in braw):
-            if REV_FIND_MAP_RE.search(btxt):
+            if REV_FIND_MAP_RE.search(btxt) and _has_monotonic_rev_find(body, source, fn_has_ord_cmp):
                 emit(
                     "rust-r5-rev-linear-find-on-sorted",
                     "critical",
                     93,
                     fn_node,
                     fn_name,
-                    f"`{fn_name}` runs `.iter().enumerate().rev().find/find_map(...)` linearly from the end on every query",
+                    f"`{fn_name}` runs `.iter().enumerate().rev().find/find_map(...)` linearly from the end on a monotonic/sorted slice",
                     "Use `slice.partition_point(...)` for O(log N) lookup on monotonic/sorted timestamp or key slices.",
                 )
 
-        # 3) Per-character `ch.to_string()` inside `.chars()` or `('0'..='9')` iteration
-        if b".to_string()" in braw and (b".chars()" in braw or b"'0'..='9'" in braw):
-            if CHAR_RANGE_TO_STRING_RE.search(btxt):
+        # 3) Per-character `ch.to_string()` inside `.chars()` or char-range iteration
+        if b".to_string()" in braw and (b".chars()" in braw or b"..=" in braw or b".." in braw):
+            if _has_char_to_string_in_body(body, source):
                 emit(
                     "rust-r5-char-to-string-in-loop",
                     "high",
@@ -134,7 +253,7 @@ def analyze_r5_rules(
                 "Parse font metrics/tables once when loading the font binary (e.g., cache ASCII advance table + parsed metrics per FontId).",
             )
 
-    def walk(node: Node, fn_name: str, loop_depth: int, in_cold: bool) -> None:
+    def walk(node: Node, fn_name: str, loop_depth: int, in_cold: bool, in_while: bool) -> None:
         nt = node.type
         if nt in {"mod_item", "function_item"} and has_test_attr(node, source):
             return
@@ -150,30 +269,29 @@ def analyze_r5_rules(
 
         if nt in loop_nodes:
             next_depth = loop_depth + 1
+            next_while = in_while or nt == "while_expression"
             bd = node.child_by_field_name("body")
-            if bd is not None and not in_cold and next_depth >= 2:
+            if bd is not None and not in_cold and next_depth >= 2 and nt == "while_expression" and in_while:
                 braw = source[bd.start_byte : bd.end_byte]
-                if b".retain(" in braw and b".push(" in braw:
-                    btxt = braw.decode("utf-8", errors="replace")
-                    if RETAIN_PUSH_RE.search(btxt):
-                        if ("retain_bfs", cur_fn) not in seen:
-                            seen.add(("retain_bfs", cur_fn))
-                            emit(
-                                "rust-r5-retain-in-bfs-worklist",
-                                "critical",
-                                93,
-                                node,
-                                cur_fn,
-                                f"Nested worklist loop (depth {next_depth}) in `{cur_fn}` runs `.retain(...)` pushing neighbors per popped node (O(K^2))",
-                                "Index flagged cells in a flat grid/visited bitmap and inspect O(1) 8-connected neighbors directly.",
-                            )
+                if b".retain(" in braw and b".push(" in braw and _has_retain_closure_push(bd, source):
+                    if ("retain_bfs", cur_fn) not in seen:
+                        seen.add(("retain_bfs", cur_fn))
+                        emit(
+                            "rust-r5-retain-in-bfs-worklist",
+                            "critical",
+                            93,
+                            node,
+                            cur_fn,
+                            f"Nested `while` worklist loop (depth {next_depth}) in `{cur_fn}` runs `.retain(...)` pushing neighbors per popped node (O(K^2))",
+                            "Index nodes in a flat grid/adjacency structure or visited bitmap so neighbor expansion is O(1) instead of scanning all remaining nodes.",
+                        )
             for ch in node.children:
-                walk(ch, cur_fn, next_depth, in_cold)
+                walk(ch, cur_fn, next_depth, in_cold, next_while)
             return
 
         next_cold = in_cold or is_cold_node(node, source)
         for ch in node.children:
-            walk(ch, cur_fn, loop_depth, next_cold)
+            walk(ch, cur_fn, loop_depth, next_cold, in_while)
 
-    walk(root, "<module>", 0, False)
+    walk(root, "<module>", 0, False, False)
     return findings

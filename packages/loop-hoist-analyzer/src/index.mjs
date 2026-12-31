@@ -483,6 +483,7 @@ function collectPureSameFileFunctions(sf) {
   function isFnPure(fnNode, knownPureNames) {
     if (fnNode.asteriskToken) return false;
     if (fnNode.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return false;
+    if (fnNode.type && ts.isTypePredicateNode(fnNode.type)) return false;
 
     const locals = new Set();
     collectParamNames(fnNode, locals);
@@ -679,12 +680,36 @@ function isUnusedExpressionResult(expr) {
   return Boolean(cur.parent && ts.isExpressionStatement(cur.parent));
 }
 
+function statementContainsContinueGuard(stmt) {
+  if (!stmt) return false;
+  if (ts.isContinueStatement(stmt)) return true;
+  if (ts.isBlock(stmt) && stmt.statements.length > 0) {
+    return ts.isContinueStatement(stmt.statements[stmt.statements.length - 1]);
+  }
+  return false;
+}
+
 function isConditionallyGuardedInLoop(node, loopNode) {
   let prev = node;
   let cur = node.parent;
   while (cur && cur !== loopNode) {
     if (ts.isIfStatement(cur) && (cur.thenStatement === prev || cur.elseStatement === prev)) {
       return true;
+    }
+    if (ts.isBlock(cur)) {
+      const idx = cur.statements.indexOf(prev);
+      if (idx > 0) {
+        for (let i = 0; i < idx; i++) {
+          const prior = cur.statements[i];
+          if (
+            ts.isIfStatement(prior) &&
+            (statementContainsContinueGuard(prior.thenStatement) ||
+              statementContainsContinueGuard(prior.elseStatement))
+          ) {
+            return true;
+          }
+        }
+      }
     }
     if (ts.isConditionalExpression(cur) && (cur.whenTrue === prev || cur.whenFalse === prev)) {
       return true;

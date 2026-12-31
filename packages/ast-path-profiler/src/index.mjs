@@ -385,6 +385,61 @@ function detectSink(sf, node) {
   return null;
 }
 
+function areBranchStacksCompatible(stackA, stackB) {
+  if (!stackA || !stackB || stackA.length === 0 || stackB.length === 0) return true;
+  for (const a of stackA) {
+    for (const b of stackB) {
+      if (a.id === b.id && a.arm !== b.arm) return false;
+    }
+  }
+  return true;
+}
+
+function unwrapSimpleExpr(expr) {
+  let cur = expr;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isTypeAssertionExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isInUnconditionalExitStmt(targetNode, stopNode) {
+  let cur = targetNode;
+  while (cur && cur !== stopNode) {
+    if (ts.isReturnStatement(cur)) return true;
+    if (ts.isStatement(cur) && cur.parent && ts.isBlock(cur.parent)) {
+      const stmts = cur.parent.statements;
+      const idx = stmts.indexOf(cur);
+      if (idx >= 0 && idx + 1 < stmts.length) {
+        const next = stmts[idx + 1];
+        if (ts.isReturnStatement(next) || ts.isBreakStatement(next)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (
+      ts.isFunctionLike(cur) ||
+      ts.isForStatement(cur) ||
+      ts.isForOfStatement(cur) ||
+      ts.isForInStatement(cur) ||
+      ts.isWhileStatement(cur) ||
+      ts.isDoStatement(cur)
+    ) {
+      return false;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
 /**
  * Analyze a repository for 0-to-N-hop loop-to-sink performance paths.
  *
@@ -795,22 +850,81 @@ export function analyzeRepo(options) {
       return targets;
     }
 
+    let nextBranchId = 0;
+
     function walkBody(n, ctx) {
       if (n !== body && (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n))) return;
 
-      if (
-        ts.isForStatement(n) ||
-        ts.isForOfStatement(n) ||
-        ts.isForInStatement(n) ||
-        ts.isWhileStatement(n) ||
-        ts.isDoStatement(n)
-      ) {
+      if (ts.isIfStatement(n)) {
+        const id = ++nextBranchId;
+        walkBody(n.expression, ctx);
+        walkBody(n.thenStatement, {
+          ...ctx,
+          branchStack: [...ctx.branchStack, { id, arm: 0 }],
+        });
+        if (n.elseStatement) {
+          walkBody(n.elseStatement, {
+            ...ctx,
+            branchStack: [...ctx.branchStack, { id, arm: 1 }],
+          });
+        }
+        return;
+      }
+
+      if (ts.isSwitchStatement(n)) {
+        const id = ++nextBranchId;
+        walkBody(n.expression, ctx);
+        n.caseBlock.clauses.forEach((clause, armIdx) => {
+          walkBody(clause, {
+            ...ctx,
+            branchStack: [...ctx.branchStack, { id, arm: armIdx }],
+          });
+        });
+        return;
+      }
+
+      if (ts.isForOfStatement(n) || ts.isForInStatement(n)) {
         const loopKind = ts.SyntaxKind[n.kind];
+        walkBody(n.initializer, ctx);
+        walkBody(n.expression, ctx);
         const nextCtx = {
           ...ctx,
           loopDepth: ctx.loopDepth + 1,
           loopKind: ctx.loopKind ? `${ctx.loopKind}>${loopKind}` : loopKind,
           inImperativeLoop: true,
+          innermostLoopIsStateMachine: false,
+        };
+        walkBody(n.statement, nextCtx);
+        return;
+      }
+
+      if (ts.isForStatement(n)) {
+        const loopKind = ts.SyntaxKind[n.kind];
+        const isStateMachine = !n.initializer && !n.condition && !n.incrementor;
+        if (n.initializer) walkBody(n.initializer, ctx);
+        const nextCtx = {
+          ...ctx,
+          loopDepth: ctx.loopDepth + 1,
+          loopKind: ctx.loopKind ? `${ctx.loopKind}>${loopKind}` : loopKind,
+          inImperativeLoop: true,
+          innermostLoopIsStateMachine: isStateMachine,
+        };
+        if (n.condition) walkBody(n.condition, nextCtx);
+        if (n.incrementor) walkBody(n.incrementor, nextCtx);
+        walkBody(n.statement, nextCtx);
+        return;
+      }
+
+      if (ts.isWhileStatement(n) || ts.isDoStatement(n)) {
+        const loopKind = ts.SyntaxKind[n.kind];
+        const isStateMachine =
+          ts.isWhileStatement(n) && n.expression.kind === ts.SyntaxKind.TrueKeyword;
+        const nextCtx = {
+          ...ctx,
+          loopDepth: ctx.loopDepth + 1,
+          loopKind: ctx.loopKind ? `${ctx.loopKind}>${loopKind}` : loopKind,
+          inImperativeLoop: true,
+          innermostLoopIsStateMachine: isStateMachine,
         };
         ts.forEachChild(n, (c) => walkBody(c, nextCtx));
         return;
@@ -831,12 +945,21 @@ export function analyzeRepo(options) {
         ARRAY_LOOP_METHODS.has(n.expression.name.text)
       ) {
         const method = n.expression.name.text;
+        const recvExpr = unwrapSimpleExpr(n.expression.expression);
+        const isSmallArrayLiteral =
+          recvExpr &&
+          ts.isArrayLiteralExpression(recvExpr) &&
+          recvExpr.elements.length <= 4 &&
+          !recvExpr.elements.some((el) => ts.isSpreadElement(el));
         walkBody(n.expression.expression, ctx);
-        const nextCtx = {
-          ...ctx,
-          loopDepth: ctx.loopDepth + 1,
-          loopKind: ctx.loopKind ? `${ctx.loopKind}>.${method}` : `.${method}`,
-        };
+        const nextCtx = isSmallArrayLiteral
+          ? ctx
+          : {
+              ...ctx,
+              loopDepth: ctx.loopDepth + 1,
+              loopKind: ctx.loopKind ? `${ctx.loopKind}>.${method}` : `.${method}`,
+              innermostLoopIsStateMachine: false,
+            };
         for (const arg of n.arguments) walkBody(arg, nextCtx);
         return;
       }
@@ -856,25 +979,31 @@ export function analyzeRepo(options) {
           loopKind: ctx.loopKind,
           isAwaitInLoop: ctx.inImperativeLoop && ctx.inAwait,
           inTransaction: ctx.inTransaction,
+          branchStack: ctx.branchStack,
         });
       }
 
       if (ts.isCallExpression(n)) {
-        const targets = resolveCallTargets(n);
-        const line = getLine(sf, n);
-        const rawCall = n.expression.getText(sf).slice(0, 60);
-        for (const t of targets) {
-          fnObj.calls.push({
-            targetId: t.targetId,
-            confidence: t.confidence,
-            line,
-            rawCall,
-            inLoop: ctx.loopDepth > 0,
-            loopDepth: ctx.loopDepth,
-            loopKind: ctx.loopKind,
-            isAwaitInLoop: ctx.inImperativeLoop && ctx.inAwait,
-            inTransaction: ctx.inTransaction,
-          });
+        const skipStateMachineExitCall =
+          ctx.innermostLoopIsStateMachine && isInUnconditionalExitStmt(n, body);
+        if (!skipStateMachineExitCall) {
+          const targets = resolveCallTargets(n);
+          const line = getLine(sf, n);
+          const rawCall = n.expression.getText(sf).slice(0, 60);
+          for (const t of targets) {
+            fnObj.calls.push({
+              targetId: t.targetId,
+              confidence: t.confidence,
+              line,
+              rawCall,
+              inLoop: ctx.loopDepth > 0,
+              loopDepth: ctx.loopDepth,
+              loopKind: ctx.loopKind,
+              isAwaitInLoop: ctx.inImperativeLoop && ctx.inAwait,
+              inTransaction: ctx.inTransaction,
+              branchStack: ctx.branchStack,
+            });
+          }
         }
       }
 
@@ -885,8 +1014,10 @@ export function analyzeRepo(options) {
       loopDepth: 0,
       loopKind: "",
       inImperativeLoop: false,
+      innermostLoopIsStateMachine: false,
       inAwait: false,
       inTransaction: false,
+      branchStack: [],
     });
   }
 
@@ -1035,7 +1166,7 @@ export function analyzeRepo(options) {
       const nextFn = functions.get(call.targetId);
       if (!nextFn) continue;
 
-      if (call.inLoop) {
+      if (call.inLoop && fnObj.id !== nextFn.id) {
         const visited = new Set([fnObj.id, nextFn.id]);
         const hops = [
           {
@@ -1055,10 +1186,14 @@ export function analyzeRepo(options) {
           call.loopDepth,
           call.isAwaitInLoop,
           call.inTransaction,
-          fnObj.id === nextFn.id,
+          false,
         );
       } else if (nextFn.id === fnObj.id) {
+        // For self-recursion (including inside loops), only record direct sinks of fnObj
+        // that are branch-compatible with the recursive call — never re-traverse unrelated
+        // sibling branches of fnObj with stacked loopDepth + isRecursive bonus.
         for (const sink of fnObj.sinks) {
+          if (!areBranchStacksCompatible(call.branchStack, sink.branchStack)) continue;
           recordPath(
             fnObj,
             [
@@ -1066,16 +1201,16 @@ export function analyzeRepo(options) {
                 fromFn: fnObj,
                 toFn: fnObj,
                 line: call.line,
-                inLoop: false,
-                loopKind: "recursion",
+                inLoop: call.inLoop,
+                loopKind: call.inLoop ? call.loopKind : "recursion",
                 confidence: call.confidence,
               },
             ],
             sink,
-            1 + sink.loopDepth,
+            (call.inLoop ? call.loopDepth : 1) + sink.loopDepth,
             call.isAwaitInLoop || sink.isAwaitInLoop,
             call.inTransaction || sink.inTransaction,
-            true,
+            !call.inLoop,
           );
         }
       }

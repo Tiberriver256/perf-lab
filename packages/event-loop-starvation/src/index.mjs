@@ -14,6 +14,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "generated",
   "coverage",
   ".git",
+  ".github",
   "fixtures",
   "testing",
   "cli",
@@ -51,6 +52,8 @@ const SYNC_WEIGHTS = {
   scryptSync: 90,
 };
 
+const ARRAY_LOOP_METHODS = new Set(["map", "forEach", "filter", "flatMap", "reduce"]);
+
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -72,6 +75,28 @@ function getLine(sf, node) {
   return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 }
 
+function isStandaloneCliScript(text) {
+  if (/\brequire\.main\s*===\s*module\b/.test(text)) return true;
+  if (text.startsWith("#!") && /\b(?:function\s+main|main\s*\(\s*\))/.test(text)) return true;
+  return false;
+}
+
+function stmtAlwaysExits(stmt) {
+  if (!stmt) return false;
+  if (
+    ts.isReturnStatement(stmt) ||
+    ts.isThrowStatement(stmt) ||
+    ts.isBreakStatement(stmt) ||
+    ts.isContinueStatement(stmt)
+  ) {
+    return true;
+  }
+  if (ts.isBlock(stmt) && stmt.statements.length > 0) {
+    return stmtAlwaysExits(stmt.statements[stmt.statements.length - 1]);
+  }
+  return false;
+}
+
 /**
  * Static event-loop starvation span analyzer for long-running server/daemon/UI processes.
  * Automatically excludes CLI/scripts/migration/shutdown paths and time-sliced loops
@@ -91,6 +116,7 @@ export function analyzeStarvationSpans(options) {
 
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
+    if (isStandaloneCliScript(text)) continue;
     if (!/(Sync\b|JSON\.stringify|JSON\.parse|getBoundingClientRect|getComputedStyle)/.test(text))
       continue;
     const sf = getCachedSourceFile(
@@ -106,67 +132,190 @@ export function analyzeStarvationSpans(options) {
       // Skip functions that explicitly time-slice via setImmediate / yieldToEventLoop / scheduler.yield
       if (/\b(setImmediate|yieldToEventLoop|yieldThread|scheduler\.yield)\b/.test(bodyText)) return;
 
-      let score = 0;
-      const sinks = [];
+      const hasDomWrite =
+        /\.(setAttribute|removeAttribute|classList\.(?:add|remove|toggle)|style\.(?!opacity\b|transform\b|backgroundColor\b|color\b|visibility\b|pointerEvents\b|cursor\b|zIndex\b))/.test(
+          bodyText,
+        );
+
+      function walkStatements(stmts, startIdx, loopDepth) {
+        let score = 0;
+        const sinks = [];
+        for (let i = startIdx; i < stmts.length; i++) {
+          const st = stmts[i];
+          if (ts.isIfStatement(st) && !st.elseStatement && stmtAlwaysExits(st.thenStatement)) {
+            const cond = walk(st.expression, loopDepth);
+            const thenRes = walk(st.thenStatement, loopDepth);
+            const fallthrough = walkStatements(stmts, i + 1, loopDepth);
+            const picked = thenRes.score >= fallthrough.score ? thenRes : fallthrough;
+            return {
+              score: score + cond.score + picked.score,
+              sinks: [...sinks, ...cond.sinks, ...picked.sinks],
+            };
+          }
+          const res = walk(st, loopDepth);
+          score += res.score;
+          sinks.push(...res.sinks);
+        }
+        return { score, sinks };
+      }
 
       function walk(n, loopDepth) {
-        if (n !== fnNode.body && ts.isFunctionLike(n)) return;
-        const isLoop =
-          ts.isForStatement(n) ||
-          ts.isForOfStatement(n) ||
-          ts.isForInStatement(n) ||
-          ts.isWhileStatement(n) ||
-          (ts.isCallExpression(n) &&
-            ts.isPropertyAccessExpression(n.expression) &&
-            ["map", "forEach", "filter", "flatMap", "reduce"].includes(n.expression.name.text));
-        const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+        if (!n) return { score: 0, sinks: [] };
+        if (n !== fnNode.body && ts.isFunctionLike(n)) return { score: 0, sinks: [] };
+
+        if (ts.isBlock(n)) {
+          return walkStatements(n.statements, 0, loopDepth);
+        }
+
+        if (ts.isIfStatement(n)) {
+          const cond = walk(n.expression, loopDepth);
+          const thenRes = walk(n.thenStatement, loopDepth);
+          const elseRes = n.elseStatement
+            ? walk(n.elseStatement, loopDepth)
+            : { score: 0, sinks: [] };
+          const picked = thenRes.score >= elseRes.score ? thenRes : elseRes;
+          return {
+            score: cond.score + picked.score,
+            sinks: [...cond.sinks, ...picked.sinks],
+          };
+        }
+
+        if (ts.isConditionalExpression(n)) {
+          const cond = walk(n.condition, loopDepth);
+          const whenTrue = walk(n.whenTrue, loopDepth);
+          const whenFalse = walk(n.whenFalse, loopDepth);
+          const picked = whenTrue.score >= whenFalse.score ? whenTrue : whenFalse;
+          return {
+            score: cond.score + picked.score,
+            sinks: [...cond.sinks, ...picked.sinks],
+          };
+        }
+
+        if (ts.isTryStatement(n)) {
+          const tryRes = walk(n.tryBlock, loopDepth);
+          const catchRes = n.catchClause
+            ? walk(n.catchClause.block, loopDepth)
+            : { score: 0, sinks: [] };
+          const finallyRes = n.finallyBlock
+            ? walk(n.finallyBlock, loopDepth)
+            : { score: 0, sinks: [] };
+          const body = tryRes.score >= catchRes.score ? tryRes : catchRes;
+          return {
+            score: body.score + finallyRes.score,
+            sinks: [...body.sinks, ...finallyRes.sinks],
+          };
+        }
+
+        if (ts.isSwitchStatement(n)) {
+          const exprRes = walk(n.expression, loopDepth);
+          let best = { score: 0, sinks: [] };
+          for (const clause of n.caseBlock.clauses) {
+            const cRes = walkStatements(clause.statements, 0, loopDepth);
+            if (cRes.score > best.score) best = cRes;
+          }
+          return {
+            score: exprRes.score + best.score,
+            sinks: [...exprRes.sinks, ...best.sinks],
+          };
+        }
+
+        if (ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+          const initRes = walk(n.initializer, loopDepth);
+          const exprRes = walk(n.expression, loopDepth);
+          const bodyRes = walk(n.statement, loopDepth + 1);
+          return {
+            score: initRes.score + exprRes.score + bodyRes.score,
+            sinks: [...initRes.sinks, ...exprRes.sinks, ...bodyRes.sinks],
+          };
+        }
+
+        if (ts.isForStatement(n)) {
+          const initRes = n.initializer ? walk(n.initializer, loopDepth) : { score: 0, sinks: [] };
+          const condRes = n.condition ? walk(n.condition, loopDepth + 1) : { score: 0, sinks: [] };
+          const incRes = n.incrementor
+            ? walk(n.incrementor, loopDepth + 1)
+            : { score: 0, sinks: [] };
+          const bodyRes = walk(n.statement, loopDepth + 1);
+          return {
+            score: initRes.score + condRes.score + incRes.score + bodyRes.score,
+            sinks: [...initRes.sinks, ...condRes.sinks, ...incRes.sinks, ...bodyRes.sinks],
+          };
+        }
+
+        if (ts.isWhileStatement(n) || ts.isDoStatement(n)) {
+          const exprRes = walk(n.expression, loopDepth + 1);
+          const bodyRes = walk(n.statement, loopDepth + 1);
+          return {
+            score: exprRes.score + bodyRes.score,
+            sinks: [...exprRes.sinks, ...bodyRes.sinks],
+          };
+        }
+
+        let score = 0;
+        const sinks = [];
 
         if (ts.isCallExpression(n)) {
+          const isHofLoop =
+            ts.isPropertyAccessExpression(n.expression) &&
+            ARRAY_LOOP_METHODS.has(n.expression.name.text);
+          if (isHofLoop) {
+            const recvRes = walk(n.expression.expression, loopDepth);
+            score += recvRes.score;
+            sinks.push(...recvRes.sinks);
+            for (const arg of n.arguments) {
+              const argRes = walk(arg, loopDepth + 1);
+              score += argRes.score;
+              sinks.push(...argRes.sinks);
+            }
+            return { score, sinks };
+          }
+
           const prop = ts.isPropertyAccessExpression(n.expression)
             ? n.expression.name.text
             : ts.isIdentifier(n.expression)
               ? n.expression.text
               : "";
           if (SYNC_WEIGHTS[prop]) {
-            const w = SYNC_WEIGHTS[prop] * (nextDepth > 0 ? 1 + nextDepth : 1);
+            const w = SYNC_WEIGHTS[prop] * (loopDepth > 0 ? 1 + loopDepth : 1);
             score += w;
-            sinks.push({ sink: prop, line: getLine(sf, n), loopDepth: nextDepth, weight: w });
+            sinks.push({ sink: prop, line: getLine(sf, n), loopDepth, weight: w });
           } else if (
-            nextDepth >= 1 &&
+            loopDepth >= 1 &&
             ts.isPropertyAccessExpression(n.expression) &&
             n.expression.expression.getText(sf) === "JSON" &&
             (prop === "parse" || prop === "stringify")
           ) {
-            const w = 25 * nextDepth;
+            const w = 25 * loopDepth;
             score += w;
             sinks.push({
               sink: `JSON.${prop}`,
               line: getLine(sf, n),
-              loopDepth: nextDepth,
+              loopDepth,
               weight: w,
             });
           } else if (prop === "getBoundingClientRect" || prop === "getComputedStyle") {
-            const hasDomWrite =
-              /\.(setAttribute|removeAttribute|classList\.(?:add|remove|toggle)|style\.(?!opacity\b|transform\b|backgroundColor\b|color\b|visibility\b|pointerEvents\b|cursor\b|zIndex\b))/.test(
-                bodyText,
-              );
-            if (nextDepth >= 1 && hasDomWrite) {
-              const w = 80 * nextDepth;
+            if (loopDepth >= 1 && hasDomWrite) {
+              const w = 80 * loopDepth;
               score += w;
               sinks.push({
                 sink: `${prop}(layout-thrash)`,
                 line: getLine(sf, n),
-                loopDepth: nextDepth,
+                loopDepth,
                 weight: w,
               });
             }
           }
         }
 
-        ts.forEachChild(n, (c) => walk(c, nextDepth));
+        ts.forEachChild(n, (c) => {
+          const r = walk(c, loopDepth);
+          score += r.score;
+          sinks.push(...r.sinks);
+        });
+        return { score, sinks };
       }
 
-      walk(fnNode.body, 0);
+      const { score, sinks } = walk(fnNode.body, 0);
 
       if (score >= minScore && sinks.length > 0) {
         findings.push({

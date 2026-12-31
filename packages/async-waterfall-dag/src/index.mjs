@@ -176,9 +176,83 @@ function collectDestructuringAssignNames(lhs, out) {
   }
 }
 
+function unwrapExpr(expr) {
+  let cur = expr;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isTypeAssertionExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isTinyStaticIterable(expr) {
+  const u = unwrapExpr(expr);
+  if (!u) return false;
+  if (ts.isArrayLiteralExpression(u)) {
+    return u.elements.length <= 2 && !u.elements.some((el) => ts.isSpreadElement(el));
+  }
+  if (
+    ts.isNewExpression(u) &&
+    ts.isIdentifier(u.expression) &&
+    u.expression.text === "Set" &&
+    u.arguments &&
+    u.arguments.length === 1
+  ) {
+    const arg0 = unwrapExpr(u.arguments[0]);
+    if (
+      arg0 &&
+      ts.isArrayLiteralExpression(arg0) &&
+      arg0.elements.length <= 2 &&
+      !arg0.elements.some((el) => ts.isSpreadElement(el))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const MUTATING_HELPER_RE = /^(?:merge|apply|accumulate|assign)/i;
+const LOCAL_FS_META_CALL_RE = /(?:^|\.)(?:stat|lstat|fstat|realpath|access)$/;
+
+function collectLocalFsMetaOnlyFns(sf) {
+  const metaFns = new Set();
+  function checkFn(fnNode, name) {
+    if (!fnNode.body || !name) return;
+    const awaits = [];
+    findAwaitExpressions(fnNode.body, awaits);
+    if (awaits.length === 0) return;
+    const allMeta = awaits.every((a) =>
+      LOCAL_FS_META_CALL_RE.test(getAwaitCalleeText(a.expression, sf)),
+    );
+    if (allMeta) metaFns.add(name);
+  }
+  function walk(n) {
+    if (ts.isFunctionDeclaration(n) && n.name) checkFn(n, n.name.text);
+    else if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      n.initializer &&
+      ts.isFunctionLike(n.initializer)
+    ) {
+      checkFn(n.initializer, n.name.text);
+    }
+    ts.forEachChild(n, walk);
+  }
+  walk(sf);
+  return metaFns;
+}
+
 /**
  * Returns true if the loop reads AND reassigns any variable declared outside
- * the loop (loop-carried accumulator/state like `state = await apply(state, step)`).
+ * the loop (loop-carried accumulator/state like `state = await apply(state, step)`),
+ * or passes an outer-declared collection to a mutating helper (`merge*`, `apply*`,
+ * `accumulate*`, `assign*`).
  */
 function hasLoopCarriedState(forOfNode) {
   const loopDeclared = new Set();
@@ -190,6 +264,7 @@ function hasLoopCarriedState(forOfNode) {
 
   const assigned = new Set();
   const reads = new Set();
+  const mutatedByHelper = new Set();
 
   function walk(n) {
     if (!n || ts.isFunctionLike(n)) return;
@@ -197,6 +272,19 @@ function hasLoopCarriedState(forOfNode) {
       collectBindingNames(n.name, loopDeclared);
       if (n.initializer) walk(n.initializer);
       return;
+    }
+    if (ts.isCallExpression(n) && n.arguments.length > 0) {
+      const calleeName = ts.isIdentifier(n.expression)
+        ? n.expression.text
+        : ts.isPropertyAccessExpression(n.expression)
+          ? n.expression.name.text
+          : "";
+      if (MUTATING_HELPER_RE.test(calleeName)) {
+        const arg0 = unwrapExpr(n.arguments[0]);
+        if (arg0 && ts.isIdentifier(arg0)) {
+          mutatedByHelper.add(arg0.text);
+        }
+      }
     }
     if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
       if (n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
@@ -243,6 +331,11 @@ function hasLoopCarriedState(forOfNode) {
 
   for (const name of assigned) {
     if (!loopDeclared.has(name) && reads.has(name)) {
+      return true;
+    }
+  }
+  for (const name of mutatedByHelper) {
+    if (!loopDeclared.has(name)) {
       return true;
     }
   }
@@ -358,6 +451,7 @@ export function analyzeAsyncWaterfalls(options) {
       file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
     );
     const relFile = path.relative(rootDir, file);
+    const localFsMetaFns = collectLocalFsMetaOnlyFns(sf);
 
     function visit(node, fnName) {
       let currentFn = fnName;
@@ -404,9 +498,18 @@ export function analyzeAsyncWaterfalls(options) {
           );
           if (eligible.length >= minIndependentAwaits) {
             const anyMut = eligible.some((e) => e.isMutating);
+            const isLocalFsMetaPair =
+              eligible.length === 2 &&
+              eligible.every((e) =>
+                e.awaits.every((a) => {
+                  const callee = getAwaitCalleeText(a.expression, sf);
+                  return LOCAL_FS_META_CALL_RE.test(callee) || localFsMetaFns.has(callee);
+                }),
+              );
+            const baseScore = 50 + eligible.length * 15 - (anyMut ? 20 : 0);
             findings.push({
               kind: "sequential-await-waterfall",
-              score: 50 + eligible.length * 15 - (anyMut ? 20 : 0),
+              score: isLocalFsMetaPair ? 55 : baseScore,
               file: relFile,
               fn: currentFn,
               line: eligible[0].line,
@@ -449,7 +552,7 @@ export function analyzeAsyncWaterfalls(options) {
       }
 
       // 2. Independent for-of { await ... } loops
-      if (ts.isForOfStatement(node)) {
+      if (ts.isForOfStatement(node) && !isTinyStaticIterable(node.expression)) {
         const awaits = [];
         findAwaitExpressions(node.statement, awaits);
         if (awaits.length > 0) {
@@ -463,9 +566,9 @@ export function analyzeAsyncWaterfalls(options) {
             (a) => !IO_BOUNDARY_RE.test(getAwaitCalleeText(a.expression, sf)),
           );
           const bodyText = node.statement.getText(sf);
-          // Skip loops that break/return early (sequential search), have unknown/mutating awaits,
+          // Skip loops that break/return/throw early (sequential search/validation), have unknown/mutating awaits,
           // or carry state across iterations (e.g. `state = await apply(state, step)`).
-          const hasEarlyExit = /\b(break|return)\b/.test(bodyText);
+          const hasEarlyExit = /\b(break|return|throw)\b/.test(bodyText);
           const carriesState = hasLoopCarriedState(node);
           if (
             ioAwaits.length > 0 &&

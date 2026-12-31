@@ -21,6 +21,11 @@ COLD_CALLEE_SUBSTRS = (
     "Err",
     "ok_or_else",
     "ok_or",
+    "with_context",
+    "context",
+    "map_err",
+    "format_err",
+    "expect",
     "panic",
     "unreachable",
     "unimplemented",
@@ -31,6 +36,11 @@ COLD_CALLEE_SUBSTRS = (
     "assert",
     "tracing::",
     "log::",
+    "log_line",
+    "report",
+    "record_load_failure",
+    "add_error_message",
+    "add_info_message",
     "warn",
     "error",
     "invalid",
@@ -39,7 +49,7 @@ COLD_CALLEE_SUBSTRS = (
     "SolidError",
 )
 COLLECTION_NEW_RE = re.compile(
-    r"\b(?:std::collections::)?(HashMap|HashSet|BTreeMap|BTreeSet)::new\s*\(\s*\)"
+    r"^(?:[a-zA-Z0-9_:]+::)?(HashMap|HashSet|FxHashMap|FxHashSet|AHashMap|AHashSet|IndexMap|IndexSet)::new\s*\(\s*\)$"
 )
 VEC_NEW_RE = re.compile(r"\bVec::new\s*\(\s*\)")
 DEFAULT_HASHER_RE = re.compile(r"\b(?:std::collections::hash_map::)?DefaultHasher::new\s*\(\s*\)")
@@ -113,6 +123,7 @@ DETACHED_THREAD_RE = re.compile(
 )
 ZERO_RESIZE_RE = re.compile(r"\b([a-zA-Z_]\w*)\.resize\s*\([^,]+,\s*(?:0(?:u8|u16|u32|u64|usize|f32|f64)?|0\.0)\s*\)")
 SCROLL_SMALL_RANGE_RE = re.compile(r"for\s+\w+\s+in\s+0\s*\.\.=?\s*\d+\b")
+SYNC_RECV_RE = re.compile(r"\.recv\s*\(\s*\)(?!\s*\.await\b)")
 
 
 def _get_parser() -> Parser:
@@ -124,6 +135,74 @@ def _get_parser() -> Parser:
 
 def _node_text(node: Node, src: bytes) -> str:
     return src[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _is_small_const_array_loop(loop_node: Node, src: bytes) -> bool:
+    if loop_node.type != "for_expression":
+        return False
+    val = loop_node.child_by_field_name("value")
+    if val is None:
+        return False
+    vtxt = _node_text(val, src).strip().lstrip("&")
+    return vtxt.startswith("[") and vtxt.endswith("]")
+
+
+def _is_unique_map_key_loop(loop_node: Node, src: bytes) -> bool:
+    if loop_node.type != "for_expression":
+        return False
+    pat = loop_node.child_by_field_name("pattern")
+    val = loop_node.child_by_field_name("value")
+    if pat is None or val is None:
+        return False
+    ptxt = _node_text(pat, src).strip()
+    vtxt = _node_text(val, src).strip()
+    if ".keys()" in vtxt:
+        return True
+    return ptxt.startswith("(") and "," in ptxt and ".enumerate()" not in vtxt and ".zip(" not in vtxt
+
+
+def _format_escapes_as_owned_string(fmt_node: Node, src: bytes) -> bool:
+    """Returns True when a `format!(...)` macro directly produces an owned `String`
+    escaping into a struct field, return value, Vec/Map push/insert, PathBuf, or Span/Line."""
+    p = fmt_node.parent
+    if p is None:
+        return False
+    pt = p.type
+    if pt == "reference_expression":
+        return False
+    if pt in {
+        "field_initializer",
+        "return_expression",
+        "assignment_expression",
+        "tuple_expression",
+        "array_expression",
+    }:
+        return True
+    if pt == "arguments":
+        call = p.parent
+        if call is not None and call.type == "call_expression":
+            fn_node = call.child_by_field_name("function")
+            if fn_node is not None:
+                ftxt = _node_text(fn_node, src)
+                if any(
+                    tok in ftxt
+                    for tok in (
+                        ".push",
+                        ".insert",
+                        "Some",
+                        "Ok",
+                        "Err",
+                        "PathBuf::from",
+                        ".join",
+                        "Span::",
+                        "Line::",
+                        "Cow::Owned",
+                        "String::from",
+                        "::new",
+                    )
+                ):
+                    return True
+    return False
 
 
 def _has_test_attr(node: Node, src: bytes) -> bool:
@@ -142,6 +221,10 @@ def _is_cold_node(node: Node, src: bytes) -> bool:
     if nt == "return_expression":
         txt = _node_text(node, src)
         return "Err(" in txt or "None" in txt
+    if nt == "match_arm":
+        pat = node.child_by_field_name("pattern")
+        if pat is not None and "Err(" in _node_text(pat, src):
+            return True
     if nt == "if_expression":
         cond = node.child_by_field_name("condition")
         if cond is not None:
@@ -212,14 +295,10 @@ def _ident_escapes_loop(ident: str, loop_body: Node, decl_node: Node, src: bytes
                 escaped = True
                 return
             if pt == "arguments":
-                call = p.parent
-                if call is not None and call.type == "call_expression":
-                    fn_node = call.child_by_field_name("function")
-                    if fn_node is not None:
-                        ftxt = _node_text(fn_node, src)
-                        if any(tok in ftxt for tok in (".push", ".insert", ".extend", "Some", "Ok", "::new")):
-                            escaped = True
-                            return
+                # Passed directly by value (not `&ident`, which has parent `reference_expression`):
+                # moves ownership into the callee so the collection cannot be hoisted and cleared.
+                escaped = True
+                return
         for ch in n.children:
             walk(ch)
 
@@ -387,7 +466,18 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
             if DETACHED_THREAD_RE.search(btxt) and (b".clone()" in braw or b"Arc::clone(" in braw) and (
                 b"Arc::clone" in braw or b"state" in braw or b"bodies" in braw or b"model" in braw
             ):
-                if b"AtomicBool" not in braw and b"cancel" not in braw.lower():
+                has_cap_or_cancel = (
+                    b"AtomicBool" in braw
+                    or b"cancel" in braw.lower()
+                    or b"Semaphore" in braw
+                    or b"try_acquire" in braw
+                    or b"acquire_owned" in braw
+                    or b"acquire_arc" in braw
+                    or b"MAX_FLOWS" in braw
+                    or b"MAX_WORKERS" in braw
+                    or b"MAX_THREADS" in braw
+                )
+                if not has_cap_or_cancel:
                     emit(
                         "rust-t5-detached-thread-spawn-with-arc-state",
                         "critical",
@@ -526,9 +616,11 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                     "Track per-stream generation/Arc::ptr_eq tokens so hover/overlay updates only re-upload the changed stream.",
                 )
 
-    def check_loop_body(loop_node: Node, body: Node, fn_name: str, loop_depth: int) -> None:
+    def check_loop_body(loop_node: Node, body: Node, fn_name: str, loop_depth: int, in_async_fn: bool) -> None:
         body_text = _node_text(body, source)
         loop_text = _node_text(loop_node, source)
+        is_const_arr_loop = _is_small_const_array_loop(loop_node, source)
+        has_await_in_loop = ".await" in body_text
 
         # --- Tier-4 Loop-level check: sliding-window self.method(level) + self.method(level + 1) ---
         if loop_node.type == "for_expression" and " + 1" in body_text:
@@ -548,15 +640,33 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
 
         # --- Tier-3 Loop-level checks ---
         if loop_node.type == "loop_expression" and "WouldBlock" in body_text and "thread::sleep" in body_text:
-            emit(
-                "rust-t3-wouldblock-sleep-poll-loop",
-                "high",
-                89,
-                loop_node,
-                fn_name,
-                "Non-blocking `WouldBlock` arm busy-polls with `std::thread::sleep` inside `loop`",
-                "Use blocking I/O with a shutdown pipe/wake-up fd or OS readiness polling (`poll`/`epoll`/`mio`) instead of sleep-polling.",
+            # Verify `WouldBlock` and `thread::sleep` occur in the same match_arm (or if_expression),
+            # and skip portable bounded-deadline `File::try_lock()` loops in sync functions.
+            is_file_try_lock = (
+                "TryLockError::WouldBlock" in body_text
+                or ".try_lock(" in body_text
+                or ".try_lock_shared(" in body_text
             )
+            same_arm_poll = False
+            stack_wb = [body]
+            while stack_wb:
+                wn = stack_wb.pop()
+                if wn.type in {"match_arm", "if_expression"}:
+                    wtxt = _node_text(wn, source)
+                    if "WouldBlock" in wtxt and "thread::sleep" in wtxt:
+                        same_arm_poll = True
+                        break
+                stack_wb.extend(wn.children)
+            if same_arm_poll and (not is_file_try_lock or in_async_fn):
+                emit(
+                    "rust-t3-wouldblock-sleep-poll-loop",
+                    "critical" if in_async_fn else "high",
+                    93 if in_async_fn else 89,
+                    loop_node,
+                    fn_name,
+                    "Non-blocking `WouldBlock` arm busy-polls with `std::thread::sleep` inside `loop`",
+                    "Use blocking I/O with a shutdown pipe/wake-up fd or OS readiness polling (`poll`/`epoll`/`mio`) instead of sleep-polling.",
+                )
 
         if ("boolean(" in body_text or "planar_regions_boolean(" in body_text) and SERIAL_BOOL_RE.search(body_text):
             emit(
@@ -672,30 +782,33 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
             if pat is None or val is None:
                 continue
             idents = _extract_let_idents(pat, source)
-            val_txt = _node_text(val, source)
+            val_txt = _node_text(val, source).strip()
 
             if len(idents) == 1 and VEC_NEW_RE.search(val_txt) and "with_capacity" not in val_txt:
                 unreserved_vecs.append((idents[0], stmt))
 
-            coll_match = COLLECTION_NEW_RE.search(val_txt)
-            if coll_match:
-                coll_kind = coll_match.group(1)
-                non_escaping = [
-                    ident
-                    for ident in idents
-                    if _ident_is_mutated_in_loop(ident, body_text)
-                    and not _ident_escapes_loop(ident, body, stmt, source)
-                ]
-                if non_escaping:
-                    emit(
-                        "rust-loop-local-collection-alloc",
-                        "high",
-                        88 if loop_depth == 1 else 92,
-                        stmt,
-                        fn_name,
-                        f"{coll_kind}::new() allocated and dropped inside loop (depth {loop_depth}) for `{', '.join(non_escaping)}`",
-                        f"Hoist `{non_escaping[0]}` outside the loop and call `.clear()` each iteration to reuse its heap capacity.",
-                    )
+            # Only flag direct `HashMap::new()`/`HashSet::new()` call_expressions (never BTreeMap/BTreeSet
+            # whose `.clear()` frees all nodes, never multiline `if/else` RHS blocks, and never const-array or `.await` loops).
+            if val.type == "call_expression" and not is_const_arr_loop and not has_await_in_loop:
+                coll_match = COLLECTION_NEW_RE.match(val_txt)
+                if coll_match:
+                    coll_kind = coll_match.group(1)
+                    non_escaping = [
+                        ident
+                        for ident in idents
+                        if _ident_is_mutated_in_loop(ident, body_text)
+                        and not _ident_escapes_loop(ident, body, stmt, source)
+                    ]
+                    if non_escaping:
+                        emit(
+                            "rust-loop-local-collection-alloc",
+                            "medium" if loop_depth == 1 else "high",
+                            78 if loop_depth == 1 else 90,
+                            stmt,
+                            fn_name,
+                            f"{coll_kind}::new() allocated and dropped inside loop (depth {loop_depth}) for `{', '.join(non_escaping)}`",
+                            f"Hoist `{non_escaping[0]}` outside the loop and call `.clear()` each iteration to reuse its heap capacity.",
+                        )
 
             if len(idents) == 1 and ".collect" in val_txt:
                 ident = idents[0]
@@ -792,7 +905,19 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                     "Pre-allocate each `Vec` with `Vec::with_capacity(len)` using the inner slice length, or hoist and `.clear()` across iterations.",
                 )
 
-    def walk(node: Node, fn_name: str, loop_depth: int, in_cold: bool) -> None:
+    def walk(
+        node: Node,
+        fn_name: str,
+        loop_depth: int,
+        in_cold: bool,
+        in_async_fn: bool = False,
+        in_const_arr: bool = False,
+        in_await_loop: bool = False,
+        in_io_loop: bool = False,
+        in_unique_key_loop: bool = False,
+        in_consume_loop: bool = False,
+        loop_local_vars: frozenset[str] = frozenset(),
+    ) -> None:
         nt = node.type
         if nt in {"mod_item", "function_item"} and _has_test_attr(node, source):
             return
@@ -803,56 +928,113 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
             m_st = STATIC_MUTEX_COLL_RE.search(stxt)
             if m_st:
                 sname = m_st.group(1)
-                # Scope growth/eviction check to functions mentioning this static
+                # Skip compile-time-bounded `&'static` registries (e.g. `Vec<&'static Gauge>` with `Once`)
+                is_static_ref_registry = "&'static" in stxt or "& 'static" in stxt
                 fn_chunks = [
                     _node_text(ch, source)
                     for ch in tree.root_node.children
                     if ch.type in {"function_item", "impl_item"} and sname in _node_text(ch, source)
                 ]
                 scope_txt = "\n".join(fn_chunks) if fn_chunks else full_text
-                if (".push(" in scope_txt or ".insert(" in scope_txt) and not any(
-                    ev in scope_txt for ev in EVICTION_TOKENS
+                if (
+                    not is_static_ref_registry
+                    and (".push(" in scope_txt or ".insert(" in scope_txt)
+                    and not any(ev in scope_txt for ev in EVICTION_TOKENS)
                 ):
+                    is_bounded_host_cache = (
+                        "Weak<" in stxt
+                        or "PathBuf," in stxt
+                        or "PathBuf>" in stxt
+                        or any(tok in sname for tok in ("VERSION", "METADATA", "CERT", "CA", "GATE"))
+                    ) and not any(
+                        tok in stxt for tok in ("Desktop", "Handle", "HDESK", "File", "Socket", "Texture", "Buffer")
+                    )
                     emit(
                         "rust-t5-unbounded-static-mutex-collection",
-                        "critical",
-                        96,
+                        "high" if is_bounded_host_cache else "critical",
+                        85 if is_bounded_host_cache else 96,
                         node,
                         sname,
                         f"Process-global `static {sname}` Mutex-guarded collection grows via push/insert with zero eviction or capacity cap",
                         "Bound the collection with an LRU/ring-buffer cap or scope it to the owning session/context instead of a process-global static.",
                     )
 
-        # Tier-3: Blocking .recv() inside impl Drop for ...
+        # Tier-3: Blocking .recv() inside impl Drop for ... (ignore async `.recv().await` inside spawned tasks)
         if nt == "impl_item":
             raw = source[node.start_byte : node.end_byte]
-            if b"Drop for" in raw[:120] and b".recv()" in raw:
-                emit(
-                    "rust-t3-blocking-recv-in-drop",
-                    "critical",
-                    93,
-                    node,
-                    "Drop::drop",
-                    "Unbounded blocking `.recv()` inside `impl Drop` stalls the owner/UI thread until background work finishes",
-                    "Signal a cancellation flag before dropping or detach/join on a dedicated background teardown thread.",
-                )
+            if b"Drop for" in raw[:120] and b".recv" in raw:
+                rtxt = raw.decode("utf-8", errors="replace")
+                if SYNC_RECV_RE.search(rtxt):
+                    emit(
+                        "rust-t3-blocking-recv-in-drop",
+                        "critical",
+                        93,
+                        node,
+                        "Drop::drop",
+                        "Unbounded blocking `.recv()` inside `impl Drop` stalls the owner/UI thread until background work finishes",
+                        "Signal a cancellation flag before dropping or detach/join on a dedicated background teardown thread.",
+                    )
 
         cur_fn = fn_name
+        cur_async = in_async_fn
         if nt == "function_item":
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 cur_fn = _node_text(name_node, source)
+            sig_prefix = source[node.start_byte : min(node.end_byte, node.start_byte + 80)]
+            cur_async = b"async fn " in sig_prefix or b"async unsafe fn " in sig_prefix
             body = node.child_by_field_name("body")
             if body is not None:
                 check_function_body(node, body, cur_fn)
+        elif nt == "call_expression":
+            fn_node = node.child_by_field_name("function")
+            if fn_node is not None:
+                ftxt_async = source[fn_node.start_byte : fn_node.end_byte]
+                if b"spawn_blocking" in ftxt_async or b"thread::spawn" in ftxt_async:
+                    cur_async = False
 
         if nt in LOOP_NODES:
             next_depth = loop_depth + 1
             body = node.child_by_field_name("body")
-            if body is not None and not in_cold:
-                check_loop_body(node, body, cur_fn, next_depth)
+            next_const_arr = in_const_arr or _is_small_const_array_loop(node, source)
+            next_unique_key = _is_unique_map_key_loop(node, source)
+            next_await_loop = in_await_loop
+            next_io_loop = in_io_loop
+            next_consume_loop = in_consume_loop
+            local_decls: set[str] = set()
+            if body is not None:
+                braw = source[body.start_byte : body.end_byte]
+                next_await_loop = in_await_loop or (b".await" in braw)
+                next_io_loop = (
+                    in_io_loop
+                    or (b"fs::" in braw)
+                    or (b"env::var" in braw)
+                    or (b".contents()" in braw)
+                    or (b"Command::" in braw)
+                )
+                next_consume_loop = in_consume_loop or (b".consume(" in braw)
+                for st in body.children:
+                    if st.type == "let_declaration":
+                        pat = st.child_by_field_name("pattern")
+                        if pat is not None:
+                            local_decls.update(_extract_let_idents(pat, source))
+                if not in_cold:
+                    check_loop_body(node, body, cur_fn, next_depth, cur_async)
+            next_locals = loop_local_vars | frozenset(local_decls)
             for ch in node.children:
-                walk(ch, cur_fn, next_depth, in_cold)
+                walk(
+                    ch,
+                    cur_fn,
+                    next_depth,
+                    in_cold,
+                    cur_async,
+                    next_const_arr,
+                    next_await_loop,
+                    next_io_loop,
+                    next_unique_key,
+                    next_consume_loop,
+                    next_locals,
+                )
             return
 
         next_cold = in_cold or _is_cold_node(node, source)
@@ -929,8 +1111,8 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                     if RETAIN_ANY_RE.search(txt):
                         emit(
                             "rust-quad-retain-linear-scan",
-                            "high",
-                            89,
+                            "high" if loop_depth >= 1 else "medium",
+                            89 if loop_depth >= 1 else 78,
                             node,
                             cur_fn,
                             "O(N*M) `.retain(...)` executes linear `.iter().any(...)` scan on every element",
@@ -949,11 +1131,15 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                             m_dedup = CONTAINS_DEDUP_RE.search(ctxt)
                             if m_dedup:
                                 vec_name = m_dedup.group(1)
-                                if f"{vec_name}.push(" in btxt:
+                                if (
+                                    f"{vec_name}.push(" in btxt
+                                    and f"{vec_name}.push('" not in btxt
+                                    and f"{vec_name}.push_str(" not in btxt
+                                ):
                                     emit(
                                         "rust-quad-vec-contains-dedup-in-loop",
-                                        "high",
-                                        91,
+                                        "high" if loop_depth >= 2 else "medium",
+                                        91 if loop_depth >= 2 else 76,
                                         node,
                                         cur_fn,
                                         f"O(N^2) linear membership guard `!{vec_name}.contains/any(...)` before `{vec_name}.push(...)` inside loop (depth {loop_depth})",
@@ -963,21 +1149,34 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                 if nt == "call_expression":
                     raw = source[node.start_byte : node.end_byte]
 
-                    if b".remove(0)" in raw or b".insert(0," in raw:
+                    if (b".remove(0)" in raw or b".insert(0," in raw) and not in_const_arr:
                         txt = raw.decode("utf-8", errors="replace")
                         if REMOVE_ZERO_RE.search(txt) or INSERT_ZERO_RE.search(txt):
-                            op = "remove(0)" if ".remove(" in txt else "insert(0, _)"
-                            emit(
-                                "rust-quad-vec-remove-or-insert-zero-in-loop",
-                                "critical",
-                                93,
-                                node,
-                                cur_fn,
-                                f"O(N^2) `Vec::{op}` memmove shift inside loop (depth {loop_depth})",
-                                "Use `VecDeque::pop_front` / `push_front` (O(1)) or single-pass `drain(..cut)` instead of shifting a `Vec` per iteration.",
-                            )
+                            # Only flag when the mutated Vec outlives the loop (not freshly allocated each iteration)
+                            fn_part = node.child_by_field_name("function")
+                            recv_root = ""
+                            if fn_part is not None and fn_part.type == "field_expression":
+                                rv = fn_part.child_by_field_name("value")
+                                if rv is not None:
+                                    recv_root = _node_text(rv, source).strip().split(".")[0]
+                            if not recv_root or recv_root not in loop_local_vars:
+                                op = "remove(0)" if ".remove(" in txt else "insert(0, _)"
+                                emit(
+                                    "rust-quad-vec-remove-or-insert-zero-in-loop",
+                                    "critical",
+                                    93,
+                                    node,
+                                    cur_fn,
+                                    f"O(N^2) `Vec::{op}` memmove shift inside loop (depth {loop_depth})",
+                                    "Use `VecDeque::pop_front` / `push_front` (O(1)) or single-pass `drain(..cut)` instead of shifting a `Vec` per iteration.",
+                                )
 
-                    if loop_depth >= 2 and (b".find(" in raw or b".position(" in raw) and (b".iter()" in raw or b".iter_mut()" in raw):
+                    if (
+                        loop_depth >= 2
+                        and not in_consume_loop
+                        and (b".find(" in raw or b".position(" in raw)
+                        and (b".iter()" in raw or b".iter_mut()" in raw)
+                    ):
                         txt = raw.decode("utf-8", errors="replace")
                         if LINEAR_FIND_RE.search(txt):
                             emit(
@@ -1003,19 +1202,23 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                                 "Precompute bounding boxes once before the outer loop (or build a BVH/sweep-and-prune index).",
                             )
 
-                    if b"DefaultHasher::new" in raw and DEFAULT_HASHER_RE.fullmatch(
-                        raw.decode("utf-8", errors="replace").strip()
+                    if (
+                        loop_depth >= 2
+                        and not in_io_loop
+                        and not in_await_loop
+                        and b"DefaultHasher::new" in raw
+                        and DEFAULT_HASHER_RE.fullmatch(raw.decode("utf-8", errors="replace").strip())
                     ):
                         emit(
                             "rust-loop-default-hasher-init",
-                            "high",
-                            84,
+                            "medium",
+                            76,
                             node,
                             cur_fn,
-                            f"`DefaultHasher::new()` (SipHash) initialized inside loop (depth {loop_depth})",
-                            "Use a fast non-cryptographic mixer (FxHash / splitmix64) for non-adversarial internal keys or hoist the hasher state.",
+                            f"`DefaultHasher::new()` (SipHash) initialized inside nested loop (depth {loop_depth})",
+                            "Use a fast non-cryptographic hasher (FxHash / AHash / splitmix64) for non-adversarial internal keys.",
                         )
-                    elif b".clone()" in raw or b".to_vec()" in raw or b"&format!(" in raw:
+                    elif b".clone()" in raw or b".to_vec()" in raw:
                         fn_part = node.child_by_field_name("function")
                         args_part = node.child_by_field_name("arguments")
                         if fn_part is not None and args_part is not None:
@@ -1026,6 +1229,9 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                                 and (".clone()" in atxt or ".to_vec()" in atxt)
                                 and "Arc::clone" not in atxt
                                 and "Rc::clone" not in atxt
+                                and not in_await_loop
+                                and not in_io_loop
+                                and not (loop_depth == 1 and in_unique_key_loop)
                             ):
                                 arg_exprs = [c for c in args_part.children if c.is_named]
                                 if arg_exprs:
@@ -1038,32 +1244,41 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                                             node,
                                             cur_fn,
                                             f"Unconditional key allocation `{first_arg}` passed to `entry()` inside loop",
-                                            "Check membership with a borrowed slice/str (`contains_key`/`get_mut`) first and allocate only on miss, or use `raw_entry`.",
+                                            "Check membership with a borrowed slice/str (`contains_key`/`get_mut`) first and allocate only on miss, or use borrowed map keys / `raw_entry`.",
                                         )
-                            if "&format!(" in atxt:
-                                fmt_node = node
-                                stack_f = list(args_part.children)
-                                while stack_f:
-                                    fn_ch = stack_f.pop()
-                                    if fn_ch.type == "macro_invocation":
-                                        mn = fn_ch.child_by_field_name("macro")
-                                        if mn is not None and source[mn.start_byte : mn.end_byte] == b"format":
-                                            fmt_node = fn_ch
-                                            break
-                                    stack_f.extend(fn_ch.children)
-                                emit(
-                                    "rust-loop-format-alloc",
-                                    "high",
-                                    89,
-                                    fmt_node,
-                                    cur_fn,
-                                    f"`&format!(...)` allocates a temporary `String` inside loop (depth {loop_depth}) before passing `&str`",
-                                    "Write into a reused scratch `String` buffer (`.clear()` + `write!`) or cache an `Arc<str>` key.",
-                                )
 
-                elif nt == "macro_invocation" and loop_depth >= 2:
+                elif nt == "reference_expression" and not in_const_arr and not in_await_loop:
+                    # Match `&format!(...)` directly on the reference_expression AST node so cold outer
+                    # wrappers (e.g. `.map_err(...)`, `.with_context(...)`, `log_line(...)`) already set `next_cold`.
+                    named_ch = [c for c in node.children if c.is_named]
+                    if named_ch and named_ch[0].type == "macro_invocation":
+                        fmt_node = named_ch[0]
+                        mn = fmt_node.child_by_field_name("macro")
+                        if mn is not None and source[mn.start_byte : mn.end_byte] == b"format":
+                            is_push_str = False
+                            p_args = node.parent
+                            if p_args is not None and p_args.type == "arguments" and p_args.parent is not None:
+                                p_fn = p_args.parent.child_by_field_name("function")
+                                if p_fn is not None and _node_text(p_fn, source).endswith(".push_str"):
+                                    is_push_str = True
+                            is_high_fmt = is_push_str or loop_depth >= 2
+                            emit(
+                                "rust-loop-format-alloc",
+                                "high" if is_high_fmt else "medium",
+                                90 if is_push_str else (89 if loop_depth >= 2 else 78),
+                                fmt_node,
+                                cur_fn,
+                                f"`&format!(...)` allocates a temporary `String` inside loop (depth {loop_depth}) before passing `&str`",
+                                "Write directly via `std::fmt::Write::write!` into the target/scratch `String` buffer instead of allocating.",
+                            )
+
+                elif nt == "macro_invocation" and loop_depth >= 2 and not in_const_arr and not in_await_loop:
                     macro_node = node.child_by_field_name("macro")
-                    if macro_node is not None and source[macro_node.start_byte : macro_node.end_byte] == b"format":
+                    if (
+                        macro_node is not None
+                        and source[macro_node.start_byte : macro_node.end_byte] == b"format"
+                        and not _format_escapes_as_owned_string(node, source)
+                    ):
                         emit(
                             "rust-loop-format-alloc",
                             "high",
@@ -1104,7 +1319,19 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                         )
 
         for ch in node.children:
-            walk(ch, cur_fn, loop_depth, next_cold)
+            walk(
+                ch,
+                cur_fn,
+                loop_depth,
+                next_cold,
+                cur_async,
+                in_const_arr,
+                in_await_loop,
+                in_io_loop,
+                in_unique_key_loop,
+                in_consume_loop,
+                loop_local_vars,
+            )
 
     walk(tree.root_node, "<module>", 0, False)
 

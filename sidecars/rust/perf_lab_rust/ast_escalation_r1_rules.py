@@ -43,7 +43,7 @@ FLAT_MAP_BYTES_COLLECT_RE = re.compile(
 )
 POWF_BASE10_RE = re.compile(r"\b10(?:\.0)?(?:_?f32|_?f64)?\.powf\s*\(")
 MAP_PROBE_RE = re.compile(
-    r"\b((?:self\.)?[a-zA-Z_]\w*)\s*\.\s*(contains_key|get|get_mut|remove|insert)\s*\(\s*(&?\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*[,)]"
+    r"(?<![.\w])((?:self\.)?[a-zA-Z_]\w*)\s*\.\s*(contains_key|get|get_mut|remove|insert)\s*\(\s*(&?\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*[,)]"
 )
 HASHMAP_VEC_DECL_RE = re.compile(
     r"\blet\s+mut\s+([a-zA-Z_]\w*)\s*:\s*(?:[a-zA-Z0-9_:]+::)?(?:HashMap|AHashMap|FxHashMap|BTreeMap)\s*<[^,>]+,\s*Vec\s*<\s*(?:usize|u32|i32)\s*>\s*>"
@@ -179,41 +179,132 @@ def analyze_r1_rules(
         btxt = braw.decode("utf-8", errors="replace")
 
         # 1) Redundant map double-probe (`contains_key` + `get`/`remove`/`insert` on same map & key)
+        # Evaluated per AST block/loop (never aggregating across sibling match arms, if/else branches,
+        # separate loops, or `.await`/`tokio::spawn` boundaries).
         if b".contains_key(" in braw and (
             b".get(" in braw or b".get_mut(" in braw or b".remove(" in braw or b".insert(" in braw
-        ):
-            probes: dict[tuple[str, str], set[str]] = {}
-            probe_counts: dict[tuple[str, str], int] = {}
-            has_owned_insert: set[tuple[str, str]] = set()
-            for m in MAP_PROBE_RE.finditer(btxt):
-                recv, method, raw_key = m.group(1), m.group(2), m.group(3).strip()
-                norm_key = raw_key.lstrip("&").strip()
-                # Skip borrowed string literals or `.as_str()` where `.entry(...)` would force owned String alloc
-                if ".as_str" in norm_key or raw_key.startswith('"'):
-                    continue
-                k = (recv, norm_key)
-                probes.setdefault(k, set()).add(method)
-                probe_counts[k] = probe_counts.get(k, 0) + 1
-                if method == "insert" and not raw_key.startswith("&") and ".clone" not in raw_key:
-                    has_owned_insert.add(k)
-            for (recv, norm_key), methods in probes.items():
-                if (
-                    "contains_key" in methods
-                    and len(methods) >= 2
-                    and probe_counts[(recv, norm_key)] >= 3
-                    and (recv, norm_key) in has_owned_insert
-                    and ".entry(" not in btxt
-                ):
-                    emit(
-                        "rust-r1-redundant-map-double-probe",
-                        "high",
-                        86,
-                        fn_node,
-                        fn_name,
-                        f"Map `{recv}` is probed {probe_counts[(recv, norm_key)]} times for key `{norm_key}` ({', '.join(sorted(methods))})",
-                        f"Collapse repeated `{recv}` probes into a single `{recv}.entry({norm_key})` lookup.",
-                    )
-                    break
+        ) and b".entry(" not in braw:
+            emitted_probe = False
+
+            def check_probe_block(blk: Node, in_loop: bool) -> None:
+                nonlocal emitted_probe
+                if emitted_probe:
+                    return
+                # Collect probe matches only from statements in this block (and `if` conditions +
+                # consequences that don't have an `else` splitting the probe across mutually exclusive branches),
+                # while recursing independently into nested loops, match arms, and else blocks.
+                segs: list[tuple[int, int, str]] = []
+                nested_blocks: list[tuple[Node, bool]] = []
+
+                def collect_same_path(n: Node) -> None:
+                    nt = n.type
+                    if nt in loop_nodes:
+                        bd_l = n.child_by_field_name("body")
+                        if bd_l is not None:
+                            nested_blocks.append((bd_l, True))
+                        return
+                    if nt == "match_expression":
+                        mb = n.child_by_field_name("body")
+                        if mb is not None:
+                            for arm in mb.children:
+                                if arm.type == "match_arm":
+                                    av = arm.child_by_field_name("value")
+                                    if av is not None:
+                                        nested_blocks.append((av, in_loop))
+                        return
+                    if nt == "closure_expression":
+                        cb = n.child_by_field_name("body")
+                        if cb is not None:
+                            nested_blocks.append((cb, in_loop))
+                        return
+                    if nt == "if_expression":
+                        cond = n.child_by_field_name("condition")
+                        cons = n.child_by_field_name("consequence")
+                        alt = n.child_by_field_name("alternative")
+                        if cond is not None:
+                            collect_same_path(cond)
+                        if alt is None:
+                            if cons is not None:
+                                collect_same_path(cons)
+                        else:
+                            # Mutually exclusive branches: evaluate each branch independently
+                            if cons is not None:
+                                nested_blocks.append((cons, in_loop))
+                            nested_blocks.append((alt, in_loop))
+                        return
+                    if nt == "call_expression":
+                        ctxt = _nt(n, source)
+                        if ".contains_key(" in ctxt or ".get(" in ctxt or ".get_mut(" in ctxt or ".remove(" in ctxt or ".insert(" in ctxt:
+                            segs.append((n.start_byte, n.end_byte, ctxt))
+                        return
+                    for ch in n.children:
+                        collect_same_path(ch)
+
+                for ch in blk.children:
+                    collect_same_path(ch)
+
+                if segs:
+                    # Deduplicate nested call spans by keeping outermost or exact probe matches
+                    path_txt = "\n".join(s[2] for s in segs)
+                    probes: dict[tuple[str, str], set[str]] = {}
+                    probe_counts: dict[tuple[str, str], int] = {}
+                    probe_offsets: dict[tuple[str, str], list[tuple[int, int]]] = {}
+                    has_owned_insert: set[tuple[str, str]] = set()
+                    seen_span: set[tuple[int, int]] = set()
+                    for sb, eb, stxt in segs:
+                        for m in MAP_PROBE_RE.finditer(stxt):
+                            abs_s = sb + m.start()
+                            abs_e = sb + m.end()
+                            if (abs_s, abs_e) in seen_span:
+                                continue
+                            seen_span.add((abs_s, abs_e))
+                            recv, method, raw_key = m.group(1), m.group(2), m.group(3).strip()
+                            norm_key = raw_key.lstrip("&").strip()
+                            if ".as_str" in norm_key or raw_key.startswith('"'):
+                                continue
+                            k = (recv, norm_key)
+                            probes.setdefault(k, set()).add(method)
+                            probe_counts[k] = probe_counts.get(k, 0) + 1
+                            probe_offsets.setdefault(k, []).append((abs_s, abs_e))
+                            if method == "insert" and not raw_key.startswith("&") and ".clone" not in raw_key:
+                                has_owned_insert.add(k)
+                    for (recv, norm_key), methods in probes.items():
+                        if (
+                            "contains_key" in methods
+                            and len(methods) >= 2
+                            and probe_counts[(recv, norm_key)] >= 3
+                            and (recv, norm_key) in has_owned_insert
+                        ):
+                            offs = probe_offsets[(recv, norm_key)]
+                            span_raw = source[min(a for a, _ in offs) : max(b for _, b in offs)]
+                            # Cannot hold an Entry across `.await`, spawned tasks, or heavy OS/IO syscalls
+                            if (
+                                b".await" in span_raw
+                                or b"tokio::spawn" in span_raw
+                                or b"std::fs::" in span_raw
+                                or b"open_process" in span_raw
+                                or b"bind(" in span_raw
+                            ):
+                                continue
+                            is_hot = in_loop or any(
+                                tok in fn_name.lower() for tok in ("get", "insert", "lookup", "cache", "fetch")
+                            )
+                            emit(
+                                "rust-r1-redundant-map-double-probe",
+                                "high" if is_hot else "medium",
+                                86 if is_hot else 76,
+                                fn_node if not in_loop else blk,
+                                fn_name,
+                                f"Map `{recv}` is probed {probe_counts[(recv, norm_key)]} times for key `{norm_key}` ({', '.join(sorted(methods))})",
+                                f"Collapse repeated `{recv}` probes into a single `{recv}.entry({norm_key})` lookup.",
+                            )
+                            emitted_probe = True
+                            return
+
+                for nb, nl in nested_blocks:
+                    check_probe_block(nb, nl)
+
+            check_probe_block(body, False)
 
         # 2) Local `HashMap<_, Vec<usize|u32>>` adjacency built via `.entry(...).or_default().push(...)`
         if b".or_default()" in braw and b".push(" in braw and b"Vec<" in braw:

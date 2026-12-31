@@ -87,7 +87,18 @@ class TestAllTierRustRules(unittest.TestCase):
 
     def test_format_alloc_skips_error_paths(self) -> None:
         bad = """
-        fn emit(faces: &[Vec<u32>], out: &mut Vec<String>) {
+        fn emit(faces: &[Vec<u32>], out: &mut String) {
+            for f in faces {
+                for &e in f {
+                    out.push_str(&format!("#{e}"));
+                }
+            }
+        }
+        """
+        self.assertIn("rust-loop-format-alloc", self._rules(bad))
+
+        good_owned_vec_push = """
+        fn collect_labels(faces: &[Vec<u32>], out: &mut Vec<String>) {
             for f in faces {
                 for &e in f {
                     out.push(format!("#{e}"));
@@ -95,7 +106,7 @@ class TestAllTierRustRules(unittest.TestCase):
             }
         }
         """
-        self.assertIn("rust-loop-format-alloc", self._rules(bad))
+        self.assertNotIn("rust-loop-format-alloc", self._rules(good_owned_vec_push))
 
         good_err = """
         fn validate(faces: &[Vec<u32>]) -> Result<(), String> {
@@ -114,11 +125,13 @@ class TestAllTierRustRules(unittest.TestCase):
     def test_default_hasher_and_key_clone(self) -> None:
         bad = """
         use std::collections::{HashMap, hash_map::DefaultHasher};
-        fn index(items: &[Vec<u64>]) -> HashMap<Vec<u64>, u64> {
+        fn index(batches: &[Vec<Vec<u64>>]) -> HashMap<Vec<u64>, u64> {
             let mut m = HashMap::new();
-            for k in items {
-                let mut h = DefaultHasher::new();
-                *m.entry(k.clone()).or_insert(0) += 1;
+            for batch in batches {
+                for k in batch {
+                    let mut h = DefaultHasher::new();
+                    *m.entry(k.clone()).or_insert(0) += 1;
+                }
             }
             m
         }

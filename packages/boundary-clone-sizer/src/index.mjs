@@ -100,11 +100,20 @@ export function analyzeBoundaryClones(options) {
       );
     };
 
+    const fileLines = text.split("\n");
+
     function visit(node, fnName, inLoop, stringifiedVars = new Set()) {
       let currentFn = fnName;
       if (ts.isFunctionDeclaration(node) && node.name) currentFn = node.name.text;
       else if (ts.isMethodDeclaration(node) && node.name) currentFn = node.name.getText(sf);
-      else if (
+      else if (ts.isConstructorDeclaration(node)) {
+        const cls = node.parent;
+        const clsName =
+          cls && (ts.isClassDeclaration(cls) || ts.isClassExpression(cls)) && cls.name
+            ? cls.name.text
+            : null;
+        currentFn = clsName ? `${clsName}.constructor` : "constructor";
+      } else if (
         ts.isVariableDeclaration(node) &&
         ts.isIdentifier(node.name) &&
         node.initializer &&
@@ -156,15 +165,21 @@ export function analyzeBoundaryClones(options) {
             isJsonStringifyCall(arg0) ||
             (ts.isIdentifier(arg0) && nextStringifiedVars.has(arg0.text));
           if (isDirectRoundtrip) {
-            findings.push({
-              kind: "double-json-roundtrip",
-              score: inLoop ? 95 : 80,
-              file: relFile,
-              fn: currentFn,
-              line: getLine(sf, node),
-              inLoop,
-              snippet: node.getText(sf).slice(0, 100),
-            });
+            const line = getLine(sf, node);
+            const nearbyContext = fileLines.slice(Math.max(0, line - 6), line).join("\n");
+            if (!inLoop && /\btoJSON\b/.test(nearbyContext)) {
+              // Intentional toJSON normalization outside a loop
+            } else {
+              findings.push({
+                kind: "double-json-roundtrip",
+                score: inLoop ? 95 : 55,
+                file: relFile,
+                fn: currentFn,
+                line,
+                inLoop,
+                snippet: node.getText(sf).slice(0, 100),
+              });
+            }
           }
         }
 
@@ -237,9 +252,12 @@ export function analyzeBoundaryClones(options) {
             currentFn + " " + argText,
           );
         if (isHot) {
+          const isConstructor = currentFn === "constructor" || currentFn.endsWith(".constructor");
+          const isOneShotSetup =
+            !inLoop && /^(?:init|setup|configure|bootstrap|register|create)\b/i.test(currentFn);
           findings.push({
             kind: "hot-structured-clone",
-            score: inLoop ? 90 : 76,
+            score: isConstructor || isOneShotSetup ? 55 : inLoop ? 90 : 76,
             file: relFile,
             fn: currentFn,
             line: getLine(sf, node),
