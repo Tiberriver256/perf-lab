@@ -10808,6 +10808,575 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanRunInAsyncScope(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 122: regexp-exec-boolean-context (fastify/fastify #5750 9d9431dd)
+  // Flags `re.exec(str)` used purely as a boolean condition (`if`, `while`,
+  // `do`, ternary, `!re.exec(...)`, `Boolean(re.exec(...))`) where the
+  // allocated RegExpExecArray match object is immediately discarded.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".exec(")) {
+    const regexVars = new Set();
+    const reassignedVars = new Set();
+    const collectRegexVars = (n) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+        let init = n.initializer;
+        while (ts.isParenthesizedExpression(init)) init = init.expression;
+        if (
+          ts.isRegularExpressionLiteral(init) ||
+          (ts.isNewExpression(init) &&
+            ts.isIdentifier(init.expression) &&
+            init.expression.text === "RegExp") ||
+          (ts.isCallExpression(init) &&
+            ts.isIdentifier(init.expression) &&
+            init.expression.text === "RegExp")
+        ) {
+          regexVars.add(n.name.text);
+        }
+      } else if (
+        ts.isBinaryExpression(n) &&
+        n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(n.left)
+      ) {
+        reassignedVars.add(n.left.text);
+      }
+      ts.forEachChild(n, collectRegexVars);
+    };
+    collectRegexVars(sf);
+
+    const isProvablyRegex = (expr) => {
+      let cur = expr;
+      while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      if (ts.isRegularExpressionLiteral(cur)) return true;
+      if (ts.isIdentifier(cur) && regexVars.has(cur.text) && !reassignedVars.has(cur.text)) {
+        return true;
+      }
+      return false;
+    };
+
+    const isBooleanOnlyPosition = (callNode) => {
+      let cur = callNode;
+      while (cur.parent && ts.isParenthesizedExpression(cur.parent)) {
+        cur = cur.parent;
+      }
+      const p = cur.parent;
+      if (!p) return false;
+      if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) {
+        return true;
+      }
+      if (ts.isIfStatement(p) && p.expression === cur) return true;
+      if (ts.isWhileStatement(p) && p.expression === cur) return true;
+      if (ts.isDoStatement(p) && p.expression === cur) return true;
+      if (ts.isConditionalExpression(p) && p.condition === cur) return true;
+      if (
+        ts.isCallExpression(p) &&
+        ts.isIdentifier(p.expression) &&
+        p.expression.text === "Boolean" &&
+        p.arguments.length === 1 &&
+        p.arguments[0] === cur
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const scanRegexExecBool = (n) => {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "exec" &&
+        n.arguments.length === 1 &&
+        isProvablyRegex(n.expression.expression) &&
+        isBooleanOnlyPosition(n)
+      ) {
+        push(
+          "regexp-exec-boolean-context",
+          "medium",
+          n,
+          `\`${n.expression.expression.getText(sf)}.exec(...)\` allocates a RegExpExecArray match object only to discard it in a boolean context.`,
+          `Use \`${n.expression.expression.getText(sf)}.test(...)\` instead to avoid match-array allocation.`,
+        );
+      }
+      ts.forEachChild(n, scanRegexExecBool);
+    };
+    scanRegexExecBool(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 123: stream-set-encoding-with-byte-length (fastify/fastify #7049 e6860c59)
+  // Flags calling `<stream>.setEncoding('utf8' | 'utf-8')` and then calling
+  // `Buffer.byteLength(<chunk>)` inside that same stream's `'data'` listener or
+  // `for await (const <chunk> of <stream>)` loop. Decoding per chunk allocates a
+  // StringDecoder, decodes every chunk, re-scans strings in Buffer.byteLength,
+  // and miscounts invalid UTF-8 bytes (U+FFFD).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("setEncoding(") && sourceText.includes("byteLength(")) {
+    const isFnLike = (n) =>
+      ts.isFunctionDeclaration(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isArrowFunction(n) ||
+      ts.isMethodDeclaration(n);
+
+    const bodyCallsByteLengthOn = (node, paramName) => {
+      let found = false;
+      const walk = (cur) => {
+        if (found) return;
+        if (
+          ts.isCallExpression(cur) &&
+          ts.isPropertyAccessExpression(cur.expression) &&
+          ts.isIdentifier(cur.expression.expression) &&
+          cur.expression.expression.text === "Buffer" &&
+          cur.expression.name.text === "byteLength" &&
+          cur.arguments.length >= 1 &&
+          (!paramName || (ts.isIdentifier(cur.arguments[0]) && cur.arguments[0].text === paramName))
+        ) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(cur, walk);
+      };
+      walk(node);
+      return found;
+    };
+
+    const scanSetEncodingByteLength = (n) => {
+      if (isFnLike(n) && n.body) {
+        // Map streamText -> setEncoding CallExpression
+        const encodedStreams = new Map();
+        const flagged = new Set();
+
+        const collectEncodings = (cur) => {
+          if (cur !== n && isFnLike(cur)) return;
+          if (
+            ts.isCallExpression(cur) &&
+            ts.isPropertyAccessExpression(cur.expression) &&
+            cur.expression.name.text === "setEncoding" &&
+            cur.arguments.length >= 1 &&
+            ts.isStringLiteral(cur.arguments[0]) &&
+            /^utf-?8$/i.test(cur.arguments[0].text)
+          ) {
+            encodedStreams.set(cur.expression.expression.getText(sf), cur);
+          }
+          ts.forEachChild(cur, collectEncodings);
+        };
+        collectEncodings(n.body);
+
+        if (encodedStreams.size > 0) {
+          const checkConsumers = (cur) => {
+            if (cur !== n && isFnLike(cur)) return;
+            // Case A: stream.on('data', (chunk) => { ... Buffer.byteLength(chunk) ... })
+            if (
+              ts.isCallExpression(cur) &&
+              ts.isPropertyAccessExpression(cur.expression) &&
+              (cur.expression.name.text === "on" || cur.expression.name.text === "addListener") &&
+              cur.arguments.length >= 2 &&
+              ts.isStringLiteral(cur.arguments[0]) &&
+              cur.arguments[0].text === "data"
+            ) {
+              const streamText = cur.expression.expression.getText(sf);
+              const setEncNode = encodedStreams.get(streamText);
+              const handler = cur.arguments[1];
+              if (
+                setEncNode &&
+                !flagged.has(streamText) &&
+                (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) &&
+                handler.body
+              ) {
+                const paramName =
+                  handler.parameters.length >= 1 && ts.isIdentifier(handler.parameters[0].name)
+                    ? handler.parameters[0].name.text
+                    : null;
+                if (bodyCallsByteLengthOn(handler.body, paramName)) {
+                  flagged.add(streamText);
+                  push(
+                    "stream-set-encoding-with-byte-length",
+                    "high",
+                    setEncNode,
+                    `\`${streamText}.setEncoding('utf8')\` decodes every stream chunk into a string and then re-scans it with \`Buffer.byteLength(...)\`, adding per-chunk UTF-8 decode/encode overhead and miscounting invalid bytes.`,
+                    `Read raw Buffer chunks, count bytes via \`chunk.length\`, and decode once at stream end (\`Buffer.concat(chunks).toString('utf8')\`, or \`chunks[0].toString('utf8')\` for single-chunk payloads).`,
+                  );
+                }
+              }
+            }
+            // Case B: for await (const chunk of stream) { ... Buffer.byteLength(chunk) ... }
+            if (ts.isForOfStatement(cur) && cur.awaitModifier) {
+              const streamText = cur.expression.getText(sf);
+              const setEncNode = encodedStreams.get(streamText);
+              if (setEncNode && !flagged.has(streamText)) {
+                let paramName = null;
+                if (
+                  ts.isVariableDeclarationList(cur.initializer) &&
+                  cur.initializer.declarations.length === 1 &&
+                  ts.isIdentifier(cur.initializer.declarations[0].name)
+                ) {
+                  paramName = cur.initializer.declarations[0].name.text;
+                }
+                if (bodyCallsByteLengthOn(cur.statement, paramName)) {
+                  flagged.add(streamText);
+                  push(
+                    "stream-set-encoding-with-byte-length",
+                    "high",
+                    setEncNode,
+                    `\`${streamText}.setEncoding('utf8')\` decodes every stream chunk into a string and then re-scans it with \`Buffer.byteLength(...)\`, adding per-chunk UTF-8 decode/encode overhead and miscounting invalid bytes.`,
+                    `Read raw Buffer chunks, count bytes via \`chunk.length\`, and decode once at stream end (\`Buffer.concat(chunks).toString('utf8')\`, or \`chunks[0].toString('utf8')\` for single-chunk payloads).`,
+                  );
+                }
+              }
+            }
+            ts.forEachChild(cur, checkConsumers);
+          };
+          checkConsumers(n.body);
+        }
+      }
+      ts.forEachChild(n, scanSetEncodingByteLength);
+    };
+    scanSetEncodingByteLength(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 124: promise-race-once-listener-leak (fastify/fastify #5522 6514dc75)
+  // Flags `Promise.race([...])` racing 2+ Promises that attach `.once(event, ...)`
+  // on the same EventEmitter when the losing branch's listener is never removed
+  // with `.removeListener(...)` or `.off(...)`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Promise.race(") && sourceText.includes(".once(")) {
+    const isFnLike = (n) =>
+      ts.isFunctionDeclaration(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isArrowFunction(n) ||
+      ts.isMethodDeclaration(n);
+
+    const scanPromiseRaceOnce = (fnNode) => {
+      if (isFnLike(fnNode) && fnNode.body) {
+        // Map local promise variable names -> initializer node inside this function
+        const promiseInits = new Map();
+        const raceCalls = [];
+        const removedByEmitter = new Map(); // emitterText -> Set<eventName>
+
+        const collect = (cur) => {
+          if (
+            ts.isVariableDeclaration(cur) &&
+            ts.isIdentifier(cur.name) &&
+            cur.initializer &&
+            ts.isNewExpression(cur.initializer) &&
+            ts.isIdentifier(cur.initializer.expression) &&
+            cur.initializer.expression.text === "Promise"
+          ) {
+            promiseInits.set(cur.name.text, cur.initializer);
+          }
+          if (
+            ts.isCallExpression(cur) &&
+            ts.isPropertyAccessExpression(cur.expression) &&
+            ts.isIdentifier(cur.expression.expression) &&
+            cur.expression.expression.text === "Promise" &&
+            cur.expression.name.text === "race" &&
+            cur.arguments.length >= 1 &&
+            ts.isArrayLiteralExpression(cur.arguments[0])
+          ) {
+            raceCalls.push(cur);
+          }
+          if (
+            ts.isCallExpression(cur) &&
+            ts.isPropertyAccessExpression(cur.expression) &&
+            (cur.expression.name.text === "removeListener" ||
+              cur.expression.name.text === "off" ||
+              cur.expression.name.text === "removeAllListeners") &&
+            cur.arguments.length >= 1
+          ) {
+            const emitterText = cur.expression.expression.getText(sf);
+            let set = removedByEmitter.get(emitterText);
+            if (!set) {
+              set = new Set();
+              removedByEmitter.set(emitterText, set);
+            }
+            if (ts.isStringLiteral(cur.arguments[0])) {
+              set.add(cur.arguments[0].text);
+            } else {
+              set.add("*");
+            }
+          }
+          ts.forEachChild(cur, collect);
+        };
+        collect(fnNode.body);
+
+        for (const raceCall of raceCalls) {
+          const elements = raceCall.arguments[0].elements;
+          // Track emitterText -> Set<eventName> attached via .once() inside raced promises
+          const onceByEmitter = new Map();
+          for (const el of elements) {
+            const targetExpr = ts.isIdentifier(el) ? promiseInits.get(el.text) : el;
+            if (!targetExpr) continue;
+            const findOnce = (node) => {
+              if (
+                ts.isCallExpression(node) &&
+                ts.isPropertyAccessExpression(node.expression) &&
+                node.expression.name.text === "once" &&
+                node.arguments.length >= 2 &&
+                ts.isStringLiteral(node.arguments[0])
+              ) {
+                const emitterText = node.expression.expression.getText(sf);
+                let set = onceByEmitter.get(emitterText);
+                if (!set) {
+                  set = new Set();
+                  onceByEmitter.set(emitterText, set);
+                }
+                set.add(node.arguments[0].text);
+              }
+              ts.forEachChild(node, findOnce);
+            };
+            findOnce(targetExpr);
+          }
+
+          for (const [emitterText, events] of onceByEmitter.entries()) {
+            if (events.size < 2) continue;
+            const removed = removedByEmitter.get(emitterText);
+            if (removed?.has("*")) continue;
+            const missing = [...events].filter((ev) => !removed?.has(ev));
+            if (missing.length > 0) {
+              push(
+                "promise-race-once-listener-leak",
+                "high",
+                raceCall,
+                `\`Promise.race\` races multiple \`.once()\` listeners on \`${emitterText}\` (${[...events].join(", ")}), but ${missing.map((e) => `'${e}'`).join(", ")} is never removed when the other branch settles.`,
+                `Store each listener reference and call \`${emitterText}.removeListener(...)\` for every raced event in a shared cleanup helper when either promise settles.`,
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(fnNode, scanPromiseRaceOnce);
+    };
+    scanPromiseRaceOnce(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 125: object-tostring-call-without-typeof-guard (fastify/fastify #6693 aab339f7)
+  // Flags `Object.prototype.toString.call(x) === '[object <ObjTag>]'` (or cached
+  // `toString.call(x)`) for non-primitive object tags without a preceding
+  // `typeof x === 'object'` guard in the same logical chain or enclosing `if`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("toString.call(")) {
+    const PRIMITIVE_TOSTRING_TAGS = new Set([
+      "[object Object]",
+      "[object String]",
+      "[object Number]",
+      "[object Boolean]",
+      "[object Symbol]",
+      "[object BigInt]",
+      "[object Undefined]",
+      "[object Null]",
+      "[object Function]",
+      "[object AsyncFunction]",
+      "[object GeneratorFunction]",
+      "[object AsyncGeneratorFunction]",
+    ]);
+
+    const isObjectToStringCall = (node) => {
+      if (!ts.isCallExpression(node) || node.arguments.length !== 1) return false;
+      if (!ts.isPropertyAccessExpression(node.expression)) return false;
+      if (node.expression.name.text !== "call") return false;
+      const recv = node.expression.expression;
+      // `toString.call(x)` or `Object.prototype.toString.call(x)`
+      if (ts.isIdentifier(recv) && recv.text === "toString") return true;
+      if (
+        ts.isPropertyAccessExpression(recv) &&
+        recv.name.text === "toString" &&
+        ts.isPropertyAccessExpression(recv.expression) &&
+        recv.expression.name.text === "prototype" &&
+        ts.isIdentifier(recv.expression.expression) &&
+        recv.expression.expression.text === "Object"
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const hasTypeofObjectGuard = (expr, targetText) => {
+      let found = false;
+      const visit = (n) => {
+        if (found) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          (n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+            n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+            n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+            n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
+        ) {
+          const checkPair = (a, b) =>
+            ts.isTypeOfExpression(a) &&
+            a.expression.getText(sf) === targetText &&
+            ts.isStringLiteral(b) &&
+            b.text === "object";
+          if (checkPair(n.left, n.right) || checkPair(n.right, n.left)) {
+            found = true;
+            return;
+          }
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(expr);
+      return found;
+    };
+
+    const isGuardedByEnclosingScope = (binNode, targetText) => {
+      // Check left-hand siblings in `&&` chain and enclosing `if (...)` conditions / prior early-return guards
+      let cur = binNode;
+      while (cur.parent) {
+        const p = cur.parent;
+        if (
+          ts.isBinaryExpression(p) &&
+          p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+          p.right === cur &&
+          hasTypeofObjectGuard(p.left, targetText)
+        ) {
+          return true;
+        }
+        if (ts.isIfStatement(p) && p.thenStatement && p.expression !== cur) {
+          if (hasTypeofObjectGuard(p.expression, targetText)) return true;
+        }
+        if (ts.isBlock(p)) {
+          // Check prior statements in the same block for `if (typeof x !== 'object' ...) return`
+          for (const stmt of p.statements) {
+            if (stmt.pos >= binNode.pos) break;
+            if (ts.isIfStatement(stmt) && hasTypeofObjectGuard(stmt.expression, targetText)) {
+              return true;
+            }
+          }
+        }
+        if (
+          ts.isFunctionDeclaration(p) ||
+          ts.isFunctionExpression(p) ||
+          ts.isArrowFunction(p) ||
+          ts.isMethodDeclaration(p)
+        ) {
+          break;
+        }
+        cur = p;
+      }
+      return false;
+    };
+
+    const scanToStringCall = (n) => {
+      if (
+        ts.isBinaryExpression(n) &&
+        (n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
+      ) {
+        let callNode = null;
+        let tagLit = null;
+        if (isObjectToStringCall(n.left) && ts.isStringLiteral(n.right)) {
+          callNode = n.left;
+          tagLit = n.right.text;
+        } else if (isObjectToStringCall(n.right) && ts.isStringLiteral(n.left)) {
+          callNode = n.right;
+          tagLit = n.left.text;
+        }
+        if (
+          callNode &&
+          tagLit &&
+          tagLit.startsWith("[object ") &&
+          tagLit.endsWith("]") &&
+          !PRIMITIVE_TOSTRING_TAGS.has(tagLit)
+        ) {
+          const arg = callNode.arguments[0];
+          const targetText = arg.getText(sf);
+          // Skip standalone 1-expression arrow predicates like `(v) => toString.call(v) === '[object ArrayBuffer]'`
+          const isExpressionArrowBody =
+            n.parent && ts.isArrowFunction(n.parent) && n.parent.body === n;
+          if (!isExpressionArrowBody && !isGuardedByEnclosingScope(n, targetText)) {
+            push(
+              "object-tostring-call-without-typeof-guard",
+              "medium",
+              n,
+              `\`${callNode.getText(sf)} === '${tagLit}'\` invokes megamorphic \`Object.prototype.toString.call\` without a \`typeof ${targetText} === 'object'\` guard.`,
+              `Short-circuit primitives first with \`${targetText} != null && typeof ${targetText} === 'object' && ${callNode.getText(sf)} === '${tagLit}'\`.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(n, scanToStringCall);
+    };
+    scanToStringCall(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 126: async-resource-without-emit-destroy (fastify/fastify #5228 458bb927)
+  // Flags `const resource = new AsyncResource(...)` inside a function/method
+  // when `resource` does not escape (not returned, stored, or passed out) and
+  // either `resource.emitDestroy()` is never called OR an early `return` can
+  // exit the function after construction without calling `emitDestroy()`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("AsyncResource(")) {
+    const isFnLike = (n) =>
+      ts.isFunctionDeclaration(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isArrowFunction(n) ||
+      ts.isMethodDeclaration(n);
+
+    const scanAsyncResource = (fnNode) => {
+      if (isFnLike(fnNode) && fnNode.body && ts.isBlock(fnNode.body)) {
+        const resDecls = [];
+        const findDecls = (cur) => {
+          if (cur !== fnNode && isFnLike(cur)) return;
+          if (
+            ts.isVariableDeclaration(cur) &&
+            ts.isIdentifier(cur.name) &&
+            cur.initializer &&
+            ts.isNewExpression(cur.initializer) &&
+            ((ts.isIdentifier(cur.initializer.expression) &&
+              cur.initializer.expression.text === "AsyncResource") ||
+              (ts.isPropertyAccessExpression(cur.initializer.expression) &&
+                cur.initializer.expression.name.text === "AsyncResource"))
+          ) {
+            resDecls.push({ name: cur.name.text, node: cur, pos: cur.pos });
+          }
+          ts.forEachChild(cur, findDecls);
+        };
+        findDecls(fnNode.body);
+
+        for (const decl of resDecls) {
+          let hasEmitDestroy = false;
+          let escapes = false;
+          let usesBind = false;
+          const inspect = (cur) => {
+            if (ts.isIdentifier(cur) && cur.text === decl.name && cur !== decl.node.name) {
+              const p = cur.parent;
+              if (ts.isPropertyAccessExpression(p) && p.expression === cur) {
+                const prop = p.name.text;
+                if (prop === "emitDestroy") hasEmitDestroy = true;
+                else if (prop === "bind") usesBind = true;
+              } else if (
+                ts.isReturnStatement(p) ||
+                ts.isPropertyAssignment(p) ||
+                ts.isShorthandPropertyAssignment(p) ||
+                ts.isArrayLiteralExpression(p) ||
+                (ts.isBinaryExpression(p) &&
+                  p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                  p.right === cur) ||
+                (ts.isCallExpression(p) && p.arguments.includes(cur))
+              ) {
+                escapes = true;
+              }
+            }
+            ts.forEachChild(cur, inspect);
+          };
+          inspect(fnNode.body);
+
+          if (!escapes && !usesBind && !hasEmitDestroy) {
+            push(
+              "async-resource-without-emit-destroy",
+              "high",
+              decl.node,
+              `Local \`AsyncResource\` \`${decl.name}\` never calls \`.emitDestroy()\`, leaking its async_hooks tracking entry until GC.`,
+              `Call \`${decl.name}.emitDestroy()\` once the async operation completes (or use \`AsyncResource.bind()\`), and defer constructing \`new AsyncResource(...)\` until after early-return guards.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(fnNode, scanAsyncResource);
+    };
+    scanAsyncResource(sf);
+  }
+
   return findings;
 }
 

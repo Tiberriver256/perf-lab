@@ -3220,3 +3220,162 @@ export class RequestHandlerGood {
     },
   );
 });
+
+test("detects Fastify-mined performance and leak anti-patterns (Rules 122-126) with zero FPs on fixed code", () => {
+  withTempRepo(
+    {
+      "fastify-bad.ts": `
+import { AsyncResource } from "node:async_hooks";
+
+const STATUS_CODE_RE = /^[1-5][0-9]{2}$|^[1-5]xx$/;
+
+export function validateStatusCodeBad(code: string): boolean {
+  if (!STATUS_CODE_RE.exec(code)) {
+    return false;
+  }
+  return Boolean(/^\\d+$/.exec(code));
+}
+
+export function readBodyBad(stream: any, limit: number, done: (err: Error | null, body?: string) => void) {
+  let body = "";
+  let received = 0;
+  stream.setEncoding("utf8");
+  stream.on("data", (chunk: string) => {
+    received += Buffer.byteLength(chunk);
+    if (received > limit) {
+      done(new Error("too large"));
+      return;
+    }
+    body += chunk;
+  });
+  stream.on("end", () => done(null, body));
+}
+
+export function listenRaceBad(server: any, opts: any) {
+  const errEvent = new Promise((_resolve, reject) => {
+    server.once("error", (err: Error) => reject(err));
+  });
+  const listeningEvent = new Promise((resolve) => {
+    server.once("listening", () => resolve("ok"));
+  });
+  server.listen(opts);
+  return Promise.race([errEvent, listeningEvent]);
+}
+
+const toString = Object.prototype.toString;
+
+export function discardPayloadBad(payload: unknown) {
+  if (toString.call(payload) === "[object Response]") {
+    return (payload as any).body;
+  }
+  return payload;
+}
+
+export function runParserBad(fn: () => void) {
+  const resource = new AsyncResource("content-type-parser:run");
+  resource.runInAsyncScope(fn);
+}
+`,
+      "fastify-good.ts": `
+import { AsyncResource } from "node:async_hooks";
+
+const STATUS_CODE_RE = /^[1-5][0-9]{2}$|^[1-5]xx$/;
+
+export function validateStatusCodeGood(code: string): string | null {
+  if (!STATUS_CODE_RE.test(code)) {
+    return null;
+  }
+  const match = /^(\\d+)$/.exec(code);
+  return match ? match[1] : null;
+}
+
+export function readBodyGood(stream: any, limit: number, done: (err: Error | null, body?: string) => void) {
+  const chunks: Buffer[] = [];
+  let received = 0;
+  stream.on("data", (chunk: Buffer) => {
+    received += chunk.length;
+    if (received > limit) {
+      done(new Error("too large"));
+      return;
+    }
+    chunks.push(chunk);
+  });
+  stream.on("end", () => {
+    const body = chunks.length === 1 ? chunks[0].toString("utf8") : Buffer.concat(chunks).toString("utf8");
+    done(null, body);
+  });
+}
+
+export function listenRaceGood(server: any, opts: any) {
+  let onErr: (err: Error) => void;
+  let onListen: () => void;
+  const cleanup = () => {
+    server.removeListener("error", onErr);
+    server.removeListener("listening", onListen);
+  };
+  const errEvent = new Promise((_resolve, reject) => {
+    onErr = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    server.once("error", onErr);
+  });
+  const listeningEvent = new Promise((resolve) => {
+    onListen = () => {
+      cleanup();
+      resolve("ok");
+    };
+    server.once("listening", onListen);
+  });
+  server.listen(opts);
+  return Promise.race([errEvent, listeningEvent]);
+}
+
+const toString = Object.prototype.toString;
+
+export function discardPayloadGood(payload: unknown) {
+  if (payload != null && typeof payload === "object" && toString.call(payload) === "[object Response]") {
+    return (payload as any).body;
+  }
+  if (Object.prototype.toString.call(payload) === "[object Object]") {
+    return payload;
+  }
+  return payload;
+}
+
+export const isArrayBufferPredicate = (value: unknown) =>
+  Object.prototype.toString.call(value) === "[object ArrayBuffer]";
+
+export function runParserGood(fn: () => void) {
+  const resource = new AsyncResource("content-type-parser:run");
+  try {
+    resource.runInAsyncScope(fn);
+  } finally {
+    resource.emitDestroy();
+  }
+}
+
+export function bindParserGood(fn: () => void) {
+  const resource = new AsyncResource("content-type-parser:bind");
+  return resource.bind(fn);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("fastify-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("fastify-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("regexp-exec-boolean-context"), true);
+      assert.equal(rules.has("stream-set-encoding-with-byte-length"), true);
+      assert.equal(rules.has("promise-race-once-listener-leak"), true);
+      assert.equal(rules.has("object-tostring-call-without-typeof-guard"), true);
+      assert.equal(rules.has("async-resource-without-emit-destroy"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
