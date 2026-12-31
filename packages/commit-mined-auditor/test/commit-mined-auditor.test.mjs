@@ -5110,3 +5110,126 @@ export async function main() {
     },
   );
 });
+
+test("Rules 185-194: BB-mined perf rules (Math.max spread, esbuild onLoad, JSON.stringify eq, WAL PASSIVE, Electron clearCache, Zod union/lazy, replace-before-slice, chained replaceAll, querySelectorAll(*)) with 0 FPs", () => {
+  withTempRepo(
+    {
+      "bb-mined-bad.ts": `
+import { z } from "zod";
+
+export function maxUpdated(rows: Array<{ updatedAt: number }>) {
+  return Math.max(...rows.map((r) => r.updatedAt));
+}
+
+export function esbuildPlugin(build: any) {
+  build.onLoad({ filter: /\\.[cm]?[jt]sx?$/, namespace: "file" }, async (args: any) => {
+    if (args.path.includes("node_modules")) return undefined;
+    return { contents: "" };
+  });
+}
+
+export function sameTarget(a: unknown, b: unknown) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function checkpoint(db: any) {
+  return db.pragma("wal_checkpoint(PASSIVE)");
+}
+
+export async function runDesktopApp(session: any) {
+  await session.defaultSession.clearCache();
+}
+
+export const cmdSchema = z.union([
+  z.object({ type: z.literal("a") }),
+  z.object({ type: z.literal("b") }),
+  z.object({ type: z.literal("c") }),
+  z.object({ type: z.literal("d") }),
+]);
+
+export const jsonValueSchema: any = z.lazy(() =>
+  z.union([z.string(), z.number(), z.boolean(), z.null()]),
+);
+
+export function toPreview(text: string) {
+  return text.replace(/\\s+/g, " ").slice(0, 200);
+}
+
+export function cleanTerminal(s: string) {
+  return s.replaceAll("a", "1").replaceAll("b", "2").replaceAll("c", "3").replaceAll("d", "4").replaceAll("e", "5");
+}
+
+export function captureScroll(pane: Element) {
+  return pane.querySelectorAll("*");
+}
+`,
+      "bb-mined-good.ts": `
+import { z } from "zod";
+
+export function maxUpdated(rows: Array<{ updatedAt: number }>) {
+  let max = -Infinity;
+  for (const r of rows) if (r.updatedAt > max) max = r.updatedAt;
+  return max;
+}
+
+export function smallLiteralMax() {
+  return Math.max(...[1, 2, 3]);
+}
+
+export function esbuildVirtualPlugin(build: any) {
+  build.onLoad({ filter: /.*/, namespace: "virtual-ns" }, () => ({ contents: "" }));
+}
+
+export function checkpointWithTruncate(db: any) {
+  db.pragma("wal_checkpoint(PASSIVE)");
+  db.pragma("wal_checkpoint(TRUNCATE)");
+}
+
+export async function clearUserCache(session: any) {
+  await session.defaultSession.clearCache();
+}
+
+export const cmdSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("a") }),
+  z.object({ type: z.literal("b") }),
+  z.object({ type: z.literal("c") }),
+  z.object({ type: z.literal("d") }),
+]);
+
+export function toPreview(text: string) {
+  return text.slice(0, 400).replace(/\\s+/g, " ").slice(0, 200);
+}
+
+export function captureScroll(pane: Element) {
+  return pane.querySelectorAll("[data-scroll-container]");
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("bb-mined-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("bb-mined-good."));
+      for (const expected of [
+        "math-minmax-spread-array",
+        "esbuild-broad-file-onload-filter",
+        "json-stringify-equality-compare",
+        "sqlite-wal-checkpoint-passive-only",
+        "electron-startup-clear-cache",
+        "zod-nested-union-backtracking",
+        "zod-lazy-union-json-value",
+        "regex-replace-before-slice",
+        "chained-replace-all-passes",
+        "dom-universal-query-selector-all",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed bb-mined-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

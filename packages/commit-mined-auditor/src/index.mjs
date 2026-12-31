@@ -16998,6 +16998,432 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanRuntimeZodToJson(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 185: math-minmax-spread-array (BB #10564)
+  // Flags `Math.max(...arr)` / `Math.min(...arr)` spreading an unbounded array,
+  // which throws `RangeError: Maximum call stack size exceeded` on large arrays
+  // and allocates a huge call-frame argument list.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Math.max(") || sourceText.includes("Math.min(")) {
+    const scanMathSpread = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "Math" &&
+        (node.expression.name.text === "max" || node.expression.name.text === "min")
+      ) {
+        for (const arg of node.arguments) {
+          if (ts.isSpreadElement(arg)) {
+            const inner = arg.expression;
+            // Skip small literal arrays like Math.max(...[1, 2, 3]) or bounded .slice(0, smallConst)
+            if (ts.isArrayLiteralExpression(inner) && inner.elements.length <= 16) continue;
+            if (
+              ts.isCallExpression(inner) &&
+              ts.isPropertyAccessExpression(inner.expression) &&
+              inner.expression.name.text === "slice" &&
+              inner.arguments.length >= 2 &&
+              ts.isNumericLiteral(inner.arguments[1]) &&
+              Number(inner.arguments[1].text) <= 1000
+            ) {
+              continue;
+            }
+            push(
+              "math-minmax-spread-array",
+              "high",
+              node,
+              `\`Math.${node.expression.name.text}(...${inner.getText(sf)})\` spreads an unbounded array into call arguments, risking \`RangeError: Maximum call stack size exceeded\` on large collections.`,
+              `Compute the ${node.expression.name.text} with a simple \`for\` loop instead of spreading into \`Math.${node.expression.name.text}(...)\`.`,
+            );
+            break;
+          }
+        }
+      }
+      ts.forEachChild(node, scanMathSpread);
+    };
+    scanMathSpread(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 186: esbuild-broad-file-onload-filter (BB #10432)
+  // Flags esbuild `build.onLoad({ filter: /.*/ | /\.[cm]?[jt]sx?$/ }, cb)` on
+  // the default `"file"` namespace when the callback early-returns `undefined`/`null`,
+  // intercepting every `node_modules` file across Go↔Node IPC just to skip it.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".onLoad(")) {
+    const scanEsbuildOnLoad = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "onLoad" &&
+        node.arguments.length >= 2 &&
+        ts.isObjectLiteralExpression(node.arguments[0]) &&
+        (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1]))
+      ) {
+        const opts = node.arguments[0];
+        let filterText = "";
+        let namespaceText = null;
+        for (const prop of opts.properties) {
+          if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name)) continue;
+          if (prop.name.text === "filter") filterText = prop.initializer.getText(sf);
+          if (prop.name.text === "namespace") namespaceText = prop.initializer.getText(sf);
+        }
+        const isFileNamespace =
+          namespaceText === null || namespaceText === '"file"' || namespaceText === "'file'";
+        const isBroadFilter =
+          /^\/\.\*\/[gimsuvy]*$/.test(filterText) ||
+          /^\/\\\.(\[cm\]\?)?\[jt\]sx\?\$\/[gimsuvy]*$/.test(filterText);
+        if (isFileNamespace && isBroadFilter) {
+          const cbText = node.arguments[1].getText(sf);
+          if (/\breturn(?:\s+(?:undefined|null))?\s*;/.test(cbText)) {
+            push(
+              "esbuild-broad-file-onload-filter",
+              "medium",
+              node,
+              `esbuild \`onLoad({ filter: ${filterText} })\` on the \`file\` namespace intercepts every matching file (including \`node_modules\`) across Go↔Node IPC only to skip most of them.`,
+              "Narrow the `onLoad` regex filter to the target paths/packages or route matched modules through a dedicated `onResolve` namespace.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanEsbuildOnLoad);
+    };
+    scanEsbuildOnLoad(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 187: json-stringify-equality-compare (BB #10347)
+  // Flags `JSON.stringify(a) === JSON.stringify(b)` / `!==` deep-equality checks,
+  // which allocate two full JSON strings on every comparison.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("JSON.stringify(")) {
+    const isJsonStringifyCall = (e) => {
+      let cur = e;
+      while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      return (
+        ts.isCallExpression(cur) &&
+        ts.isPropertyAccessExpression(cur.expression) &&
+        ts.isIdentifier(cur.expression.expression) &&
+        cur.expression.expression.text === "JSON" &&
+        cur.expression.name.text === "stringify"
+      );
+    };
+    const scanStringifyEq = (node) => {
+      if (
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+          node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken) &&
+        isJsonStringifyCall(node.left) &&
+        isJsonStringifyCall(node.right)
+      ) {
+        push(
+          "json-stringify-equality-compare",
+          "medium",
+          node,
+          "Comparing values via `JSON.stringify(a) === JSON.stringify(b)` allocates two full serialized strings on every check.",
+          "Use a shallow/structural field comparator (or reference/version identity) instead of serializing both sides to JSON.",
+        );
+      }
+      ts.forEachChild(node, scanStringifyEq);
+    };
+    scanStringifyEq(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 188: sqlite-wal-checkpoint-passive-only (BB #9128)
+  // Flags SQLite `wal_checkpoint(PASSIVE)` when the file never invokes
+  // `wal_checkpoint(TRUNCATE)` or `wal_checkpoint(RESTART)`, allowing the
+  // `-wal` file to grow to hundreds of MB permanently on disk.
+  // -------------------------------------------------------------------------
+  if (
+    /wal_checkpoint\s*\(\s*PASSIVE\s*\)/i.test(sourceText) &&
+    !/wal_checkpoint\s*\(\s*(?:TRUNCATE|RESTART)\s*\)/i.test(sourceText)
+  ) {
+    const scanWalPassive = (node) => {
+      if (
+        (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+        /wal_checkpoint\s*\(\s*PASSIVE\s*\)/i.test(node.text)
+      ) {
+        push(
+          "sqlite-wal-checkpoint-passive-only",
+          "medium",
+          node,
+          "SQLite checkpointer runs only `wal_checkpoint(PASSIVE)` and never `TRUNCATE`/`RESTART`, leaving multi-hundred-MB `-wal` files permanently on disk.",
+          "Periodically escalate to `PRAGMA wal_checkpoint(TRUNCATE)` (e.g., when WAL size exceeds a threshold or on idle/shutdown) to reclaim disk space.",
+        );
+      }
+      ts.forEachChild(node, scanWalPassive);
+    };
+    scanWalPassive(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 189: electron-startup-clear-cache (BB #9297)
+  // Flags `session.defaultSession.clearCache()` outside explicit reset/logout/
+  // clear handlers, which wipes Chromium's HTTP + V8 bytecode cache on launch.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("defaultSession") && sourceText.includes("clearCache(")) {
+    const EXPLICIT_CLEAR_FN_RE = /(?:clear|reset|logout|signout|wipe|purge|uninstall)/i;
+    const scanElectronClearCache = (node, enclosingFnName) => {
+      let fnName = enclosingFnName;
+      if (ts.isFunctionDeclaration(node) && node.name) {
+        fnName = node.name.text;
+      } else if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)) {
+        fnName = node.name.text;
+      } else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+      ) {
+        fnName = node.name.text;
+      }
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "clearCache" &&
+        /defaultSession\b/.test(node.expression.expression.getText(sf)) &&
+        !EXPLICIT_CLEAR_FN_RE.test(fnName)
+      ) {
+        push(
+          "electron-startup-clear-cache",
+          "high",
+          node,
+          "Calling `defaultSession.clearCache()` during app startup wipes Chromium's HTTP and V8 bytecode cache on every launch.",
+          "Remove unconditional startup `clearCache()` calls and rely on content-hashed asset URLs or explicit user-triggered cache reset.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanElectronClearCache(c, fnName));
+    };
+    scanElectronClearCache(sf, "");
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 190: zod-nested-union-backtracking (BB #8579 / #8494 / #8440)
+  // Flags `z.union([...])` wrapping nested `z.union` / `z.discriminatedUnion`
+  // or >=4 literal-discriminated `z.object({ type/kind: z.literal(...) })` arms,
+  // which causes O(N) branch backtracking (up to 980x slower parsing).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".union(")) {
+    const isZodCall = (expr, methodName) =>
+      ts.isCallExpression(expr) &&
+      ts.isPropertyAccessExpression(expr.expression) &&
+      expr.expression.name.text === methodName &&
+      ts.isIdentifier(expr.expression.expression) &&
+      expr.expression.expression.text === "z";
+
+    const getLiteralDiscriminatorKey = (arm) => {
+      if (!isZodCall(arm, "object") || arm.arguments.length < 1) return null;
+      const shape = arm.arguments[0];
+      if (!ts.isObjectLiteralExpression(shape)) return null;
+      for (const prop of shape.properties) {
+        if (!ts.isPropertyAssignment(prop) || !ts.isIdentifier(prop.name)) continue;
+        if (
+          (prop.name.text === "type" || prop.name.text === "kind") &&
+          isZodCall(prop.initializer, "literal")
+        ) {
+          return prop.name.text;
+        }
+      }
+      return null;
+    };
+
+    const scanZodUnion = (node) => {
+      if (
+        isZodCall(node, "union") &&
+        node.arguments.length >= 1 &&
+        ts.isArrayLiteralExpression(node.arguments[0])
+      ) {
+        const arms = node.arguments[0].elements;
+        let hasNestedUnion = false;
+        const discCounts = new Map();
+        for (const arm of arms) {
+          if (isZodCall(arm, "union") || isZodCall(arm, "discriminatedUnion")) {
+            hasNestedUnion = true;
+          }
+          const key = getLiteralDiscriminatorKey(arm);
+          if (key) discCounts.set(key, (discCounts.get(key) ?? 0) + 1);
+        }
+        const maxDisc = Math.max(0, ...discCounts.values());
+        if (hasNestedUnion || maxDisc >= 4) {
+          push(
+            "zod-nested-union-backtracking",
+            "high",
+            node,
+            hasNestedUnion
+              ? "`z.union([...])` wraps nested `z.union` / `z.discriminatedUnion` schemas, causing Zod branch backtracking on every parse."
+              : `\`z.union([...])\` contains ${maxDisc} literal-discriminated object branches, causing O(N) linear branch trials on every parse.`,
+            'Flatten into a single `z.discriminatedUnion("type", [...])` (or `"kind"`) for O(1) tag dispatch.',
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanZodUnion);
+    };
+    scanZodUnion(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 191: zod-lazy-union-json-value (BB Rank #11)
+  // Flags `z.lazy(() => z.union([...]))`, which runs multi-arm union backtracking
+  // recursively on every nested JSON value.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".lazy(") && sourceText.includes(".union(")) {
+    const scanZodLazyUnion = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "lazy" &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        const bodyText = node.arguments[0].body.getText(sf);
+        if (/\bz\.union\s*\(/.test(bodyText)) {
+          push(
+            "zod-lazy-union-json-value",
+            "medium",
+            node,
+            "`z.lazy(() => z.union([...]))` runs recursive multi-arm Zod union backtracking on every nested value.",
+            "Replace recursive JSON-value `z.lazy(() => z.union(...))` with a direct `z.custom(...)` validator using `typeof` / `Array.isArray`.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanZodLazyUnion);
+    };
+    scanZodLazyUnion(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 192: regex-replace-before-slice (BB #8495)
+  // Flags `str.replace(/.../g, ...).slice(0, N)` where `N` is a small constant
+  // preview length, running a full-string regex scan over discarded text.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes(".replace(") || sourceText.includes(".replaceAll(")) &&
+    sourceText.includes(".slice(")
+  ) {
+    const scanReplaceBeforeSlice = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "slice" &&
+        node.arguments.length === 2 &&
+        ts.isNumericLiteral(node.arguments[0]) &&
+        Number(node.arguments[0].text) === 0 &&
+        ts.isNumericLiteral(node.arguments[1]) &&
+        Number(node.arguments[1].text) > 0 &&
+        Number(node.arguments[1].text) <= 500
+      ) {
+        const inner = node.expression.expression;
+        if (
+          ts.isCallExpression(inner) &&
+          ts.isPropertyAccessExpression(inner.expression) &&
+          (inner.expression.name.text === "replace" ||
+            inner.expression.name.text === "replaceAll") &&
+          inner.arguments.length >= 2 &&
+          (inner.expression.name.text === "replaceAll" ||
+            (ts.isRegularExpressionLiteral(inner.arguments[0]) &&
+              inner.arguments[0].text.endsWith("g"))) &&
+          !/\.(?:slice|substring|substr)\s*\(/.test(inner.expression.expression.getText(sf))
+        ) {
+          push(
+            "regex-replace-before-slice",
+            "medium",
+            node,
+            `Running full-string \`.${inner.expression.name.text}(...)\` before \`.slice(0, ${node.arguments[1].text})\` scans the entire input string only to discard everything past the preview cap.`,
+            `Slice to a bounded prefix first (e.g. \`.slice(0, ${Number(node.arguments[1].text) * 2})\`) before running \`.${inner.expression.name.text}(...)\`.`,
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanReplaceBeforeSlice);
+    };
+    scanReplaceBeforeSlice(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 193: chained-replace-all-passes (BB #8442)
+  // Flags chains of >=5 `.replaceAll(...)` / `.replace(/.../g, ...)` calls on
+  // the same string, scanning and allocating a full copy on every pass.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".replaceAll(") || sourceText.includes(".replace(")) {
+    const isGlobalReplaceCall = (n) =>
+      ts.isCallExpression(n) &&
+      ts.isPropertyAccessExpression(n.expression) &&
+      (n.expression.name.text === "replaceAll" ||
+        (n.expression.name.text === "replace" &&
+          n.arguments.length >= 2 &&
+          ts.isRegularExpressionLiteral(n.arguments[0]) &&
+          n.arguments[0].text.endsWith("g")));
+
+    const reportedChains = new Set();
+    const scanReplaceChain = (node) => {
+      if (isGlobalReplaceCall(node) && !reportedChains.has(node)) {
+        // Only count from the outermost call of a chain
+        const parent = node.parent;
+        const isOutermost = !(
+          parent &&
+          ts.isPropertyAccessExpression(parent) &&
+          parent.expression === node &&
+          parent.parent &&
+          isGlobalReplaceCall(parent.parent)
+        );
+        if (isOutermost) {
+          let count = 0;
+          let cur = node;
+          while (isGlobalReplaceCall(cur)) {
+            count++;
+            reportedChains.add(cur);
+            cur = cur.expression.expression;
+          }
+          if (count >= 5) {
+            push(
+              "chained-replace-all-passes",
+              "medium",
+              node,
+              `Chained ${count} full-string \`.replaceAll\` / global \`.replace\` passes allocate ${count} intermediate string copies on every call.`,
+              "Combine the replacements into a single global RegExp with a lookup map callback (`str.replace(COMBINED_RE, (m) => MAP[m])`).",
+            );
+            return;
+          }
+        }
+      }
+      ts.forEachChild(node, scanReplaceChain);
+    };
+    scanReplaceChain(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 194: dom-universal-query-selector-all (BB Rank #31)
+  // Flags `.querySelectorAll("*")` universal wildcard DOM scans across every
+  // descendant element.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("querySelectorAll(")) {
+    const scanUniversalQsa = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "querySelectorAll" &&
+        node.arguments.length >= 1 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text.trim() === "*"
+      ) {
+        push(
+          "dom-universal-query-selector-all",
+          "medium",
+          node,
+          '`.querySelectorAll("*")` walks every descendant DOM node in the subtree.',
+          'Target a specific selector, `data-*` attribute, or tracked ref instead of scanning every element with `"*"`.',
+        );
+      }
+      ts.forEachChild(node, scanUniversalQsa);
+    };
+    scanUniversalQsa(sf);
+  }
+
   return findings;
 }
 
