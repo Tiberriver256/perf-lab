@@ -380,15 +380,14 @@ public static class DotNetSymbolicProfiler
                 var bestMsPerCall = double.MaxValue;
                 for (var burst = 0; burst < 3; burst++)
                 {
-                    var sw = Stopwatch.StartNew();
+                    var startTs = Stopwatch.GetTimestamp();
                     var iters = 0;
-                    while (sw.Elapsed.TotalMilliseconds < 6.0 && iters < 200)
+                    while (Stopwatch.GetElapsedTime(startTs).TotalMilliseconds < 6.0 && iters < 200)
                     {
                         method.Invoke(null, args);
                         iters++;
                     }
-                    sw.Stop();
-                    var candidate = sw.Elapsed.TotalMilliseconds / Math.Max(1, iters);
+                    var candidate = Stopwatch.GetElapsedTime(startTs).TotalMilliseconds / Math.Max(1, iters);
                     if (candidate < bestMsPerCall) bestMsPerCall = candidate;
                 }
                 var msPerCall = bestMsPerCall;

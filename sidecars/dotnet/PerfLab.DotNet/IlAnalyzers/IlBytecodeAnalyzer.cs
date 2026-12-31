@@ -162,19 +162,27 @@ public static class IlBytecodeAnalyzer
 
         MetadataReaderProvider? pdbProvider = null;
         MetadataReader? pdbReader = null;
+        FileStream? pdbStream = null;
         var pdbPath = Path.ChangeExtension(dllPath, ".pdb");
         try
         {
             if (File.Exists(pdbPath))
             {
-                var pdbStream = File.OpenRead(pdbPath);
+                pdbStream = File.OpenRead(pdbPath);
                 pdbProvider = MetadataReaderProvider.FromPortablePdbStream(pdbStream);
                 pdbReader = pdbProvider.GetMetadataReader();
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
         {
-            pdbProvider?.Dispose();
+            if (pdbProvider != null)
+            {
+                pdbProvider.Dispose();
+            }
+            else
+            {
+                pdbStream?.Dispose();
+            }
             pdbProvider = null;
             pdbReader = null;
         }

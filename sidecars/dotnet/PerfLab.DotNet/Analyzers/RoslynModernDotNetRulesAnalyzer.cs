@@ -306,7 +306,21 @@ internal sealed partial class UnifiedPerfSyntaxWalker
                     || id.Contains("lines", StringComparison.OrdinalIgnoreCase)
                     || id.Contains("chars", StringComparison.OrdinalIgnoreCase)
                     || id.Contains("bytes", StringComparison.OrdinalIgnoreCase)
-                    || id.Contains("array", StringComparison.OrdinalIgnoreCase)))
+                    || id.Contains("array", StringComparison.OrdinalIgnoreCase)
+                    || id.Equals("ids", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Ids", StringComparison.Ordinal)
+                    || id.EndsWith("Rules", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Files", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Paths", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Nodes", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Types", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Entries", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Fields", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Errors", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Words", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Elements", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Columns", StringComparison.OrdinalIgnoreCase)
+                    || id.EndsWith("Rows", StringComparison.OrdinalIgnoreCase)))
             {
                 return true;
             }
