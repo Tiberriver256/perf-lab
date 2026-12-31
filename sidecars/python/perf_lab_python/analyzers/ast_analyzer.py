@@ -70,6 +70,12 @@ from .ast_wave7_9_rules import (
     check_wave7_9_comprehension,
     check_wave7_9_loop_body,
 )
+from .ast_wave10_12_rules import (
+    check_wave10_12_assign,
+    check_wave10_12_call,
+    check_wave10_12_if,
+    check_wave10_12_subscript,
+)
 
 
 @dataclass(slots=True)
@@ -430,6 +436,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
             self.generic_visit(node)
             self.cold_depth -= 1
             return
+        check_wave10_12_if(self, node)
         self.generic_visit(node)
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
@@ -529,6 +536,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave2_assign(self, node)
         check_wave3_assign(self, node)
         check_wave4_6_assign(self, node)
+        check_wave10_12_assign(self, node)
         self._assign_target_stack.append(target_names)
         try:
             self.generic_visit(node)
@@ -576,6 +584,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_core_subscript(self, node)
         check_web_orm_subscript(self, node)
         check_wave3_subscript(self, node)
+        check_wave10_12_subscript(self, node)
         self.generic_visit(node)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
@@ -608,6 +617,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave3_call(self, node)
         check_wave4_6_call(self, node)
         check_wave7_9_call(self, node)
+        check_wave10_12_call(self, node)
         self.generic_visit(node)
 
 

@@ -691,6 +691,59 @@ def good_waves7_9(items: list[tuple[str, str]], target: str):
         good_rules = {f.rule for f in analyze_source(good, "good_w79.py")}
         self.assertEqual(good_rules & expected, set())
 
+    def test_waves10_12_rules_detect_and_clean(self) -> None:
+        bad = """
+import numpy as np
+import pandas as pd
+import re
+
+def bad_waves10_12(df: pd.DataFrame, headers: list[str], names: list[str], ind, hist, xp, expr: str):
+    for i in range(len(df)):
+        row = df.iloc[i]
+        val = eval("i + 1")
+        seen = np.isin(ind, hist)
+        opts = {
+            "bool": xp.bool,
+            "float": xp.real(xp.asarray(1)),
+            "complex": xp.result_type(xp.asarray(1)),
+        }
+        _ = (row, val, seen, opts)
+    for name in names:
+        if name in headers:
+            idx = headers.index(name)
+            _ = idx
+        if re.search(rf"\\b{name}\\b", expr):
+            pass
+"""
+        rules = {f.rule for f in analyze_source(bad, "bad_w1012.py")}
+        expected = {
+            "py-dict-dispatch-with-eager-calls-in-loop",
+            "py-eval-in-loop",
+            "py-pandas-iloc-loop-access",
+            "py-list-in-then-index",
+            "py-np-isin-in-loop",
+            "py-re-fstring-in-loop",
+        }
+        for rid in expected:
+            self.assertIn(rid, rules, f"Missing Waves 10-12 rule: {rid}")
+
+        good = """
+import numpy as np
+import pandas as pd
+import re
+
+def good_waves10_12(df: pd.DataFrame, headers: list[str], names: list[str], expr: str):
+    header_pos = {h: i for i, h in enumerate(headers)}
+    arr = df.to_numpy()
+    combined = re.compile("|".join(re.escape(n) for n in names))
+    for name in names:
+        idx = header_pos.get(name)
+        _ = idx
+    return arr, combined.search(expr)
+"""
+        good_rules = {f.rule for f in analyze_source(good, "good_w1012.py")}
+        self.assertEqual(good_rules & expected, set())
+
 
 if __name__ == "__main__":
     unittest.main()
