@@ -628,6 +628,81 @@ const DEFAULT_IMPORT_META_ENV = Object.freeze({
   BASE_URL: "/",
 });
 
+function fallbackDeepClone(value, seen = new WeakMap(), depth = 0) {
+  if (value === null || typeof value !== "object") {
+    return typeof value === "function" || typeof value === "symbol" ? undefined : value;
+  }
+  if (depth > 16) return undefined;
+  if (seen.has(value)) return seen.get(value);
+  if (value instanceof Date) return new Date(value.getTime());
+  if (value instanceof RegExp) return new RegExp(value.source, value.flags);
+  if (ArrayBuffer.isView(value)) {
+    try {
+      return new value.constructor(
+        value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength),
+      );
+    } catch {
+      return value;
+    }
+  }
+  if (value instanceof ArrayBuffer) return value.slice(0);
+  if (Array.isArray(value)) {
+    const out = [];
+    seen.set(value, out);
+    for (let i = 0; i < value.length; i++) {
+      try {
+        out.push(fallbackDeepClone(value[i], seen, depth + 1));
+      } catch {
+        out.push(undefined);
+      }
+    }
+    return out;
+  }
+  if (value instanceof Map) {
+    const out = new Map();
+    seen.set(value, out);
+    for (const [k, v] of value.entries()) {
+      out.set(fallbackDeepClone(k, seen, depth + 1), fallbackDeepClone(v, seen, depth + 1));
+    }
+    return out;
+  }
+  if (value instanceof Set) {
+    const out = new Set();
+    seen.set(value, out);
+    for (const v of value.values()) {
+      out.add(fallbackDeepClone(v, seen, depth + 1));
+    }
+    return out;
+  }
+  const out = {};
+  seen.set(value, out);
+  let keys;
+  try {
+    keys = Object.keys(value);
+  } catch {
+    return out;
+  }
+  for (let i = 0; i < keys.length && i < 64; i++) {
+    const k = keys[i];
+    try {
+      const v = value[k];
+      if (typeof v === "function" || typeof v === "symbol") continue;
+      out[k] = fallbackDeepClone(v, seen, depth + 1);
+    } catch {
+      // skip throwing proxy getters
+    }
+  }
+  return out;
+}
+
+function safeStructuredClone(value, options) {
+  try {
+    return options !== undefined ? structuredClone(value, options) : structuredClone(value);
+  } catch {
+    return fallbackDeepClone(value);
+  }
+}
+
 export function createSandboxContext(
   mocks = {},
   extraGlobals = {},
@@ -983,7 +1058,7 @@ function makeSandboxGlobals(
     setTimeout: safeSetTimeout,
     clearTimeout,
     queueMicrotask: safeQueueMicrotask,
-    structuredClone,
+    structuredClone: safeStructuredClone,
     ...extraGlobals,
   };
   if (!("global" in sandbox)) {

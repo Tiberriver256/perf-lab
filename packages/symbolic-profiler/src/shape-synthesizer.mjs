@@ -2092,6 +2092,14 @@ function buildSnapshotFromRecord(record, depth = 0) {
   return "sym_0";
 }
 
+let activeProbeBudget = null;
+
+function consumeProbeBudget() {
+  if (activeProbeBudget && ++activeProbeBudget.ops > activeProbeBudget.maxOps) {
+    throw new Error("SYM_PROBE_LIMIT");
+  }
+}
+
 function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {}) {
   if (depth > 5) return fixedKeyValue;
 
@@ -2108,6 +2116,7 @@ function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {
 
   const proxy = new Proxy(target, {
     apply(_t, _thisArg, _args) {
+      consumeProbeBudget();
       record.isCallable = true;
       if (!record.returnRecord) record.returnRecord = createShapeRecord(`${record.name ?? "fn"}()`);
       if (++applyCalls > 8) return undefined;
@@ -2120,18 +2129,21 @@ function createRecordingProxy(record, { depth = 0, fixedKeyValue = "sym_0" } = {
       return returnProxyCache;
     },
     construct(_t, _args) {
+      consumeProbeBudget();
       record.isConstructor = true;
       if (!record.returnRecord)
         record.returnRecord = createShapeRecord(`new ${record.name ?? "Ctor"}()`);
       return createRecordingProxy(record.returnRecord, { depth: depth + 1, fixedKeyValue });
     },
     has(_t, prop) {
+      consumeProbeBudget();
       if (typeof prop === "string") {
         record.isObject = true;
       }
       return false;
     },
     get(_t, prop) {
+      consumeProbeBudget();
       if (prop === Symbol.toPrimitive) {
         return (hint) => {
           if (hint === "number") {
@@ -3120,11 +3132,15 @@ export function discoverShapeWithProxy(rawFn, params, { omitOptional = false } =
     buildProbeValue(p.schema, recordsByTag, `p${i}`, null, 0, { omitOptional }),
   );
 
+  const prevBudget = activeProbeBudget;
+  activeProbeBudget = { ops: 0, maxOps: 1500 };
   try {
     const ret = rawFn(...probeArgs);
     if (ret && typeof ret.catch === "function") ret.catch(() => {});
   } catch {
-    // Expected if proxy hits an unsupported operation; recorded accesses remain valid.
+    // Expected if proxy hits an unsupported operation or probe budget; recorded accesses remain valid.
+  } finally {
+    activeProbeBudget = prevBudget;
   }
 
   return params.map((p, i) => ({
@@ -3188,12 +3204,28 @@ function generateValueFromSchema(
     ancestors = null,
     currentObjectName = null,
     inFnReturn = false,
+    plainData = false,
   } = {},
 ) {
   if (!schema) return mode === "minimal" ? "" : "sample";
   if (depth > 12) return mode === "minimal" ? null : {};
 
   if (schema.kind === "async-client") {
+    if (plainData) {
+      const out = {};
+      for (const [k, propInfo] of Object.entries(schema.props ?? {})) {
+        if (!propInfo?.optional) {
+          out[k] = generateValueFromSchema(propInfo?.schema, {
+            mode,
+            propName: k,
+            index,
+            depth: depth + 1,
+            plainData: true,
+          });
+        }
+      }
+      return out;
+    }
     return buildAsyncClientProxyFromSchema(schema, {
       propName,
       ioBoundary,
@@ -3202,15 +3234,19 @@ function generateValueFromSchema(
     });
   }
   if (schema.kind === "fluent-db") {
+    if (plainData) return {};
     return buildFluentDbProxyFromSchema(schema, { propName, ioBoundary });
   }
   if (schema.kind === "logger") {
+    if (plainData) return {};
     return createLoggerProxy();
   }
   if (schema.kind === "config") {
+    if (plainData) return {};
     return createConfigProxy();
   }
   if (
+    !plainData &&
     propName &&
     /^(?:log|logger)$/i.test(propName) &&
     (schema.kind === "object" || schema.kind === "unknown")
@@ -3218,6 +3254,7 @@ function generateValueFromSchema(
     return createLoggerProxy();
   }
   if (
+    !plainData &&
     propName &&
     /(?:Repository|Repo)$/.test(propName) &&
     (schema.kind === "object" || schema.kind === "unknown")
@@ -4901,7 +4938,7 @@ export function synthesizeConstructorArgs({
   if (!inferred.found || inferred.params.length === 0) {
     return [];
   }
-  const buildArgs = (params, mode = "active") =>
+  const buildArgs = (params, mode = "active", boundIo = ioBoundary, plainData = false) =>
     params.map((p) =>
       p.hasDefault &&
       p.schema &&
@@ -4913,7 +4950,8 @@ export function synthesizeConstructorArgs({
             mode,
             propName: p.name,
             hint: inferred.bodyHints.get(p.name) ?? null,
-            ioBoundary,
+            ioBoundary: boundIo,
+            plainData,
           }),
     );
   const initialArgs = buildArgs(inferred.params, "active");
@@ -4943,6 +4981,20 @@ export function synthesizeConstructorArgs({
             new Ctor(...refinedMinimal);
             return refinedMinimal;
           } catch {
+            // Data-object constructors that call structuredClone / Object.freeze reject
+            // non-cloneable I/O Proxy stubs; retry with plain cloneable objects (plainData: true).
+            for (const candidate of [
+              buildArgs(refinedMinProbe, "minimal", null, true),
+              buildArgs(refined, "minimal", null, true),
+              buildArgs(inferred.params, "minimal", null, true),
+            ]) {
+              try {
+                new Ctor(...candidate);
+                return candidate;
+              } catch {
+                // try next candidate
+              }
+            }
             return buildArgs(refined, "active");
           }
         }

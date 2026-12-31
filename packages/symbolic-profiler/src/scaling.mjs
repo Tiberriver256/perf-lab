@@ -165,11 +165,11 @@ export function measureParametricScaling({
         if (res && typeof res.then === "function") await res;
       } catch (err) {
         const msg = String(err?.message ?? err);
-        if (
-          allowThrow &&
-          !msg.includes("SYM_UNSETTLED_PROMISE") &&
-          !msg.includes("SYM_LOOP_LIMIT")
-        ) {
+        if (msg.includes("SYM_LOOP_LIMIT")) {
+          hitLoopLimit = true;
+          return;
+        }
+        if (!msg.includes("SYM_UNSETTLED_PROMISE")) {
           continue;
         }
         throw err;
@@ -187,11 +187,30 @@ export function measureParametricScaling({
         return (async () => {
           await invokeBatched(n);
           snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
+          if (hitLoopLimit) {
+            lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+            return finalizeScaling(
+              symPoints,
+              perFnUnits,
+              perFnCalls,
+              ioPoints,
+              lastFnSelfUnits,
+              fallbackToBatch,
+              hitLoopLimit,
+              lastSafeN,
+            );
+          }
+          lastSafeN = n;
           for (let j = i + 1; j < smallNs.length; j++) {
             const nj = smallNs[j];
             inst.resetTrace();
             await invokeBatched(nj);
             snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
+            if (hitLoopLimit) {
+              lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+              break;
+            }
+            lastSafeN = nj;
             if (j === smallNs.length - 1) lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
           }
           return finalizeScaling(
@@ -201,6 +220,8 @@ export function measureParametricScaling({
             ioPoints,
             lastFnSelfUnits,
             fallbackToBatch,
+            hitLoopLimit,
+            lastSafeN,
           );
         })();
       }
@@ -218,11 +239,30 @@ export function measureParametricScaling({
         inst.resetTrace();
         await invokeBatched(n);
         snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
+        if (hitLoopLimit) {
+          lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+          return finalizeScaling(
+            symPoints,
+            perFnUnits,
+            perFnCalls,
+            ioPoints,
+            lastFnSelfUnits,
+            fallbackToBatch,
+            hitLoopLimit,
+            lastSafeN,
+          );
+        }
+        lastSafeN = n;
         for (let j = i + 1; j < smallNs.length; j++) {
           const nj = smallNs[j];
           inst.resetTrace();
           await invokeBatched(nj);
           snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
+          if (hitLoopLimit) {
+            lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
+            break;
+          }
+          lastSafeN = nj;
           if (j === smallNs.length - 1) lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
         }
         return finalizeScaling(
@@ -232,6 +272,8 @@ export function measureParametricScaling({
           ioPoints,
           lastFnSelfUnits,
           fallbackToBatch,
+          hitLoopLimit,
+          lastSafeN,
         );
       })();
     }

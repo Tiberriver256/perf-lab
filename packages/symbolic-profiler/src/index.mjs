@@ -1308,7 +1308,13 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5, { allowThrow = false
     try {
       ret = fn();
     } catch (err) {
-      if (allowThrow) return;
+      const msg = String(err?.message ?? err);
+      if (
+        allowThrow ||
+        (!msg.includes("SYM_UNSETTLED_PROMISE") && !msg.includes("SYM_LOOP_LIMIT"))
+      ) {
+        return;
+      }
       throw err;
     }
     if (ret && typeof ret.then === "function") {
@@ -1409,7 +1415,7 @@ async function projectSinglePath({
   const useTemplateForCal = Boolean(
     scaling.fallbackToBatch || (scaling.hitLoopLimit && scaling.lastSafeN == null),
   );
-  if (templateHitLoopLimit) {
+  if (templateHitLoopLimit || (scaling.hitLoopLimit && scaling.lastSafeN == null)) {
     const defaultLargeN = typeof largeN === "number" ? largeN : 500;
     const quickIo = computeIoWallTimeModel({
       ioPoints: scaling.ioPoints,
