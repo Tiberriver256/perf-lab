@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 92 .NET sidecar performance rules (81 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 100 .NET sidecar performance rules (89 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -112,6 +112,16 @@ public static class RuleCatalog
         new("cs-dict-containskey-then-remove", "dotnet-roslyn", "collections", "medium", "Dictionary ContainsKey() before Remove() performs a redundant second hash lookup"),
         new("cs-sync-stream-read-in-async", "dotnet-roslyn", "io", "high", "Blocking ReadToEnd()/CopyTo() inside an async method stalls a thread-pool worker"),
         new("cs-string-replace-chain-in-loop", "dotnet-roslyn", "strings", "medium", "3+ chained string.Replace() calls inside a loop allocate multiple copies per iteration"),
+
+        // Waves 6 & 7 Component Libraries & Big .NET Apps milestone rules (8 -> 100 total)
+        new("cs-expression-compile-in-hot-path", "dotnet-roslyn", "reflection", "critical", "Expression.Compile() per call/iteration emits and JITs dynamic IL repeatedly"),
+        new("cs-in-memory-asqueryable", "dotnet-roslyn", "linq", "high", "Calling .AsQueryable() on an in-memory collection compiles expression trees on every enumeration"),
+        new("cs-regex-replace-simple-literal", "dotnet-roslyn", "regex", "medium", "Static Regex.Replace() on a plain literal string invokes the regex engine unnecessarily"),
+        new("cs-new-random-per-call", "dotnet-roslyn", "allocations", "medium", "Instantiating new Random() per call allocates seed table instead of using Random.Shared"),
+        new("cs-materialize-just-for-count", "dotnet-roslyn", "linq", "medium", "Calling .ToArray().Length or .ToList().Count allocates a full collection solely to count"),
+        new("cs-linq-orderby-then-orderby", "dotnet-roslyn", "linq", "high", "Chaining .OrderBy().OrderBy() sorts twice and discards the first primary ordering"),
+        new("cs-string-concat-array-or-tolist", "dotnet-roslyn", "strings", "medium", "string.Concat(seq.ToArray()/ToList()) allocates an unnecessary copy"),
+        new("cs-linq-select-tolist-foreach", "dotnet-roslyn", "linq", "medium", ".ToList().ForEach() allocates a full list and delegate solely to iterate"),
 
         // ECMA-335 IL bytecode rules (9)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
