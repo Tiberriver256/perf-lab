@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  detectRepoProfile,
   formatMarkdown,
   formatSarif,
   formatText,
@@ -150,6 +151,21 @@ test("runFullPerfLabScan combines static + symbolic profiling, surfaces superlin
     // Every executed static analyzer is registered in ANALYZER_REGISTRY so progress totals match
     const listOut = execFileSync(process.execPath, [CLI_PATH, "--list"], { encoding: "utf8" });
     assert.match(listOut, /^commit-mined\s+/m);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("detectRepoProfile scans the full source subdirectory instead of narrowing to a nested plugins dir", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-cli-subdir-"));
+  try {
+    fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "document"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "index.js"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(dir, "document", "printer.js"), "export const y = 2;\n");
+
+    const profile = detectRepoProfile(dir);
+    assert.deepEqual(profile.include, ["."]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

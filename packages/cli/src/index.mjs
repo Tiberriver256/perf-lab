@@ -243,7 +243,20 @@ function readSourceLine(rootDir, relFile, lineNum) {
 export function detectRepoProfile(rootDir) {
   const absRoot = path.resolve(rootDir);
   const candidateDirs = ["apps", "packages", "plugins", "src", "lib", "server", "client", "web"];
-  const include = candidateDirs.filter((d) => fs.existsSync(path.join(absRoot, d)));
+  const hasPackageJson = fs.existsSync(path.join(absRoot, "package.json"));
+  let hasDirectSourceFiles = false;
+  if (!hasPackageJson) {
+    try {
+      hasDirectSourceFiles = fs
+        .readdirSync(absRoot)
+        .some((name) => /\.(?:[cm]?[jt]sx?)$/.test(name));
+    } catch {
+      // ignore
+    }
+  }
+  const include = hasDirectSourceFiles
+    ? ["."]
+    : candidateDirs.filter((d) => fs.existsSync(path.join(absRoot, d)));
   if (include.length === 0) include.push(".");
 
   let hasReact = false;
