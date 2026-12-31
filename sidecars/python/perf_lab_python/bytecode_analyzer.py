@@ -332,6 +332,48 @@ def _walk_code_object(
                     fix="Cache the computed hash on `self._hash` or hash pre-normalized immutable tuples directly.",
                 )
 
+        # Rule 29 (bytecode, Escalation Round 5): `len(sorted(x))` / `len(x.copy())` / `len(x.take(...))`
+        if op.startswith("CALL") and idx >= 4 and instructions[idx - 1].opname.startswith("CALL"):
+            saw_len = False
+            waste_fn = ""
+            for back in range(max(0, idx - 8), idx - 1):
+                bi = instructions[back]
+                if bi.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and bi.argval == "len":
+                    saw_len = True
+                elif bi.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and bi.argval == "sorted":
+                    waste_fn = "sorted"
+                elif bi.opname in {"LOAD_ATTR", "LOAD_METHOD"} and bi.argval in {"copy", "take"}:
+                    waste_fn = str(bi.argval)
+            if saw_len and waste_fn:
+                emit(
+                    rule="pybc-len-of-sorted-or-copy",
+                    severity="high",
+                    score=86,
+                    line=cur_line,
+                    message=f"CPython bytecode invokes `{waste_fn}(...)` directly inside `len(...)`, materializing a copy/sort solely to count length.",
+                    fix="Measure length directly without copying or sorting.",
+                )
+
+        # Rule 30 (bytecode, Escalation Round 5): `np.arange(...)[slice]`
+        if op in {"BINARY_SLICE", "BINARY_SUBSCR"} and idx >= 4:
+            # Check if a CALL preceded by `arange` attribute load feeds this slice
+            saw_arange = any(
+                instructions[k].opname in {"LOAD_ATTR", "LOAD_METHOD"} and instructions[k].argval == "arange"
+                for k in range(max(0, idx - 9), idx)
+            )
+            is_slice_op = op == "BINARY_SLICE" or (
+                idx >= 2 and instructions[idx - 1].opname == "BUILD_SLICE"
+            )
+            if saw_arange and is_slice_op:
+                emit(
+                    rule="pybc-np-arange-subscript",
+                    severity="high",
+                    score=86,
+                    line=cur_line,
+                    message="CPython bytecode slices `np.arange(...)[slice]`, allocating an 8*N-byte index array solely to take a slice.",
+                    fix="Compute slice bounds via `slice.indices(n)` and call `np.arange(start, stop, step)` directly.",
+                )
+
         if not in_loop:
             continue
 

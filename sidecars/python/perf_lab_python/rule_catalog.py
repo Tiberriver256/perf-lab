@@ -178,7 +178,20 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-np-argsort-permutation-invert", AST_TOOL, "data-science", "high", "Inverting a known permutation via np.argsort(perm) sorts O(N log N) instead of O(N) scatter assignment"),
     RuleDescriptor("py-double-list-copy-in-return", AST_TOOL, "allocations", "medium", "Nested list(list(...)) / tuple(list(...)) allocates and copies the entire sequence twice"),
     RuleDescriptor("py-self-class-drops-cache-in-recursion", AST_TOOL, "algorithms", "critical", "Instantiating fresh self.__class__() inside a memoized method discards self.cache, risking O(2^D) DAG blowup"),
-    # CPython Bytecode CFG Natural-Loop rules (28)
+    # Escalation Round 5 AST rules (12) — Django, SQLAlchemy, Mypy, Pandas
+    RuleDescriptor("py-branch-local-visited-union-recursion", AST_TOOL, "algorithms", "critical", "Recursive DFS copying visited set via seen.union()/seen|{x} causes O(K!) factorial path enumeration; share one mutable set"),
+    RuleDescriptor("py-len-of-take-or-copy", AST_TOOL, "data-science", "high", "len(sorted(x)) / len(x.copy()) / len(x.take(idx)) materializes a full copy or sort solely to measure length"),
+    RuleDescriptor("py-groupby-apply-constant-attr", AST_TOOL, "data-science", "high", "groupby.apply(lambda s: s.dtype/ndim/name) splits data into G Series solely to return a constant attribute"),
+    RuleDescriptor("py-df-insert-zero-in-loop", AST_TOOL, "data-science", "critical", "Calling 3-arg df.insert(0, label, value) inside a loop fragments BlockManager and shifts placements O(K^2)"),
+    RuleDescriptor("py-np-arange-slice-or-setdiff", AST_TOOL, "data-science", "high", "np.arange(n)[slice] or np.setdiff1d(np.arange(n), excl) allocates/sorts O(N log N) instead of slice bounds or O(N) bool mask"),
+    RuleDescriptor("py-unicodedata-normalize-unguarded-ascii", AST_TOOL, "strings", "medium", "unicodedata.normalize('NFC'/'NFD', s) in a loop without s.isascii() fast path normalizes pure-ASCII text needlessly"),
+    RuleDescriptor("py-pickle-zlib-roundtrip-in-loop", AST_TOOL, "serialization", "high", "Chained zlib+pickle (de)compression/(de)serialization inside a loop burns CPU & peak heap per entry"),
+    RuleDescriptor("py-email-message-in-loop", AST_TOOL, "allocations", "high", "Instantiating email.message.Message() inside a loop pays heavy MIME parser overhead per header"),
+    RuleDescriptor("py-duplicate-evaluated-call-in-return", AST_TOOL, "algorithms", "critical", "Re-invoking fn(arg) in return after already evaluating it into a local variable risks O(2^D) tree re-evaluation"),
+    RuleDescriptor("py-lru-evict-via-sorted", AST_TOOL, "algorithms", "high", "Evicting LRU cache entries via sorted(items()) takes O(C log C); use O(1) dict/OrderedDict insertion order"),
+    RuleDescriptor("py-str-index-in-loop-charset", AST_TOOL, "strings", "high", "Calling CONST_ALPHABET.index(ch) inside a loop linearly scans the charset per character; precompute a lookup dict/LUT"),
+    RuleDescriptor("py-pandas-iloc-col-slice-in-loop", AST_TOOL, "data-science", "high", "Slicing 1-column DataFrames via df.iloc[:, [i]] inside a loop allocates a fresh DataFrame/BlockManager per column"),
+    # CPython Bytecode CFG Natural-Loop rules (30)
     RuleDescriptor("pybc-closure-or-func-alloc-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython MAKE_FUNCTION inside a natural loop allocates a function/closure object per iteration"),
     RuleDescriptor("pybc-class-def-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython LOAD_BUILD_CLASS inside a natural loop dynamically creates a class per iteration"),
     RuleDescriptor("pybc-import-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython IMPORT_NAME inside a natural loop repeats module import lookup per iteration"),
@@ -207,6 +220,8 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("pybc-argsort-index-extremum", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking .argsort() followed by [0] or [-1] BINARY_SUBSCR; use argmin()/argmax()"),
     RuleDescriptor("pybc-len-of-join", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking .join(...) directly inside len(...) copies the entire buffer solely to count length"),
     RuleDescriptor("pybc-hash-method-alloc-frozenset", BYTECODE_TOOL, "bytecode", "high", "Compiled __hash__ bytecode invoking frozenset() or sorted() on every hash lookup"),
+    RuleDescriptor("pybc-len-of-sorted-or-copy", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking sorted()/.copy()/.take() directly inside len(...) materializes solely to count length"),
+    RuleDescriptor("pybc-np-arange-subscript", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode slicing np.arange(...)[slice] allocates an 8*N-byte index array solely to slice a subset"),
     # Symbolic CPU & tracemalloc Allocation Scaling rules (2)
     RuleDescriptor("py-symbolic-superlinear-cpu", SYMBOLIC_TOOL, "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),
     RuleDescriptor("py-symbolic-superlinear-alloc", SYMBOLIC_TOOL, "scaling", "critical", "Measured tracemalloc heap allocation scaling exponent alpha_alloc >= 1.75 (superlinear)"),

@@ -655,6 +655,168 @@ def good_bc_r4(chunks):
         self.assertNotIn("pybc-len-of-join", good_rules)
         self.assertNotIn("pybc-hash-method-alloc-frozenset", good_rules)
 
+    def test_round5_ast_rules_positive(self) -> None:
+        code = """
+import email.message
+import numpy as np
+import pickle
+import unicodedata
+import zlib
+
+CSRF_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+def dfs_factorial(node, _seen=frozenset()):
+    for nxt in node.neighbors:
+        if nxt not in _seen:
+            dfs_factorial(nxt, _seen.union([nxt]))
+
+def eval_twice(obj, eval_left, eval_right):
+    left_val = eval_left(obj)
+    right_val = eval_right(obj)
+    if left_val is None or right_val is None:
+        return None
+    return (eval_left(obj), right_val)
+
+class Cache:
+    def _manage_size(self):
+        for k, _ in sorted(self.items()):
+            del self[k]
+
+def bad_r5(items, idx, gb, df, blobs, headers, token):
+    # 2. py-len-of-take-or-copy (Pandas _reindex_non_unique)
+    n = len(idx.take(items))
+
+    # 3. py-groupby-apply-constant-attr (Pandas SeriesGroupBy.dtype)
+    dts = gb.apply(lambda ser: ser.dtype)
+
+    # 4. py-df-insert-zero-in-loop (Pandas DataFrame.shift)
+    for col in items:
+        df.insert(0, col, 0)
+
+    # 5. py-np-arange-slice-or-setdiff (Pandas SparseArray / symmetric_difference)
+    rev = np.arange(len(items))[::-1]
+    diff = np.setdiff1d(np.arange(len(items)), items)
+
+    # 6. py-unicodedata-normalize-unguarded-ascii (Django Truncator.chars)
+    for s in headers:
+        norm = unicodedata.normalize("NFC", s)
+
+    # 7. py-pickle-zlib-roundtrip-in-loop (Django FileBasedCache.touch)
+    for raw in blobs:
+        obj = pickle.loads(zlib.decompress(raw))
+
+    # 8. py-email-message-in-loop (Django parse_header_parameters)
+    for h in headers:
+        m = email.message.Message()
+
+    # 11. py-str-index-in-loop-charset (Django CSRF)
+    pos = [CSRF_CHARS.index(c) for c in token]
+    for c in token:
+        i = CSRF_CHARS.index(c)
+
+    # 12. py-pandas-iloc-col-slice-in-loop (Pandas DataFrame.isin(dict))
+    for i in range(len(items)):
+        part = df.iloc[:, [i]]
+
+    return n, dts, rev, diff, pos
+"""
+        findings = analyze_source(code, "r5_bad.py")
+        rules = {f.rule for f in findings}
+        expected = {
+            "py-branch-local-visited-union-recursion",
+            "py-len-of-take-or-copy",
+            "py-groupby-apply-constant-attr",
+            "py-df-insert-zero-in-loop",
+            "py-np-arange-slice-or-setdiff",
+            "py-unicodedata-normalize-unguarded-ascii",
+            "py-pickle-zlib-roundtrip-in-loop",
+            "py-email-message-in-loop",
+            "py-duplicate-evaluated-call-in-return",
+            "py-lru-evict-via-sorted",
+            "py-str-index-in-loop-charset",
+            "py-pandas-iloc-col-slice-in-loop",
+        }
+        for rule in expected:
+            self.assertIn(rule, rules, f"Expected Round 5 AST rule {rule} to fire; got {sorted(rules)}")
+
+    def test_round5_ast_rules_zero_fp(self) -> None:
+        code = """
+import numpy as np
+import unicodedata
+
+CSRF_MAP = {c: i for i, c in enumerate("abcdef")}
+
+def dfs_linear(node, seen=None):
+    if seen is None:
+        seen = set()
+    for nxt in node.neighbors:
+        if nxt not in seen:
+            seen.add(nxt)
+            dfs_linear(nxt, seen)
+
+def eval_once(obj, eval_left, eval_right):
+    left_val = eval_left(obj)
+    right_val = eval_right(obj)
+    if left_val is None or right_val is None:
+        return None
+    return (left_val, right_val)
+
+class FastCache:
+    def _manage_size(self):
+        oldest = next(iter(self))
+        del self[oldest]
+
+def clean_r5(items, headers, token):
+    n = len(items)
+    rev = np.arange(len(items) - 1, -1, -1)
+    for s in headers:
+        norm = s if s.isascii() else unicodedata.normalize("NFC", s)
+    for c in token:
+        i = CSRF_MAP[c]
+    return n, rev
+"""
+        findings = analyze_source(code, "r5_clean.py")
+        r5_rules = {
+            "py-branch-local-visited-union-recursion",
+            "py-len-of-take-or-copy",
+            "py-groupby-apply-constant-attr",
+            "py-df-insert-zero-in-loop",
+            "py-np-arange-slice-or-setdiff",
+            "py-unicodedata-normalize-unguarded-ascii",
+            "py-pickle-zlib-roundtrip-in-loop",
+            "py-email-message-in-loop",
+            "py-duplicate-evaluated-call-in-return",
+            "py-lru-evict-via-sorted",
+            "py-str-index-in-loop-charset",
+            "py-pandas-iloc-col-slice-in-loop",
+        }
+        triggered = {f.rule for f in findings} & r5_rules
+        self.assertEqual(triggered, set(), f"False positives on clean R5 code: {triggered}")
+
+    def test_round5_bytecode_rules(self) -> None:
+        bad = """
+import numpy as np
+
+def bad_bc_r5(xs):
+    n = len(sorted(xs))
+    s = np.arange(len(xs))[::-1]
+    return n, s
+"""
+        good = """
+import numpy as np
+
+def good_bc_r5(xs):
+    n = len(xs)
+    s = np.arange(len(xs) - 1, -1, -1)
+    return n, s
+"""
+        bad_rules = {f.rule for f in analyze_source_bytecode(bad, "bc_r5_bad.py")}
+        good_rules = {f.rule for f in analyze_source_bytecode(good, "bc_r5_good.py")}
+        self.assertIn("pybc-len-of-sorted-or-copy", bad_rules)
+        self.assertIn("pybc-np-arange-subscript", bad_rules)
+        self.assertNotIn("pybc-len-of-sorted-or-copy", good_rules)
+        self.assertNotIn("pybc-np-arange-subscript", good_rules)
+
 
 if __name__ == "__main__":
     unittest.main()

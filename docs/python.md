@@ -11,8 +11,8 @@ The Python engine lives under [`sidecars/python/`](../sidecars/python) (`perf_la
 ```mermaid
 flowchart LR
     CLI["perf-lab CLI<br/>(python-bridge.mjs)"] -->|auto-detects pyproject.toml / *.py| SIDECAR["perf_lab_python Sidecar<br/>(Pure Python 3.10+ stdlib)"]
-    SIDECAR --> AST["python-ast<br/>112 parallel AST rules<br/>(scope/type/loop/async tracking)"]
-    SIDECAR --> BC["python-bytecode<br/>20 zero-exec CFG dominator rules<br/>(compile + dis natural loops)"]
+    SIDECAR --> AST["python-ast<br/>165 parallel AST rules<br/>(scope/type/loop/async tracking)"]
+    SIDECAR --> BC["python-bytecode<br/>30 zero-exec CFG dominator rules<br/>(compile + dis natural loops)"]
     SIDECAR --> SYM["python-symbolic<br/>2 isolated-subprocess rules<br/>(CPU α & tracemalloc α_alloc)"]
 ```
 
@@ -65,7 +65,7 @@ PYTHONPATH=sidecars/python python3 -m perf_lab_python scan --root /path/to/pytho
 # Include isolated-subprocess CPU & tracemalloc scaling profiler
 PYTHONPATH=sidecars/python python3 -m perf_lab_python scan --root /path/to/python-repo --symbolic
 
-# List all 134 registered Python rules as JSON
+# List all 197 registered Python rules as JSON
 PYTHONPATH=sidecars/python python3 -m perf_lab_python --list-rules
 
 # Run all Python sidecar unit tests
@@ -90,35 +90,26 @@ items.insert(0, header)
 
 ---
 
-## Real-World Flywheel Validation (18 Waves / 40 Flagship Repositories)
+## Real-World Flywheel & 5-Round Escalation Validation
 
-All 134 rules were mined, audited, and precision-hardened across **18 flywheel waves** spanning **40 active open-source Python repositories**:
+All **197 rules** were mined, audited, and precision-hardened across **18 flywheel waves (40 flagship Python repositories)** plus a **5-round stacking escalation campaign** that uncovered **200/200 zero-duplicate, empirically measured hot-path findings** (50 per repo) across `django/django`, `sqlalchemy/sqlalchemy`, `python/mypy`, and `pandas-dev/pandas`:
 
 - **Waves 1–3 (Broad Ecosystem — 40 repos):** Web/ORM (`django`, `fastapi`, `pydantic`, `sqlalchemy`, `httpx`, `starlette`, `uvicorn`, `requests`, `flask`, `aiohttp`, `celery`, `pytest`), Data Science/ML (`pandas`, `numpy`, `scikit-learn`, `polars`, `dask`, `xarray`, `scipy`, `matplotlib`, `pytorch/vision`, `huggingface/datasets`, `langchain`, `prefect`), Systems/Tooling (`home-assistant/core` — 11,686 files scanned in 27.4s, `mypy`, `black`, `scrapy`, `tornado`, `litestar`, `rich`, `urllib3`, `werkzeug`, `django-rest-framework`, `sqlmodel`, `streamlit`, `gradio`, `jinja`, `click`, `pyyaml`)
-- **Waves 4–18 (15 Deep 2-Repo Domain Waves):**
-  - Wave 4 (CLI Startup): `pallets/click` + `psf/black`
-  - Wave 5 (Compilers & Test Runners): `python/mypy` + `pytest-dev/pytest`
-  - Wave 6 (ASGI Servers): `encode/uvicorn` + `encode/starlette`
-  - Wave 7 (Async HTTP): `aio-libs/aiohttp` + `encode/httpx`
-  - Wave 8 (Web & Schema): `fastapi/fastapi` + `pydantic/pydantic`
-  - Wave 9 (ORM Core): `sqlalchemy/sqlalchemy` + `django/django`
-  - Wave 10 (DataFrames): `pandas-dev/pandas` + `pola-rs/polars`
-  - Wave 11 (Scientific Kernels): `numpy/numpy` + `scipy/scipy`
-  - Wave 12 (Distributed Scheduling): `dask/dask` + `celery/celery`
-  - Wave 13 (ML Data Pipelines): `huggingface/datasets` + `pytorch/vision`
-  - Wave 14 (LLM & Retrieval): `langchain-ai/langchain` + `gradio-app/gradio`
-  - Wave 15 (Reactive Apps & Orchestration): `streamlit/streamlit` + `PrefectHQ/prefect`
-  - Wave 16 (Event Loops & IoT): `home-assistant/core` + `tornadoweb/tornado`
-  - Wave 17 (Crawlers & HTTP Core): `scrapy/scrapy` + `urllib3/urllib3`
-  - Wave 18 (Rendering & Templates): `Textualize/rich` + `pallets/jinja`
+- **Waves 4–18 (15 Deep 2-Repo Domain Waves):** CLI Startup (`click`, `black`), Compilers & Test Runners (`mypy`, `pytest`), ASGI (`uvicorn`, `starlette`), Async HTTP (`aiohttp`, `httpx`), Web & Schema (`fastapi`, `pydantic`), ORM Core (`sqlalchemy`, `django`), DataFrames (`pandas`, `polars`), Scientific Kernels (`numpy`, `scipy`), Distributed Scheduling (`dask`, `celery`), ML Data Pipelines (`datasets`, `vision`), LLM & Retrieval (`langchain`, `gradio`), Reactive Apps & Orchestration (`streamlit`, `prefect`), Event Loops & IoT (`home-assistant`, `tornado`), Crawlers & HTTP Core (`scrapy`, `urllib3`), Rendering & Templates (`rich`, `jinja`).
+- **5-Round Escalating Audit (4 Flagship Codebases × 5 Rounds × 10 Findings = 200 Measured Bugs → +63 Generic Rules):**
+  - **Round 1 (+13 rules):** `StylerRenderer._translate_body` (28,274x), `map_instance_to_supertype` (23,777x), `SQLCompiler` invariant filter (1,038x), `bulk_update` (373x)
+  - **Round 2 (+12 rules):** `_BulkORMUpdate` empty-map guard (106,264x), `BinaryExpression._from_objects` $O(2^D)$ (55,331x), `ExcelFormatter` `reduce(and)` (10,282x), `ExtendsNode.render` (1,551x), `InstanceJoiner` $O(4^D)$ (1,381x), write-only BFS `seen` set in `mypy` (62.8x)
+  - **Round 3 (+12 rules):** `sql/visitors.py:iterate()` missing BFS `seen` (6,422x & -99.99% RAM), `ClassIR.subclasses` (2,644x), `NDFrame._rename` (2,214x), `ModelState.__del__` lazy descriptor alloc during GC teardown (7.37x teardown / 2.66x lifecycle)
+  - **Round 4 (+12 rules):** `_deep_is_literal` scanning `bytes` byte-by-byte (4,999,216x / 12,090x `lambda_stmt`), `TraversalComparatorStrategy` dropping `self.cache` (3,911x), `DataFrame.set_index` (1,581x), `HttpResponse.tell` `len(b"".join(...))` (397x), `any(mask_a & mask_b)` NumPy bool boxing (209x)
+  - **Round 5 (+14 rules):** `ColumnCollection.corresponding_column` (578,015x), `RollingGroupby` (346,669x), `ClauseAdapter` $O(K!)$ branch-local `_seen.union()` (84,214x), `_straight_evaluate` duplicate call (48,029x), `ArrowExtensionArray.__setitem__` (12,559x), `collectstatic` interval scan (790x), `maybe_load_deps` (447x)
 
 ---
 
-## Complete Python Rule Catalog (134 CLI Rules)
+## Complete Python Rule Catalog (197 CLI Rules)
 
-All 134 rules are centrally registered in [`sidecars/python/perf_lab_python/rule_catalog.py`](../sidecars/python/perf_lab_python/rule_catalog.py).
+All 197 rules are centrally registered in [`sidecars/python/perf_lab_python/rule_catalog.py`](../sidecars/python/perf_lab_python/rule_catalog.py).
 
-### 1. `python-ast` — 112 Parallel AST Rules
+### 1. `python-ast` — 165 Parallel AST Rules
 
 #### Core Allocations, Algorithms, Regex, Logging & Imports (14 rules)
 
@@ -228,28 +219,18 @@ All 134 rules are centrally registered in [`sidecars/python/perf_lab_python/rule
 - **Waves 13–15 (ML, LLM & Interactive Apps — 6 rules):** `py-redundant-list-dict-view-in-for`, `py-async-io-or-sleep-under-lock` (**critical**), `py-async-orm-commit-in-loop`, `py-str-join-genexpr-in-loop`, `py-loop-invariant-json-loads`, `py-subprocess-spawn-in-loop`
 - **Waves 16–18 (Event Loops, Networking & Rendering — 6 rules):** `py-str-split-without-maxsplit`, `py-re-split-plain-literal-in-loop`, `py-redundant-encode-decode-roundtrip`, `py-dict-fromkeys-mutable-default`, `py-deepcopy-in-comprehension`, `py-loop-invariant-sorted`
 
-### 2. `python-bytecode` — 20 Zero-Execution CPython Bytecode CFG Natural-Loop Rules
+#### 5-Round 4-Repo Escalation Packs (53 AST rules — Django, SQLAlchemy, Mypy, Pandas)
 
-- `pybc-closure-or-func-alloc-in-loop` — `MAKE_FUNCTION` inside a natural loop
-- `pybc-class-def-in-loop` (**critical**) — `LOAD_BUILD_CLASS` inside a natural loop
-- `pybc-import-in-loop` — `IMPORT_NAME` inside a natural loop
-- `pybc-regex-compile-in-loop` — `re.compile`/`match`/`search`/`sub` inside a natural loop
-- `pybc-eval-or-exec-in-loop` (**critical**) — `eval()`/`exec()`/`compile()` inside a natural loop
-- `pybc-blocking-call-in-coroutine` (**critical**) — Blocking `time.sleep`/`requests`/`subprocess` inside `CO_COROUTINE`
-- `pybc-string-concat-in-loop` — `BINARY_OP (+=)` on string locals inside a natural loop
-- `pybc-bytes-concat-in-loop` — `BINARY_OP (+=)` on `bytes` locals inside a natural loop (bytearray-promotion aware)
-- `pybc-star-unpack-in-loop` — `LIST_EXTEND` rebuilding outer list `[*acc, ...]` inside a natural loop
-- `pybc-deepcopy-in-loop` — `deepcopy()` inside a natural loop
-- `pybc-list-insert-zero-in-loop` (**critical**) — `.insert(0, ...)` / `.pop(0)` inside a natural loop
-- `pybc-pandas-iterrows-in-code` (**critical**) — `LOAD_ATTR iterrows` in compiled bytecode
-- `pybc-list-remove-or-index-in-loop` — List `.remove()`/`.index()` inside a natural loop
-- `pybc-dict-setdefault-alloc-in-loop` — `BUILD_LIST`/`BUILD_MAP`/`BUILD_SET` feeding `setdefault()` in a natural loop
-- `pybc-strptime-in-loop` — `strptime()` inside a natural loop
-- `pybc-numpy-append-in-loop` (**critical**) — `np.append()` inside a natural loop
-- `pybc-torch-cuda-sync-in-loop` — `cuda.synchronize()` inside a natural loop
-- `pybc-struct-pack-unpack-in-loop` — `struct.pack`/`unpack` inside a natural loop
-- `pybc-list-sort-in-loop` — `outer_list.sort()` inside a natural loop
-- `pybc-set-or-dict-copy-in-loop` — `BINARY_OP (|)` copying a set/dict on every loop iteration
+- **Round 1 (11 rules):** `py-any-all-nested-listcomp-bug` (**critical**), `py-set-construct-in-loop-membership`, `py-eager-listcomp-for-with-break`, `py-attr-in-dir-check`, `py-while-tail-reslice-chunking`, `py-in-list-concat-in-loop`, `py-loop-invariant-filter-in-comp`, `py-set-diff-bool-in-loop`, `py-hashlib-concat-bytes`, `py-truthy-listcomp-in-cond`, `py-name-dedup-restart-counter`
+- **Round 2 (10 rules):** `py-reduce-logical-and-or`, `py-list-count-in-loop`, `py-list-materialize-before-slice`, `py-str-split-slice-without-maxsplit`, `py-dict-get-eager-call-default`, `py-write-only-visited-set` (**critical**), `py-front-slice-delete-in-loop` (**critical**), `py-nested-loop-del-by-index`, `py-noop-regex-sub-identity`, `py-loop-invariant-collection-clear-rebuild`
+- **Round 3 (10 rules):** `py-falsy-mutable-default-or` (**critical**), `py-tuple-concat-in-loop`, `py-argsort-index-extremum`, `py-del-method-lazy-attr-clear`, `py-membership-on-deque-in-loop`, `py-immutable-union-rebind-in-loop`, `py-repeated-property-in-comp`, `py-re-split-uncompiled-in-loop`, `py-bfs-while-without-visited` (**critical**), `py-queryset-filter-in-loop`
+- **Round 4 (10 rules):** `py-len-of-join`, `py-builtin-any-all-on-array-expr` (**critical**), `py-sequence-isinstance-missing-bytes`, `py-loop-del-subscript-rebuild`, `py-list-pop-mid-in-loop`, `py-hash-method-alloc-frozenset`, `py-re-split-slice-without-maxsplit`, `py-np-argsort-permutation-invert`, `py-double-list-copy-in-return`, `py-self-class-drops-cache-in-recursion` (**critical**)
+- **Round 5 (12 rules):** `py-branch-local-visited-union-recursion` (**critical**), `py-len-of-take-or-copy`, `py-groupby-apply-constant-attr`, `py-df-insert-zero-in-loop` (**critical**), `py-np-arange-slice-or-setdiff`, `py-unicodedata-normalize-unguarded-ascii`, `py-pickle-zlib-roundtrip-in-loop`, `py-email-message-in-loop`, `py-duplicate-evaluated-call-in-return` (**critical**), `py-lru-evict-via-sorted`, `py-str-index-in-loop-charset`, `py-pandas-iloc-col-slice-in-loop`
+
+### 2. `python-bytecode` — 30 Zero-Execution CPython Bytecode CFG Natural-Loop Rules
+
+- **Base & Waves 1–18 (20 rules):** `pybc-closure-or-func-alloc-in-loop`, `pybc-class-def-in-loop` (**critical**), `pybc-import-in-loop`, `pybc-regex-compile-in-loop`, `pybc-eval-or-exec-in-loop` (**critical**), `pybc-blocking-call-in-coroutine` (**critical**), `pybc-string-concat-in-loop`, `pybc-bytes-concat-in-loop`, `pybc-star-unpack-in-loop`, `pybc-deepcopy-in-loop`, `pybc-list-insert-zero-in-loop` (**critical**), `pybc-pandas-iterrows-in-code` (**critical**), `pybc-list-remove-or-index-in-loop`, `pybc-dict-setdefault-alloc-in-loop`, `pybc-strptime-in-loop`, `pybc-numpy-append-in-loop` (**critical**), `pybc-torch-cuda-sync-in-loop`, `pybc-struct-pack-unpack-in-loop`, `pybc-list-sort-in-loop`, `pybc-set-or-dict-copy-in-loop`
+- **Rounds 1–5 Escalation Pack (10 rules):** `pybc-dir-membership-in-loop`, `pybc-set-construct-in-loop-membership`, `pybc-list-count-in-loop`, `pybc-front-slice-delete-in-loop` (**critical**), `pybc-tuple-concat-in-loop`, `pybc-argsort-index-extremum`, `pybc-len-of-join`, `pybc-hash-method-alloc-frozenset`, `pybc-len-of-sorted-or-copy`, `pybc-np-arange-subscript`
 
 ### 3. `python-symbolic` — 2 Isolated-Subprocess CPU & `tracemalloc` Scaling Rules
 

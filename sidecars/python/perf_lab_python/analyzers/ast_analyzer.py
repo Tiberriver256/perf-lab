@@ -121,6 +121,11 @@ from .ast_escalation_r4_rules import (
     check_r4_func,
     check_r4_subscript,
 )
+from .ast_escalation_r5_rules import (
+    check_r5_call,
+    check_r5_func,
+    check_r5_subscript,
+)
 
 
 @dataclass(slots=True)
@@ -446,6 +451,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_r2_func(self, node)
         check_r3_func(self, node)
         check_r4_func(self, node)
+        check_r5_func(self, node)
         self.generic_visit(node)
 
         if is_async:
@@ -663,6 +669,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_r2_subscript(self, node)
         check_r3_subscript(self, node)
         check_r4_subscript(self, node)
+        check_r5_subscript(self, node)
         self.generic_visit(node)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
@@ -718,6 +725,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_r2_call(self, node)
         check_r3_call(self, node)
         check_r4_call(self, node)
+        check_r5_call(self, node)
         self.generic_visit(node)
 
 
