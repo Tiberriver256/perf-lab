@@ -7103,3 +7103,140 @@ export class IdbStoreGood {
     },
   );
 });
+
+test("Unscoped Wave 3 rules (315-324): systemic OOM, backpressure, and hot-path cliffs", () => {
+  withTempRepo(
+    {
+      "w3-bad.ts": `
+export async function emitContext(messages: any[], snapshotEventHandlers: any) {
+  let current = structuredClone(messages);
+  for (const { handlers } of snapshotEventHandlers("context")) {
+    for (const h of handlers) current = await h(current);
+  }
+  return current;
+}
+
+export function onBodyChunk(entry: any, copy: Uint8Array) {
+  entry.writeChain = entry.writeChain.then(() => entry.writer!.write(copy));
+}
+
+export async function readFrame(zstdDecompress: any, compressed: Buffer, entry: { rawBytes: number }) {
+  return zstdDecompress(compressed, { maxOutputLength: Math.max(1, entry.rawBytes) });
+}
+
+export function handleWorkerReq(openConnectDb: any, openGateDb: any, env: any) {
+  const db1 = openConnectDb(env).db;
+  const { db } = openGateDb(env);
+  return [db1, db];
+}
+
+export async function handleTelemetry(request: Request, MAX_BODY_BYTES: number) {
+  const body = await request.text();
+  if (body.length > MAX_BODY_BYTES) return new Response("too large", { status: 413 });
+  return new Response(body);
+}
+
+export function broadcast(sockets: Iterable<any>, payload: string) {
+  for (const socket of sockets) {
+    socket.send(payload);
+  }
+}
+
+export function pauseHidden(frames: any[]) {
+  for (const frame of frames) {
+    frame.executeJavaScript(\`document.querySelectorAll("*").forEach(() => {})\`);
+  }
+}
+
+export function returnPdf(pdfResult: { bytes: Uint8Array }) {
+  return new Response(new Uint8Array(pdfResult.bytes), { status: 200 });
+}
+
+export class MarkdownView {
+  text = "";
+  clearRenderCache() {}
+  setText(text: string) {
+    this.text = text;
+    this.clearRenderCache();
+  }
+}
+
+export function hashThread(messages: any[]) {
+  return JSON.stringify(messages, (key, value) => (key === "cache_control" ? undefined : value));
+}
+`,
+      "w3-good.ts": `
+export async function emitContextGood(messages: any[], snapshotEventHandlers: any) {
+  const entries = snapshotEventHandlers("context");
+  if (entries.length === 0) return messages;
+  let current = structuredClone(messages);
+  for (const { handlers } of entries) {
+    for (const h of handlers) current = await h(current);
+  }
+  return current;
+}
+
+const MAX_FRAME_RAW_BYTES = 16 * 1024 * 1024;
+export async function readFrameGood(zstdDecompress: any, compressed: Buffer, entry: { rawBytes: number }) {
+  return zstdDecompress(compressed, { maxOutputLength: Math.min(entry.rawBytes, MAX_FRAME_RAW_BYTES) });
+}
+
+export async function handleWorkerReqGood(openConnectDb: any, env: any) {
+  const { db, close } = openConnectDb(env);
+  try {
+    return db;
+  } finally {
+    await close();
+  }
+}
+
+export function broadcastGood(sockets: Iterable<any>, payload: string) {
+  for (const socket of sockets) {
+    if (socket.bufferedAmount > 2 * 1024 * 1024) continue;
+    socket.send(payload);
+  }
+}
+
+export function returnPdfGood(pdfResult: { bytes: Uint8Array }) {
+  return new Response(pdfResult.bytes, { status: 200 });
+}
+
+export class MarkdownViewGood {
+  text = "";
+  clearRenderCache() {}
+  setText(text: string) {
+    if (text === this.text) return;
+    this.text = text;
+    this.clearRenderCache();
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("w3-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("w3-good."));
+      for (const expected of [
+        "unconditional-clone-before-handler-loop",
+        "unbounded-ws-to-stream-enqueue",
+        "unbounded-zstd-decompress-length",
+        "discarded-db-close-handle",
+        "unbounded-request-text-before-length-check",
+        "ws-broadcast-without-backpressure",
+        "execute-js-star-selector-in-loop",
+        "redundant-uint8array-copy-in-response",
+        "unconditional-cache-clear-in-setter",
+        "json-stringify-replacer-on-messages",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed w3-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

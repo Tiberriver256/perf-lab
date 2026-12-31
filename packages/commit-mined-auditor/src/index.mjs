@@ -22368,6 +22368,414 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanIdbMintId(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 315: unconditional-clone-before-handler-loop (Unscoped W3 Pi #1:
+  // packages/coding-agent/src/core/extensions/runner.ts:1318-1326)
+  // Flags `structuredClone(messages)` executed unconditionally before a loop
+  // over dynamically fetched handlers that may be empty.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("structuredClone(")) {
+    const scanCloneBeforeEmptyDispatch = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body &&
+        ts.isBlock(node.body)
+      ) {
+        const stmts = node.body.statements;
+        for (let i = 0; i < stmts.length; i++) {
+          const stText = stmts[i].getText(sf);
+          if (
+            /\bstructuredClone\s*\(\s*(?:messages|items|events|entries|state)\s*\)/.test(stText)
+          ) {
+            const rest = stmts
+              .slice(i + 1)
+              .map((s) => s.getText(sf))
+              .join("\n");
+            const before = stmts
+              .slice(0, i)
+              .map((s) => s.getText(sf))
+              .join("\n");
+            if (
+              /\bfor\s*\([\s\S]*?\b(?:handlers|listeners|subscribers|snapshotEventHandlers|extensions)\b/.test(
+                rest,
+              ) &&
+              !/\.length\s*===?\s*0/.test(before)
+            ) {
+              push(
+                "unconditional-clone-before-handler-loop",
+                "high",
+                stmts[i],
+                "`structuredClone(...)` deep-clones the entire collection unconditionally before checking if any event handlers are registered.",
+                "Resolve the handler list first and return the original input immediately when `handlers.length === 0`.",
+              );
+              break;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanCloneBeforeEmptyDispatch);
+    };
+    scanCloneBeforeEmptyDispatch(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 316: unbounded-ws-to-stream-enqueue (Unscoped W3 BB #1:
+  // apps/connect/src/tunnel-do.ts:576-584, 128 MB DO OOM)
+  // Flags `x.writeChain = x.writeChain.then(() => x.writer.write(...))`
+  // chaining stream writes onto a Promise without backpressure / desiredSize.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".write(") && sourceText.includes(".then(")) {
+    const scanUnboundedWriteChain = (node) => {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isCallExpression(node.right) &&
+        ts.isPropertyAccessExpression(node.right.expression) &&
+        node.right.expression.name.text === "then"
+      ) {
+        const lhs = node.left.getText(sf);
+        const rhsText = node.right.getText(sf);
+        if (
+          rhsText.startsWith(lhs + ".then(") &&
+          /\.writer!?\s*\.write\s*\(/.test(rhsText) &&
+          !rhsText.includes("desiredSize")
+        ) {
+          push(
+            "unbounded-ws-to-stream-enqueue",
+            "high",
+            node,
+            "`" +
+              lhs +
+              " = " +
+              lhs +
+              ".then(() => writer.write(...))` queues unbounded chunks in memory without backpressure, risking 128 MiB Worker/DO OOM on slow consumers.",
+            "Enforce a bounded per-stream byte window / `desiredSize` check and pause upstream frame production until downstream drains.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnboundedWriteChain);
+    };
+    scanUnboundedWriteChain(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 317: unbounded-zstd-decompress-length (Unscoped W3 BB #2:
+  // apps/server/src/services/threads/thread-files/thread-file.ts:120-131)
+  // Flags `zstdDecompress` / `brotliDecompress` / `gunzip` / `inflate` where
+  // `maxOutputLength` is passed from an uncapped variable without `Math.min`.
+  // -------------------------------------------------------------------------
+  if (/\b(?:zstdDecompress|brotliDecompress|gunzip|inflate)(?:Sync)?\s*\(/.test(sourceText)) {
+    const scanUnboundedDecompress = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression.getText(sf);
+        if (/(?:^|\.)(?:zstdDecompress|brotliDecompress|gunzip|inflate)(?:Sync)?$/.test(callee)) {
+          const optArg = node.arguments[1];
+          if (optArg && ts.isObjectLiteralExpression(optArg)) {
+            for (const prop of optArg.properties) {
+              if (ts.isPropertyAssignment(prop) && prop.name.getText(sf) === "maxOutputLength") {
+                const valText = prop.initializer.getText(sf);
+                if (
+                  !/^\d+(?:_\d+)*$/.test(valText) &&
+                  !/\bMath\.min\s*\(/.test(valText) &&
+                  !/^[A-Z0-9_]+$/.test(valText)
+                ) {
+                  push(
+                    "unbounded-zstd-decompress-length",
+                    "high",
+                    prop,
+                    "`maxOutputLength: " +
+                      valText +
+                      "` passes a dynamic/untrusted byte length directly into decompression without a hard `Math.min(..., MAX_BYTES)` cap (zip-bomb OOM risk).",
+                    "Clamp `maxOutputLength` with `Math.min(declaredBytes, HARD_MAX_BYTES)` before decompressing untrusted payloads.",
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanUnboundedDecompress);
+    };
+    scanUnboundedDecompress(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 318: discarded-db-close-handle (Unscoped W3 BB #3:
+  // apps/connect/src/worker.ts:506, apps/ai-gateway/src/worker.ts:33)
+  // Flags `openConnectDb(env).db` or `const { db } = openConnectDb(env)`
+  // discarding the returned `close` handle and leaking TCP/Hyperdrive sockets.
+  // -------------------------------------------------------------------------
+  if (/\b(?:openConnectDb|openGateDb|openDatabase|connectDb)\s*\(/.test(sourceText)) {
+    const scanDiscardedDbClose = (node) => {
+      // Case 1: openConnectDb(env).db
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        node.name.text === "db" &&
+        ts.isCallExpression(node.expression) &&
+        /\b(?:openConnectDb|openGateDb|openDatabase)$/.test(node.expression.expression.getText(sf))
+      ) {
+        push(
+          "discarded-db-close-handle",
+          "high",
+          node,
+          "`" +
+            node.getText(sf) +
+            "` discards the returned `close()` handle, leaking a Postgres/Hyperdrive TCP connection on every request.",
+          "Capture `const opened = openConnectDb(env)` and call `await opened.close()` in a `finally` block (or `ctx.waitUntil(opened.close())`).",
+        );
+      }
+      // Case 2: const { db } = openConnectDb(env) without `close`
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isObjectBindingPattern(node.name) &&
+        node.initializer &&
+        ts.isCallExpression(node.initializer) &&
+        /\b(?:openConnectDb|openGateDb|openDatabase)$/.test(node.initializer.expression.getText(sf))
+      ) {
+        const names = node.name.elements.map((e) =>
+          e.propertyName ? e.propertyName.getText(sf) : e.name.getText(sf),
+        );
+        if (names.includes("db") && !names.includes("close") && !names.includes("dispose")) {
+          push(
+            "discarded-db-close-handle",
+            "high",
+            node,
+            "Destructuring `{ db }` without `close` discards the DB connection teardown handle and leaks TCP sockets.",
+            "Destructure `{ db, close }` and call `await close()` in `finally` / `ctx.waitUntil(close())`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanDiscardedDbClose);
+    };
+    scanDiscardedDbClose(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 319: unbounded-request-text-before-length-check (Unscoped W3 BB #5:
+  // apps/telemetry/src/handler.ts:64-65, 128 MB public Worker OOM)
+  // Flags `const body = await request.text()` / `.arrayBuffer()` followed by
+  // `if (body.length > MAX)` / `if (body.byteLength > MAX)`.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes(".text()") || sourceText.includes(".arrayBuffer()")) &&
+    /\.(?:length|byteLength)\s*>/.test(sourceText)
+  ) {
+    const scanUnboundedReqBody = (node) => {
+      if (ts.isBlock(node)) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const st = stmts[i];
+          if (ts.isVariableStatement(st) && st.declarationList.declarations.length === 1) {
+            const decl = st.declarationList.declarations[0];
+            if (
+              ts.isIdentifier(decl.name) &&
+              decl.initializer &&
+              ts.isAwaitExpression(decl.initializer) &&
+              ts.isCallExpression(decl.initializer.expression) &&
+              ts.isPropertyAccessExpression(decl.initializer.expression.expression) &&
+              (decl.initializer.expression.expression.name.text === "text" ||
+                decl.initializer.expression.expression.name.text === "arrayBuffer") &&
+              /^(?:req|request)$/i.test(
+                decl.initializer.expression.expression.expression.getText(sf),
+              )
+            ) {
+              const varName = decl.name.text;
+              const nextText = stmts[i + 1].getText(sf);
+              if (new RegExp(`\\b${varName}\\.(?:length|byteLength)\\s*>`).test(nextText)) {
+                push(
+                  "unbounded-request-text-before-length-check",
+                  "high",
+                  st,
+                  "`await request.text()`/`.arrayBuffer()` buffers the entire unbounded HTTP body into heap before checking `" +
+                    varName +
+                    ".length > ...`, allowing chunked/gzip-bomb OOM.",
+                  "Read `request.body.getReader()` in chunks and abort with HTTP 413 as soon as cumulative `chunk.byteLength` exceeds the limit.",
+                );
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanUnboundedReqBody);
+    };
+    scanUnboundedReqBody(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 320: ws-broadcast-without-backpressure (Unscoped W3 BB #7:
+  // apps/server/src/ws/hub.ts:1192-1200, 1456-1464)
+  // Flags `for (const socket of ...) { socket.send(...); }` fan-out loops
+  // where `bufferedAmount` is never checked in the enclosing function.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".send(") && !sourceText.includes("bufferedAmount")) {
+    const scanWsBroadcast = (node, inForOf) => {
+      const nextInForOf = inForOf || ts.isForOfStatement(node);
+      if (
+        nextInForOf &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "send" &&
+        /^(?:socket|ws|client|peer|conn)$/i.test(node.expression.expression.getText(sf))
+      ) {
+        push(
+          "ws-broadcast-without-backpressure",
+          "high",
+          node,
+          "WebSocket broadcast loop calls `" +
+            node.expression.getText(sf) +
+            "(...)` without checking `bufferedAmount`, allowing a single slow/stalled client to queue gigabytes in server RAM and OOM.",
+          "Check `socket.bufferedAmount` against a high-water mark before sending; coalesce/drop superseded updates or evict stalled sockets.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanWsBroadcast(c, nextInForOf));
+    };
+    scanWsBroadcast(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 321: execute-js-star-selector-in-loop (Unscoped W3 BB #10:
+  // apps/desktop/src/desktop-browser-view.ts:703-717)
+  // Flags `executeJavaScript(...)` containing `querySelectorAll("*")` inside
+  // a loop over frames/views/tabs.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("executeJavaScript(") && sourceText.includes("querySelectorAll(")) {
+    const scanExecJsStar = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node);
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "executeJavaScript"
+      ) {
+        const argText = node.arguments[0]?.getText(sf) ?? "";
+        if (/querySelectorAll\s*\(\s*["']\*["']\s*\)/.test(argText)) {
+          push(
+            "execute-js-star-selector-in-loop",
+            "high",
+            node,
+            '`executeJavaScript` runs `querySelectorAll("*")` inside a loop over frames/views, waking every renderer process to walk the entire DOM.',
+            "Avoid `*` DOM walks across hidden frames; gate on `isCurrentlyAudible()` / visibility transitions or track targets via targeted selectors.",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanExecJsStar(c, nextInLoop));
+    };
+    scanExecJsStar(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 322: redundant-uint8array-copy-in-response (Unscoped W3 Kinloom #3:
+  // packages/server/src/plugins/recipes/cookbookExportRoutes.ts:444)
+  // Flags `new Response(new Uint8Array(x.bytes), ...)` duplicating an
+  // existing Uint8Array payload right before sending an HTTP Response.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Response(") && sourceText.includes("new Uint8Array(")) {
+    const scanRedundantResponseCopy = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        node.expression.getText(sf) === "Response" &&
+        node.arguments &&
+        node.arguments.length >= 1 &&
+        ts.isNewExpression(node.arguments[0]) &&
+        node.arguments[0].expression.getText(sf) === "Uint8Array" &&
+        node.arguments[0].arguments &&
+        node.arguments[0].arguments.length === 1
+      ) {
+        const innerArg = node.arguments[0].arguments[0].getText(sf);
+        if (/(?:bytes|pdf|epub|zip|body|payload|buffer|data)$/i.test(innerArg)) {
+          push(
+            "redundant-uint8array-copy-in-response",
+            "medium",
+            node,
+            "`new Response(new Uint8Array(" +
+              innerArg +
+              "))` allocates a full duplicate copy of a potentially multi-MB binary payload just to wrap it in a Response.",
+            "Pass `" +
+              innerArg +
+              "` directly to `new Response(...)` (or stream chunks via `ReadableStream`).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanRedundantResponseCopy);
+    };
+    scanRedundantResponseCopy(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 323: unconditional-cache-clear-in-setter (Unscoped W3 Pi #7:
+  // packages/tui/src/components/markdown.ts:448-451)
+  // Flags `setText(v)` / `setContent(v)` / `setValue(v)` methods that
+  // unconditionally call `clearRenderCache()` / `clearCache()` without an
+  // equality early-return (`if (v === this.text) return`).
+  // -------------------------------------------------------------------------
+  if (/\bclear(?:Render)?Cache\s*\(/.test(sourceText)) {
+    const scanUnconditionalCacheClear = (node) => {
+      if (
+        ts.isMethodDeclaration(node) &&
+        node.name &&
+        node.body &&
+        /^(?:setText|setContent|setValue|setMarkdown|setSource)$/.test(node.name.getText(sf)) &&
+        node.parameters.length === 1
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\bthis\.clear(?:Render)?Cache\s*\(\s*\)/.test(bodyText) &&
+          !/===?\s*this\./.test(bodyText) &&
+          !/this\.[A-Za-z_$][\w$]*\s*===?/.test(bodyText)
+        ) {
+          push(
+            "unconditional-cache-clear-in-setter",
+            "medium",
+            node,
+            "`" +
+              node.name.getText(sf) +
+              "()` unconditionally clears the render cache even when the incoming value is identical to the current value.",
+            "Add an early return (`if (value === this.value) return;`) before invalidating cached layout/tokens.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnconditionalCacheClear);
+    };
+    scanUnconditionalCacheClear(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 324: json-stringify-replacer-on-messages (Unscoped W3 Pi #5:
+  // packages/ai/src/api/anthropic-messages.ts:323-355, 5 GB slow-path JSON)
+  // Flags `JSON.stringify(messages, (key, value) => ...)` with a JS replacer
+  // callback on conversation/history arrays, forcing V8 off the C++ fast path.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("JSON.stringify(")) {
+    const scanStringifyReplacerMessages = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.expression.getText(sf) === "JSON" &&
+        node.expression.name.text === "stringify" &&
+        node.arguments.length >= 2 &&
+        (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1]))
+      ) {
+        const targetText = node.arguments[0].getText(sf);
+        if (/(?:messages|history|conversation|transcript|events|entries)$/i.test(targetText)) {
+          push(
+            "json-stringify-replacer-on-messages",
+            "high",
+            node,
+            "`JSON.stringify(" +
+              targetText +
+              ", replacerFn)` forces V8 off its C++ fast-path serializer and invokes a JS callback for every key/element in the growing history.",
+            "Hash or normalize each message once incrementally (caching per-message hashes in a `WeakMap`) instead of re-stringifying the entire array with a replacer on every turn.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanStringifyReplacerMessages);
+    };
+    scanStringifyReplacerMessages(sf);
+  }
+
   return findings;
 }
 
