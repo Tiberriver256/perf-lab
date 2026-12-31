@@ -59,7 +59,7 @@ test("profileStatefulSequence: detects O(K^2) CPU growth and unbounded array ret
     state.history.push({ id: step.id, value: step.value });
     let sum = 0;
     for (let i = 0; i < state.history.length; i++) {
-      for (let j = 0; j < 600; j++) {
+      for (let j = 0; j < 2500; j++) {
         sum += (state.history[i].value + j) & 15;
       }
     }
@@ -67,7 +67,7 @@ test("profileStatefulSequence: detects O(K^2) CPU growth and unbounded array ret
   };
   // Warm up V8 JIT so early steps do not pay unoptimized interpreter overhead
   const warmState = { history: [], checksum: 0 };
-  for (let w = 0; w < 20; w++) {
+  for (let w = 0; w < 40; w++) {
     stepFn(warmState, { id: w, value: w * 3 });
   }
 
