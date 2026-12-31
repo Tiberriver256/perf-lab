@@ -12415,6 +12415,442 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     };
     scanPromiseIntervalPoll(sf);
   }
+  // Rule 137: new-url-validation-without-can-parse (fabian-hiller/valibot #1608 5e449cda)
+  // Using `try { new URL(input); return true; } catch { return false; }` allocates a full URL
+  // instance on every valid input and constructs/throws a TypeError on every invalid input.
+  // Prefer `URL.canParse(input)` (with fallback only when `URL.canParse` is unavailable).
+  if (sourceText.includes("new URL(")) {
+    const isDiscardedNewUrl = (stmt) => {
+      if (!stmt || !ts.isExpressionStatement(stmt)) return false;
+      const expr = stmt.expression;
+      return (
+        ts.isNewExpression(expr) &&
+        ts.isIdentifier(expr.expression) &&
+        expr.expression.text === "URL" &&
+        (expr.arguments?.length ?? 0) >= 1
+      );
+    };
+
+    const returnsBoolLiteral = (stmt, expected) => {
+      if (!stmt || !ts.isReturnStatement(stmt) || !stmt.expression) return false;
+      return expected
+        ? stmt.expression.kind === ts.SyntaxKind.TrueKeyword
+        : stmt.expression.kind === ts.SyntaxKind.FalseKeyword;
+    };
+
+    const scanUrlTryCatch = (node, fnHasCanParse) => {
+      if (!node) return;
+      let hasCanParse = fnHasCanParse;
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)
+      ) {
+        hasCanParse = node.getText(sf).includes("URL.canParse");
+      }
+
+      if (!hasCanParse && ts.isTryStatement(node) && node.catchClause) {
+        const tryStmts = node.tryBlock.statements;
+        const catchStmts = node.catchClause.block.statements;
+        const isDirectBoolTry =
+          tryStmts.length === 2 &&
+          isDiscardedNewUrl(tryStmts[0]) &&
+          returnsBoolLiteral(tryStmts[1], true) &&
+          catchStmts.length === 1 &&
+          returnsBoolLiteral(catchStmts[0], false);
+
+        if (isDirectBoolTry) {
+          push(
+            "new-url-validation-without-can-parse",
+            "medium",
+            tryStmts[0],
+            "`try { new URL(...); return true; } catch { return false; }` allocates a URL object on valid inputs and throws a TypeError with stack trace on invalid inputs.",
+            "Use `URL.canParse(input)` directly (or guard with `if (URL.canParse) return URL.canParse(input);` before falling back to `new URL(...)`).",
+          );
+        }
+      }
+
+      ts.forEachChild(node, (c) => scanUrlTryCatch(c, hasCanParse));
+    };
+    scanUrlTryCatch(sf, false);
+  }
+
+  // Rule 138: split-empty-map-char-loop (fabian-hiller/valibot #1634 d4da61a0)
+  // `str.split('').map((c) => parseInt(c))` or `str.split('').forEach(...)` allocates a full
+  // single-character string[] array (and a second mapped array) just to iterate characters.
+  if (sourceText.includes(".split(")) {
+    const isEmptySplitCall = (expr) =>
+      expr &&
+      ts.isCallExpression(expr) &&
+      ts.isPropertyAccessExpression(expr.expression) &&
+      expr.expression.name.text === "split" &&
+      expr.arguments.length === 1 &&
+      ts.isStringLiteral(expr.arguments[0]) &&
+      expr.arguments[0].text === "";
+
+    const isCharNumericMapCallback = (cb) => {
+      if (!cb || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb))) return false;
+      const bodyText = cb.body.getText(sf);
+      return (
+        bodyText.includes("parseInt(") ||
+        bodyText.includes("Number(") ||
+        bodyText.includes(".charCodeAt(") ||
+        bodyText.includes(".codePointAt(")
+      );
+    };
+
+    const scanSplitCharLoop = (node) => {
+      if (!node) return;
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        isEmptySplitCall(node.expression.expression)
+      ) {
+        const method = node.expression.name.text;
+        const cb = node.arguments[0];
+        if (method === "forEach" && cb) {
+          push(
+            "split-empty-map-char-loop",
+            "medium",
+            node,
+            "`str.split('').forEach(...)` allocates an N-element array of single-character strings just to iterate characters.",
+            "Iterate characters directly with `for (let i = 0; i < str.length; i++)` (or `for (const ch of str)` for Unicode code points).",
+          );
+        } else if (method === "map" && isCharNumericMapCallback(cb)) {
+          push(
+            "split-empty-map-char-loop",
+            "medium",
+            node,
+            "`str.split('').map(...)` with numeric/charCode conversion allocates both a character array and a mapped array.",
+            "Use an index loop with `str.charCodeAt(i)` (e.g. `charCode - 48` for ASCII digits) to avoid intermediate array allocations.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSplitCharLoop);
+    };
+    scanSplitCharLoop(sf);
+  }
+
+  // Rule 139: regex-quantified-fixed-repeat-in-loop (fabian-hiller/valibot #1733 2d66fcf1, #1774 fa85defe)
+  // Regex groups of the form `(?:<atom>{k})+` or `(?:<atom>{k})*` (with fixed 2 <= k <= 8)
+  // cause V8 Irregexp to allocate stack frames per outer iteration and throw RangeError on
+  // multi-megabyte strings (as hit in Valibot's BASE64_REGEX and JWS_COMPACT_REGEX).
+  if (sourceText.includes("{") && (sourceText.includes(")+") || sourceText.includes(")*"))) {
+    const hasFixedQuantifiedGroupInLoop = (pattern) => {
+      // Match `(?:<charClassOrShorthand>{k})+` or `(<charClassOrShorthand>{k})*`
+      // where k is a fixed integer 2..8.
+      let i = 0;
+      const len = pattern.length;
+      while (i < len) {
+        const ch = pattern[i];
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === "[") {
+          i++;
+          while (i < len) {
+            if (pattern[i] === "\\") i += 2;
+            else if (pattern[i] === "]") {
+              i++;
+              break;
+            } else i++;
+          }
+          continue;
+        }
+        if (ch === "(") {
+          let j = i + 1;
+          if (pattern[j] === "?" && pattern[j + 1] === ":") j += 2;
+          else if (pattern[j] === "?") {
+            i++;
+            continue;
+          }
+          // Parse a single atom inside the group: `[...]` or `\w`/`\d`/`\s` or `.`
+          let atomEnd = -1;
+          if (pattern[j] === "[") {
+            let k = j + 1;
+            while (k < len) {
+              if (pattern[k] === "\\") k += 2;
+              else if (pattern[k] === "]") {
+                atomEnd = k + 1;
+                break;
+              } else k++;
+            }
+          } else if (pattern[j] === "\\" && j + 1 < len && /[wdsWDS]/.test(pattern[j + 1])) {
+            atomEnd = j + 2;
+          } else if (pattern[j] === ".") {
+            atomEnd = j + 1;
+          }
+
+          if (atomEnd > j && pattern[atomEnd] === "{") {
+            const closeBrace = pattern.indexOf("}", atomEnd + 1);
+            if (closeBrace > atomEnd + 1) {
+              const quant = pattern.slice(atomEnd + 1, closeBrace);
+              if (/^[2-8]$/.test(quant) && pattern[closeBrace + 1] === ")") {
+                const outer = pattern[closeBrace + 2];
+                if (outer === "+" || outer === "*") {
+                  return pattern.slice(i, closeBrace + 3);
+                }
+              }
+            }
+          }
+        }
+        i++;
+      }
+      return null;
+    };
+
+    const scanRegexFixedRepeat = (node) => {
+      if (!node) return;
+      if (ts.isRegularExpressionLiteral(node)) {
+        const raw = node.text;
+        const lastSlash = raw.lastIndexOf("/");
+        if (lastSlash > 1) {
+          const body = raw.slice(1, lastSlash);
+          // Only flag full-string validators (`^...$`) that can receive multi-megabyte inputs,
+          // excluding unanchored formatting regexes like `/\B(?=(\d{3})+(?!\d))/g`.
+          if (body.startsWith("^") && body.endsWith("$")) {
+            const match = hasFixedQuantifiedGroupInLoop(body);
+            if (match) {
+              push(
+                "regex-quantified-fixed-repeat-in-loop",
+                "high",
+                node,
+                `Regex contains fixed-repeat group \`${match}\` inside an unbounded quantifier; V8 Irregexp throws \`RangeError\` on multi-megabyte inputs.`,
+                "Unroll the small fixed repeat inside the group (for example, write `(?:[...][...][...][...])*` instead of `(?:[...]{4})*`).",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanRegexFixedRepeat);
+    };
+    scanRegexFixedRepeat(sf);
+  }
+
+  // Rule 140: intl-cache-raw-locales-key (fabian-hiller/valibot #1521 a3beff96)
+  // Caching `new Intl.<Ctor>(locales, ...)` in a `Map` keyed by the raw `locales` parameter
+  // misses on every call when `locales` is an array or `Intl.Locale` object (compared by
+  // reference in `Map`), leaking unbounded formatter instances.
+  if (sourceText.includes("Intl.") && sourceText.includes(".set(")) {
+    const VALIBOT_INTL_CTORS = new Set([
+      "Segmenter",
+      "DateTimeFormat",
+      "NumberFormat",
+      "Collator",
+      "PluralRules",
+      "ListFormat",
+      "RelativeTimeFormat",
+      "DisplayNames",
+    ]);
+
+    const isPrimitiveStringType = (typeNode) => {
+      if (!typeNode) return false;
+      const text = typeNode.getText(sf).replace(/\s+/g, "");
+      return (
+        text === "string" ||
+        text === "string|undefined" ||
+        text === "undefined|string" ||
+        text === "string|null" ||
+        text === "string|null|undefined"
+      );
+    };
+
+    const getIntlNewLocaleIdent = (expr) => {
+      if (!expr || !ts.isNewExpression(expr)) return null;
+      if (
+        !ts.isPropertyAccessExpression(expr.expression) ||
+        !ts.isIdentifier(expr.expression.expression) ||
+        expr.expression.expression.text !== "Intl" ||
+        !VALIBOT_INTL_CTORS.has(expr.expression.name.text)
+      ) {
+        return null;
+      }
+      const firstArg = expr.arguments?.[0];
+      if (!firstArg || !ts.isIdentifier(firstArg)) return null;
+      return { ctor: expr.expression.name.text, localeName: firstArg.text };
+    };
+
+    const scanIntlCache = (node, nonStringParams, intlVars) => {
+      if (!node) return;
+      let curParams = nonStringParams;
+      let curIntlVars = intlVars;
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)
+      ) {
+        curParams = new Set();
+        curIntlVars = new Map();
+        const bodyText = node.body ? node.body.getText(sf) : "";
+        for (const p of node.parameters) {
+          if (ts.isIdentifier(p.name) && !isPrimitiveStringType(p.type)) {
+            const pName = p.name.text;
+            if (
+              !bodyText.includes(`typeof ${pName} === 'string'`) &&
+              !bodyText.includes(`typeof ${pName} === "string"`)
+            ) {
+              curParams.add(pName);
+            }
+          }
+        }
+      } else if (ts.isBlock(node)) {
+        curIntlVars = new Map(intlVars);
+        for (const stmt of node.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(d.name) && d.initializer) {
+                const info = getIntlNewLocaleIdent(d.initializer);
+                if (info) curIntlVars.set(d.name.text, info);
+              }
+            }
+          } else if (
+            ts.isExpressionStatement(stmt) &&
+            ts.isBinaryExpression(stmt.expression) &&
+            stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(stmt.expression.left)
+          ) {
+            const info = getIntlNewLocaleIdent(stmt.expression.right);
+            if (info) curIntlVars.set(stmt.expression.left.text, info);
+          }
+        }
+      }
+
+      if (
+        curParams.size > 0 &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "set" &&
+        node.arguments.length >= 2 &&
+        ts.isIdentifier(node.arguments[0])
+      ) {
+        const keyName = node.arguments[0].text;
+        if (curParams.has(keyName)) {
+          const valArg = node.arguments[1];
+          const directInfo = getIntlNewLocaleIdent(valArg);
+          const varInfo = ts.isIdentifier(valArg) ? curIntlVars.get(valArg.text) : null;
+          const info = directInfo ?? varInfo;
+          if (info && info.localeName === keyName) {
+            push(
+              "intl-cache-raw-locales-key",
+              "high",
+              node,
+              `\`Map.set(${keyName}, new Intl.${info.ctor}(${keyName}, ...))\` keys the cache by raw \`${keyName}\`; array or \`Intl.Locale\` arguments miss on every call and leak formatter instances.`,
+              `Normalize the cache key to a primitive string first (e.g. \`const key = String(${keyName});\`) before looking up or inserting into the \`Map\`.`,
+            );
+          }
+        }
+      }
+
+      ts.forEachChild(node, (c) => scanIntlCache(c, curParams, curIntlVars));
+    };
+    scanIntlCache(sf, new Set(), new Map());
+  }
+
+  // Rule 141: duplicate-in-operator-in-loop (fabian-hiller/valibot #1639 e6b53838)
+  // Evaluating the same `key in obj` check in an `if` condition and again inside the `if` body
+  // inside a loop doubles prototype-chain property lookups on every iteration.
+  if (sourceText.includes(" in ")) {
+    const isSimpleOperand = (expr) =>
+      expr && (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr));
+
+    const collectInChecks = (expr, out) => {
+      if (!expr) return;
+      if (
+        ts.isBinaryExpression(expr) &&
+        expr.operatorToken.kind === ts.SyntaxKind.InKeyword &&
+        isSimpleOperand(expr.left) &&
+        isSimpleOperand(expr.right)
+      ) {
+        out.push({
+          key: `${expr.left.getText(sf)} in ${expr.right.getText(sf)}`,
+          left: expr.left.getText(sf),
+          right: expr.right.getText(sf),
+          node: expr,
+        });
+        return;
+      }
+      if (
+        ts.isFunctionLike(expr) ||
+        ts.isForStatement(expr) ||
+        ts.isForInStatement(expr) ||
+        ts.isForOfStatement(expr) ||
+        ts.isWhileStatement(expr)
+      ) {
+        return;
+      }
+      ts.forEachChild(expr, (c) => collectInChecks(c, out));
+    };
+
+    const hasMutationOf = (body, left, right) => {
+      let mutated = false;
+      const walk = (n) => {
+        if (!n || mutated) return;
+        if (ts.isDeleteExpression(n)) {
+          mutated = true;
+          return;
+        }
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          (n.left.getText(sf) === left || n.left.getText(sf) === right)
+        ) {
+          mutated = true;
+          return;
+        }
+        if (ts.isFunctionLike(n)) return;
+        ts.forEachChild(n, walk);
+      };
+      walk(body);
+      return mutated;
+    };
+
+    const scanDuplicateIn = (node, loopDepth) => {
+      if (!node) return;
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+
+      if (loopDepth > 0 && ts.isIfStatement(node)) {
+        const condChecks = [];
+        collectInChecks(node.expression, condChecks);
+        if (condChecks.length > 0) {
+          const bodyChecks = [];
+          collectInChecks(node.thenStatement, bodyChecks);
+          if (bodyChecks.length > 0) {
+            const seen = new Set();
+            for (const c of condChecks) {
+              if (seen.has(c.key)) continue;
+              const dup = bodyChecks.find((b) => b.key === c.key);
+              if (dup && !hasMutationOf(node.thenStatement, c.left, c.right)) {
+                seen.add(c.key);
+                push(
+                  "duplicate-in-operator-in-loop",
+                  "medium",
+                  dup.node,
+                  `\`${c.key}\` is evaluated in both the \`if\` condition and its body inside a loop, doubling property-presence lookups per iteration.`,
+                  `Hoist \`const isKeyPresent = ${c.key};\` before the \`if\` statement and reuse the boolean.`,
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (ts.isFunctionLike(node)) {
+        ts.forEachChild(node, (c) => scanDuplicateIn(c, 0));
+      } else {
+        ts.forEachChild(node, (c) => scanDuplicateIn(c, nextDepth));
+      }
+    };
+    scanDuplicateIn(sf, 0);
+  }
 
   return findings;
 }

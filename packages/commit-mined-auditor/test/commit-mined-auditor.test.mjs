@@ -3656,3 +3656,146 @@ export function readChunkGood(emitter: { once: (ev: string, fn: (rows: unknown[]
     },
   );
 });
+
+test("detects Valibot-mined anti-patterns (Rules 137-141) with zero FPs on fixed code", () => {
+  withTempRepo(
+    {
+      "src/valibot-bad.ts": `
+export function isValidUrlBad(input: string): boolean {
+  try {
+    new URL(input);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isIsbn13Bad(input: string): boolean {
+  const digits = input.split('').map((c) => parseInt(c));
+  let sum = 0;
+  for (let i = 0; i < 13; i++) sum += digits[i] * (i % 2 === 0 ? 1 : 3);
+  return sum % 10 === 0;
+}
+
+export function countCharsBad(input: string): number {
+  let count = 0;
+  input.split('').forEach(() => {
+    count++;
+  });
+  return count;
+}
+
+export const BASE64_BAD_REGEX = /^(?:[\\da-zA-Z+/]{4})*(?:[\\da-zA-Z+/]{2}==|[\\da-zA-Z+/]{3}=)?$/u;
+
+const segmenterCache = new Map<Intl.LocalesArgument, Intl.Segmenter>();
+export function getWordCountBad(input: string, locales?: Intl.LocalesArgument): number {
+  if (!segmenterCache.get(locales)) {
+    segmenterCache.set(locales, new Intl.Segmenter(locales, { granularity: 'word' }));
+  }
+  return input.length;
+}
+
+export function parseObjectBad(entries: Record<string, { default?: unknown }>, input: Record<string, unknown>) {
+  const out: Record<string, unknown> = {};
+  for (const key in entries) {
+    if (key in input || entries[key].default !== undefined) {
+      out[key] = key in input ? input[key] : entries[key].default;
+    }
+  }
+  return out;
+}
+`,
+      "src/valibot-good.ts": `
+export function isValidUrlGood(input: string): boolean {
+  try {
+    if (URL.canParse) {
+      return URL.canParse(input);
+    }
+    new URL(input);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function parseUrlHostnameGood(input: string): string | null {
+  try {
+    const parsed = new URL(input);
+    return parsed.hostname;
+  } catch {
+    return null;
+  }
+}
+
+export function isIsbn13Good(input: string): boolean {
+  let sum = 0;
+  for (let i = 0; i < 13; i++) {
+    const code = input.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+    sum += (code - 48) * (i % 2 === 0 ? 1 : 3);
+  }
+  return sum % 10 === 0;
+}
+
+export function reverseStrGood(input: string): string {
+  return input.split('').reverse().join('');
+}
+
+export const BASE64_GOOD_REGEX =
+  /^(?:[\\da-zA-Z+/][\\da-zA-Z+/][\\da-zA-Z+/][\\da-zA-Z+/])*(?:[\\da-zA-Z+/]{2}==|[\\da-zA-Z+/]{3}=)?$/u;
+
+export function formatThousandsGood(n: number): string {
+  return n.toString().replace(/\\B(?=(\\d{3})+(?!\\d))/g, ',');
+}
+
+const segmenterCacheGood = new Map<string, Intl.Segmenter>();
+export function getWordCountGood(input: string, locales?: Intl.LocalesArgument): number {
+  const key = String(locales);
+  let segmenter = segmenterCacheGood.get(key);
+  if (!segmenter) {
+    segmenter = new Intl.Segmenter(locales, { granularity: 'word' });
+    segmenterCacheGood.set(key, segmenter);
+  }
+  return input.length;
+}
+
+const numberFmtCache = new Map<string, Intl.NumberFormat>();
+export function getNumberFmtGood(locale: string): Intl.NumberFormat {
+  let fmt = numberFmtCache.get(locale);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(locale);
+    numberFmtCache.set(locale, fmt);
+  }
+  return fmt;
+}
+
+export function parseObjectGood(entries: Record<string, { default?: unknown }>, input: Record<string, unknown>) {
+  const out: Record<string, unknown> = {};
+  for (const key in entries) {
+    const isKeyPresent = key in input;
+    if (isKeyPresent || entries[key].default !== undefined) {
+      out[key] = isKeyPresent ? input[key] : entries[key].default;
+    }
+  }
+  return out;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("valibot-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("valibot-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("new-url-validation-without-can-parse"), true);
+      assert.equal(rules.has("split-empty-map-char-loop"), true);
+      assert.equal(rules.has("regex-quantified-fixed-repeat-in-loop"), true);
+      assert.equal(rules.has("intl-cache-raw-locales-key"), true);
+      assert.equal(rules.has("duplicate-in-operator-in-loop"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
