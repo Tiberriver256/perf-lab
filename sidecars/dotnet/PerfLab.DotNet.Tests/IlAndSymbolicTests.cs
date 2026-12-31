@@ -117,4 +117,58 @@ public sealed class IlAndSymbolicTests
         Assert.Contains(findings, f => f.Rule == "dotnet-symbolic-superlinear-alloc" && f.Fn.EndsWith("QuadraticConcat"));
         Assert.DoesNotContain(findings, f => f.Fn.EndsWith("LinearBuilder"));
     }
+
+    [Fact]
+    public void IlAnalyzer_Round6_Detects_StringConcatInLoop_And_InstanceDelegateAllocInLoop()
+    {
+        var src = """
+        using System;
+        using System.Collections.Generic;
+
+        public sealed class IlRound6 {
+            private readonly int _threshold = 5;
+            private bool Matches(int x) => x > _threshold;
+
+            public string ConcatLoop(string[] items) {
+                string res = "";
+                for (int i = 0; i < items.Length; i++) {
+                    res = res + items[i];
+                }
+                return res;
+            }
+
+            public int DelegateLoop(List<int> items) {
+                int count = 0;
+                for (int i = 0; i < items.Count; i++) {
+                    Func<int, bool> pred = Matches;
+                    if (pred(items[i])) count++;
+                }
+                return count;
+            }
+        }
+        """;
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"perflab-il-r6-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var csPath = Path.Combine(tempDir, "IlRound6.cs");
+            File.WriteAllText(csPath, src);
+            var (_, _, peBytes, pdbBytes) = DotNetSymbolicProfiler.CompileAndProfileSource(src, csPath, maxTargets: 0);
+            Assert.NotNull(peBytes);
+            Assert.NotNull(pdbBytes);
+
+            var dllPath = Path.Combine(tempDir, "IlRound6.dll");
+            File.WriteAllBytes(dllPath, peBytes!);
+            File.WriteAllBytes(Path.ChangeExtension(dllPath, ".pdb"), pdbBytes!);
+
+            var findings = IlBytecodeAnalyzer.AnalyzeAssembly(dllPath, tempDir);
+            Assert.Contains(findings, f => f.Rule == "il-string-concat-in-loop" && f.Fn.Contains("ConcatLoop"));
+            Assert.Contains(findings, f => f.Rule == "il-delegate-alloc-in-loop" && f.Fn.Contains("DelegateLoop"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

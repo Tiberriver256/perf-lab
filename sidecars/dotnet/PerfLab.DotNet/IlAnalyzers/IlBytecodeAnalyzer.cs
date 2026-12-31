@@ -230,28 +230,50 @@ public static class IlBytecodeAnalyzer
                         {
                             var boxedType = ResolveTypeName(mdReader, ins.MetadataToken);
                             if (string.IsNullOrEmpty(boxedType)) continue;
-                            // Skip Nullable<T> and CancellationToken/Task internal runtime boxing idioms when non-actionable
                             if (boxedType.StartsWith("System.Nullable", StringComparison.Ordinal)) continue;
+
+                            // Round 6: box immediately followed by Enum::HasFlag
+                            var isEnumHasFlag = false;
+                            for (var ahead = idx + 1; ahead < Math.Min(instructions.Count, idx + 5); ahead++)
+                            {
+                                if (instructions[ahead].OpCode == OpCodes.Call || instructions[ahead].OpCode == OpCodes.Callvirt)
+                                {
+                                    var (dType, mName) = ResolveMemberName(mdReader, instructions[ahead].MetadataToken);
+                                    if (dType == "System.Enum" && mName == "HasFlag")
+                                    {
+                                        isEnumHasFlag = true;
+                                        break;
+                                    }
+                                }
+                            }
 
                             var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
                             var isEnumerator = boxedType.Contains("Enumerator", StringComparison.Ordinal);
-                            var rule = isEnumerator ? "il-boxed-enumerator-in-loop" : "il-boxing-in-loop";
+                            var rule = isEnumHasFlag
+                                ? "il-enum-hasflag-boxing"
+                                : isEnumerator
+                                    ? "il-boxed-enumerator-in-loop"
+                                    : "il-boxing-in-loop";
                             if (!reported.Add($"{rule}:{line}")) continue;
 
                             findings.Add(new Finding(
                                 Tool: ToolId,
                                 Rule: rule,
-                                Severity: isEnumerator ? "high" : "high",
-                                Score: isEnumerator ? 88 : 84,
+                                Severity: "high",
+                                Score: isEnumerator || isEnumHasFlag ? 88 : 84,
                                 File: file,
                                 Line: line,
                                 Fn: $"{fullType}.{methodName}",
-                                Message: isEnumerator
-                                    ? $"IL `box {boxedType}` inside a loop boxes a value-type enumerator on every iteration."
-                                    : $"IL `box {boxedType}` inside a loop allocates a boxed heap object on every iteration.",
-                                Fix: isEnumerator
-                                    ? "Enumerate the concrete collection type (`List<T>`, `Dictionary<K,V>`, `HashSet<T>`) instead of upcasting to `IEnumerable<T>` / `IDictionary<K,V>`."
-                                    : "Avoid boxing value types inside loops: use generic overloads (`EqualityComparer<T>.Default`, `ISpanFormattable`, `InterpolatedStringHandler`) or constrained generic parameters."
+                                Message: isEnumHasFlag
+                                    ? $"IL `box {boxedType}` before `Enum.HasFlag` inside a loop boxes the enum on every iteration."
+                                    : isEnumerator
+                                        ? $"IL `box {boxedType}` inside a loop boxes a value-type enumerator on every iteration."
+                                        : $"IL `box {boxedType}` inside a loop allocates a boxed heap object on every iteration.",
+                                Fix: isEnumHasFlag
+                                    ? "Use a bitwise test `(flags & flag) == flag` or ensure JIT-devirtualized non-boxed `HasFlag`."
+                                    : isEnumerator
+                                        ? "Enumerate the concrete collection type (`List<T>`, `Dictionary<K,V>`, `HashSet<T>`) instead of upcasting to `IEnumerable<T>` / `IDictionary<K,V>`."
+                                        : "Avoid boxing value types inside loops: use generic overloads (`EqualityComparer<T>.Default`, `ISpanFormattable`, `InterpolatedStringHandler`) or constrained generic parameters."
                             ));
                         }
                         else if (ins.OpCode == OpCodes.Newobj)
@@ -274,6 +296,38 @@ public static class IlBytecodeAnalyzer
                                     Message: $"IL `newobj {ctorDecl}::.ctor` inside a loop allocates a closure display class on every iteration.",
                                     Fix: "Replace the capturing lambda with a `static` lambda + state parameter, or hoist the captured variable / delegate outside the loop."
                                 ));
+                            }
+                            else if (ctorDecl != null
+                                && (ctorDecl.StartsWith("System.Func`", StringComparison.Ordinal)
+                                    || ctorDecl.StartsWith("System.Action`", StringComparison.Ordinal)
+                                    || ctorDecl == "System.Action"
+                                    || ctorDecl.StartsWith("System.Predicate`", StringComparison.Ordinal)
+                                    || ctorDecl.StartsWith("System.Comparison`", StringComparison.Ordinal)))
+                            {
+                                // Skip static-cached compiler delegates (`stsfld <>c::<>9__...`) and DisplayClass closures (owned by il-closure-alloc-in-loop)
+                                var isStaticCached = idx + 1 < instructions.Count && instructions[idx + 1].OpCode == OpCodes.Stsfld
+                                    || (idx + 2 < instructions.Count && instructions[idx + 2].OpCode == OpCodes.Stsfld);
+                                var isClosureMethod = idx > 0
+                                    && (instructions[idx - 1].OpCode == OpCodes.Ldftn || instructions[idx - 1].OpCode == OpCodes.Ldvirtftn)
+                                    && (ResolveMemberDeclaringType(mdReader, instructions[idx - 1].MetadataToken)?.Contains("DisplayClass", StringComparison.Ordinal) == true);
+                                if (!isStaticCached && !isClosureMethod)
+                                {
+                                    var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                    var rule = "il-delegate-alloc-in-loop";
+                                    if (!reported.Add($"{rule}:{line}")) continue;
+
+                                    findings.Add(new Finding(
+                                        Tool: ToolId,
+                                        Rule: rule,
+                                        Severity: "high",
+                                        Score: 84,
+                                        File: file,
+                                        Line: line,
+                                        Fn: $"{fullType}.{methodName}",
+                                        Message: $"IL `newobj {ctorDecl}::.ctor` inside a loop allocates a delegate instance on every iteration.",
+                                        Fix: "Cache the delegate outside the loop or use a `static` lambda / `static` method group so the compiler caches the delegate."
+                                    ));
+                                }
                             }
                         }
                         else if (ins.OpCode == OpCodes.Newarr)
@@ -321,6 +375,24 @@ public static class IlBytecodeAnalyzer
                                     Fix: "Hoist the LINQ materialization/sort outside the loop or replace with a direct `for`/`foreach` pass."
                                 ));
                             }
+                            else if (declType == "System.String" && callName == "Concat" && IsAccumulatingStringConcat(instructions, idx))
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                var rule = "il-string-concat-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 84,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `call System.String::Concat` accumulates into the same variable across loop iterations, causing O(N^2) string copies.",
+                                    Fix: "Use `StringBuilder`, `ValueStringBuilder`, `string.Join`, or `string.Create` outside the loop."
+                                ));
+                            }
                         }
                     }
                 }
@@ -328,6 +400,56 @@ public static class IlBytecodeAnalyzer
         }
 
         return findings;
+    }
+
+    private static bool IsAccumulatingStringConcat(List<IlInstruction> instructions, int concatIdx)
+    {
+        if (concatIdx + 1 >= instructions.Count) return false;
+        var next = instructions[concatIdx + 1];
+        var lookbackStart = Math.Max(0, concatIdx - 12);
+
+        var storedLocal = GetStoreLocalIndex(next);
+        if (storedLocal >= 0)
+        {
+            for (var i = concatIdx - 1; i >= lookbackStart; i--)
+            {
+                if (GetLoadLocalIndex(instructions[i]) == storedLocal) return true;
+            }
+            return false;
+        }
+
+        if ((next.OpCode == OpCodes.Stfld || next.OpCode == OpCodes.Stsfld) && next.MetadataToken != 0)
+        {
+            var expectedLoad = next.OpCode == OpCodes.Stfld ? OpCodes.Ldfld : OpCodes.Ldsfld;
+            for (var i = concatIdx - 1; i >= lookbackStart; i--)
+            {
+                if (instructions[i].OpCode == expectedLoad && instructions[i].MetadataToken == next.MetadataToken)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static int GetStoreLocalIndex(IlInstruction ins)
+    {
+        if (ins.OpCode == OpCodes.Stloc_0) return 0;
+        if (ins.OpCode == OpCodes.Stloc_1) return 1;
+        if (ins.OpCode == OpCodes.Stloc_2) return 2;
+        if (ins.OpCode == OpCodes.Stloc_3) return 3;
+        if (ins.OpCode == OpCodes.Stloc_S || ins.OpCode == OpCodes.Stloc) return ins.MetadataToken;
+        return -1;
+    }
+
+    private static int GetLoadLocalIndex(IlInstruction ins)
+    {
+        if (ins.OpCode == OpCodes.Ldloc_0) return 0;
+        if (ins.OpCode == OpCodes.Ldloc_1) return 1;
+        if (ins.OpCode == OpCodes.Ldloc_2) return 2;
+        if (ins.OpCode == OpCodes.Ldloc_3) return 3;
+        if (ins.OpCode == OpCodes.Ldloc_S || ins.OpCode == OpCodes.Ldloc) return ins.MetadataToken;
+        return -1;
     }
 
     public static List<IlInstruction> DecodeIl(byte[] il)
@@ -372,10 +494,16 @@ public static class IlBytecodeAnalyzer
                     branchTarget = pos + iRel;
                     break;
                 case OperandType.ShortInlineI:
+                    pos += 1;
+                    break;
                 case OperandType.ShortInlineVar:
+                    if (pos + 1 > il.Length) return result;
+                    token = il[pos];
                     pos += 1;
                     break;
                 case OperandType.InlineVar:
+                    if (pos + 2 > il.Length) return result;
+                    token = BitConverter.ToUInt16(il, pos);
                     pos += 2;
                     break;
                 case OperandType.InlineField:
@@ -570,7 +698,7 @@ public static class IlBytecodeAnalyzer
             {
                 HandleKind.TypeDefinition => FormatTypeDef(md, (TypeDefinitionHandle)handle),
                 HandleKind.TypeReference => FormatTypeRef(md, (TypeReferenceHandle)handle),
-                HandleKind.TypeSpecification => "GenericType",
+                HandleKind.TypeSpecification => FormatTypeSpec(md, (TypeSpecificationHandle)handle),
                 _ => "",
             };
         }
@@ -578,6 +706,37 @@ public static class IlBytecodeAnalyzer
         {
             return "";
         }
+    }
+
+    private static string FormatTypeSpec(MetadataReader md, TypeSpecificationHandle h)
+    {
+        try
+        {
+            var ts = md.GetTypeSpecification(h);
+            var reader = md.GetBlobReader(ts.Signature);
+            var code = reader.ReadSignatureTypeCode();
+            if (code == SignatureTypeCode.GenericTypeInstance)
+            {
+                // Skip Class (0x12) or ValueType (0x11) marker
+                _ = reader.ReadByte();
+                var genericHandle = reader.ReadTypeHandle();
+                return genericHandle.Kind switch
+                {
+                    HandleKind.TypeDefinition => FormatTypeDef(md, (TypeDefinitionHandle)genericHandle),
+                    HandleKind.TypeReference => FormatTypeRef(md, (TypeReferenceHandle)genericHandle),
+                    _ => "GenericType",
+                };
+            }
+            if (code == SignatureTypeCode.SZArray || code == SignatureTypeCode.Array)
+            {
+                return "Array";
+            }
+        }
+        catch
+        {
+            // fall back to placeholder on malformed signature
+        }
+        return "GenericType";
     }
 
     private static string FormatTypeDef(MetadataReader md, TypeDefinitionHandle h)
@@ -625,7 +784,7 @@ public static class IlBytecodeAnalyzer
                 {
                     HandleKind.TypeReference => FormatTypeRef(md, (TypeReferenceHandle)parent),
                     HandleKind.TypeDefinition => FormatTypeDef(md, (TypeDefinitionHandle)parent),
-                    HandleKind.TypeSpecification => "GenericType",
+                    HandleKind.TypeSpecification => FormatTypeSpec(md, (TypeSpecificationHandle)parent),
                     _ => null,
                 };
                 return (decl, md.GetString(mr.Name));
