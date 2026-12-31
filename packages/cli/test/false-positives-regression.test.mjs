@@ -1547,3 +1547,156 @@ export function watchDeps(ABORT: boolean, fetchStatus: () => void) {
     },
   );
 });
+
+test("Blind Batch 6 FPs (TanStack Query, Zod, NestJS, Prisma)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "blind-batch6-fp-repro" }),
+      // TanStack Query: notifyManager.batch(() => ...map()), endsWith/test predicates, Solid mergeProps getter, test-setup.ts
+      "src/tanstack.ts": `export function flushAll(notifyManager: any, items: any[], mergeProps: any, isRestoring: () => boolean) {
+  const res = notifyManager.batch(() => items.map((x: any) => x.run()));
+  for (const item of items) {
+    mergeProps(item, {
+      get _optimisticResults() {
+        return isRestoring() ? "a" : "b";
+      },
+    });
+  }
+  return res;
+}
+export function matchPaths(paths: string[], extensions: string[], patterns: RegExp[]) {
+  const out = [];
+  for (const p of paths) {
+    if (extensions.some((ext) => p.endsWith(ext))) out.push(p);
+    if (patterns.some((re) => re.test(p))) out.push(p);
+  }
+  return out;
+}
+`,
+      "src/test-setup.ts": `for (const proto of [Object.prototype, Array.prototype]) {
+  void (() => proto);
+}
+`,
+      // Zod: newVar(ctx) mutating ctx.varCounter++, lazy singleton emojiRegex, (iss as any).path.unshift, delete __proto__, try/catch JSON cycle check, bench/
+      "src/zod.ts": `function newVar(ctx: { varCounter: number }): string {
+  return \`v\${ctx.varCounter++}\`;
+}
+export function emitVars(ctx: { varCounter: number }, items: string[]) {
+  const out = [];
+  for (const item of items) {
+    const v = newVar(ctx);
+    out.push(v + item);
+  }
+  return out;
+}
+let emojiRegex: RegExp | null = null;
+export function checkEmojis(inputs: string[], pattern: string) {
+  for (const s of inputs) {
+    if (!emojiRegex) {
+      emojiRegex = new RegExp(pattern, "u");
+    }
+    if (!emojiRegex.test(s)) return false;
+  }
+  return true;
+}
+export function pushPrefixed(issues: unknown[], path: string) {
+  for (const iss of issues) {
+    (iss as any).path ??= [];
+    (iss as any).path.unshift(path);
+  }
+}
+export function mergeSafe(a: any, b: any) {
+  const newObj: any = { ...a, ...b };
+  if (Object.prototype.hasOwnProperty.call(newObj, "__proto__")) delete newObj.__proto__;
+  return newObj;
+}
+export function validateJson(schema: unknown) {
+  try {
+    return JSON.parse(JSON.stringify(schema));
+  } catch {
+    throw new Error("cyclic");
+  }
+}
+`,
+      "src/bench/perf.ts": `export function benchClone(x: any) { return JSON.parse(JSON.stringify(x)); }\n`,
+      // NestJS: WeakMap in map-collection-empty-entry-leak, numeric MONTH_NAMES.indexOf + 1, return regex, isObject guard, optional-chained runInAsyncScope, cleared/unref'd setInterval
+      "src/nest.ts": `const MONTH_NAMES = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+export function parseMonth(name: string) {
+  return MONTH_NAMES.indexOf(name.slice(0, 3).toLowerCase()) + 1;
+}
+export function stripQuotes(versions: string[]) {
+  for (const version of versions) {
+    if (version.startsWith('"') && version.endsWith('"')) {
+      return version.slice(1, -1).replace(/\\\\([\\s\\S])/g, "$1");
+    }
+  }
+  return "";
+}
+function isObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object";
+}
+export function isBlob(value: unknown) {
+  return isObject(value) && Object.prototype.toString.call(value) === "[object Blob]";
+}
+export function resumeClient(clientScope: any, client: { resume?: () => void }) {
+  clientScope.runInAsyncScope(() => client.resume?.());
+}
+export class TransientStore {
+  transientMap = new Map<string, WeakMap<object, unknown>>();
+  remove(id: string, ctx: object) {
+    let collection = this.transientMap.get(id);
+    if (!collection) {
+      collection = new WeakMap();
+      this.transientMap.set(id, collection);
+    }
+    collection.delete(ctx);
+  }
+}
+export function watchSse(fetchHealth: () => void) {
+  const probe = setInterval(() => {
+    fetchHealth();
+  }, 5000);
+  probe.unref?.();
+  return () => clearInterval(probe);
+}
+`,
+      // Prisma: try { await ...; await conn.release(); } catch { await conn.destroy(); }, loop-local entryFile writeFileSync
+      "src/prisma.ts": `import { writeFileSync } from "node:fs";
+export async function resetConn(conn: any) {
+  try {
+    await conn.execute({ sql: "RESET ALL" });
+    await conn.release();
+  } catch (err) {
+    await conn.destroy(err).catch(() => undefined);
+  }
+}
+export function writeShellEntries(pkgs: Array<{ entry: string }>, addEntry: (a: string, b: string) => string) {
+  for (const pkg of pkgs) {
+    const entryFile = addEntry(pkg.entry, \`\${pkg.entry}.ts\`);
+    writeFileSync(entryFile, "export {};\\n");
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["v8-bytecode", "quadratic-scans", "loop-hoist", "polling-storms", "commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings
+          .filter(
+            (f) =>
+              !(
+                f.tool === "v8-bytecode" &&
+                (f.file === "src/tanstack.ts" || f.file === "src/zod.ts")
+              ),
+          )
+          .map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 6 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

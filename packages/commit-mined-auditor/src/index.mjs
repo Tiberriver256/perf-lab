@@ -6873,6 +6873,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.parent &&
         ts.isObjectLiteralExpression(n.parent)
       ) {
+        // Skip reactive getters passed directly to SolidJS `mergeProps(..., { get x() { ... } })`
+        const objParent = n.parent.parent;
+        if (
+          objParent &&
+          ts.isCallExpression(objParent) &&
+          ts.isIdentifier(objParent.expression) &&
+          objParent.expression.text === "mergeProps"
+        ) {
+          return;
+        }
         push(
           "per-call-getter-in-object-literal",
           "medium",
@@ -9052,6 +9062,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ts.isCallExpression(parent.parent) &&
             parent.parent.expression === parent
           ) {
+            // If `.indexOf(...)` is used for its numeric index (e.g. `MONTH_NAMES.indexOf(m) + 1`),
+            // it is NOT a boolean membership check and cannot be replaced by `Set.has()`.
+            if (parent.name.text === "indexOf") {
+              const callParent = parent.parent.parent;
+              const isBooleanMembership =
+                callParent &&
+                ts.isBinaryExpression(callParent) &&
+                (callParent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                  callParent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+                  callParent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+                  callParent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken ||
+                  callParent.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken ||
+                  callParent.operatorToken.kind === ts.SyntaxKind.LessThanToken);
+              if (!isBooleanMembership) {
+                disqualified.add(n.text);
+                return;
+              }
+            }
             let arr = lookupNodes.get(n.text);
             if (!arr) {
               arr = [];
@@ -11369,6 +11397,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (
             callExpr &&
             ts.isCallExpression(callExpr) &&
+            !callExpr.questionDotToken &&
             ts.isPropertyAccessExpression(callExpr.expression) &&
             !callExpr.expression.questionDotToken &&
             isSimpleReceiver(callExpr.expression.expression)
@@ -11776,15 +11805,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       let found = false;
       const visit = (n) => {
         if (found) return;
-        // Recognize `ArrayBuffer.isView(x)` / `Array.isArray(x)` as valid non-primitive object guards
+        // Recognize `ArrayBuffer.isView(x)` / `Array.isArray(x)` / `isObject(x)` / `isPlainObject(x)` type guards
         if (
           ts.isCallExpression(n) &&
-          ts.isPropertyAccessExpression(n.expression) &&
           n.arguments.length === 1 &&
           n.arguments[0].getText(sf) === targetText
         ) {
-          const callee = n.expression.getText(sf);
-          if (callee === "ArrayBuffer.isView" || callee === "Array.isArray") {
+          if (ts.isPropertyAccessExpression(n.expression)) {
+            const callee = n.expression.getText(sf);
+            if (callee === "ArrayBuffer.isView" || callee === "Array.isArray") {
+              found = true;
+              return;
+            }
+          } else if (
+            ts.isIdentifier(n.expression) &&
+            /^is(?:Object|PlainObject|Record|StreamingBody|Buffer|TypedArray|Array)$/i.test(
+              n.expression.text,
+            )
+          ) {
             found = true;
             return;
           }
@@ -12787,9 +12825,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
 
           const rel = getDirectReleaseCall(stmt);
           if (rel) {
+            // Skip `try { await ...; await conn.release(); } catch { await conn.destroy(...); }`
+            // where the catch block intentionally destroys the connection instead of releasing it.
+            const catchDestroys =
+              node.parent &&
+              ts.isTryStatement(node.parent) &&
+              node.parent.tryBlock === node &&
+              node.parent.catchClause &&
+              /\.(?:destroy|close|end|release)\s*\(/.test(node.parent.catchClause.getText(sf));
             if (
               lastAwaitStmt &&
               lastAwaitIdx < i &&
+              !catchDestroys &&
               !hasEnclosingReleaseTry(node, rel.targetText)
             ) {
               const relCallText = rel.node.getText(sf).replace(/;\s*$/, "");
@@ -15881,8 +15928,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                   // For splice, ensure it is a removal (2-arg splice(idx, 1) without replacement args)
                   if (method === "splice" && n.arguments.length > 2) return;
                   const escaped = mapExpr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                  // Skip DI containers like Angular `injector.get(TOKEN)` which are not Map/Set
+                  // Skip DI containers like Angular `injector.get(TOKEN)` and `WeakMap` (which has no `.size`)
                   if (/\binjector\b/i.test(mapExpr)) return;
+                  if (
+                    new RegExp(`\\b${varName}\\s*=\\s*new\\s+WeakMap\\b`).test(bodyText) ||
+                    /new\s+WeakMap\b/.test(bodyText)
+                  ) {
+                    return;
+                  }
                   const outerCleanupInFnRe = new RegExp(
                     `${escaped}\\??\\.(?:delete|clear|set)\\s*\\(`,
                   );
@@ -18094,7 +18147,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     };
     const getRootIdent = (expr) => {
       let cur = expr;
-      while (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
+      while (
+        ts.isPropertyAccessExpression(cur) ||
+        ts.isElementAccessExpression(cur) ||
+        ts.isParenthesizedExpression(cur) ||
+        ts.isAsExpression(cur) ||
+        ts.isNonNullExpression(cur)
+      ) {
         cur = cur.expression;
       }
       return ts.isIdentifier(cur) ? cur.text : null;
@@ -21229,13 +21288,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.arguments[0].expression.name.text === "stringify" &&
         node.arguments[0].arguments.length === 1
       ) {
-        push(
-          "json-parse-stringify-deep-clone",
-          "high",
-          node,
-          "`JSON.parse(JSON.stringify(...))` performs a full string serialization and re-parse just to clone an object, causing heavy CPU and GC churn.",
-          "Use `structuredClone(...)` or a lightweight recursive plain-JSON clone helper (and skip cloning immutable/read-only values altogether).",
-        );
+        // Skip `try { JSON.parse(JSON.stringify(x)); } catch { ... }` used for cycle detection / JSON validation
+        let inTryBlock = false;
+        let cur = node.parent;
+        while (cur && !ts.isFunctionLike(cur)) {
+          if (ts.isTryStatement(cur) && cur.catchClause) {
+            inTryBlock = true;
+            break;
+          }
+          cur = cur.parent;
+        }
+        if (!inTryBlock) {
+          push(
+            "json-parse-stringify-deep-clone",
+            "high",
+            node,
+            "`JSON.parse(JSON.stringify(...))` performs a full string serialization and re-parse just to clone an object, causing heavy CPU and GC churn.",
+            "Use `structuredClone(...)` or a lightweight recursive plain-JSON clone helper (and skip cloning immutable/read-only values altogether).",
+          );
+        }
       }
       ts.forEachChild(node, scanJsonRoundtripClone);
     };
@@ -22056,6 +22127,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               (ts.isElementAccessExpression(n.expression) ||
                 ts.isPropertyAccessExpression(n.expression)) &&
               ts.isIdentifier(n.expression.expression) &&
+              !(
+                ts.isPropertyAccessExpression(n.expression) &&
+                n.expression.name.text === "__proto__"
+              ) &&
               clonedVarPos.has(n.expression.expression.text) &&
               !reportedCloneVars.has(n.expression.expression.text) &&
               n.getStart(sf) > clonedVarPos.get(n.expression.expression.text)
@@ -22783,8 +22858,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "batch" &&
-        node.arguments.length === 1
+        node.arguments.length === 1 &&
+        !ts.isFunctionLike(node.arguments[0])
       ) {
+        const recvText = node.expression.expression.getText(sf);
+        // Skip UI notification schedulers (e.g. `notifyManager.batch(...)`)
+        if (/(?:notify|manager|scheduler|queue|store|state|signal)/i.test(recvText)) return;
         const argText = node.arguments[0].getText(sf);
         const parentText =
           node.parent?.parent?.parent?.getText(sf) ?? node.parent?.parent?.getText(sf) ?? "";
@@ -26779,6 +26858,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             if (ts.isIdentifier(d.name)) lvars.add(d.name.text);
           }
         }
+        // Also collect local variables declared inside the loop body (e.g. `const entryFile = addEntry(...)`)
+        const collectBodyLocals = (n) => {
+          if (!n || ts.isFunctionLike(n)) return;
+          if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) lvars.add(n.name.text);
+          ts.forEachChild(n, collectBodyLocals);
+        };
+        collectBodyLocals(node.statement);
         nextStack = [...loopVarsStack, lvars];
       }
       if (

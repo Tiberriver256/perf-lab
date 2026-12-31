@@ -491,11 +491,13 @@ function analyzeFile(relFile, sf, findings) {
             }
 
             if (argRefsLoopVar) {
-              // Skip `.some(x => x == ...)` loose-equality scans (cannot be replaced with Set.has)
-              const usesLooseEq =
-                CALLBACK_SCAN_METHODS.has(methodName) &&
-                arg0 &&
-                /[^=!]==[^=]|[^!]!=[^=]/.test(arg0.getText(sf));
+              // Skip `.some(x => x == ...)` loose-equality scans AND non-membership predicates
+              // (`.endsWith`, `.startsWith`, `.test`, `.match`) which cannot be replaced with Set.has
+              const cbText = CALLBACK_SCAN_METHODS.has(methodName) && arg0 ? arg0.getText(sf) : "";
+              const usesLooseEq = /[^=!]==[^=]|[^!]!=[^=]/.test(cbText);
+              const usesNonMembershipPredicate = /\.(?:endsWith|startsWith|test|match)\s*\(/.test(
+                cbText,
+              );
               // Skip scans inside a block that immediately breaks/returns (runs at most once per loop)
               let exitsLoopAfterScan = false;
               let stmtCur = node;
@@ -518,7 +520,7 @@ function analyzeFile(relFile, sf, findings) {
                   }
                 }
               }
-              if (!usesLooseEq && !exitsLoopAfterScan) {
+              if (!usesLooseEq && !usesNonMembershipPredicate && !exitsLoopAfterScan) {
                 const topLoop = loopStack[loopStack.length - 1];
                 const isDeepNested = loopStack.length > 1;
                 const depthBonus = isDeepNested ? 5 : 0;

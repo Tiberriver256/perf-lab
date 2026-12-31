@@ -559,6 +559,14 @@ function collectPureSameFileFunctions(sf) {
           pure = false;
           return;
         }
+        // Mutating a property of a parameter object (e.g. `ctx.varCounter++`) mutates caller state
+        if (
+          (ts.isPropertyAccessExpression(n.operand) || ts.isElementAccessExpression(n.operand)) &&
+          fnNode.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === root)
+        ) {
+          pure = false;
+          return;
+        }
       }
 
       if (ts.isNewExpression(n)) {
@@ -651,6 +659,28 @@ function checkBuiltinNewExpr(newExpr, variantVars, sf, relFile, findings, report
   }
 
   if (!builtinName) return;
+
+  // Skip lazy singleton initialization (`if (!re) { re = new RegExp(...); }`)
+  if (
+    newExpr.parent &&
+    ts.isBinaryExpression(newExpr.parent) &&
+    newExpr.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    ts.isIdentifier(newExpr.parent.left)
+  ) {
+    const targetVar = newExpr.parent.left.text;
+    let cur = newExpr.parent.parent;
+    while (cur && !ts.isFunctionLike(cur)) {
+      if (
+        ts.isIfStatement(cur) &&
+        new RegExp(`!\\s*${targetVar}\\b|\\b${targetVar}\\s*===?\\s*(?:undefined|null)`).test(
+          cur.expression.getText(sf),
+        )
+      ) {
+        return;
+      }
+      cur = cur.parent;
+    }
+  }
 
   // All constructor arguments must be loop-invariant
   const args = newExpr.arguments ?? [];

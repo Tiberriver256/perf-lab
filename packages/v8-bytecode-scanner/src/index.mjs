@@ -469,8 +469,8 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
         closureIndices.push(idx);
       }
 
-      // Rule: bytecode-loop-regexp-alloc (literal)
-      if (m === "CreateRegExpLiteral") {
+      // Rule: bytecode-loop-regexp-alloc (literal; skip regexes that exit the loop before JumpLoop)
+      if (m === "CreateRegExpLiteral" && canReachLoopBackEdge(idx)) {
         emit(
           "bytecode-loop-regexp-alloc",
           "high",
@@ -520,6 +520,7 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     // Rule: bytecode-loop-regexp-alloc (new RegExp(...) inside loop)
     if (hasConstruct && regExpGlobalIndices.length > 0) {
       for (const idx of regExpGlobalIndices) {
+        if (!canReachLoopBackEdge(idx)) continue;
         emit(
           "bytecode-loop-regexp-alloc",
           "high",

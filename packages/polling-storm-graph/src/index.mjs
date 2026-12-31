@@ -111,11 +111,23 @@ export function analyzePollingStorms(options) {
           for (const [k, v] of localFns) {
             if (bodyText.includes(`${k}(`)) bodyText += " " + v;
           }
+          let hasClearOrUnref = /\bclearInterval\s*\(/.test(bodyText);
           if (
-            SINK_RE.test(bodyText) &&
-            !GUARD_RE.test(bodyText) &&
-            !/\bclearInterval\s*\(/.test(bodyText)
+            !hasClearOrUnref &&
+            node.parent &&
+            ts.isVariableDeclaration(node.parent) &&
+            ts.isIdentifier(node.parent.name)
           ) {
+            const varName = node.parent.name.text;
+            const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            if (
+              new RegExp(`\\bclearInterval\\s*\\(\\s*${esc}\\b`).test(text) ||
+              new RegExp(`\\b${esc}\\??\\.unref\\b`).test(text)
+            ) {
+              hasClearOrUnref = true;
+            }
+          }
+          if (SINK_RE.test(bodyText) && !GUARD_RE.test(bodyText) && !hasClearOrUnref) {
             const ms =
               intervalArg && ts.isNumericLiteral(intervalArg) ? Number(intervalArg.text) : null;
             findings.push({
