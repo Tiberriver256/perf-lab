@@ -1634,7 +1634,13 @@ export function createLoggerProxy() {
           return undefined;
         }
         const name = String(prop);
-        if (name === "child" || name === "withPrefix" || name === "scope") {
+        if (
+          name === "child" ||
+          name === "withPrefix" ||
+          name === "scope" ||
+          name === "getSubLogger" ||
+          name === "subLogger"
+        ) {
           return () => logger;
         }
         if (name === "level") return "silent";

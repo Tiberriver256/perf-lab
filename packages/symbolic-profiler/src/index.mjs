@@ -1353,8 +1353,49 @@ async function projectSinglePath({
   if (instIoBoundary) {
     instIoBoundary.attachClockBridge(null);
   }
-  const calN = smallNs[smallNs.length - 1];
-  const useTemplateForCal = Boolean(scaling.fallbackToBatch);
+  const templateHitLoopLimit = Boolean(
+    prepared.search?.best?.error && String(prepared.search.best.error).includes("SYM_LOOP_LIMIT"),
+  );
+  const calN = scaling.hitLoopLimit
+    ? (scaling.lastSafeN ?? smallNs[0])
+    : smallNs[smallNs.length - 1];
+  const useTemplateForCal = Boolean(
+    scaling.fallbackToBatch || (scaling.hitLoopLimit && scaling.lastSafeN == null),
+  );
+  if (templateHitLoopLimit) {
+    const defaultLargeN = typeof largeN === "number" ? largeN : 500;
+    const quickIo = computeIoWallTimeModel({
+      ioPoints: scaling.ioPoints,
+      calN,
+      largeN: defaultLargeN,
+      calCpuMs: 0,
+      predictedCpuMs: 0,
+    });
+    if (instIoBoundary) {
+      instIoBoundary.attachClockBridge(inst.clockBridge);
+    }
+    return {
+      scaling,
+      calN,
+      calProfile: {
+        perCallMs: 0,
+        iters: 0,
+        totalHits: 0,
+        hotspots: [],
+        profile: null,
+      },
+      projection: {
+        predictedLargeMs: 0,
+        effectiveScale: 1,
+        hotspots: [],
+        frameScales: {},
+        cpuProfile: null,
+      },
+      ioBreakdown: quickIo,
+      effectiveLargeN: defaultLargeN,
+      largeNRec: null,
+    };
+  }
   const calInput = useTemplateForCal ? templateInput : resolvedScale(templateInput, calN);
   const rawInvokeCal = hasConsumableStream(calInput)
     ? () =>

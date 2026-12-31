@@ -627,15 +627,38 @@ function findTargetFunctionInfo(sf, exportName, seenNames = new Set()) {
     const dotIdx = exportName.indexOf(".");
     const className = exportName.slice(0, dotIdx);
     const memberName = exportName.slice(dotIdx + 1);
+    let defaultExportIdent = null;
+    if (className === "default") {
+      for (const stmt of sf.statements) {
+        if (
+          ts.isExportAssignment(stmt) &&
+          !stmt.isExportEquals &&
+          ts.isIdentifier(stmt.expression)
+        ) {
+          defaultExportIdent = stmt.expression.text;
+          break;
+        }
+      }
+    }
     for (const stmt of sf.statements) {
       let classNode = null;
-      if (ts.isClassDeclaration(stmt) && stmt.name?.text === className) {
+      const isDefaultClass =
+        className === "default" &&
+        ts.isClassDeclaration(stmt) &&
+        Boolean(stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword));
+      if (
+        ts.isClassDeclaration(stmt) &&
+        (stmt.name?.text === className ||
+          isDefaultClass ||
+          (defaultExportIdent && stmt.name?.text === defaultExportIdent))
+      ) {
         classNode = stmt;
       } else if (ts.isVariableStatement(stmt)) {
         for (const decl of stmt.declarationList.declarations) {
           if (
             ts.isIdentifier(decl.name) &&
-            decl.name.text === className &&
+            (decl.name.text === className ||
+              (defaultExportIdent && decl.name.text === defaultExportIdent)) &&
             decl.initializer &&
             ts.isClassExpression(decl.initializer)
           ) {
@@ -1709,6 +1732,20 @@ export function inferParameterSchemas(
     const optional = Boolean(p.questionToken || hasDefault);
     const effectiveTypeNode = p.type ?? (i === 0 ? propsTypeNode : null);
     let schema = typeNodeToSchema(effectiveTypeNode, decls, sf);
+    if (schema.kind === "unknown" && p.initializer) {
+      if (ts.isStringLiteral(p.initializer) || ts.isNoSubstitutionTemplateLiteral(p.initializer)) {
+        schema = { kind: "string" };
+      } else if (ts.isNumericLiteral(p.initializer)) {
+        schema = { kind: "number" };
+      } else if (
+        p.initializer.kind === ts.SyntaxKind.TrueKeyword ||
+        p.initializer.kind === ts.SyntaxKind.FalseKeyword
+      ) {
+        schema = { kind: "boolean" };
+      } else if (ts.isArrayLiteralExpression(p.initializer)) {
+        schema = { kind: "array", element: { kind: "unknown" } };
+      }
+    }
     let name = `arg${i}`;
     let destructuredProps = null;
 
@@ -3106,6 +3143,20 @@ function generateValueFromSchema(
   }
   if (schema.kind === "logger") {
     return createLoggerProxy();
+  }
+  if (
+    propName &&
+    /^(?:log|logger)$/i.test(propName) &&
+    (schema.kind === "object" || schema.kind === "unknown")
+  ) {
+    return createLoggerProxy();
+  }
+  if (
+    propName &&
+    /(?:Repository|Repo)$/.test(propName) &&
+    (schema.kind === "object" || schema.kind === "unknown")
+  ) {
+    return createSymbolicClientProxy(propName, { ioBoundary });
   }
   if (schema.kind === "query-client") {
     return createQueryClientMock();

@@ -130,15 +130,38 @@ function findExportNodeInSourceFile(sf, exportName) {
     const dotIdx = exportName.indexOf(".");
     const className = exportName.slice(0, dotIdx);
     const memberName = exportName.slice(dotIdx + 1);
+    let defaultExportIdent = null;
+    if (className === "default") {
+      for (const stmt of sf.statements) {
+        if (
+          ts.isExportAssignment(stmt) &&
+          !stmt.isExportEquals &&
+          ts.isIdentifier(stmt.expression)
+        ) {
+          defaultExportIdent = stmt.expression.text;
+          break;
+        }
+      }
+    }
     for (const stmt of sf.statements) {
       let classNode = null;
-      if (ts.isClassDeclaration(stmt) && stmt.name?.text === className) {
+      const isDefaultClass =
+        className === "default" &&
+        ts.isClassDeclaration(stmt) &&
+        Boolean(stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword));
+      if (
+        ts.isClassDeclaration(stmt) &&
+        (stmt.name?.text === className ||
+          isDefaultClass ||
+          (defaultExportIdent && stmt.name?.text === defaultExportIdent))
+      ) {
         classNode = stmt;
       } else if (ts.isVariableStatement(stmt)) {
         for (const decl of stmt.declarationList.declarations) {
           if (
             ts.isIdentifier(decl.name) &&
-            decl.name.text === className &&
+            (decl.name.text === className ||
+              (defaultExportIdent && decl.name.text === defaultExportIdent)) &&
             decl.initializer &&
             ts.isClassExpression(decl.initializer)
           ) {

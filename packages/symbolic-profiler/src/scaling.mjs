@@ -75,6 +75,8 @@ function finalizeScaling(
   ioPoints,
   lastFnSelfUnits,
   fallbackToBatch = false,
+  hitLoopLimit = false,
+  lastSafeN = null,
 ) {
   const globalFit = fitPowerLaw(symPoints);
   const fnAlphas = new Map();
@@ -109,6 +111,8 @@ function finalizeScaling(
     fnAlphas,
     lastFnSelfUnits,
     fallbackToBatch,
+    hitLoopLimit,
+    lastSafeN,
   };
 }
 
@@ -150,6 +154,8 @@ export function measureParametricScaling({
   let lastFnSelfUnits = new Map();
 
   let fallbackToBatch = false;
+  let hitLoopLimit = false;
+  let lastSafeN = null;
 
   async function invokeBatched(n) {
     const reps = Math.min(n, 64);
@@ -201,6 +207,7 @@ export function measureParametricScaling({
       ret = invoke(instFn, scaled);
     } catch (err) {
       if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+        hitLoopLimit = true;
         snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
         lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
         break;
@@ -235,6 +242,7 @@ export function measureParametricScaling({
           await awaitWithSettleCap(ret);
         } catch (err) {
           if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+            hitLoopLimit = true;
             snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
             return finalizeScaling(
@@ -244,6 +252,8 @@ export function measureParametricScaling({
               ioPoints,
               lastFnSelfUnits,
               fallbackToBatch,
+              hitLoopLimit,
+              lastSafeN,
             );
           }
           if (String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")) {
@@ -254,6 +264,7 @@ export function measureParametricScaling({
           await awaitWithSettleCap(invokeBatched(n));
         }
         snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
+        lastSafeN = n;
         if (i === smallNs.length - 1) {
           lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
         }
@@ -269,6 +280,7 @@ export function measureParametricScaling({
             }
           } catch (err) {
             if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+              hitLoopLimit = true;
               snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
               lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
               break;
@@ -281,6 +293,7 @@ export function measureParametricScaling({
             await awaitWithSettleCap(invokeBatched(nj));
           }
           snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
+          lastSafeN = nj;
           if (j === smallNs.length - 1) {
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
           }
@@ -292,11 +305,14 @@ export function measureParametricScaling({
           ioPoints,
           lastFnSelfUnits,
           fallbackToBatch,
+          hitLoopLimit,
+          lastSafeN,
         );
       })();
     }
 
     snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
+    lastSafeN = n;
     if (i === smallNs.length - 1) {
       lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
     }
@@ -309,6 +325,8 @@ export function measureParametricScaling({
     ioPoints,
     lastFnSelfUnits,
     fallbackToBatch,
+    hitLoopLimit,
+    lastSafeN,
   );
 }
 

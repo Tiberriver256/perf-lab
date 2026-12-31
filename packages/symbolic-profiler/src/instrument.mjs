@@ -1012,7 +1012,11 @@ function makeSandboxGlobals(
  * Create a live `__SYM__` tracer runtime (trace object, resetTrace, clockBridge, and __SYM__ API)
  * shared by both `loadInstrumentedModule` and the zero-bundler VM workspace loader.
  */
-export function createSymTracer({ maxLoops = 200_000, ioBoundary = null } = {}) {
+export function createSymTracer({
+  maxLoops = 200_000,
+  maxCalls = maxLoops,
+  ioBoundary = null,
+} = {}) {
   const promiseClockMap = new WeakMap();
 
   const trace = {
@@ -1032,6 +1036,7 @@ export function createSymTracer({ maxLoops = 200_000, ioBoundary = null } = {}) 
     maxParallelBatchSize: 0,
     awaitsById: new Map(),
     maxLoops,
+    maxCalls,
   };
 
   function resetTrace() {
@@ -1127,6 +1132,7 @@ export function createSymTracer({ maxLoops = 200_000, ioBoundary = null } = {}) 
     },
     enter(fn) {
       trace.totalCalls++;
+      if (trace.totalCalls > trace.maxCalls) throw new Error("SYM_LOOP_LIMIT");
       trace.fnCalls.set(fn, (trace.fnCalls.get(fn) ?? 0) + 1);
       trace.fnSelfUnits.set(fn, (trace.fnSelfUnits.get(fn) ?? 0) + 2);
       const parent = currentFrame();
@@ -1157,6 +1163,7 @@ export function createSymTracer({ maxLoops = 200_000, ioBoundary = null } = {}) 
     },
     enterAsync(fn) {
       trace.totalCalls++;
+      if (trace.totalCalls > trace.maxCalls) throw new Error("SYM_LOOP_LIMIT");
       trace.fnCalls.set(fn, (trace.fnCalls.get(fn) ?? 0) + 1);
       trace.fnSelfUnits.set(fn, (trace.fnSelfUnits.get(fn) ?? 0) + 2);
       const parent = currentFrame();

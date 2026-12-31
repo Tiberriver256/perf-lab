@@ -1487,10 +1487,24 @@ function createMacroStubObject() {
             preload: async () => {},
           });
         }
-        if (prop in target) return target[prop];
+        if (
+          prop !== "length" &&
+          prop !== "name" &&
+          prop !== "prototype" &&
+          (prop === "call" ||
+            prop === "apply" ||
+            prop === "bind" ||
+            Object.prototype.hasOwnProperty.call(target, prop) ||
+            prop in Object.prototype)
+        ) {
+          return target[prop];
+        }
         return makeStub();
       },
       apply() {
+        return makeStub();
+      },
+      construct() {
         return makeStub();
       },
     });
@@ -1583,7 +1597,6 @@ export function createWorkspaceModuleLoader({
     if (
       err?.code !== "MODULE_NOT_FOUND" ||
       !spec ||
-      spec.startsWith(".") ||
       spec.startsWith("/") ||
       spec.startsWith("node:") ||
       hasRepoNodeModules(root)
@@ -2180,10 +2193,22 @@ export function createWorkspaceModuleLoader({
     };
   }
 
+  const SYNTHETIC_WINDOW = Symbol.for("@perf-lab/symbolic-profiler/synthetic-window");
+
   function ensureHostBrowserGlobals(absFile) {
     const isWorker = /[/\\]worker[/\\]|worker\.[cm]?[jt]sx?$/i.test(absFile);
     const isBrowserLike =
       /\.[jt]sx$/i.test(absFile) || /[/\\](?:web|browser|ui|client|in-page)[/\\]/i.test(absFile);
+
+    // Server-side modules (e.g. Next.js/Prisma server helpers) often guard with
+    // `if (typeof window !== "undefined") throw ...`. Clear our own synthetic window
+    // whenever loading a non-browser module so earlier TSX targets never leak into server modules.
+    if (!isBrowserLike && globalThis.window?.[SYNTHETIC_WINDOW]) {
+      if (globalThis.self === globalThis.window) delete globalThis.self;
+      if (globalThis.document === globalThis.window.document) delete globalThis.document;
+      if (globalThis.indexedDB === globalThis.window.indexedDB) delete globalThis.indexedDB;
+      delete globalThis.window;
+    }
 
     if (typeof globalThis.window === "undefined" && isBrowserLike) {
       const doc =
@@ -2191,6 +2216,7 @@ export function createWorkspaceModuleLoader({
           ? globalThis.document
           : createLightweightDocumentStub();
       globalThis.window = {
+        [SYNTHETIC_WINDOW]: true,
         location: {
           href: "http://localhost/",
           origin: "http://localhost",
