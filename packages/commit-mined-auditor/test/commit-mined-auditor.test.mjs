@@ -5917,3 +5917,139 @@ export async function writeStreamGood(fh: any, body: AsyncIterable<Uint8Array>) 
     },
   );
 });
+
+test("Round 5 rules (235-244): startup, cold-boot, and bundle bottlenecks", () => {
+  const hexBlob = "00010000".repeat(520);
+  withTempRepo(
+    {
+      "r5-bad.ts": `
+import { BOOK_PUBLISH_HELP } from "./bookPublish.js";
+import * as esbuild from "esbuild";
+import { spawnSync, execFile } from "node:child_process";
+
+export const compiledTheme = TypeCompiler.Compile(ThemeJsonSchema);
+
+export async function runBook() {
+  const mod = await import("./bookPublish.js");
+  return [BOOK_PUBLISH_HELP, mod];
+}
+
+export async function ensureTool(name: string) {
+  const res = spawnSync("which", [name]);
+  return res.status === 0;
+}
+
+export async function inspectExports(entry: string) {
+  const result = await esbuild.build({
+    entryPoints: [entry],
+    bundle: true,
+    metafile: true,
+    write: false,
+  });
+  return Object.values(result.metafile.outputs)[0].exports;
+}
+
+export function loadExt(createJiti: any, url: string) {
+  return createJiti(url, { moduleCache: false });
+}
+
+export function scheduleHighlight() {
+  setImmediate(() => {
+    void import("highlight.js/lib/index.js");
+  });
+}
+
+export async function bootstrap(ReactDOM: any, rootEl: any, App: any) {
+  const env = await fetch("/api/bootstrap");
+  const plugins = await import("./plugins.js");
+  ReactDOM.createRoot(rootEl).render(App(env, plugins));
+}
+
+export function inlineCss(html: string, bundle: Record<string, any>) {
+  return html.replace(/<link\\s+rel="stylesheet"[^>]*href="([^"]+\\.css)"[^>]*>/g, (_t, href) => {
+    const asset = bundle[href];
+    return \`<style>\${asset.source}</style>\`;
+  });
+}
+
+export function probeShell(shell: string) {
+  return execFile(shell, ["-ilc", "env"]);
+}
+`,
+      "r5-blob.ts": [
+        "// Pad lines so average line length stays below minified-file threshold",
+        ...Array.from({ length: 20 }, (_, i) => `export const pad_${i} = ${i};`),
+        `export const FONT_HEX = "${hexBlob}";`,
+      ].join("\n"),
+      "r5-good.ts": `
+import type { BookOptions } from "./bookPublish.js";
+import { execFile } from "node:child_process";
+
+let cachedTheme: any;
+export function getCompiledTheme(TypeCompiler: any, ThemeJsonSchema: any) {
+  return (cachedTheme ??= TypeCompiler.Compile(ThemeJsonSchema));
+}
+
+export async function runBookGood(_opts: BookOptions) {
+  return await import("./bookPublish.js");
+}
+
+export function loadExtGood(createJiti: any, url: string) {
+  return createJiti(url, { moduleCache: true });
+}
+
+export async function bootstrapGood(ReactDOM: any, rootEl: any, App: any) {
+  const root = ReactDOM.createRoot(rootEl);
+  root.render(App());
+  const env = await fetch("/api/bootstrap");
+  const plugins = await import("./plugins.js");
+  return [root, env, plugins];
+}
+
+export function inlineCriticalCssGood(html: string, bundle: Record<string, any>) {
+  return html.replace(/<link\\s+rel="stylesheet"[^>]*href="([^"]+\\.css)"[^>]*>/g, (tag, href) => {
+    const asset = bundle[href];
+    if (asset && asset.source.length <= 16384) {
+      return \`<style>\${asset.source}</style>\`;
+    }
+    return tag;
+  });
+}
+
+export const SHA512_HEX = "a".repeat(128);
+
+export function probeDirectGood(bin: string) {
+  return execFile(bin, ["--version"]);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings
+          .filter((f) => f.file.includes("r5-bad.") || f.file.includes("r5-blob."))
+          .map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r5-good."));
+      for (const expected of [
+        "top-level-schema-jit-compile",
+        "dual-static-and-dynamic-import",
+        "sync-subprocess-in-async-prelude",
+        "runtime-esbuild-for-exports-introspection",
+        "uncached-jiti-in-loader",
+        "unconditional-post-boot-full-pack-import",
+        "pre-mount-async-waterfall",
+        "unbounded-inline-stylesheet-in-html-transform",
+        "hex-encoded-binary-blob-in-js",
+        "blocking-login-shell-probe",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r5-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

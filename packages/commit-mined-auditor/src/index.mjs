@@ -19119,6 +19119,420 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSelectBeforeInsert(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 235: top-level-schema-jit-compile (Round 5 Pi #1: theme-schema.ts:92,
+  // Kinloom #5: builtinAdminDocs.ts:170)
+  // Flags module top-level `TypeCompiler.Compile(...)`, `Compile(*Schema)`,
+  // `ajv.compile(...)`, or `*Schema.parse(...)` on static literal arrays, which
+  // burns hundreds of milliseconds of JIT compilation/validation on every cold boot.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("Compile(") ||
+    sourceText.includes(".compile(") ||
+    sourceText.includes(".parse(")
+  ) {
+    const scanTopLevelInit = (node) => {
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node) ||
+        ts.isGetAccessorDeclaration(node)
+      ) {
+        return;
+      }
+      if (ts.isCallExpression(node)) {
+        const calleeText = node.expression.getText(sf);
+        const firstArgText = node.arguments[0]?.getText(sf) ?? "";
+        const isJitCompile =
+          /(?:^|\.)(?:TypeCompiler\.Compile|ajv\.compile)$/.test(calleeText) ||
+          (calleeText === "Compile" && /schema/i.test(firstArgText));
+        const isTopLevelLiteralParse =
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.name.text === "map" &&
+          node.arguments.length >= 1 &&
+          /^[A-Z][A-Z0-9_]{3,}$/.test(node.expression.expression.getText(sf)) &&
+          /Schema\.parse\s*\(/.test(firstArgText);
+        if (isJitCompile || isTopLevelLiteralParse) {
+          push(
+            "top-level-schema-jit-compile",
+            "high",
+            node,
+            `Eager top-level \`${calleeText}(...)\` executes schema JIT compilation or static-data validation on every module import, adding cold-start latency even when never called.`,
+            "Wrap schema compilation / static-data validation in a lazy getter initialized on first call.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanTopLevelInit);
+    };
+    for (const stmt of sf.statements) {
+      scanTopLevelInit(stmt);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 236: dual-static-and-dynamic-import (Round 5 Kinloom #2:
+  // pluginAndGuideCommands.ts:6 & :183, Pi #1: main.ts:75)
+  // Flags files that both statically import runtime values from a module AND
+  // dynamically `import(...)` the exact same specifier, defeating lazy loading.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("import(") && sourceText.includes("from ")) {
+    const staticSpecs = new Map();
+    for (const stmt of sf.statements) {
+      if (
+        ts.isImportDeclaration(stmt) &&
+        ts.isStringLiteral(stmt.moduleSpecifier) &&
+        stmt.importClause &&
+        !stmt.importClause.isTypeOnly
+      ) {
+        const clause = stmt.importClause;
+        const hasValueBinding =
+          Boolean(clause.name) ||
+          (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) ||
+          (clause.namedBindings &&
+            ts.isNamedImports(clause.namedBindings) &&
+            clause.namedBindings.elements.some((el) => !el.isTypeOnly));
+        if (hasValueBinding && !stmt.moduleSpecifier.text.startsWith("node:")) {
+          staticSpecs.set(stmt.moduleSpecifier.text, stmt);
+        }
+      }
+    }
+    if (staticSpecs.size > 0) {
+      const flaggedSpecs = new Set();
+      const scanDynamicImports = (node) => {
+        if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length >= 1 &&
+          ts.isStringLiteral(node.arguments[0])
+        ) {
+          const spec = node.arguments[0].text;
+          if (staticSpecs.has(spec) && !flaggedSpecs.has(spec)) {
+            flaggedSpecs.add(spec);
+            push(
+              "dual-static-and-dynamic-import",
+              "high",
+              staticSpecs.get(spec),
+              `Module \`${spec}\` is both statically imported at top level and dynamically \`import()\`-ed in this file, defeating lazy loading and pulling its full dependency graph into cold start.`,
+              "Extract small constants/help metadata into a lightweight leaf module or load all bindings through the dynamic `import()`.",
+            );
+          }
+        }
+        ts.forEachChild(node, scanDynamicImports);
+      };
+      scanDynamicImports(sf);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 237: sync-subprocess-in-async-prelude (Round 5 Pi #6: tools-manager.ts:60)
+  // Flags `spawnSync` / `execSync` / `execFileSync` inside an `async` function,
+  // blocking the event loop and serializing concurrent `Promise.all` boot work.
+  // -------------------------------------------------------------------------
+  if (
+    /\b(?:spawnSync|execSync|execFileSync)\s*\(/.test(sourceText) &&
+    sourceText.includes("async")
+  ) {
+    const scanSyncInAsync = (node, inAsync) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      const nextInAsync = isFn
+        ? Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword))
+        : inAsync;
+      if (nextInAsync && ts.isCallExpression(node)) {
+        const name = ts.isIdentifier(node.expression)
+          ? node.expression.text
+          : ts.isPropertyAccessExpression(node.expression)
+            ? node.expression.name.text
+            : "";
+        if (name === "spawnSync" || name === "execSync" || name === "execFileSync") {
+          push(
+            "sync-subprocess-in-async-prelude",
+            "high",
+            node,
+            `Calling synchronous \`${name}()\` inside an \`async\` function blocks the event loop and defeats concurrent \`Promise.all\` execution.`,
+            "Use async `execFile` / `spawn` (promisified) so subprocesses run concurrently without stalling the event loop.",
+          );
+        }
+      }
+      ts.forEachChild(node, (child) => scanSyncInAsync(child, nextInAsync));
+    };
+    scanSyncInAsync(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 238: runtime-esbuild-for-exports-introspection (Round 5 Pi #9:
+  // packages/chord/src/node/plugins/host-exports.ts:50-87)
+  // Flags `esbuild.build({ bundle: true, metafile: true, write: false })` used
+  // at runtime solely to inspect `.exports` from the metafile (~1s cold-boot tax).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("metafile") &&
+    sourceText.includes("write") &&
+    sourceText.includes("exports")
+  ) {
+    const scanEsbuildIntrospect = (node, fnText) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      const nextFnText = isFn ? node.getText(sf) : fnText;
+      if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+        const callee = node.expression.getText(sf);
+        if (/(?:^|\.)build$/.test(callee) && ts.isObjectLiteralExpression(node.arguments[0])) {
+          const objText = node.arguments[0].getText(sf);
+          if (
+            /\bbundle\s*:\s*true\b/.test(objText) &&
+            /\bmetafile\s*:\s*true\b/.test(objText) &&
+            /\bwrite\s*:\s*false\b/.test(objText) &&
+            /\.metafile\b/.test(nextFnText) &&
+            /\.exports\b/.test(nextFnText)
+          ) {
+            push(
+              "runtime-esbuild-for-exports-introspection",
+              "high",
+              node,
+              "Running `esbuild.build({ bundle: true, metafile: true, write: false })` at runtime solely to discover module exports adds ~1s of bundling CPU to server startup.",
+              "Extract exports at build time into a static manifest or use a lightweight ESM lexer (`es-module-lexer`) instead of bundling at runtime.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, (child) => scanEsbuildIntrospect(child, nextFnText));
+    };
+    scanEsbuildIntrospect(sf, sourceText);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 239: uncached-jiti-in-loader (Round 5 Pi #10: loader.ts:627)
+  // Flags `createJiti(..., { moduleCache: false })` in production loaders,
+  // forcing full re-transpilation of shared dependencies per plugin/extension.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("createJiti") && sourceText.includes("moduleCache")) {
+    const scanUncachedJiti = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = ts.isIdentifier(node.expression)
+          ? node.expression.text
+          : ts.isPropertyAccessExpression(node.expression)
+            ? node.expression.name.text
+            : "";
+        if (callee === "createJiti") {
+          for (const arg of node.arguments) {
+            if (
+              ts.isObjectLiteralExpression(arg) &&
+              /\bmoduleCache\s*:\s*false\b/.test(arg.getText(sf))
+            ) {
+              push(
+                "uncached-jiti-in-loader",
+                "high",
+                node,
+                "`createJiti(..., { moduleCache: false })` disables module caching and forces redundant re-transpilation of dependencies on every load.",
+                "Reuse a shared cached `jiti` instance (`moduleCache: true`) across extension/plugin loads, or clear only the reloaded target entry.",
+              );
+              break;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanUncachedJiti);
+    };
+    scanUncachedJiti(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 240: unconditional-post-boot-full-pack-import (Round 5 Pi #5:
+  // interactive-mode.ts:1286 -> syntax-highlight.ts:46)
+  // Flags `setImmediate` / `setTimeout(..., 0)` eagerly importing heavy full packs
+  // (`highlight.js`, `monaco-editor`, `mermaid`, `shiki`) on startup instead of on demand.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("setImmediate(") || sourceText.includes("setTimeout(")) &&
+    sourceText.includes("import(")
+  ) {
+    const HEAVY_PACK_RE =
+      /import\s*\(\s*["'`](?:highlight\.js(?:\/lib\/index(?:\.js)?)?|monaco-editor|mermaid|shiki)["'`]\s*\)/;
+    const scanPostBootImport = (node) => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        const fn = node.expression.text;
+        if (
+          (fn === "setImmediate" && node.arguments.length >= 1) ||
+          (fn === "setTimeout" &&
+            node.arguments.length >= 2 &&
+            /^\s*0\s*$/.test(node.arguments[1].getText(sf)))
+        ) {
+          const cbText = node.arguments[0].getText(sf);
+          if (HEAVY_PACK_RE.test(cbText)) {
+            push(
+              "unconditional-post-boot-full-pack-import",
+              "high",
+              node,
+              `Unconditional \`${fn}()\` dynamically imports a heavy full-language/editor pack right after startup, causing a main-thread parse stall even if never rendered.`,
+              "Defer the dynamic `import()` until the first syntax-highlighted block, diagram, or editor actually mounts, and import only needed languages.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanPostBootImport);
+    };
+    scanPostBootImport(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 241: pre-mount-async-waterfall (Round 5 Kinloom #4 & #10:
+  // scripts/worker-spa/src/main.tsx:241-256, examples/demo/src/main.tsx:59-88)
+  // Flags async bootstrap functions with >= 2 sequential `await` statements
+  // before `createRoot(...).render(...)` or `hydrateRoot(...)`, delaying FCP/LCP.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("createRoot(") || sourceText.includes("hydrateRoot(")) &&
+    sourceText.includes("await ")
+  ) {
+    const scanPreMountWaterfall = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (
+        isFn &&
+        node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+        node.body &&
+        ts.isBlock(node.body)
+      ) {
+        let awaitCount = 0;
+        let sawEarlierRender = false;
+        for (const stmt of node.body.statements) {
+          const stmtText = stmt.getText(sf);
+          if (/\b(?:createRoot|hydrateRoot)\s*\(/.test(stmtText)) {
+            if (!sawEarlierRender && awaitCount >= 2) {
+              push(
+                "pre-mount-async-waterfall",
+                "high",
+                stmt,
+                `${awaitCount} sequential \`await\` steps block \`createRoot/hydrateRoot\` mount, creating a multi-hop waterfall before first paint.`,
+                "Mount the React shell immediately and stream/lazy-load bootstrap data and optional plugins in parallel with `Suspense`.",
+              );
+            }
+            break;
+          }
+          if (/\.render\s*\(/.test(stmtText)) sawEarlierRender = true;
+          if (/\bawait\s+/.test(stmtText)) awaitCount++;
+        }
+      }
+      ts.forEachChild(node, scanPreMountWaterfall);
+    };
+    scanPreMountWaterfall(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 242: unbounded-inline-stylesheet-in-html-transform (Round 5 Kinloom #7:
+  // examples/demo/vite.config.ts:91-104, scripts/package-worker-release.mjs:134-142)
+  // Flags HTML transform hooks that inline every `<link rel="stylesheet">` into
+  // `<style>...</style>` without a byte-size guard, bloating HTML past IW10 and
+  // destroying browser CSS caching across routes.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("stylesheet") && sourceText.includes("<style>")) {
+    const scanInlineCss = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "replace" &&
+        node.arguments.length >= 2
+      ) {
+        const patternText = node.arguments[0].getText(sf);
+        const replacerText = node.arguments[1].getText(sf);
+        if (
+          /stylesheet/i.test(patternText) &&
+          /<style>\$\{/.test(replacerText) &&
+          !/\.length\s*<=?\s*\d|MAX_INLINE|critical/i.test(replacerText)
+        ) {
+          push(
+            "unbounded-inline-stylesheet-in-html-transform",
+            "high",
+            node,
+            'Unconditionally inlining `<link rel="stylesheet">` into `<style>` without a size cap bloats every HTML response past the 14 KB TCP initial window and destroys cross-page CSS caching.',
+            "Keep full stylesheets external (cacheable) or guard inlining behind a strict critical-CSS byte threshold (e.g. `<= 16_384` bytes).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanInlineCss);
+    };
+    scanInlineCss(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 243: hex-encoded-binary-blob-in-js (Round 5 Kinloom #6:
+  // cookbookFontData.ts:17, ogFontData.ts:10)
+  // Flags large (>= 4,096 chars) hex-encoded binary string literals embedded in
+  // JS/TS modules, causing 2x bundle bloat and slow V8 string parsing on boot.
+  // -------------------------------------------------------------------------
+  const scanHexBlob = (node) => {
+    if (
+      (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) &&
+      node.text.length >= 4096 &&
+      /^[0-9a-fA-F]+$/.test(node.text)
+    ) {
+      push(
+        "hex-encoded-binary-blob-in-js",
+        "high",
+        node,
+        `Embedded ${Math.round(node.text.length / 1024)} KB hex-encoded binary literal in JS causes 2x size inflation over raw binary (1.5x over base64) and adds cold-start parse overhead.`,
+        "Serve binary assets externally (static assets/R2/fs) or use binary data imports instead of hex strings in JS bundles.",
+      );
+    }
+    ts.forEachChild(node, scanHexBlob);
+  };
+  scanHexBlob(sf);
+
+  // -------------------------------------------------------------------------
+  // Rule 244: blocking-login-shell-probe (Round 5 BB #8:
+  // apps/desktop/src/main.ts:3290,3673, host-toolchain.ts:288)
+  // Flags spawning an interactive login shell (`-ilc` / `-lic`), which sources
+  // `.zshrc`/`.bashrc` + user plugins/nvm/conda and stalls cold boot for 1–6s.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("-ilc") || sourceText.includes("-lic")) {
+    const scanLoginShell = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = ts.isIdentifier(node.expression)
+          ? node.expression.text
+          : ts.isPropertyAccessExpression(node.expression)
+            ? node.expression.name.text
+            : "";
+        if (
+          callee === "spawn" ||
+          callee === "spawnSync" ||
+          callee === "execFile" ||
+          callee === "execFileSync"
+        ) {
+          for (const arg of node.arguments) {
+            if (ts.isArrayLiteralExpression(arg)) {
+              const hasInteractiveLogin = arg.elements.some(
+                (el) => ts.isStringLiteral(el) && (el.text === "-ilc" || el.text === "-lic"),
+              );
+              if (hasInteractiveLogin) {
+                push(
+                  "blocking-login-shell-probe",
+                  "high",
+                  node,
+                  `Spawning an interactive login shell (\`-ilc\`/\`-lic\`) via \`${callee}()\` sources user shell rc files and plugins (nvm/conda/oh-my-zsh), stalling cold startup by 1–6 seconds.`,
+                  "Resolve binaries directly from `PATH`/known install locations or run a non-interactive probe asynchronously after startup.",
+                );
+                break;
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanLoginShell);
+    };
+    scanLoginShell(sf);
+  }
+
   return findings;
 }
 
