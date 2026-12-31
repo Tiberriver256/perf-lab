@@ -23060,6 +23060,381 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanStringifyReplacerMessages(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 325: sqlite-wal-missing-synchronous-normal (Unscoped W4 BB #1:
+  // apps/server/src/services/plugins/plugin-api.ts:861-868)
+  // Flags SQLite initialization calling `.pragma("journal_mode = WAL")`
+  // without `.pragma("synchronous = NORMAL")` (leaving blocking FULL fsync).
+  // -------------------------------------------------------------------------
+  if (/journal_mode\s*=\s*WAL/i.test(sourceText) && sourceText.includes(".pragma(")) {
+    const scanWalSyncFull = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isFunctionExpression(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\.pragma\s*\(\s*["']journal_mode\s*=\s*WAL["']\s*\)/i.test(bodyText) &&
+          !/synchronous\s*=\s*(?:NORMAL|OFF|0|1)\b/i.test(bodyText)
+        ) {
+          push(
+            "sqlite-wal-missing-synchronous-normal",
+            "high",
+            node,
+            "SQLite DB enables `journal_mode = WAL` without setting `synchronous = NORMAL`, leaving default `synchronous = FULL` which blocks the event loop on `fsync()`/`F_FULLFSYNC` on every commit.",
+            'Add `db.pragma("synchronous = NORMAL")` alongside `journal_mode = WAL` (crash-safe in WAL mode and eliminates per-commit fsync stalls).',
+          );
+        }
+      }
+      ts.forEachChild(node, scanWalSyncFull);
+    };
+    scanWalSyncFull(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 326: unbounded-readfile-before-slice (Unscoped W4 BB #2:
+  // plugins/bb-harness/host.ts:154-169, full-file readFile OOM before slice)
+  // Flags `const x = await readFile(p, ...)` followed by `x.slice(offset, ...)`
+  // with no `stat(p)` check preceding `readFile`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("readFile(") && sourceText.includes(".slice(")) {
+    const scanReadFileBeforeSlice = (node) => {
+      if (ts.isBlock(node)) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const st = stmts[i];
+          if (ts.isVariableStatement(st) && st.declarationList.declarations.length === 1) {
+            const decl = st.declarationList.declarations[0];
+            if (
+              ts.isIdentifier(decl.name) &&
+              decl.initializer &&
+              ts.isAwaitExpression(decl.initializer) &&
+              ts.isCallExpression(decl.initializer.expression) &&
+              /(?:^|\.)readFile$/.test(decl.initializer.expression.expression.getText(sf))
+            ) {
+              const varName = decl.name.text;
+              const beforeText = stmts
+                .slice(0, i)
+                .map((s) => s.getText(sf))
+                .join("\n");
+              const afterText = stmts
+                .slice(i + 1, i + 4)
+                .map((s) => s.getText(sf))
+                .join("\n");
+              if (
+                !/\bstat\s*\(/.test(beforeText) &&
+                new RegExp(`\\b${varName}\\.slice\\s*\\(`).test(afterText)
+              ) {
+                push(
+                  "unbounded-readfile-before-slice",
+                  "high",
+                  st,
+                  "`await readFile(...)` reads the entire file into RAM before `.slice(...)` without a prior `stat()` size guard, risking OOM / `ERR_STRING_TOO_LONG` on large files.",
+                  "Call `stat(path)` first and read only the bounded byte window via `fileHandle.read(...)` instead of loading the entire file.",
+                );
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanReadFileBeforeSlice);
+    };
+    scanReadFileBeforeSlice(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 327: readable-stream-on-data-without-backpressure (Unscoped W4 BB #3:
+  // plugins/mcp-gateway/src/oauth/guard.ts:169-194)
+  // Flags `new ReadableStream({ start(controller) { ... .on("data", ... controller.enqueue(...)) } })`
+  // with no `pull(` and no `desiredSize` pause/resume backpressure.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new ReadableStream(") && sourceText.includes(".enqueue(")) {
+    const scanStreamNoBackpressure = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        node.expression.getText(sf) === "ReadableStream" &&
+        node.arguments &&
+        node.arguments.length >= 1
+      ) {
+        const argText = node.arguments[0].getText(sf);
+        if (
+          /\.on\s*\(\s*["']data["']/.test(argText) &&
+          argText.includes(".enqueue(") &&
+          !/\bpull\s*\(/.test(argText) &&
+          !argText.includes("desiredSize")
+        ) {
+          push(
+            "readable-stream-on-data-without-backpressure",
+            "high",
+            node,
+            "`new ReadableStream` pushes Node `.on('data')` chunks via `controller.enqueue()` without `desiredSize` pause/resume or `pull()`, buffering unbounded memory on slow consumers.",
+            "Use `Readable.toWeb(incoming)` or pause the source stream when `(controller.desiredSize ?? 0) <= 0` and resume inside `pull()`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanStreamNoBackpressure);
+    };
+    scanStreamNoBackpressure(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 328: buffered-subprocess-stdout-to-stdin (Unscoped W4 BB #5:
+  // plugins/git/host/commit-cache.ts:194-205, 512-768 MiB RAM spike)
+  // Flags `const x = await run(...)` followed by `await run(..., { input: x.stdout })`
+  // buffering a huge subprocess stdout into RAM only to feed another subprocess.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".stdout") && sourceText.includes("input:")) {
+    const scanBufferedSubprocessPipe = (node) => {
+      if (ts.isBlock(node)) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const st = stmts[i];
+          if (ts.isVariableStatement(st) && st.declarationList.declarations.length === 1) {
+            const decl = st.declarationList.declarations[0];
+            if (
+              ts.isIdentifier(decl.name) &&
+              decl.initializer &&
+              ts.isAwaitExpression(decl.initializer) &&
+              ts.isCallExpression(decl.initializer.expression) &&
+              /(?:^|\.)(?:run|runGit|execFile|exec|spawnAsync)$/.test(
+                decl.initializer.expression.expression.getText(sf),
+              )
+            ) {
+              const varName = decl.name.text;
+              const restText = stmts
+                .slice(i + 1, i + 4)
+                .map((s) => s.getText(sf))
+                .join("\n");
+              if (new RegExp(`\\binput\\s*:\\s*${varName}\\.stdout\\b`).test(restText)) {
+                push(
+                  "buffered-subprocess-stdout-to-stdin",
+                  "high",
+                  st,
+                  "Full subprocess output `" +
+                    varName +
+                    ".stdout` is buffered into JS heap and re-encoded into `{ input: " +
+                    varName +
+                    ".stdout }` of a second subprocess (3x RAM amplification).",
+                  "Stream directly between child processes via `child1.stdout.pipe(child2.stdin)` with a byte-counting passthrough cap.",
+                );
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanBufferedSubprocessPipe);
+    };
+    scanBufferedSubprocessPipe(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 329: readdir-without-filetypes-then-stat (Unscoped W4 BB #7:
+  // apps/host-daemon/src/command-handlers/find-git-repos.ts:68-92)
+  // Flags `fs.readdir(dir)` (without `{ withFileTypes: true }`) inside a
+  // directory-listing function that calls `isDirectory` / `stat` on every entry.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("readdir(") && !sourceText.includes("withFileTypes")) {
+    const scanReaddirThenStat = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\breaddir\s*\(\s*[^,)]+\s*\)/.test(bodyText) &&
+          /\b(?:isDirectory|fs\.stat|stat\s*\()/.test(bodyText)
+        ) {
+          push(
+            "readdir-without-filetypes-then-stat",
+            "medium",
+            node,
+            "`readdir(dir)` omits `{ withFileTypes: true }` and then runs `stat()` / `isDirectory` on every entry (including regular files).",
+            "Pass `{ withFileTypes: true }` to `readdir` and check `dirent.isDirectory()` directly, only calling `stat()` for symlinks.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanReaddirThenStat);
+    };
+    scanReaddirThenStat(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 330: double-serialize-equality-wrapper (Unscoped W4 Pi #1:
+  // packages/ai/src/utils/transcript.ts:132-133, 14x JSON round-trips/tool)
+  // Flags `JSON.stringify(fn(a)) === JSON.stringify(fn(b))` (or `!==`)
+  // serializing wrapper outputs on both sides for equality.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("JSON.stringify(")) {
+    const scanDoubleSerializeEq = (node) => {
+      if (
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) &&
+        ts.isCallExpression(node.left) &&
+        ts.isCallExpression(node.right) &&
+        node.left.expression.getText(sf) === "JSON.stringify" &&
+        node.right.expression.getText(sf) === "JSON.stringify" &&
+        node.left.arguments.length >= 1 &&
+        node.right.arguments.length >= 1 &&
+        ts.isCallExpression(node.left.arguments[0]) &&
+        ts.isCallExpression(node.right.arguments[0])
+      ) {
+        push(
+          "double-serialize-equality-wrapper",
+          "high",
+          node,
+          "`JSON.stringify(fn(a)) === JSON.stringify(fn(b))` runs a normalizing wrapper + full JSON serialization on both inputs on every comparison.",
+          "Cache the canonical serialized string per object in a `WeakMap` or compare structurally without repeated `JSON.stringify`/`JSON.parse` round-trips.",
+        );
+      }
+      ts.forEachChild(node, scanDoubleSerializeEq);
+    };
+    scanDoubleSerializeEq(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 331: json-stringify-in-shift-eviction-loop (Unscoped W4 Pi #8:
+  // apps/roam/plugins/canvas/undo.ts:52-63, O(N^2) JSON.stringify + shift)
+  // Flags `while (...) { ... arr.shift(); }` where the loop condition calls
+  // `JSON.stringify(...)` or `bytesOf(...)` (re-measuring entire array/step).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".shift(") &&
+    (sourceText.includes("JSON.stringify(") || sourceText.includes("bytesOf("))
+  ) {
+    const scanStringifyEvictionLoop = (node) => {
+      if (ts.isWhileStatement(node)) {
+        const condText = node.expression.getText(sf);
+        const bodyText = node.statement.getText(sf);
+        if (
+          /\b(?:JSON\.stringify|bytesOf)\s*\(/.test(condText) &&
+          /\.\s*(?:shift|pop)\s*\(\s*\)/.test(bodyText)
+        ) {
+          push(
+            "json-stringify-in-shift-eviction-loop",
+            "high",
+            node,
+            "`while (... JSON.stringify/bytesOf(arr) ...) arr.shift()` re-serializes the entire array on every single eviction step (O(N^2) serialization + shifts).",
+            "Cache each entry's byte size once on push, track running total bytes, compute `dropCount` in O(N), and `arr.slice(dropCount)` once.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanStringifyEvictionLoop);
+    };
+    scanStringifyEvictionLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 332: progressive-prefix-slice-in-while-loop (Unscoped W4 Pi #7:
+  // packages/tui/src/stdin-buffer.ts:206-235, O(M^2) slice(0, seqEnd))
+  // Flags `while (end <= str.length) { ... str.slice(0, end) ... end++; }`
+  // prefix-probing a string one character at a time.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".slice(0,")) {
+    const scanPrefixSliceLoop = (node) => {
+      if (ts.isWhileStatement(node)) {
+        const bodyText = node.statement.getText(sf);
+        const m = bodyText.match(/\.slice\s*\(\s*0\s*,\s*([A-Za-z_$][\w$]*)\s*\)/);
+        if (
+          m &&
+          new RegExp(`\\b${m[1]}\\s*(?:\\+\\+|\\+=\\s*1)`).test(bodyText) &&
+          node.expression.getText(sf).includes(m[1])
+        ) {
+          push(
+            "progressive-prefix-slice-in-while-loop",
+            "high",
+            node,
+            "Progressive prefix slicing `str.slice(0, " +
+              m[1] +
+              ")` with `" +
+              m[1] +
+              "++` inside a `while` loop causes O(M^2) allocations and rescans on long sequences.",
+            "Locate the terminator directly in O(M) using `indexOf` or a single character-code scan without slicing every prefix.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanPrefixSliceLoop);
+    };
+    scanPrefixSliceLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 333: full-wrap-render-then-small-slice (Unscoped W4 Pi #2:
+  // packages/coding-agent/src/modes/interactive/components/visual-truncate.ts:36-46)
+  // Flags `new Text(...).render(width)` immediately followed by `.slice(0, k)`
+  // or `.slice(-k)` discarding 99%+ of wrapped visual lines.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("new Text(") &&
+    sourceText.includes(".render(") &&
+    sourceText.includes(".slice(")
+  ) {
+    const scanFullWrapSlice = (node) => {
+      if (ts.isBlock(node)) {
+        const text = node.getText(sf);
+        if (
+          /\bnew\s+Text\s*\(/.test(text) &&
+          /\.render\s*\(/.test(text) &&
+          /\.slice\s*\(\s*(?:0\s*,|-)/.test(text)
+        ) {
+          for (const st of node.statements) {
+            if (st.getText(sf).includes(".render(")) {
+              push(
+                "full-wrap-render-then-small-slice",
+                "high",
+                st,
+                "`new Text(...).render(width)` wraps the entire multi-KB buffer before `.slice(...)` keeps only a handful of preview lines.",
+                "Bound the input lines/characters before wrapping (or stop wrapping once `maxVisualLines` are produced).",
+              );
+              break;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanFullWrapSlice);
+    };
+    scanFullWrapSlice(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 334: full-binary-decode-for-pdf-regex (Unscoped W4 Kinloom #8:
+  // packages/server/src/plugins/bookPublishing/pdfEngine.ts:1360-1413)
+  // Flags `TextDecoder.decode(bytes)` on a full PDF buffer followed by
+  // `%PDF-` / `/Type\s*\/Page/` regexes across the entire decoded binary.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".decode(") && sourceText.includes("%PDF-")) {
+    const scanFullPdfDecode = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\.decode\s*\(\s*[A-Za-z_$][\w$]*\s*\)/.test(bodyText) &&
+          bodyText.includes("%PDF-") &&
+          /\.match\s*\(\s*\/\\\/(?:Type|Subtype)/.test(bodyText)
+        ) {
+          push(
+            "full-binary-decode-for-pdf-regex",
+            "high",
+            node,
+            "`TextDecoder.decode(bytes)` decodes the entire binary PDF (including compressed JPEG/Flate streams) into a giant UTF-16 string for global regex scans.",
+            "Check `%PDF-`/`%%EOF` on `bytes.subarray(0, 16)`/`bytes.subarray(-64)` and scan PDF dictionaries in bounded 64 KiB windows skipping `stream..endstream`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanFullPdfDecode);
+    };
+    scanFullPdfDecode(sf);
+  }
+
   return findings;
 }
 

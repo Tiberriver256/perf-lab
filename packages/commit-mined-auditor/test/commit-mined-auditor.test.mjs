@@ -7244,3 +7244,146 @@ export class MarkdownViewGood {
     },
   );
 });
+
+test("Unscoped Wave 4 rules (325-334): WAL fsync, OOM reads, backpressure, and quadratic cliffs", () => {
+  withTempRepo(
+    {
+      "w4-bad.ts": `
+export function openPluginDb(Database: any, p: string) {
+  const db = new Database(p);
+  db.pragma("journal_mode = WAL");
+  db.pragma("busy_timeout = 5000");
+  return db;
+}
+
+export async function readSlice(readFile: any, p: string, offset: number) {
+  const whole = await readFile(p, "utf8");
+  return whole.slice(offset, offset + 200000);
+}
+
+export function bodyOf(incoming: any) {
+  return new ReadableStream({
+    start(controller) {
+      incoming.on("data", (chunk: Buffer) => {
+        controller.enqueue(new Uint8Array(chunk));
+      });
+    },
+  });
+}
+
+export async function computePatchIds(run: any) {
+  const patch = await run(["log", "-p"]);
+  return await run(["patch-id", "--stable"], { input: patch.stdout });
+}
+
+export async function listChildDirs(fs: any, dir: string) {
+  const names = await fs.readdir(dir);
+  const dirs = [];
+  for (const n of names) {
+    if ((await fs.stat(n)).isDirectory()) dirs.push(n);
+  }
+  return dirs;
+}
+
+export function declarationsEqual(left: any, right: any, toToolDeclaration: any) {
+  return JSON.stringify(toToolDeclaration(left)) === JSON.stringify(toToolDeclaration(right));
+}
+
+export function pruneUndo(done: any[], bytesOf: any) {
+  while (done.length > 1 && bytesOf(done) > 512000) {
+    done.shift();
+  }
+  return done;
+}
+
+export function extractEsc(remaining: string, isComplete: (s: string) => string) {
+  let seqEnd = 1;
+  while (seqEnd <= remaining.length) {
+    const candidate = remaining.slice(0, seqEnd);
+    if (isComplete(candidate) === "complete") return candidate;
+    seqEnd++;
+  }
+  return "";
+}
+
+export function previewText(Text: any, text: string, width: number, maxLines: number) {
+  const tempText = new Text(text, 0, 0);
+  const allVisualLines = tempText.render(width);
+  return allVisualLines.slice(-maxLines);
+}
+
+export function inspectPdf(decoder: TextDecoder, bytes: Uint8Array) {
+  const raw = decoder.decode(bytes);
+  const ok = raw.startsWith("%PDF-");
+  const pages = raw.match(/\\/Type\\s*\\/Page\\b/g);
+  return { ok, pages: pages?.length ?? 0 };
+}
+`,
+      "w4-good.ts": `
+export function openPluginDbGood(Database: any, p: string) {
+  const db = new Database(p);
+  db.pragma("journal_mode = WAL");
+  db.pragma("synchronous = NORMAL");
+  return db;
+}
+
+export async function readSliceGood(stat: any, readFile: any, p: string, offset: number) {
+  const info = await stat(p);
+  if (info.size > 1024 * 1024) throw new Error("too large");
+  const whole = await readFile(p, "utf8");
+  return whole.slice(offset, offset + 200000);
+}
+
+export function bodyOfGood(incoming: any) {
+  return new ReadableStream({
+    start(controller) {
+      incoming.on("data", (chunk: Buffer) => {
+        controller.enqueue(new Uint8Array(chunk));
+        if ((controller.desiredSize ?? 0) <= 0) incoming.pause();
+      });
+    },
+    pull() {
+      incoming.resume();
+    },
+  });
+}
+
+export async function listChildDirsGood(fs: any, dir: string) {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  return entries.filter((e: any) => e.isDirectory()).map((e: any) => e.name);
+}
+
+export function inspectPdfGood(decoder: TextDecoder, bytes: Uint8Array) {
+  const head = decoder.decode(bytes.subarray(0, 16));
+  return head.startsWith("%PDF-");
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("w4-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("w4-good."));
+      for (const expected of [
+        "sqlite-wal-missing-synchronous-normal",
+        "unbounded-readfile-before-slice",
+        "readable-stream-on-data-without-backpressure",
+        "buffered-subprocess-stdout-to-stdin",
+        "readdir-without-filetypes-then-stat",
+        "double-serialize-equality-wrapper",
+        "json-stringify-in-shift-eviction-loop",
+        "progressive-prefix-slice-in-while-loop",
+        "full-wrap-render-then-small-slice",
+        "full-binary-decode-for-pdf-regex",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed w4-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
