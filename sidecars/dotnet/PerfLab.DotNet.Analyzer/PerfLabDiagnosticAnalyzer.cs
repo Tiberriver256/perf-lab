@@ -592,6 +592,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor DirectoryGetFilesStreaming = new(
+        id: "PLAB073",
+        title: "Use lazy Directory.Enumerate* instead of Directory.Get* when streaming",
+        messageFormat: "Directory.{0} eagerly buffers all paths into a string[]; use lazy Directory.{1} instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StringBuilderAppendSubstring = new(
+        id: "PLAB074",
+        title: "Avoid StringBuilder.Append(str.Substring(...)) allocation",
+        messageFormat: "StringBuilder.{0}(str.Substring()) allocates a throwaway substring; pass str.AsSpan() or (str, startIndex, count)",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor IndexOfEqualsZero = new(
+        id: "PLAB075",
+        title: "Use string.StartsWith instead of string.IndexOf() == 0",
+        messageFormat: "string.IndexOf() == 0 scans the full string on non-matches; use string.StartsWith() for O(1) prefix checks",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ReplaceSingleCharStringInLoop = new(
+        id: "PLAB076",
+        title: "Use char overload of string.Replace inside a loop",
+        messageFormat: "Calling string.Replace with single-character string literals inside a loop misses the SIMD char overload; use char literals",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor MaterializeBeforeContains = new(
+        id: "PLAB077",
+        title: "Avoid materializing sequence solely to call Contains",
+        messageFormat: "Calling {0}().Contains() materializes the entire sequence solely to search; call Contains() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor MemoryStreamToArrayLength = new(
+        id: "PLAB078",
+        title: "Read MemoryStream.Length instead of MemoryStream.ToArray().Length",
+        messageFormat: "MemoryStream.ToArray().Length copies the entire stream buffer solely to read its length; use MemoryStream.Length",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -664,7 +712,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         ArrayResizeInLoop,
         RegexMatchesCount,
         RegexMatchesAny,
-        ReverseBeforeOrderIndependent);
+        ReverseBeforeOrderIndependent,
+        DirectoryGetFilesStreaming,
+        StringBuilderAppendSubstring,
+        IndexOfEqualsZero,
+        ReplaceSingleCharStringInLoop,
+        MaterializeBeforeContains,
+        MemoryStreamToArrayLength);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -712,7 +766,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 ConvertType: c.GetTypeByMetadataName("System.Convert"),
                 SpanGeneric: c.GetTypeByMetadataName("System.Span`1"),
                 ReadOnlySpanGeneric: c.GetTypeByMetadataName("System.ReadOnlySpan`1"),
-                XmlSerializerType: c.GetTypeByMetadataName("System.Xml.Serialization.XmlSerializer"));
+                XmlSerializerType: c.GetTypeByMetadataName("System.Xml.Serialization.XmlSerializer"),
+                DirectoryType: c.GetTypeByMetadataName("System.IO.Directory"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
@@ -761,7 +816,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? ConvertType,
         INamedTypeSymbol? SpanGeneric,
         INamedTypeSymbol? ReadOnlySpanGeneric,
-        INamedTypeSymbol? XmlSerializerType)
+        INamedTypeSymbol? XmlSerializerType,
+        INamedTypeSymbol? DirectoryType)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -801,6 +857,7 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? SpanGeneric { get; } = SpanGeneric;
         public INamedTypeSymbol? ReadOnlySpanGeneric { get; } = ReadOnlySpanGeneric;
         public INamedTypeSymbol? XmlSerializerType { get; } = XmlSerializerType;
+        public INamedTypeSymbol? DirectoryType { get; } = DirectoryType;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -1770,6 +1827,103 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && revInv.TargetMethod.Name == "Reverse")
         {
             ctx.ReportDiagnostic(Diagnostic.Create(ReverseBeforeOrderIndependent, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB073: Directory.GetFiles/GetDirectories/GetFileSystemEntries streamed directly into foreach or LINQ
+        if (method.IsStatic
+            && method.Name is "GetFiles" or "GetDirectories" or "GetFileSystemEntries"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.DirectoryType))
+        {
+            var p = inv.Parent;
+            while (p is IConversionOperation) p = p.Parent;
+            var isStreamed = p is IForEachLoopOperation
+                || (p is IArgumentOperation { Parent: IInvocationOperation outerLinq }
+                    && SymbolEqualityComparer.Default.Equals(outerLinq.TargetMethod.ContainingType, s.Enumerable)
+                    && outerLinq.TargetMethod.Name is "Where" or "Select" or "First" or "FirstOrDefault" or "Any" or "Skip" or "Take" or "Count");
+            if (isStreamed)
+            {
+                var lazyName = method.Name switch
+                {
+                    "GetFiles" => "EnumerateFiles",
+                    "GetDirectories" => "EnumerateDirectories",
+                    _ => "EnumerateFileSystemEntries",
+                };
+                ctx.ReportDiagnostic(Diagnostic.Create(DirectoryGetFilesStreaming, inv.Syntax.GetLocation(), method.Name, lazyName));
+                return;
+            }
+        }
+
+        // PLAB074: StringBuilder.Append(str.Substring(...)) / AppendLine(str.Substring(...))
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.StringBuilder)
+            && method.Name is "Append" or "AppendLine"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation subInv
+            && subInv.TargetMethod.ContainingType.SpecialType == SpecialType.System_String
+            && subInv.TargetMethod.Name == "Substring")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StringBuilderAppendSubstring, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB075: str.IndexOf(prefix) == 0 / != 0 (excluding startIndex overloads)
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name == "IndexOf"
+            && inv.Arguments.Length is 1 or 2
+            && (inv.Arguments.Length == 1 || inv.Arguments[1].Value.Type?.Name == "StringComparison"))
+        {
+            if (inv.Parent is IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals } idxBin
+                && ((idxBin.LeftOperand == inv && idxBin.RightOperand.ConstantValue is { HasValue: true, Value: 0 })
+                    || (idxBin.RightOperand == inv && idxBin.LeftOperand.ConstantValue is { HasValue: true, Value: 0 })))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(IndexOfEqualsZero, idxBin.Syntax.GetLocation()));
+                return;
+            }
+        }
+
+        // PLAB076: str.Replace("a", "b") with 1-char string literals inside a loop
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name == "Replace"
+            && inv.Arguments.Length == 2
+            && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: string oldS }
+            && oldS.Length == 1
+            && inv.Arguments[1].Value.ConstantValue is { HasValue: true, Value: string newS }
+            && newS.Length == 1
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ReplaceSingleCharStringInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB077: seq.ToList().Contains(x) / seq.ToArray().Contains(x)
+        if ((method.Name == "Contains"
+                && SymbolEqualityComparer.Default.Equals(containingType.OriginalDefinition, s.ListGeneric)
+                && inv.Instance != null
+                && UnwrapConversion(inv.Instance) is IInvocationOperation listMatInv
+                && SymbolEqualityComparer.Default.Equals(listMatInv.TargetMethod.ContainingType, s.Enumerable)
+                && listMatInv.TargetMethod.Name == "ToList")
+            || (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+                && method.Name == "Contains"
+                && inv.Arguments.Length >= 2
+                && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation arrMatInv
+                && SymbolEqualityComparer.Default.Equals(arrMatInv.TargetMethod.ContainingType, s.Enumerable)
+                && arrMatInv.TargetMethod.Name is "ToList" or "ToArray"))
+        {
+            var prevName = inv.Instance != null && UnwrapConversion(inv.Instance) is IInvocationOperation iOp
+                ? iOp.TargetMethod.Name
+                : ((IInvocationOperation)UnwrapConversion(inv.Arguments[0].Value)).TargetMethod.Name;
+            ctx.ReportDiagnostic(Diagnostic.Create(MaterializeBeforeContains, inv.Syntax.GetLocation(), prevName));
+            return;
+        }
+
+        // PLAB078: memoryStream.ToArray().Length
+        if (method.Name == "ToArray"
+            && inv.Arguments.Length == 0
+            && inv.Instance?.Type is INamedTypeSymbol msLenType
+            && DerivesFrom(msLenType, s.MemoryStream)
+            && inv.Parent is IPropertyReferenceOperation { Property.Name: "Length" } msLenProp)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(MemoryStreamToArrayLength, msLenProp.Syntax.GetLocation()));
         }
     }
 

@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 163 .NET sidecar performance rules (145 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 171 .NET sidecar performance rules (153 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -192,6 +192,16 @@ public static class RuleCatalog
         new("cs-regex-matches-any", "dotnet-roslyn", "regex", "medium", "Regex.Matches(...).Any() / .Count > 0 scans all matches instead of short-circuiting Regex.IsMatch()"),
         new("cs-string-split-then-trim-or-filter-empty", "dotnet-roslyn", "strings", "medium", "Split().Select(Trim) / Where(IsNullOrEmpty) instead of StringSplitOptions.TrimEntries/RemoveEmptyEntries"),
         new("cs-linq-reverse-then-count-or-any", "dotnet-roslyn", "linq", "medium", ".Reverse().Count()/.Any()/.ToHashSet() buffers full sequence and discards order"),
+
+        // Wave 18 MVVM Command Caching, Directory Enumeration, StringBuilder Span & SIMD Replace rules (8 -> 153 Roslyn AST, 171 total)
+        new("cs-mvvm-command-property-new-per-get", "dotnet-roslyn", "ui", "high", "Expression-bodied ICommand property allocates a new RelayCommand/DelegateCommand on every getter read"),
+        new("cs-directory-getfiles-streaming", "dotnet-roslyn", "io", "high", "Directory.GetFiles/GetDirectories in foreach/LINQ buffers all paths instead of lazy Directory.Enumerate*"),
+        new("cs-stringbuilder-append-substring", "dotnet-roslyn", "strings", "medium", "StringBuilder.Append(str.Substring(...)) allocates a throwaway substring instead of AsSpan()"),
+        new("cs-string-indexof-equals-zero", "dotnet-roslyn", "strings", "medium", "string.IndexOf(prefix) == 0 scans O(N) instead of O(1) string.StartsWith(prefix)"),
+        new("cs-string-replace-single-char-in-loop", "dotnet-roslyn", "strings", "medium", "string.Replace(\"a\", \"b\") in a loop misses the vectorized SIMD char overload"),
+        new("cs-linq-materialize-then-contains", "dotnet-roslyn", "linq", "medium", ".ToList().Contains(x) / .ToArray().Contains(x) materializes the entire sequence to search"),
+        new("cs-linq-take-one-then-first", "dotnet-roslyn", "linq", "medium", ".Take(1).First()/FirstOrDefault()/Any() allocates a redundant Take iterator"),
+        new("cs-memorystream-toarray-length", "dotnet-roslyn", "streams", "high", "memoryStream.ToArray().Length copies the entire stream buffer solely to read Length"),
 
         // ECMA-335 IL bytecode rules (16)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
