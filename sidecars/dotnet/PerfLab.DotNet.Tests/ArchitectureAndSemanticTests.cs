@@ -14,18 +14,18 @@ namespace PerfLab.DotNet.Tests;
 public class ArchitectureAndSemanticTests
 {
     [Fact]
-    public void RuleCatalog_ContainsAll60UniqueRules_AndSerializesViaSourceGenContext()
+    public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(60, RuleCatalog.All.Count);
-        Assert.Equal(60, RuleCatalog.ById.Count);
-        Assert.Equal(49, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(68, RuleCatalog.All.Count);
+        Assert.Equal(68, RuleCatalog.ById.Count);
+        Assert.Equal(57, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
         Assert.Equal(9, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(60, roundTrip!.Count);
+        Assert.Equal(68, roundTrip!.Count);
     }
 
     [Fact]

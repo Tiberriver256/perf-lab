@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -e
 
-STAGED=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '\.(mjs|cjs|js|ts|tsx|jsx|json|md)$' || true)
+STAGED=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '\.(mjs|cjs|js|ts|tsx|jsx|json|md)$' | grep -v 'AnalyzerReleases\.' || true)
 if [ -z "$STAGED" ]; then
   exit 0
 fi

@@ -73,6 +73,16 @@ public static class RuleCatalog
         new("cs-linq-alloc-in-ui-hot-path", "dotnet-roslyn", "ui", "high", "Uncached LINQ materialization/sorting inside UI render/layout hot paths"),
         new("cs-datetime-now-in-loop", "dotnet-roslyn", "time", "medium", "DateTime.Now/DateTimeOffset.Now timezone lookup inside a loop"),
 
+        // WPF, MAUI & Blazor Component Library rules (8)
+        new("cs-blazor-jsinterop-in-loop", "dotnet-roslyn", "blazor", "critical", "Blazor JSRuntime/IJSObjectReference InvokeAsync inside a loop causes N serialized round-trips"),
+        new("cs-blazor-statehaschanged-in-loop", "dotnet-roslyn", "blazor", "high", "Calling StateHasChanged() inside a loop queues full RenderTree diffs per iteration"),
+        new("cs-blazor-onafterrender-missing-firstrender-guard", "dotnet-roslyn", "blazor", "high", "OnAfterRender/OnAfterRenderAsync invokes StateHasChanged or JS import without checking firstRender"),
+        new("cs-blazor-jsmodule-without-dispose", "dotnet-roslyn", "blazor", "high", "Type holds an IJSObjectReference field without DisposeAsync/IAsyncDisposable"),
+        new("cs-wpf-unfrozen-freezable-in-render", "dotnet-roslyn", "wpf", "high", "Unfrozen WPF Freezable (Brush/Pen/Geometry/Transform) allocated in render/layout hot path or loop"),
+        new("cs-ui-event-subscribe-in-loop", "dotnet-roslyn", "ui", "high", "Subscribing an inline lambda via += inside a loop leaks delegates and visual trees"),
+        new("cs-ui-unconditional-eventargs-alloc", "dotnet-roslyn", "ui", "medium", "Allocating EventArgs before null-conditional Event?.Invoke allocates when zero subscribers exist"),
+        new("cs-wpf-maui-observablecollection-add-in-loop", "dotnet-roslyn", "ui", "high", "ObservableCollection.Add/Remove inside a loop fires UI CollectionChanged per item"),
+
         // ECMA-335 IL bytecode rules (9)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
         new("il-boxed-enumerator-in-loop", "dotnet-il", "il-allocations", "high", "IL box of a value-type Enumerator inside a natural loop"),
