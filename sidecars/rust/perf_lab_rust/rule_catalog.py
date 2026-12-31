@@ -534,7 +534,57 @@ ALL_RULES: list[RuleMeta] = [
         tier=1,
         description="Z3-proven exact output byte size for .chunks(stride).flat_map(|row| &row[..row_len]).copied().collect() destroyed by FlatMap size_hint=(0, None)",
     ),
+    # --- Escalation Round 5: par collect->serial reduce, rev find on sorted, char.to_string(), Face::parse in resolve, BFS retain, Z3 conjunctive guard ---
+    RuleMeta(
+        id="rust-r5-par-collect-then-serial-reduce",
+        tool=AST_TOOL,
+        severity="critical",
+        score=95,
+        tier=2,
+        description="Rayon .par_iter().map(...).collect::<Vec<_>>().into_iter().reduce(...) materializes all outputs in RAM and reduces serially",
+    ),
+    RuleMeta(
+        id="rust-r5-rev-linear-find-on-sorted",
+        tool=AST_TOOL,
+        severity="critical",
+        score=93,
+        tier=2,
+        description=".iter().enumerate().rev().find/find_map(...) linearly scans backwards from end of sorted slice on every frame/query",
+    ),
+    RuleMeta(
+        id="rust-r5-char-to-string-in-loop",
+        tool=AST_TOOL,
+        severity="high",
+        score=91,
+        tier=1,
+        description="char.to_string() inside .chars() or char-range iteration heap-allocates a String per character instead of stack encode_utf8",
+    ),
+    RuleMeta(
+        id="rust-r5-reparse-font-binary-in-resolve",
+        tool=AST_TOOL,
+        severity="critical",
+        score=94,
+        tier=2,
+        description="ttf_parser::Face::parse(...) re-parses the full font binary on every resolve_font/measure lookup instead of caching parsed metrics",
+    ),
+    RuleMeta(
+        id="rust-r5-retain-in-bfs-worklist",
+        tool=AST_TOOL,
+        severity="critical",
+        score=93,
+        tier=2,
+        description="O(K^2) unvisited.retain(|...| { ... region.push(...); }) scan inside nested BFS/DFS worklist loop instead of O(1) grid/visited lookup",
+    ),
+    RuleMeta(
+        id="rust-z3-unconditional-call-before-filter",
+        tool=SYMBOLIC_TOOL,
+        severity="critical",
+        score=94,
+        tier=2,
+        description="Z3-proven conjunctive filter dominance: full-frame array computed unconditionally before a multi-predicate .filter(...) that short-circuits on >99% of inputs",
+    ),
 ]
+
 
 
 

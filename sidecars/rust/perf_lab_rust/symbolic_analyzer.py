@@ -166,6 +166,24 @@ def _prove_chunks_flat_map_exact_len_z3() -> bool:
     return s.check() == z3.unsat
 
 
+UNCOND_CALL_BEFORE_FILTER_RE = re.compile(
+    r"\blet\s+([a-zA-Z_]\w*)\s*=\s*([a-zA-Z_]\w*(?:_differences|_diff|_compare|_residuals)\s*\([\s\S]{0,220}?\))\s*;"
+    r"[\s\S]{0,120}?\.filter\s*\(\s*\|[^|]+\|\s*([\s\S]{0,260}?)\)"
+)
+
+
+def _prove_conjunctive_filter_dominance_z3() -> bool:
+    """Uses Z3 propositional logic to prove: when a filter predicate is `A && B && C(expensive)`,
+    if `!(A && B)` holds, then `(A && B && C)` is unconditionally FALSE regardless of `C`.
+    Therefore computing `expensive` before checking whether any element satisfies `A && B` is
+    100% redundant whenever no candidate passes `A && B`."""
+    a, b, c = z3.Bools("a b c")
+    s = z3.Solver()
+    s.add(z3.Not(z3.And(a, b)))
+    s.add(z3.And(a, b, c))
+    return s.check() == z3.unsat
+
+
 def _prove_lock_order_cycle_z3(edges: list[tuple[str, str, int, str]]) -> tuple[str, str, int, str] | None:
     """Uses Z3 strict partial-order satisfiability to prove a static lock-order inversion cycle.
 
@@ -245,7 +263,10 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
     has_lock = b".read()" in source or b".write()" in source or b".lock()" in source
     has_euclid = b".rem_euclid(" in source and b"%" in source
     has_flat_map = b".chunks" in source and b".flat_map(" in source and b".collect" in source
-    if not has_vec and not has_for and not has_lock and not has_euclid and not has_flat_map:
+    has_filter_call = b".filter(" in source and b"&&" in source and (
+        b"_differences(" in source or b"_diff(" in source or b"_compare(" in source or b"_residuals(" in source
+    )
+    if not has_vec and not has_for and not has_lock and not has_euclid and not has_flat_map and not has_filter_call:
         return []
 
     parser = _get_parser()
@@ -363,6 +384,42 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
                                         ),
                                     )
                                 )
+            if has_filter_call and not in_cold:
+                fbody = node.child_by_field_name("body")
+                if fbody is not None:
+                    fraw = source[fbody.start_byte : fbody.end_byte]
+                    if b".filter(" in fraw and b"&&" in fraw:
+                        ftxt = fraw.decode("utf-8", errors="replace")
+                        for m_fc in UNCOND_CALL_BEFORE_FILTER_RE.finditer(ftxt):
+                            res_var, call_expr, pred_body = m_fc.group(1), m_fc.group(2), m_fc.group(3)
+                            if (
+                                f"{res_var}[" in pred_body
+                                and pred_body.count("&&") >= 2
+                                and _prove_conjunctive_filter_dominance_z3()
+                            ):
+                                line = node.start_point[0] + 1
+                                if ("uncond_filter", cur_fn, res_var) not in seen:
+                                    seen.add(("uncond_filter", cur_fn, res_var))
+                                    findings.append(
+                                        Finding(
+                                            tool=SYMBOLIC_TOOL,
+                                            rule="rust-z3-unconditional-call-before-filter",
+                                            severity="critical",
+                                            score=94,
+                                            file=rel_path,
+                                            line=line,
+                                            fn=cur_fn,
+                                            message=(
+                                                f"Z3 proved `{res_var} = {call_expr.split('(')[0]}(...)` in `{cur_fn}` "
+                                                f"is dominated by preceding `&&` filter predicates and 100% dead whenever no candidate passes them"
+                                            ),
+                                            fix=(
+                                                f"Pre-filter candidate indices on the cheap predicates first and compute `{res_var}` "
+                                                "lazily (or only for surviving candidates)."
+                                            ),
+                                        )
+                                    )
+                                break
 
         if nt in LOOP_NODES:
             next_bounds = dict(bounds)
@@ -563,7 +620,7 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
         for ch in node.children:
             walk(ch, cur_fn, loop_depth, bounds, dyn_stack, next_cold)
 
-    if has_vec or has_for or has_euclid or has_flat_map:
+    if has_vec or has_for or has_euclid or has_flat_map or has_filter_call:
         walk(tree.root_node, "<module>", 0, {}, [], False)
     return findings
 

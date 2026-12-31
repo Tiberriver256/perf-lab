@@ -545,6 +545,104 @@ class TestEscalationRustRules(unittest.TestCase):
         """
         self.assertNotIn("rust-r4-unreserved-stream-vec-in-decode-loop", self._rules(good_decode))
 
+    def test_r5_par_collect_serial_reduce_and_rev_find(self) -> None:
+        bad_par = """
+        fn cpu_pixels(&self, moments: &[Scene]) -> Vec<f32> {
+            moments
+                .par_iter()
+                .map(|s| self.render_hdr(s))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .reduce(|mut a, b| { a[0] += b[0]; a })
+                .unwrap_or_default()
+        }
+        """
+        self.assertIn("rust-r5-par-collect-then-serial-reduce", self._rules(bad_par))
+
+        good_par = """
+        fn cpu_pixels(&self, moments: &[Scene]) -> Vec<f32> {
+            moments
+                .par_iter()
+                .fold(|| vec![0.0; 16], |mut acc, s| { acc[0] += s.v; acc })
+                .reduce(|| vec![0.0; 16], |mut a, b| { a[0] += b[0]; a })
+        }
+        """
+        self.assertNotIn("rust-r5-par-collect-then-serial-reduce", self._rules(good_par))
+
+        bad_rev = """
+        fn get_cue_by_time(&self, ms: u64) -> Option<(usize, &Cue)> {
+            self.cues.iter().enumerate().rev().find_map(|(i, c)| (ms >= c.start).then_some((i, c)))
+        }
+        """
+        self.assertIn("rust-r5-rev-linear-find-on-sorted", self._rules(bad_rev))
+
+    def test_r5_char_to_string_and_face_parse(self) -> None:
+        bad_char = """
+        fn digit_width(font: &Font) -> f32 {
+            ('0'..='9').map(|d| font.measure_str(d.to_string(), None).0).fold(0., f32::max)
+        }
+        fn draw_tabular(font: &Font, text: &str) -> f32 {
+            let mut x = 0.0;
+            for ch in text.chars() {
+                let s = ch.to_string();
+                x += font.measure_str(&s, None).0;
+            }
+            x
+        }
+        """
+        self.assertIn("rust-r5-char-to-string-in-loop", self._rules(bad_char))
+
+        good_char = """
+        fn draw_tabular(font: &Font, text: &str) -> f32 {
+            let mut x = 0.0;
+            let mut buf = [0u8; 4];
+            for ch in text.chars() {
+                let s = ch.encode_utf8(&mut buf);
+                x += font.measure_str(s, None).0;
+            }
+            x
+        }
+        """
+        self.assertNotIn("rust-r5-char-to-string-in-loop", self._rules(good_char))
+
+        bad_font = """
+        fn resolve_font(&self, data: &[u8]) -> Option<Face<'_>> {
+            ttf_parser::Face::parse(data, 0).ok()
+        }
+        """
+        self.assertIn("rust-r5-reparse-font-binary-in-resolve", self._rules(bad_font))
+
+    def test_r5_retain_in_bfs_and_z3_conjunctive_filter(self) -> None:
+        bad_pop = """
+        fn detect(&mut self, blocks: usize, into: &[f32], out_of: &[f32]) {
+            let returned = block_differences(&self.frames[0], &self.frames[2], 64, 36);
+            let flagged: Vec<(usize, f32)> = (0..blocks)
+                .filter(|&b| into[b] >= 0.2 && out_of[b] >= 0.2 && returned[b] < 0.05)
+                .map(|b| (b, into[b]))
+                .collect();
+            self.report(&flagged);
+        }
+        fn report(&mut self, flagged: &[(usize, f32)]) {
+            let mut unvisited = flagged.to_vec();
+            while let Some(start) = unvisited.pop() {
+                let mut region = vec![start];
+                let mut i = 0;
+                while i < region.len() {
+                    let b = region[i].0;
+                    unvisited.retain(|&(o, s)| {
+                        let touches = o.abs_diff(b) <= 1;
+                        if touches { region.push((o, s)); }
+                        !touches
+                    });
+                    i += 1;
+                }
+            }
+        }
+        """
+        rules = self._rules(bad_pop)
+        self.assertIn("rust-z3-unconditional-call-before-filter", rules)
+        self.assertIn("rust-r5-retain-in-bfs-worklist", rules)
+
 
 if __name__ == "__main__":
     unittest.main()

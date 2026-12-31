@@ -294,6 +294,10 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
         and b".flat_map(" not in source
         and b"Ratio::new" not in source
         and b"parent().is_none()" not in source
+        and b".rev()" not in source
+        and b".chars()" not in source
+        and b"'0'..='9'" not in source
+        and b"Face::parse" not in source
     ):
         return []
 
@@ -1066,6 +1070,7 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
     from .ast_escalation_r2_rules import analyze_r2_rules
     from .ast_escalation_r3_rules import analyze_r3_rules
     from .ast_escalation_r4_rules import analyze_r4_rules
+    from .ast_escalation_r5_rules import analyze_r5_rules
 
     findings.extend(
         analyze_r1_rules(
@@ -1102,6 +1107,17 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
     )
     findings.extend(
         analyze_r4_rules(
+            rel_path,
+            source,
+            tree.root_node,
+            _has_test_attr,
+            _is_cold_node,
+            _ident_escapes_loop,
+            LOOP_NODES,
+        )
+    )
+    findings.extend(
+        analyze_r5_rules(
             rel_path,
             source,
             tree.root_node,

@@ -15,7 +15,7 @@ npx @tiberriver256/perf-lab /path/to/your-repo
 
 > **.NET / C# note:** To keep the npm tarball lean, the optional `perf-lab-dotnet` sidecar lives in [`sidecars/dotnet/`](./sidecars/dotnet) and is not bundled in the npm package. Build it once with `dotnet build sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj -c Release` and set `PERF_LAB_DOTNET_BIN`. See **[docs/dotnet.md](./docs/dotnet.md)**.
 >
-> **Cargo / Rust note:** The optional `perf-lab-cargo` build-profiling sidecar lives in [`sidecars/cargo/`](./sidecars/cargo) (`cargo-build`, `cargo-deps`, `cargo-ci-cache`, accessible via `--only cargo` or `--only rust`). See **[docs/cargo.md](./docs/cargo.md)**.
+> **Rust / Cargo note:** Two optional zero-npm-bloat sidecars cover Rust repositories: **`perf-lab-rust`** in [`sidecars/rust/`](./sidecars/rust) (**68 Tree-sitter AST + Z3 SMT symbolic rules**, accessible via `--only rust`, see **[docs/rust.md](./docs/rust.md)**) and **`perf-lab-cargo`** in [`sidecars/cargo/`](./sidecars/cargo) (`cargo-build`, `cargo-deps`, `cargo-ci-cache`, accessible via `--only cargo`, see **[docs/cargo.md](./docs/cargo.md)**).
 
 ---
 
