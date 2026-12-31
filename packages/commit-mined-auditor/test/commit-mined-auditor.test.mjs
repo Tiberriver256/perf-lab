@@ -2430,3 +2430,107 @@ export async function clearCacheGood(redisClient: any, ns: string) {
     },
   );
 });
+
+test("React-mined Rules 93-96 detect abort-listener-self-removing-only, write-only-collection, event-listener-capture-mismatch, and for-in-typed-array with 0 FP on fixed code", () => {
+  withTempRepo(
+    {
+      "react-bad.ts": `
+export function renderWithSignalBad(signal: AbortSignal, request: { abort: () => void }) {
+  function onAbort() {
+    signal.removeEventListener("abort", onAbort);
+    request.abort();
+  }
+  signal.addEventListener("abort", onAbort);
+  return request;
+}
+
+export function runCompilerPassBad(blocks: Array<{ id: number; preds: number[] }>) {
+  const terminalPreds = new Set<number>();
+  const placeScopes = new Map<number, number>();
+  let total = 0;
+  for (const b of blocks) {
+    terminalPreds.add(b.id);
+    placeScopes.set(b.id, b.preds.length);
+    total += b.preds.length;
+  }
+  return total;
+}
+
+export function attachCaptureMismatchBad(el: HTMLElement, onClick: EventListener) {
+  el.addEventListener("click", onClick, true);
+  return () => {
+    el.removeEventListener("click", onClick);
+  };
+}
+
+export function enumerateBytesBad(bytes: Uint8Array) {
+  let count = 0;
+  for (const key in bytes) {
+    if (key.length > 0) count++;
+  }
+  return count;
+}
+`,
+      "react-good.ts": `
+export function renderWithSignalGood(signal: AbortSignal, request: { abort: () => void }) {
+  const lifetime = new AbortController();
+  function onAbort() {
+    request.abort();
+  }
+  signal.addEventListener("abort", onAbort, { signal: lifetime.signal });
+  return { request, dispose: () => lifetime.abort("done") };
+}
+
+export function renderWithFinallyGood(signal: AbortSignal, work: () => void) {
+  function onAbort() {
+    signal.removeEventListener("abort", onAbort);
+  }
+  signal.addEventListener("abort", onAbort);
+  try {
+    work();
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export function runCompilerPassGood(blocks: Array<{ id: number; preds: number[] }>) {
+  const seen = new Set<number>();
+  for (const b of blocks) {
+    seen.add(b.id);
+  }
+  return seen.size;
+}
+
+export function attachCaptureMatchGood(el: HTMLElement, onClick: EventListener) {
+  el.addEventListener("click", onClick, { capture: true });
+  return () => {
+    el.removeEventListener("click", onClick, true);
+  };
+}
+
+export function enumerateBytesGood(bytes: Uint8Array) {
+  let sum = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    sum += bytes[i];
+  }
+  return sum;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("react-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("react-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("abort-listener-self-removing-only"), true);
+      assert.equal(rules.has("write-only-collection"), true);
+      assert.equal(rules.has("event-listener-capture-mismatch"), true);
+      assert.equal(rules.has("for-in-typed-array"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

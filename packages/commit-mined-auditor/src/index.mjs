@@ -7666,6 +7666,494 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanRedisKeys(sf);
   }
 
+  // Rule 93: abort-listener-self-removing-only (facebook/react #37315 77ed3f54)
+  // Attaching an `abort` listener to an AbortSignal that only removes itself inside its own
+  // handler body leaks the closure (and retains composite/timeout signals as GC roots) on every
+  // success path where the signal never aborts.
+  if (!sf.parseDiagnostics?.length) {
+    const hasOnceOrSignalOption = (optNode) => {
+      if (!optNode || !ts.isObjectLiteralExpression(optNode)) return false;
+      for (const prop of optNode.properties) {
+        if (ts.isSpreadAssignment(prop)) return true;
+        if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
+          if (prop.name.text === "signal") return true;
+          if (prop.name.text === "once" && prop.initializer.kind === ts.SyntaxKind.TrueKeyword) {
+            return true;
+          }
+        } else if (ts.isShorthandPropertyAssignment(prop)) {
+          if (prop.name.text === "signal" || prop.name.text === "once") return true;
+        }
+      }
+      return false;
+    };
+
+    const isSignalListenerCall = (node, methodName, sigText, handlerName) => {
+      if (!ts.isCallExpression(node) || !ts.isPropertyAccessExpression(node.expression)) {
+        return false;
+      }
+      if (node.expression.name.text !== methodName) return false;
+      if (node.arguments.length < 2) return false;
+      const arg0 = node.arguments[0];
+      const arg1 = node.arguments[1];
+      if (!ts.isStringLiteralLike(arg0) || arg0.text !== "abort") return false;
+      if (!ts.isIdentifier(arg1) || arg1.text !== handlerName) return false;
+      return node.expression.expression.getText(sf) === sigText;
+    };
+
+    const scanSelfRemovingAbort = (fnNode) => {
+      if (
+        (ts.isFunctionDeclaration(fnNode) ||
+          ts.isFunctionExpression(fnNode) ||
+          ts.isArrowFunction(fnNode) ||
+          ts.isMethodDeclaration(fnNode)) &&
+        fnNode.body &&
+        ts.isBlock(fnNode.body)
+      ) {
+        // Collect local handler declarations in this function scope
+        const localHandlers = new Map();
+        for (const stmt of fnNode.body.statements) {
+          if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+            localHandlers.set(stmt.name.text, { decl: stmt, body: stmt.body });
+          } else if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              if (
+                ts.isIdentifier(d.name) &&
+                d.initializer &&
+                (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))
+              ) {
+                localHandlers.set(d.name.text, { decl: d, body: d.initializer.body });
+              }
+            }
+          }
+        }
+
+        if (localHandlers.size > 0) {
+          const addCalls = [];
+          const findAdds = (n) => {
+            if (
+              n !== fnNode &&
+              (ts.isFunctionDeclaration(n) ||
+                ts.isFunctionExpression(n) ||
+                ts.isArrowFunction(n) ||
+                ts.isMethodDeclaration(n))
+            ) {
+              return;
+            }
+            if (
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "addEventListener" &&
+              n.arguments.length >= 2 &&
+              ts.isStringLiteralLike(n.arguments[0]) &&
+              n.arguments[0].text === "abort" &&
+              ts.isIdentifier(n.arguments[1]) &&
+              !hasOnceOrSignalOption(n.arguments[2])
+            ) {
+              const handlerName = n.arguments[1].text;
+              if (localHandlers.has(handlerName)) {
+                addCalls.push({
+                  node: n,
+                  sigText: n.expression.expression.getText(sf),
+                  handlerName,
+                });
+              }
+            }
+            ts.forEachChild(n, findAdds);
+          };
+          findAdds(fnNode.body);
+
+          for (const { node: addNode, sigText, handlerName } of addCalls) {
+            const { decl, body: handlerBody } = localHandlers.get(handlerName);
+            let removedInside = false;
+            let removedOutside = false;
+            let handlerEscapes = false;
+
+            const checkInside = (n) => {
+              if (isSignalListenerCall(n, "removeEventListener", sigText, handlerName)) {
+                removedInside = true;
+              }
+              ts.forEachChild(n, checkInside);
+            };
+            checkInside(handlerBody);
+            if (!removedInside) continue;
+
+            const checkOutside = (n) => {
+              if (n === decl || n === handlerBody || n === addNode) return;
+              if (isSignalListenerCall(n, "removeEventListener", sigText, handlerName)) {
+                removedOutside = true;
+                return;
+              }
+              if (ts.isIdentifier(n) && n.text === handlerName) {
+                const parent = n.parent;
+                const isPropName =
+                  (ts.isPropertyAccessExpression(parent) && parent.name === n) ||
+                  (ts.isPropertyAssignment(parent) && parent.name === n);
+                if (!isPropName) {
+                  handlerEscapes = true;
+                }
+              }
+              ts.forEachChild(n, checkOutside);
+            };
+            checkOutside(fnNode.body);
+
+            if (!removedOutside && !handlerEscapes) {
+              push(
+                "abort-listener-self-removing-only",
+                "high",
+                addNode,
+                `\`${sigText}.addEventListener('abort', ${handlerName})\` only removes \`${handlerName}\` inside itself; on the normal/success path the listener stays attached and retains its closure (and composite/timeout signals) in memory.`,
+                "Remove the abort listener on completion/error (e.g. in a `finally` block) or bind it with `{ signal: lifetimeController.signal }`.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(fnNode, scanSelfRemovingAbort);
+    };
+    scanSelfRemovingAbort(sf);
+  }
+
+  // Rule 94: write-only-collection (facebook/react #37699 7c6ac13e)
+  // A local `new Map()` / `new Set()` populated via `.set`/`.add`/`.delete`/`.clear` but never
+  // read, iterated, returned, or passed anywhere wastes heap allocations and hash-table updates.
+  if (!sf.parseDiagnostics?.length) {
+    const WRITE_ONLY_METHODS = new Set(["set", "add", "delete", "clear"]);
+
+    const isCollectionCtor = (expr) => {
+      if (!expr || !ts.isNewExpression(expr)) return null;
+      if (ts.isIdentifier(expr.expression)) {
+        if (expr.expression.text === "Map" || expr.expression.text === "Set") {
+          return expr.expression.text;
+        }
+      }
+      return null;
+    };
+
+    const isTypePosition = (node) => {
+      let cur = node.parent;
+      while (cur) {
+        if (
+          ts.isTypeNode(cur) ||
+          ts.isTypeAliasDeclaration(cur) ||
+          ts.isInterfaceDeclaration(cur)
+        ) {
+          return true;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const scanWriteOnlyCollections = (fnNode) => {
+      if (
+        (ts.isFunctionDeclaration(fnNode) ||
+          ts.isFunctionExpression(fnNode) ||
+          ts.isArrowFunction(fnNode) ||
+          ts.isMethodDeclaration(fnNode)) &&
+        fnNode.body &&
+        ts.isBlock(fnNode.body)
+      ) {
+        const candidates = [];
+        for (const stmt of fnNode.body.statements) {
+          if (!ts.isVariableStatement(stmt)) continue;
+          const isConst = Boolean(stmt.declarationList.flags & ts.NodeFlags.Const);
+          if (!isConst) continue;
+          for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name)) continue;
+            const kind = isCollectionCtor(decl.initializer);
+            if (kind) {
+              candidates.push({ name: decl.name.text, kind, decl });
+            }
+          }
+        }
+
+        for (const { name, kind, decl } of candidates) {
+          let writes = 0;
+          let readOrEscaped = false;
+
+          const inspect = (n) => {
+            if (readOrEscaped) return;
+            // If an inner declaration shadows `name`, bail out conservatively
+            if (
+              n !== decl &&
+              (ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isFunctionDeclaration(n)) &&
+              n.name &&
+              ts.isIdentifier(n.name) &&
+              n.name.text === name
+            ) {
+              readOrEscaped = true;
+              return;
+            }
+            if (ts.isIdentifier(n) && n.text === name) {
+              if (n === decl.name) return;
+              if (isTypePosition(n)) return;
+              const parent = n.parent;
+              if (ts.isPropertyAccessExpression(parent) && parent.name === n) return;
+              if (ts.isPropertyAssignment(parent) && parent.name === n) return;
+
+              // Check if `name.set(...)` / `name.add(...)` / `name.delete(...)` / `name.clear()`
+              // as a standalone statement whose return value is discarded.
+              if (
+                ts.isPropertyAccessExpression(parent) &&
+                parent.expression === n &&
+                WRITE_ONLY_METHODS.has(parent.name.text) &&
+                parent.parent &&
+                ts.isCallExpression(parent.parent) &&
+                parent.parent.expression === parent &&
+                parent.parent.parent &&
+                ts.isExpressionStatement(parent.parent.parent)
+              ) {
+                writes++;
+                return;
+              }
+              readOrEscaped = true;
+              return;
+            }
+            ts.forEachChild(n, inspect);
+          };
+          inspect(fnNode.body);
+
+          if (writes >= 1 && !readOrEscaped) {
+            push(
+              "write-only-collection",
+              "medium",
+              decl,
+              `Local \`${name} = new ${kind}()\` is mutated (${writes} write${writes === 1 ? "" : "s"}) but never read, iterated, returned, or passed anywhere.`,
+              `Remove the unused \`${kind}\` allocation and its dead updates.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(fnNode, scanWriteOnlyCollections);
+    };
+    scanWriteOnlyCollections(sf);
+  }
+
+  // Rule 95: event-listener-capture-mismatch (facebook/react #36047 142cfde8)
+  // Per DOM spec, `removeEventListener` only removes a listener when its `capture` flag matches
+  // `addEventListener`. Passing `true` / `{ capture: true }` to one and omitting it (or passing
+  // `false`) to the other silently leaves the listener attached and leaks memory.
+  if (!sf.parseDiagnostics?.length) {
+    const extractCaptureFlag = (optNode, isAdd) => {
+      if (!optNode) return { capture: false, autoCleanup: false };
+      if (optNode.kind === ts.SyntaxKind.TrueKeyword) return { capture: true, autoCleanup: false };
+      if (optNode.kind === ts.SyntaxKind.FalseKeyword)
+        return { capture: false, autoCleanup: false };
+      if (ts.isObjectLiteralExpression(optNode)) {
+        let capture = false;
+        let autoCleanup = false;
+        for (const prop of optNode.properties) {
+          if (ts.isSpreadAssignment(prop)) return { capture: null, autoCleanup: true };
+          if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name)) {
+            const k = prop.name.text;
+            if (k === "capture") {
+              if (prop.initializer.kind === ts.SyntaxKind.TrueKeyword) capture = true;
+              else if (prop.initializer.kind === ts.SyntaxKind.FalseKeyword) capture = false;
+              else return { capture: null, autoCleanup: false };
+            } else if (isAdd && k === "signal") {
+              autoCleanup = true;
+            } else if (
+              isAdd &&
+              k === "once" &&
+              prop.initializer.kind === ts.SyntaxKind.TrueKeyword
+            ) {
+              autoCleanup = true;
+            }
+          } else if (ts.isShorthandPropertyAssignment(prop)) {
+            const k = prop.name.text;
+            if (k === "capture") return { capture: null, autoCleanup: false };
+            if (isAdd && (k === "signal" || k === "once")) autoCleanup = true;
+          }
+        }
+        return { capture, autoCleanup };
+      }
+      return { capture: null, autoCleanup: false };
+    };
+
+    const listenerRefKey = (arg) => {
+      if (ts.isIdentifier(arg)) return arg.text;
+      if (ts.isPropertyAccessExpression(arg) && arg.expression.kind === ts.SyntaxKind.ThisKeyword) {
+        return `this.${arg.name.text}`;
+      }
+      return null;
+    };
+
+    const checkScopeListeners = (scopeNode) => {
+      const groups = new Map();
+      const walk = (n) => {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          (n.expression.name.text === "addEventListener" ||
+            n.expression.name.text === "removeEventListener") &&
+          n.arguments.length >= 2 &&
+          ts.isStringLiteralLike(n.arguments[0])
+        ) {
+          const isAdd = n.expression.name.text === "addEventListener";
+          const fnKey = listenerRefKey(n.arguments[1]);
+          if (fnKey) {
+            const { capture, autoCleanup } = extractCaptureFlag(n.arguments[2], isAdd);
+            if (capture !== null && !autoCleanup) {
+              const targetText = n.expression.expression.getText(sf);
+              const eventType = n.arguments[0].text;
+              const key = `${targetText}::${eventType}::${fnKey}`;
+              let g = groups.get(key);
+              if (!g) {
+                g = { targetText, eventType, fnKey, adds: [], removes: [] };
+                groups.set(key, g);
+              }
+              if (isAdd) g.adds.push({ capture, node: n });
+              else g.removes.push({ capture, node: n });
+            }
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(scopeNode);
+
+      for (const g of groups.values()) {
+        if (g.adds.length === 0 || g.removes.length === 0) continue;
+        const addCaptures = new Set(g.adds.map((a) => a.capture));
+        const remCaptures = new Set(g.removes.map((r) => r.capture));
+        for (const rem of g.removes) {
+          if (!addCaptures.has(rem.capture) && !remCaptures.has(!rem.capture)) {
+            push(
+              "event-listener-capture-mismatch",
+              "high",
+              rem.node,
+              `\`${g.targetText}.removeEventListener('${g.eventType}', ${g.fnKey}, capture=${rem.capture})\` does not match \`addEventListener(..., capture=${!rem.capture})\`; DOM \`removeEventListener\` silently no-ops on capture mismatch and leaks the listener.`,
+              `Pass matching \`capture: ${!rem.capture}\` (or \`${!rem.capture}\`) to both \`addEventListener\` and \`removeEventListener\`.`,
+            );
+            break;
+          }
+        }
+      }
+    };
+
+    const scanCaptureMismatch = (n) => {
+      if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
+        checkScopeListeners(n);
+        return;
+      }
+      if (
+        (ts.isFunctionDeclaration(n) ||
+          ts.isFunctionExpression(n) ||
+          ts.isArrowFunction(n) ||
+          ts.isMethodDeclaration(n)) &&
+        n.body
+      ) {
+        checkScopeListeners(n.body);
+        return;
+      }
+      ts.forEachChild(n, scanCaptureMismatch);
+    };
+    scanCaptureMismatch(sf);
+  }
+
+  // Rule 96: for-in-typed-array (facebook/react #36913 e71a6393)
+  // Enumerating a TypedArray (Uint8Array, Float32Array, Buffer, etc.) with `for...in` forces
+  // V8 to materialize a string property key for every element index, freezing the main thread on
+  // large binary buffers.
+  {
+    const TYPED_ARRAY_NAMES = new Set([
+      "Int8Array",
+      "Uint8Array",
+      "Uint8ClampedArray",
+      "Int16Array",
+      "Uint16Array",
+      "Int32Array",
+      "Uint32Array",
+      "Float16Array",
+      "Float32Array",
+      "Float64Array",
+      "BigInt64Array",
+      "BigUint64Array",
+      "ArrayBufferView",
+      "Buffer",
+    ]);
+
+    const isTypedArrayTypeNode = (typeNode) => {
+      if (!typeNode) return false;
+      if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+        return TYPED_ARRAY_NAMES.has(typeNode.typeName.text);
+      }
+      return false;
+    };
+
+    const isTypedArrayExpr = (expr) => {
+      if (!expr) return false;
+      if (
+        ts.isNewExpression(expr) &&
+        ts.isIdentifier(expr.expression) &&
+        TYPED_ARRAY_NAMES.has(expr.expression.text)
+      ) {
+        return true;
+      }
+      if (
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        ts.isIdentifier(expr.expression.expression) &&
+        expr.expression.expression.text === "Buffer" &&
+        (expr.expression.name.text === "from" ||
+          expr.expression.name.text === "alloc" ||
+          expr.expression.name.text === "allocUnsafe")
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const scanForInTypedArray = (scopeNode, inherited) => {
+      const typedVars = new Set(inherited);
+
+      if (
+        ts.isFunctionDeclaration(scopeNode) ||
+        ts.isFunctionExpression(scopeNode) ||
+        ts.isArrowFunction(scopeNode) ||
+        ts.isMethodDeclaration(scopeNode)
+      ) {
+        for (const p of scopeNode.parameters) {
+          if (ts.isIdentifier(p.name) && isTypedArrayTypeNode(p.type)) {
+            typedVars.add(p.name.text);
+          }
+        }
+      }
+
+      const walk = (n) => {
+        if (
+          n !== scopeNode &&
+          (ts.isFunctionDeclaration(n) ||
+            ts.isFunctionExpression(n) ||
+            ts.isArrowFunction(n) ||
+            ts.isMethodDeclaration(n))
+        ) {
+          scanForInTypedArray(n, typedVars);
+          return;
+        }
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+          if (isTypedArrayTypeNode(n.type) || isTypedArrayExpr(n.initializer)) {
+            typedVars.add(n.name.text);
+          }
+        }
+        if (ts.isForInStatement(n)) {
+          const target = n.expression;
+          if (isTypedArrayExpr(target) || (ts.isIdentifier(target) && typedVars.has(target.text))) {
+            push(
+              "for-in-typed-array",
+              "high",
+              n,
+              `\`for...in\` over typed array \`${target.getText(sf)}\` materializes a string property key for every element index, causing massive allocations and main-thread freezes.`,
+              "Use an indexed `for (let i = 0; i < arr.length; i++)` loop or skip binary views with `ArrayBuffer.isView(x)`.",
+            );
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(scopeNode);
+    };
+    scanForInTypedArray(sf, new Set());
+  }
+
   return findings;
 }
 
