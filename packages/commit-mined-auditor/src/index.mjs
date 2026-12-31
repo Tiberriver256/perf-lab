@@ -16763,22 +16763,36 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   if (isCliEntrypoint) {
     const HEAVY_CLI_SDK_RE =
       /^(?:@azure\/identity|@azure\/msal-node|@azure\/msal-node-extensions|azure-devops-node-api|aws-sdk|puppeteer|playwright|googleapis|firebase-admin|keytar|sharp|canvas)(?:\/|$)/;
+    // Rule 180: cli-heavy-startup-utility-import (microsoft/azure-devops-mcp src/index.ts)
+    // Flags heavy CLI arg-parser / logger packages (yargs ~90ms, winston ~45ms) imported
+    // eagerly at top level in a CLI/MCP entrypoint when built-in `node:util` parseArgs or
+    // lightweight alternatives take ~0ms.
+    const HEAVY_CLI_UTILITY_RE = /^(?:yargs|winston|bunyan|log4js)(?:\/|$)/;
     for (const stmt of sf.statements) {
       if (
         ts.isImportDeclaration(stmt) &&
         stmt.importClause &&
         !stmt.importClause.isTypeOnly &&
-        ts.isStringLiteral(stmt.moduleSpecifier) &&
-        HEAVY_CLI_SDK_RE.test(stmt.moduleSpecifier.text)
+        ts.isStringLiteral(stmt.moduleSpecifier)
       ) {
         const mod = stmt.moduleSpecifier.text;
-        push(
-          "cli-eager-heavy-sdk-import",
-          "high",
-          stmt,
-          `CLI entrypoint eagerly imports heavy SDK \`${mod}\` at top level, inflating cold-start parse/load time before any command or tool runs.`,
-          `Lazy-load \`${mod}\` inside the command or tool handler via dynamic \`await import("${mod}")\` (or use \`import type\` for types).`,
-        );
+        if (HEAVY_CLI_SDK_RE.test(mod)) {
+          push(
+            "cli-eager-heavy-sdk-import",
+            "high",
+            stmt,
+            `CLI entrypoint eagerly imports heavy SDK \`${mod}\` at top level, inflating cold-start parse/load time before any command or tool runs.`,
+            `Lazy-load \`${mod}\` inside the command or tool handler via dynamic \`await import("${mod}")\` (or use \`import type\` for types).`,
+          );
+        } else if (HEAVY_CLI_UTILITY_RE.test(mod)) {
+          push(
+            "cli-heavy-startup-utility-import",
+            "medium",
+            stmt,
+            `CLI entrypoint eagerly imports heavy utility \`${mod}\` at top level, adding ~45–100 ms of synchronous cold-start parse overhead before any command or tool runs.`,
+            `Replace \`${mod}\` with Node's built-in \`node:util\` \`parseArgs\` or a lightweight logger, or lazy-load it on demand.`,
+          );
+        }
       }
     }
   }
@@ -16815,6 +16829,91 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ts.forEachChild(node, scanDefaultAzureCred);
     };
     scanDefaultAzureCred(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 182: mcp-eager-gated-tool-imports (microsoft/azure-devops-mcp src/tools.ts)
+  // Flags files that statically import 4+ local ./tools/* or ./commands/* modules
+  // at top level only to invoke them conditionally behind runtime domain/command
+  // feature gates (e.g. `if (enabledDomains.has(...))`), paying parse + transitive
+  // import overhead for disabled domains on every CLI/MCP startup.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("import ") && /\b(?:if|switch)\s*\(/.test(sourceText)) {
+    const LOCAL_TOOL_MOD_RE = /^\.\.?\/(?:tools|commands|domains|handlers)\//;
+    const bindingToMod = new Map();
+    const localToolMods = new Set();
+    for (const stmt of sf.statements) {
+      if (
+        ts.isImportDeclaration(stmt) &&
+        stmt.importClause &&
+        !stmt.importClause.isTypeOnly &&
+        ts.isStringLiteral(stmt.moduleSpecifier) &&
+        LOCAL_TOOL_MOD_RE.test(stmt.moduleSpecifier.text)
+      ) {
+        const mod = stmt.moduleSpecifier.text;
+        localToolMods.add(mod);
+        if (stmt.importClause.name) {
+          bindingToMod.set(stmt.importClause.name.text, mod);
+        }
+        const named = stmt.importClause.namedBindings;
+        if (named && ts.isNamedImports(named)) {
+          for (const el of named.elements) {
+            if (!el.isTypeOnly) bindingToMod.set(el.name.text, mod);
+          }
+        } else if (named && ts.isNamespaceImport(named)) {
+          bindingToMod.set(named.name.text, mod);
+        }
+      }
+    }
+    if (localToolMods.size >= 4) {
+      const GATE_TEST_RE =
+        /\b(?:enabledDomains|domains|enabled|features|subcommand|command|cmd|tools)\b.*\.(?:has|includes)\s*\(|\b(?:isEnabled|isDomainEnabled)\s*\(/i;
+      const scanGatedRegistry = (node) => {
+        if (
+          (ts.isFunctionDeclaration(node) ||
+            ts.isFunctionExpression(node) ||
+            ts.isArrowFunction(node) ||
+            ts.isMethodDeclaration(node)) &&
+          node.body &&
+          ts.isBlock(node.body)
+        ) {
+          const gatedMods = new Set();
+          const walkFn = (sub, inGate) => {
+            if (sub !== node && ts.isFunctionLike(sub)) return;
+            if (ts.isIfStatement(sub)) {
+              const isGate = inGate || GATE_TEST_RE.test(sub.expression.getText(sf));
+              walkFn(sub.thenStatement, isGate);
+              if (sub.elseStatement) walkFn(sub.elseStatement, isGate);
+              return;
+            }
+            if (inGate && ts.isCallExpression(sub)) {
+              const callee = sub.expression;
+              const name = ts.isIdentifier(callee)
+                ? callee.text
+                : ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)
+                  ? callee.expression.text
+                  : "";
+              const mod = bindingToMod.get(name);
+              if (mod) gatedMods.add(mod);
+            }
+            ts.forEachChild(sub, (c) => walkFn(c, inGate));
+          };
+          walkFn(node.body, false);
+          if (gatedMods.size >= 4) {
+            push(
+              "mcp-eager-gated-tool-imports",
+              "medium",
+              node,
+              `Eagerly imports ${gatedMods.size} local tool/command modules at top level even though each is conditionally gated at runtime, paying cold-start parse cost for disabled domains.`,
+              "Replace static top-level imports with dynamic `await import(...)` inside the enabled-domain branches so disabled tool modules are never loaded at startup.",
+            );
+            return;
+          }
+        }
+        ts.forEachChild(node, scanGatedRegistry);
+      };
+      scanGatedRegistry(sf);
+    }
   }
 
   return findings;
@@ -16909,6 +17008,52 @@ export function analyzeCommitMinedPatterns({ rootDir, include = null, includeTes
       continue;
     }
     findings.push(...analyzeCssFile(text, relPath));
+  }
+
+  // Rule 181: cli-unbundled-tsc-bin (microsoft/azure-devops-mcp package.json)
+  // Flags CLI packages with 5+ runtime dependencies whose `bin` points to compiled
+  // output (`dist/`, `build/`, `lib/`, `out/`) built only with raw `tsc` (no bundler),
+  // forcing Node to stat/resolve hundreds of files across node_modules on every launch.
+  const pkgJsonPath = path.join(absRoot, "package.json");
+  if (fs.existsSync(pkgJsonPath)) {
+    try {
+      const rawPkg = fs.readFileSync(pkgJsonPath, "utf8");
+      const pkg = JSON.parse(rawPkg);
+      const bins =
+        typeof pkg.bin === "string"
+          ? [pkg.bin]
+          : pkg.bin && typeof pkg.bin === "object"
+            ? Object.values(pkg.bin).filter((v) => typeof v === "string")
+            : [];
+      const hasCompiledBin = bins.some((b) =>
+        /^(?:\.\/)?(?:dist|build|lib|out)\/.*\.[cm]?js$/i.test(b),
+      );
+      const buildScript = typeof pkg.scripts?.build === "string" ? pkg.scripts.build : "";
+      const usesRawTsc =
+        /\btsc\b/.test(buildScript) &&
+        !/\b(?:esbuild|tsup|rolldown|rollup|vite|webpack|parcel|bun\s+build|pkgroll|unbuild|tsdown|ncc|swc)\b/i.test(
+          buildScript,
+        );
+      const depCount =
+        pkg.dependencies && typeof pkg.dependencies === "object"
+          ? Object.keys(pkg.dependencies).length
+          : 0;
+      if (hasCompiledBin && usesRawTsc && depCount >= 5) {
+        const lines = rawPkg.split("\n");
+        const buildLineIdx = lines.findIndex((l) => /"build"\s*:/.test(l));
+        findings.push({
+          rule: "cli-unbundled-tsc-bin",
+          severity: "medium",
+          score: 55,
+          file: "package.json",
+          line: buildLineIdx >= 0 ? buildLineIdx + 1 : 1,
+          message: `CLI \`bin\` ships unbundled \`tsc\` output with ${depCount} runtime dependencies, forcing Node to stat and parse hundreds of \`node_modules\` files on every cold start.`,
+          fix: "Bundle the CLI entrypoint with `esbuild`, `tsup`, or `rolldown` into a single file to cut cold-start module resolution overhead by 2–3x.",
+        });
+      }
+    } catch {
+      // ignore malformed package.json
+    }
   }
 
   const byRule = {};

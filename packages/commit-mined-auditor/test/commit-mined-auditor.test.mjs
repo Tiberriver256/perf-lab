@@ -4961,3 +4961,96 @@ export async function main(server: any, orgName: string, getOrgTenant: (o: strin
     },
   );
 });
+
+test("Rules 180-182: CLI heavy startup utilities, unbundled tsc bin, and eager gated tool imports detect issues with 0 FPs", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify(
+        {
+          name: "slow-mcp-cli",
+          bin: { "slow-mcp": "dist/index.js" },
+          scripts: { build: "tsc" },
+          dependencies: {
+            a: "1.0.0",
+            b: "1.0.0",
+            c: "1.0.0",
+            d: "1.0.0",
+            e: "1.0.0",
+          },
+        },
+        null,
+        2,
+      ),
+      "src/cli.ts": `#!/usr/bin/env node
+import yargs from "yargs";
+import winston from "winston";
+export const args = yargs(process.argv.slice(2)).parseSync();
+export const log = winston.createLogger();
+`,
+      "src/tools-bad.ts": `
+import { configureCore } from "./tools/core.js";
+import { configureWork } from "./tools/work.js";
+import { configureRepos } from "./tools/repos.js";
+import { configureBuilds } from "./tools/builds.js";
+
+export function configureAllTools(server: any, enabledDomains: Set<string>) {
+  if (enabledDomains.has("core")) configureCore(server);
+  if (enabledDomains.has("work")) configureWork(server);
+  if (enabledDomains.has("repos")) configureRepos(server);
+  if (enabledDomains.has("builds")) configureBuilds(server);
+}
+`,
+      "src/tools-good.ts": `
+export async function configureAllTools(server: any, enabledDomains: Set<string>) {
+  if (enabledDomains.has("core")) (await import("./tools/core.js")).configureCore(server);
+  if (enabledDomains.has("work")) (await import("./tools/work.js")).configureWork(server);
+  if (enabledDomains.has("repos")) (await import("./tools/repos.js")).configureRepos(server);
+  if (enabledDomains.has("builds")) (await import("./tools/builds.js")).configureBuilds(server);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const rules = new Set(res.findings.map((f) => f.rule));
+      assert.equal(rules.has("cli-heavy-startup-utility-import"), true);
+      assert.equal(rules.has("cli-unbundled-tsc-bin"), true);
+      assert.equal(rules.has("mcp-eager-gated-tool-imports"), true);
+      const goodFindings = res.findings.filter((f) => f.file.includes("tools-good."));
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed tools-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+
+  // Negative test: bundled CLI with parseArgs produces 0 findings
+  withTempRepo(
+    {
+      "package.json": JSON.stringify(
+        {
+          name: "fast-mcp-cli",
+          bin: { "fast-mcp": "dist/index.js" },
+          scripts: {
+            build: "esbuild src/index.ts --bundle --platform=node --outfile=dist/index.js",
+          },
+          dependencies: { a: "1.0.0", b: "1.0.0", c: "1.0.0", d: "1.0.0", e: "1.0.0" },
+        },
+        null,
+        2,
+      ),
+      "src/cli.ts": `#!/usr/bin/env node
+import { parseArgs } from "node:util";
+export const args = parseArgs({ args: process.argv.slice(2) });
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      assert.equal(
+        res.findings.length,
+        0,
+        `Expected 0 findings on bundled CLI with parseArgs, got: ${JSON.stringify(res.findings)}`,
+      );
+    },
+  );
+});
