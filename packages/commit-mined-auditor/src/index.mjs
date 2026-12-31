@@ -12852,6 +12852,582 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanDuplicateIn(sf, 0);
   }
 
+  // Rule 142: bigint-bitmask-or-in-loop (webpack/webpack #24295 0663b9f35d)
+  // Accumulating a BigInt bitmask via `mask |= 1n << BigInt(i)` inside a loop allocates and
+  // copies the entire growing multi-word BigInt on every iteration (O(N^2)).
+  if (
+    sourceText.includes("<<") &&
+    (sourceText.includes("BigInt(") || /\b\d+n\b/.test(sourceText))
+  ) {
+    const unwrapParens = (expr) => {
+      let cur = expr;
+      while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      return cur;
+    };
+    const isBigIntExpr = (expr) => {
+      const e = unwrapParens(expr);
+      if (!e) return false;
+      if (ts.isBigIntLiteral(e)) return true;
+      if (
+        ts.isCallExpression(e) &&
+        ts.isIdentifier(e.expression) &&
+        e.expression.text === "BigInt"
+      ) {
+        return true;
+      }
+      if (ts.isIdentifier(e) && /BIG_?INT/i.test(e.text)) return true;
+      return false;
+    };
+    const isBigIntLeftShift = (expr) => {
+      const e = unwrapParens(expr);
+      if (
+        !e ||
+        !ts.isBinaryExpression(e) ||
+        e.operatorToken.kind !== ts.SyntaxKind.LessThanLessThanToken
+      ) {
+        return false;
+      }
+      return isBigIntExpr(e.left) || isBigIntExpr(e.right);
+    };
+    const isIterCallback = (fnNode) => {
+      const p = fnNode.parent;
+      if (
+        !p ||
+        !ts.isCallExpression(p) ||
+        !ts.isPropertyAccessExpression(p.expression) ||
+        p.arguments[0] !== fnNode
+      ) {
+        return false;
+      }
+      return (
+        p.expression.name.text === "forEach" ||
+        p.expression.name.text === "map" ||
+        p.expression.name.text === "reduce"
+      );
+    };
+
+    const scanBigIntBitmask = (node, loopDepth) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+
+      if (loopDepth > 0 && ts.isBinaryExpression(node)) {
+        let shiftExpr = null;
+        if (node.operatorToken.kind === ts.SyntaxKind.BarEqualsToken) {
+          if (isBigIntLeftShift(node.right)) shiftExpr = node.right;
+        } else if (
+          node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(node.left)
+        ) {
+          const rhs = unwrapParens(node.right);
+          if (
+            rhs &&
+            ts.isBinaryExpression(rhs) &&
+            rhs.operatorToken.kind === ts.SyntaxKind.BarToken
+          ) {
+            const lhsName = node.left.text;
+            if (
+              ts.isIdentifier(rhs.left) &&
+              rhs.left.text === lhsName &&
+              isBigIntLeftShift(rhs.right)
+            ) {
+              shiftExpr = rhs.right;
+            } else if (
+              ts.isIdentifier(rhs.right) &&
+              rhs.right.text === lhsName &&
+              isBigIntLeftShift(rhs.left)
+            ) {
+              shiftExpr = rhs.left;
+            }
+          }
+        }
+        if (shiftExpr) {
+          push(
+            "bigint-bitmask-or-in-loop",
+            "high",
+            node,
+            `BigInt bitmask accumulation \`${node.getText(sf)}\` inside a loop allocates and copies the entire growing BigInt on every iteration (O(N^2)).`,
+            "Accumulate bit positions in a `Uint32Array` word array (`words[i >>> 5] |= 1 << (i & 31)`) and construct the `BigInt` once after the loop, or keep a `Uint32Array` bitset.",
+          );
+        }
+      }
+
+      if (ts.isFunctionLike(node)) {
+        const cbDepth = isIterCallback(node) ? loopDepth + 1 : 0;
+        ts.forEachChild(node, (c) => scanBigIntBitmask(c, cbDepth));
+      } else {
+        ts.forEachChild(node, (c) => scanBigIntBitmask(c, nextDepth));
+      }
+    };
+    scanBigIntBitmask(sf, 0);
+  }
+
+  // Rule 143: require-in-loop (webpack/webpack #24478 f698077f3a)
+  // Calling `require("static-module")` inside a loop executes Node's module resolution and
+  // cache lookup on every iteration instead of hoisting or memoizing once.
+  if (sourceText.includes("require(")) {
+    const isIterCallback = (fnNode) => {
+      const p = fnNode.parent;
+      if (
+        !p ||
+        !ts.isCallExpression(p) ||
+        !ts.isPropertyAccessExpression(p.expression) ||
+        p.arguments[0] !== fnNode
+      ) {
+        return false;
+      }
+      const m = p.expression.name.text;
+      return m === "forEach" || m === "map" || m === "filter" || m === "reduce" || m === "flatMap";
+    };
+    const isLazyMemoizedRequire = (callNode) => {
+      const parent = callNode.parent;
+      if (
+        parent &&
+        ts.isBinaryExpression(parent) &&
+        (parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
+          parent.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken)
+      ) {
+        return true;
+      }
+      // Check `if (!x) x = require(...)` or `if (x === undefined) x = require(...)`
+      let assignedIdent = null;
+      if (
+        parent &&
+        ts.isBinaryExpression(parent) &&
+        parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(parent.left)
+      ) {
+        assignedIdent = parent.left.text;
+      }
+      if (assignedIdent) {
+        let cur = parent.parent;
+        for (let up = 0; up < 3 && cur; up++) {
+          if (ts.isIfStatement(cur)) {
+            const condText = cur.expression.getText(sf);
+            if (condText.includes(assignedIdent)) return true;
+          }
+          cur = cur.parent;
+        }
+      }
+      return false;
+    };
+    const loopDeletesRequireCache = (loopNode) => {
+      let found = false;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (ts.isDeleteExpression(n) && n.expression.getText(sf).includes("require.cache")) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(loopNode);
+      return found;
+    };
+
+    const scanRequireInLoop = (node, loopDepth, inTry) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (isLoop && loopDeletesRequireCache(node)) return;
+      const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+      const nextInTry = inTry || ts.isTryStatement(node);
+
+      if (
+        loopDepth > 0 &&
+        !inTry &&
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "require" &&
+        node.arguments.length === 1 &&
+        ts.isStringLiteralLike(node.arguments[0]) &&
+        !isLazyMemoizedRequire(node)
+      ) {
+        const specText = node.arguments[0].text;
+        const isColdErrorOrPluginSpec =
+          /(?:^|\/)(?:errors|warnings|diagnostics)\//i.test(specText) ||
+          /(?:Error|Warning|Diagnostic|Plugin)$/.test(specText);
+        let isInsideThrowOrErrorPush = false;
+        let cur = node.parent;
+        for (let up = 0; up < 5 && cur; up++) {
+          if (ts.isThrowStatement(cur)) {
+            isInsideThrowOrErrorPush = true;
+            break;
+          }
+          if (
+            ts.isCallExpression(cur) &&
+            ts.isPropertyAccessExpression(cur.expression) &&
+            cur.expression.name.text === "push" &&
+            /(?:errors|warnings)\b/i.test(cur.expression.expression.getText(sf))
+          ) {
+            isInsideThrowOrErrorPush = true;
+            break;
+          }
+          cur = cur.parent;
+        }
+        if (!isColdErrorOrPluginSpec && !isInsideThrowOrErrorPush) {
+          const argText = node.arguments[0].getText(sf);
+          push(
+            "require-in-loop",
+            "medium",
+            node,
+            `Static \`require(${argText})\` inside a loop runs Node's module resolution and cache lookup on every iteration.`,
+            `Hoist \`require(${argText})\` to module top-level or a memoized lazy getter outside the loop.`,
+          );
+        }
+      }
+
+      if (ts.isFunctionLike(node)) {
+        const cbDepth = isIterCallback(node) ? loopDepth + 1 : 0;
+        ts.forEachChild(node, (c) => scanRequireInLoop(c, cbDepth, false));
+      } else {
+        ts.forEachChild(node, (c) => scanRequireInLoop(c, nextDepth, nextInTry));
+      }
+    };
+    scanRequireInLoop(sf, 0, false);
+  }
+
+  // Rule 144: vm-create-context-in-loop-or-constructor (webpack/webpack #24529 abb9f143e8)
+  // Calling `vm.createContext(...)` unconditionally inside a constructor or loop creates a live
+  // V8 native context per instance/iteration; V8 walks all live contexts on array/GC operations.
+  if (
+    sourceText.includes("createContext(") &&
+    (sourceText.includes('"vm"') ||
+      sourceText.includes("'vm'") ||
+      sourceText.includes('"node:vm"') ||
+      sourceText.includes("'node:vm'") ||
+      /\bgetVm\s*\(/.test(sourceText))
+  ) {
+    const isVmReceiver = (expr) => {
+      if (!expr) return false;
+      if (ts.isIdentifier(expr)) {
+        return /^(?:vm|nodeVm|node_vm)$/i.test(expr.text);
+      }
+      if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression)) {
+        return /^getVm$/i.test(expr.expression.text);
+      }
+      return false;
+    };
+    const isGuardedByIsContext = (callNode) => {
+      let cur = callNode.parent;
+      for (let up = 0; up < 5 && cur; up++) {
+        if (ts.isIfStatement(cur) || ts.isConditionalExpression(cur)) {
+          const cond = cur.condition ?? cur.expression;
+          if (cond && cond.getText(sf).includes("isContext")) return true;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const scanVmCreateContext = (node, loopDepth, inCtor) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+
+      if (
+        (loopDepth > 0 || inCtor) &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "createContext" &&
+        isVmReceiver(node.expression.expression) &&
+        !isGuardedByIsContext(node)
+      ) {
+        const where = loopDepth > 0 ? "a loop" : "a constructor";
+        push(
+          "vm-create-context-in-loop-or-constructor",
+          "high",
+          node,
+          `\`${node.getText(sf)}\` eagerly creates a V8 \`vm.Context\` inside ${where}; each live context slows V8 array and GC operations.`,
+          "Defer `vm.createContext(obj)` lazily on first `runInContext` call (guarded by `vm.isContext(obj)`) or reuse a single shared context.",
+        );
+      }
+
+      if (ts.isConstructorDeclaration(node)) {
+        ts.forEachChild(node, (c) => scanVmCreateContext(c, 0, true));
+      } else if (ts.isFunctionLike(node)) {
+        ts.forEachChild(node, (c) => scanVmCreateContext(c, 0, false));
+      } else {
+        ts.forEachChild(node, (c) => scanVmCreateContext(c, nextDepth, inCtor));
+      }
+    };
+    scanVmCreateContext(sf, 0, false);
+  }
+
+  // Rule 145: buffer-hash-for-equality (webpack/webpack #24044 9fa2645990)
+  // Hashing two inputs with `createHash().update().digest()` solely to compare them with `===`/`!==`
+  // reads and hashes both inputs completely instead of short-circuiting on the first differing byte.
+  if (sourceText.includes("createHash(") && sourceText.includes(".digest(")) {
+    const unwrapParens = (expr) => {
+      let cur = expr;
+      while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      return cur;
+    };
+    const isCreateHashDigest = (expr) => {
+      const e = unwrapParens(expr);
+      if (
+        !e ||
+        !ts.isCallExpression(e) ||
+        !ts.isPropertyAccessExpression(e.expression) ||
+        e.expression.name.text !== "digest"
+      ) {
+        return false;
+      }
+      let cur = e.expression.expression;
+      let sawUpdate = false;
+      for (let hops = 0; hops < 6 && cur; hops++) {
+        cur = unwrapParens(cur);
+        if (!ts.isCallExpression(cur)) return false;
+        if (ts.isPropertyAccessExpression(cur.expression)) {
+          const name = cur.expression.name.text;
+          if (name === "update") {
+            sawUpdate = true;
+            cur = cur.expression.expression;
+            continue;
+          }
+          if (name === "createHash") return sawUpdate;
+          return false;
+        }
+        if (ts.isIdentifier(cur.expression) && cur.expression.text === "createHash") {
+          return sawUpdate;
+        }
+        return false;
+      }
+      return false;
+    };
+    const isEqualityOp = (kind) =>
+      kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+      kind === ts.SyntaxKind.EqualsEqualsToken ||
+      kind === ts.SyntaxKind.ExclamationEqualsToken;
+
+    const scanHashEquality = (node) => {
+      if (
+        ts.isBinaryExpression(node) &&
+        isEqualityOp(node.operatorToken.kind) &&
+        isCreateHashDigest(node.left) &&
+        isCreateHashDigest(node.right)
+      ) {
+        push(
+          "buffer-hash-for-equality",
+          "medium",
+          node,
+          "Comparing two freshly computed `createHash().update().digest()` values for equality hashes both inputs completely instead of short-circuiting on the first differing byte.",
+          "Compare Buffers directly with `a.equals(b)` (or strings with `a === b`) so mismatches short-circuit immediately on length or the first differing byte.",
+        );
+      }
+
+      if (ts.isBlock(node)) {
+        const hashVars = new Map();
+        for (const stmt of node.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+              if (
+                ts.isIdentifier(decl.name) &&
+                decl.initializer &&
+                isCreateHashDigest(decl.initializer)
+              ) {
+                hashVars.set(decl.name.text, { decl, uses: 0, cmpNode: null });
+              }
+            }
+          }
+        }
+        if (hashVars.size >= 2) {
+          const countUses = (n) => {
+            if (ts.isIdentifier(n) && hashVars.has(n.text)) {
+              const entry = hashVars.get(n.text);
+              if (n !== entry.decl.name) {
+                entry.uses++;
+                const p = n.parent;
+                if (
+                  p &&
+                  ts.isBinaryExpression(p) &&
+                  isEqualityOp(p.operatorToken.kind) &&
+                  ts.isIdentifier(p.left) &&
+                  ts.isIdentifier(p.right) &&
+                  hashVars.has(p.left.text) &&
+                  hashVars.has(p.right.text) &&
+                  p.left.text !== p.right.text
+                ) {
+                  entry.cmpNode = p;
+                }
+              }
+            }
+            ts.forEachChild(n, countUses);
+          };
+          for (const stmt of node.statements) countUses(stmt);
+          const reported = new Set();
+          for (const entry of hashVars.values()) {
+            if (entry.uses === 1 && entry.cmpNode && !reported.has(entry.cmpNode)) {
+              const cmp = entry.cmpNode;
+              const leftEntry = hashVars.get(cmp.left.text);
+              const rightEntry = hashVars.get(cmp.right.text);
+              if (leftEntry && rightEntry && leftEntry.uses === 1 && rightEntry.uses === 1) {
+                reported.add(cmp);
+                push(
+                  "buffer-hash-for-equality",
+                  "medium",
+                  cmp,
+                  `Comparing two single-use \`createHash().update().digest()\` locals (\`${cmp.left.text}\` and \`${cmp.right.text}\`) hashes both inputs completely instead of short-circuiting on the first differing byte.`,
+                  "Compare Buffers directly with `a.equals(b)` (or strings with `a === b`) instead of hashing both values solely for equality.",
+                );
+              }
+            }
+          }
+        }
+      }
+
+      ts.forEachChild(node, scanHashEquality);
+    };
+    scanHashEquality(sf);
+  }
+
+  // Rule 146: set-from-sliced-prefix-in-loop (webpack/webpack #24168 cbf6769b0b)
+  // Rebuilding `new Set(arr.slice(0, i))` (or any dynamic `.slice(...)`) inside a loop is O(N^2)
+  // in allocations and copies; index element positions once in a `Map<T, number>` before the loop.
+  if (sourceText.includes("new Set(") && sourceText.includes(".slice(")) {
+    const unwrapParens = (expr) => {
+      let cur = expr;
+      while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      return cur;
+    };
+    const isNumericLiteral = (expr) => {
+      const e = unwrapParens(expr);
+      if (!e) return false;
+      if (ts.isNumericLiteral(e)) return true;
+      if (ts.isPrefixUnaryExpression(e) && ts.isNumericLiteral(e.operand)) return true;
+      return false;
+    };
+    const isIterCallback = (fnNode) => {
+      const p = fnNode.parent;
+      if (
+        !p ||
+        !ts.isCallExpression(p) ||
+        !ts.isPropertyAccessExpression(p.expression) ||
+        p.arguments[0] !== fnNode
+      ) {
+        return false;
+      }
+      const m = p.expression.name.text;
+      return m === "forEach" || m === "map" || m === "filter" || m === "reduce";
+    };
+
+    const collectBoundNames = (binding, out) => {
+      if (!binding) return;
+      if (ts.isIdentifier(binding)) {
+        out.add(binding.text);
+      } else if (ts.isObjectBindingPattern(binding) || ts.isArrayBindingPattern(binding)) {
+        for (const el of binding.elements) {
+          if (ts.isBindingElement(el)) collectBoundNames(el.name, out);
+        }
+      }
+    };
+    const isZeroLiteral = (expr) => {
+      const e = unwrapParens(expr);
+      return Boolean(e && ts.isNumericLiteral(e) && e.text === "0");
+    };
+    const isLoopLocalReceiver = (expr, loopLocals) => {
+      let cur = unwrapParens(expr);
+      while (cur && (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur))) {
+        cur = unwrapParens(cur.expression);
+      }
+      return Boolean(cur && ts.isIdentifier(cur) && loopLocals.has(cur.text));
+    };
+
+    const scanSetFromSlice = (node, loopDepth, loopLocals) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+      let nextLocals = loopLocals;
+      if (isLoop) {
+        nextLocals = new Set(loopLocals);
+        if (
+          (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) collectBoundNames(d.name, nextLocals);
+        } else if (
+          ts.isForStatement(node) &&
+          node.initializer &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) collectBoundNames(d.name, nextLocals);
+        }
+        // Also collect `const x = ...` declared directly inside the loop body
+        const body = node.statement;
+        if (body && ts.isBlock(body)) {
+          for (const st of body.statements) {
+            if (ts.isVariableStatement(st)) {
+              for (const d of st.declarationList.declarations) {
+                collectBoundNames(d.name, nextLocals);
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        loopDepth > 0 &&
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "Set" &&
+        node.arguments &&
+        node.arguments.length === 1
+      ) {
+        const arg = unwrapParens(node.arguments[0]);
+        if (
+          arg &&
+          ts.isCallExpression(arg) &&
+          ts.isPropertyAccessExpression(arg.expression) &&
+          arg.expression.name.text === "slice" &&
+          !isLoopLocalReceiver(arg.expression.expression, nextLocals)
+        ) {
+          const isPrefixSlice =
+            arg.arguments.length === 2 &&
+            isZeroLiteral(arg.arguments[0]) &&
+            !isNumericLiteral(arg.arguments[1]);
+          const isSuffixSlice = arg.arguments.length === 1 && !isNumericLiteral(arg.arguments[0]);
+          if (isPrefixSlice || isSuffixSlice) {
+            push(
+              "set-from-sliced-prefix-in-loop",
+              "high",
+              node,
+              `\`new Set(${arg.getText(sf)})\` rebuilds a \`Set\` from a dynamic array slice on every loop iteration, causing O(N^2) allocations and copies.`,
+              "Index each element's position once in a `Map<T, number>` before the loop and check `positions.get(item) < bound` in O(1).",
+            );
+          }
+        }
+      }
+
+      if (ts.isFunctionLike(node)) {
+        const cbDepth = isIterCallback(node) ? loopDepth + 1 : 0;
+        const cbLocals = cbDepth > 0 ? new Set(nextLocals) : new Set();
+        if (cbDepth > 0) {
+          for (const p of node.parameters) collectBoundNames(p.name, cbLocals);
+        }
+        ts.forEachChild(node, (c) => scanSetFromSlice(c, cbDepth, cbLocals));
+      } else {
+        ts.forEachChild(node, (c) => scanSetFromSlice(c, nextDepth, nextLocals));
+      }
+    };
+    scanSetFromSlice(sf, 0, new Set());
+  }
+
   return findings;
 }
 

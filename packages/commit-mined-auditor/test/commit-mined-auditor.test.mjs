@@ -3799,3 +3799,167 @@ export function parseObjectGood(entries: Record<string, { default?: unknown }>, 
     },
   );
 });
+
+test("Rules 142-146: Webpack-mined rules detect real anti-patterns with zero false positives", () => {
+  withTempRepo(
+    {
+      "webpack-bad.js": `
+const crypto = require("node:crypto");
+const vm = require("node:vm");
+
+// Rule 142: bigint-bitmask-or-in-loop
+function buildModuleMaskBad(ordinals) {
+  let mask = 0n;
+  for (const ord of ordinals) {
+    mask |= 1n << BigInt(ord);
+  }
+  return mask;
+}
+
+// Rule 143: require-in-loop
+function printNodesBad(nodes) {
+  const out = [];
+  for (const n of nodes) {
+    const { hardline } = require("./printDoc");
+    out.push(hardline(n));
+  }
+  return out;
+}
+
+// Rule 144: vm-create-context-in-loop-or-constructor
+class MagicParserBad {
+  constructor() {
+    this.ctx = vm.createContext(undefined, { name: "Magic" });
+  }
+}
+
+// Rule 145: buffer-hash-for-equality
+function sameBufferBad(a, b) {
+  const h1 = crypto.createHash("sha256").update(a).digest("hex");
+  const h2 = crypto.createHash("sha256").update(b).digest("hex");
+  return h1 === h2;
+}
+
+// Rule 146: set-from-sliced-prefix-in-loop
+function checkStarExportsBad(names, deps) {
+  const hits = [];
+  for (let i = 0; i < deps.length; i++) {
+    const earlier = new Set(names.slice(0, deps[i].offset));
+    if (earlier.has(deps[i].name)) hits.push(deps[i].name);
+  }
+  return hits;
+}
+
+module.exports = {
+  buildModuleMaskBad,
+  printNodesBad,
+  MagicParserBad,
+  sameBufferBad,
+  checkStarExportsBad,
+};
+`,
+      "webpack-good.js": `
+const crypto = require("node:crypto");
+const vm = require("node:vm");
+const { hardline } = require("./printDoc");
+
+// Rule 142 fixed: Uint32Array word bitset
+function buildModuleMaskGood(ordinals) {
+  if (ordinals.length === 0) return 0n;
+  let max = 0;
+  for (const ord of ordinals) if (ord > max) max = ord;
+  const words = new Uint32Array((max >>> 5) + 1);
+  for (const ord of ordinals) words[ord >>> 5] |= 1 << (ord & 31);
+  let hex = "0x";
+  for (let i = words.length - 1; i >= 0; i--) {
+    hex += words[i].toString(16).padStart(8, "0");
+  }
+  return BigInt(hex);
+}
+
+// Rule 143 fixed: hoisted require, lazy memoized require, and cold error-class require
+let cachedLayout;
+function printNodesGood(nodes, errors) {
+  const out = [];
+  for (const n of nodes) {
+    if (cachedLayout === undefined) cachedLayout = require("./layout");
+    if (!n) {
+      const BadNodeError = require("./errors/BadNodeError");
+      errors.push(new BadNodeError("missing"));
+      continue;
+    }
+    out.push(hardline(n), cachedLayout.render(n));
+  }
+  return out;
+}
+
+// Rule 144 fixed: lazy vm.createContext guarded by vm.isContext
+class MagicParserGood {
+  constructor() {
+    this.ctx = {};
+  }
+  run(code) {
+    const ctx = vm.isContext(this.ctx) ? this.ctx : vm.createContext(this.ctx);
+    return vm.runInContext(code, ctx);
+  }
+}
+
+// Rule 145 fixed: Buffer.equals + stored hash map
+function sameBufferGood(a, b, cache) {
+  if (a.equals(b)) return true;
+  const h1 = crypto.createHash("sha256").update(a).digest("hex");
+  const h2 = crypto.createHash("sha256").update(b).digest("hex");
+  cache.set("a", h1);
+  cache.set("b", h2);
+  return h1 === h2;
+}
+
+// Rule 146 fixed: position Map before loop + constant small slice + disjoint chunks + loop-local array
+function checkStarExportsGood(names, deps, candidates, leading) {
+  const positions = new Map();
+  for (let i = 0; i < names.length; i++) positions.set(names[i], i);
+  const hits = [];
+  for (let i = 0; i < deps.length; i++) {
+    const pos = positions.get(deps[i].name);
+    if (pos !== undefined && pos < deps[i].offset) hits.push(deps[i].name);
+    const fixedSmall = new Set(names.slice(0, 3));
+    if (fixedSmall.size === 0) break;
+  }
+  const chunks = [];
+  for (let at = 0; at < names.length; at += 100) {
+    chunks.push(new Set(names.slice(at, at + 100)));
+  }
+  for (const [, cols] of candidates) {
+    const head = new Set(cols.slice(0, leading.length));
+    if (head.size === 0) continue;
+  }
+  return { hits, chunks };
+}
+
+module.exports = {
+  buildModuleMaskGood,
+  printNodesGood,
+  MagicParserGood,
+  sameBufferGood,
+  checkStarExportsGood,
+};
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("webpack-bad.js"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("webpack-good.js"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("bigint-bitmask-or-in-loop"), true);
+      assert.equal(rules.has("require-in-loop"), true);
+      assert.equal(rules.has("vm-create-context-in-loop-or-constructor"), true);
+      assert.equal(rules.has("buffer-hash-for-equality"), true);
+      assert.equal(rules.has("set-from-sliced-prefix-in-loop"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
