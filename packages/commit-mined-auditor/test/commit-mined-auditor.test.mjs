@@ -5233,3 +5233,184 @@ export function captureScroll(pane: Element) {
     },
   );
 });
+
+test("Rules 195-204: Round 1 manual hunt rules across bb/kinloom/pi detect all 10 patterns with 0 FPs", () => {
+  withTempRepo(
+    {
+      "r1-bad.ts": `
+import { writeFileSync } from "node:fs";
+
+export function backwardUnshift(lines: string[]) {
+  const out: string[] = [];
+  for (let i = lines.length - 1; i >= 0; i--) {
+    out.unshift(lines[i]);
+  }
+  return out;
+}
+
+export function bfsShift(adj: Map<string, string[]>, start: string) {
+  const q = [start];
+  const seen = new Set<string>([start]);
+  while (q.length > 0) {
+    const cur = q.shift()!;
+    for (const nxt of adj.get(cur) ?? []) {
+      if (!seen.has(nxt)) {
+        seen.add(nxt);
+        q.push(nxt);
+      }
+    }
+  }
+  return seen;
+}
+
+export function sortAndShift(queue: number[]) {
+  const out: number[] = [];
+  while (queue.length > 0) {
+    queue.sort((a, b) => a - b);
+    out.push(queue.shift()!);
+  }
+  return out;
+}
+
+export function groupSpread(items: Array<{ k: string; v: number }>) {
+  const m = new Map<string, number[]>();
+  for (const it of items) {
+    m.set(it.k, [...(m.get(it.k) ?? []), it.v]);
+  }
+  return m;
+}
+
+export function dedupIncludes(ids: string[]) {
+  const out: string[] = [];
+  for (const id of ids) {
+    if (!out.includes(id)) {
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export function privacyScan(surfaces: string[], needles: Set<string>) {
+  for (const s of surfaces) {
+    for (const n of needles) {
+      if (s.includes(n)) return false;
+    }
+  }
+  return true;
+}
+
+export function writeLines(fd: number, entries: unknown[]) {
+  for (const e of entries) {
+    writeFileSync(fd, JSON.stringify(e) + "\\n");
+  }
+}
+
+export function expandPastes(text: string, pastes: Map<number, string>) {
+  let result = text;
+  for (const [id, content] of pastes) {
+    const re = new RegExp("paste-" + id, "g");
+    result = result.replace(re, content);
+  }
+  return result;
+}
+
+function isCandidate(contributions: string[], idx: number) {
+  for (let j = idx; j < contributions.length; j++) {
+    if (contributions[j] === "stop") return false;
+  }
+  return true;
+}
+
+export function selectCut(contributions: string[]) {
+  const out: number[] = [];
+  for (let i = 0; i < contributions.length; i++) {
+    if (isCandidate(contributions, i)) out.push(i);
+  }
+  return out;
+}
+
+export function filterMedia(media: Array<{ ids: string[] }>, personId: string) {
+  return media.filter((m) => new Set(m.ids).has(personId));
+}
+`,
+      "r1-good.ts": `
+import { writeFileSync } from "node:fs";
+
+export function backwardPushReverse(lines: string[]) {
+  const out: string[] = [];
+  for (let i = lines.length - 1; i >= 0; i--) {
+    out.push(lines[i]);
+  }
+  return out.reverse();
+}
+
+export function bfsCursor(adj: Map<string, string[]>, start: string) {
+  const q = [start];
+  const seen = new Set<string>([start]);
+  let head = 0;
+  while (head < q.length) {
+    const cur = q[head++];
+    for (const nxt of adj.get(cur) ?? []) {
+      if (!seen.has(nxt)) {
+        seen.add(nxt);
+        q.push(nxt);
+      }
+    }
+  }
+  return seen;
+}
+
+export function groupMutate(items: Array<{ k: string; v: number }>) {
+  const m = new Map<string, number[]>();
+  for (const it of items) {
+    let list = m.get(it.k);
+    if (!list) {
+      list = [];
+      m.set(it.k, list);
+    }
+    list.push(it.v);
+  }
+  return m;
+}
+
+export function dedupSet(ids: string[]) {
+  return [...new Set(ids)];
+}
+
+export function writeBatch(fd: number, entries: unknown[]) {
+  writeFileSync(fd, entries.map((e) => JSON.stringify(e)).join("\\n") + "\\n");
+}
+
+export function filterMediaGood(media: Array<{ ids: string[] }>, personId: string) {
+  return media.filter((m) => m.ids.includes(personId));
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r1-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r1-good."));
+      for (const expected of [
+        "array-unshift-in-loop",
+        "fifo-shift-drain-loop",
+        "sort-and-shift-in-while-loop",
+        "map-bucket-spread-in-loop",
+        "array-includes-dedup-push-in-loop",
+        "nested-string-includes-over-collection",
+        "sync-write-same-fd-in-loop",
+        "regexp-compile-replace-in-loop",
+        "interprocedural-rescan-in-loop",
+        "ephemeral-set-single-lookup-in-loop",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r1-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

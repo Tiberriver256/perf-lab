@@ -17424,6 +17424,535 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanUniversalQsa(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 195: array-unshift-in-loop (Round 1 Pi #2: truncate.ts, branch-summarization.ts)
+  // Flags `arr.unshift(...)` inside a loop when not immediately followed by
+  // `break`/`return`/`throw`, causing O(K^2) right-shifting of all elements.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".unshift(")) {
+    const scanUnshiftInLoop = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (
+        inLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "unshift"
+      ) {
+        // Check if immediately followed by break/return/throw in the same block
+        const stmt = node.parent;
+        let exitsImmediately = false;
+        if (stmt && ts.isExpressionStatement(stmt) && stmt.parent && ts.isBlock(stmt.parent)) {
+          const idx = stmt.parent.statements.indexOf(stmt);
+          const next = stmt.parent.statements[idx + 1];
+          if (
+            next &&
+            (ts.isBreakStatement(next) || ts.isReturnStatement(next) || ts.isThrowStatement(next))
+          ) {
+            exitsImmediately = true;
+          }
+        }
+        if (!exitsImmediately) {
+          push(
+            "array-unshift-in-loop",
+            "high",
+            node,
+            `\`${node.expression.getText(sf)}(...)\` inside a loop shifts all existing elements right on every iteration (O(K^2)).`,
+            "Append with `.push(...)` inside the loop and call `.reverse()` once after the loop for O(K) time.",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanUnshiftInLoop(c, nextInLoop));
+    };
+    scanUnshiftInLoop(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 196: fifo-shift-drain-loop (Round 1 Pi #1, BB #5, Kinloom #4)
+  // Flags `while (...) { ... arr.shift() ... }` FIFO queue/buffer drain loops
+  // (BFS `while (q.length > 0)` with `q.push`, or byte-budget/ack drains like
+  // `while (bytes > max) arr.shift()`), which cause O(K * N) array re-indexing.
+  // Excludes `while (arr.length > MAX) arr.shift()` (already covered by Rule 5).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".shift(") && sourceText.includes("while")) {
+    const scanFifoShift = (node) => {
+      if (ts.isWhileStatement(node)) {
+        const condText = node.expression.getText(sf);
+        const bodyText = node.statement.getText(sf);
+        const shiftMatch = bodyText.match(/\b([A-Za-z_$][\w$.]*)\.shift\s*\(\s*\)/);
+        if (shiftMatch) {
+          const arrName = shiftMatch[1];
+          // Skip Rule 5's exact `while (arr.length > MAX)` pattern to avoid duplicate findings
+          const escaped = arrName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const isRule5Trim = new RegExp(
+            `^\\s*${escaped}\\.length\\s*>=?\\s*(?!0\\b)\\S+\\s*$`,
+          ).test(condText);
+          if (!isRule5Trim) {
+            const isBfsGrowing =
+              new RegExp(`${escaped}\\.length\\s*>\\s*0|\\b${escaped}\\.length\\b`).test(
+                condText,
+              ) && new RegExp(`${escaped}\\.push\\s*\\(`).test(bodyText);
+            const isBudgetOrPrefixDrain =
+              !isBfsGrowing &&
+              (new RegExp(`${escaped}\\[0\\]`).test(condText) ||
+                /\b(?:bytes|chars|size|total|retained|outputBytes|bufferBytes)\b/i.test(condText));
+            if (isBfsGrowing || isBudgetOrPrefixDrain) {
+              push(
+                "fifo-shift-drain-loop",
+                "high",
+                node,
+                `Draining FIFO queue/buffer \`${arrName}\` via \`.shift()\` inside \`while\` re-indexes all remaining elements on every pop (O(K * N)).`,
+                "Track a monotonically advancing `head` index (`const item = queue[head++]`) and compact periodically, or use a ring buffer for O(1) amortized dequeue.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanFifoShift);
+    };
+    scanFifoShift(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 197: sort-and-shift-in-while-loop (Round 1 Kinloom #7, BB #2)
+  // Flags `while (arr.length > 0) { arr.sort(...); arr.shift(); }` priority-queue
+  // anti-patterns (O(K^2 log K)) and fixpoint loops that repeatedly spread & sort
+  // the entire accumulated array on every pass.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".sort(") && sourceText.includes("while")) {
+    const scanSortShiftWhile = (node) => {
+      if (ts.isWhileStatement(node)) {
+        const bodyText = node.statement.getText(sf);
+        const sortMatch = bodyText.match(/\b([A-Za-z_$][\w$]*)\.sort\s*\(/);
+        if (sortMatch) {
+          const arrName = sortMatch[1];
+          const escaped = arrName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (new RegExp(`\\b${escaped}\\.(?:shift|pop)\\s*\\(\\s*\\)`).test(bodyText)) {
+            push(
+              "sort-and-shift-in-while-loop",
+              "high",
+              node,
+              `Re-sorting \`${arrName}\` and removing one element per \`while\` iteration degrades priority-queue scheduling to O(K^2 log K).`,
+              "Use a binary heap (O(K log K)) or scan for the min/max index and swap-pop instead of sorting the full array on every iteration.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanSortShiftWhile);
+    };
+    scanSortShiftWhile(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 198: map-bucket-spread-in-loop (Round 1 Pi #8: task-graph.ts + 7 sites)
+  // Flags `map.set(k, [...(map.get(k) ?? []), item])` and self-spread property
+  // accumulation `obj.prop = [...(obj.prop ?? []), item]` inside loops (O(N^2)).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("...")) {
+    const scanMapBucketSpread = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (
+        inLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "set" &&
+        node.arguments.length === 2 &&
+        ts.isArrayLiteralExpression(node.arguments[1])
+      ) {
+        const mapName = node.expression.expression.getText(sf);
+        const valText = node.arguments[1].getText(sf);
+        const escaped = mapName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp(`\\.\\.\\.\\s*\\(?\\s*${escaped}\\.get\\s*\\(`).test(valText)) {
+          push(
+            "map-bucket-spread-in-loop",
+            "high",
+            node,
+            `\`${mapName}.set(key, [...(${mapName}.get(key) ?? []), item])\` clones the entire bucket array on every insertion (O(N^2)).`,
+            `Fetch or initialize the bucket array once (\`let list = ${mapName}.get(key); if (!list) { list = []; ${mapName}.set(key, list); } list.push(item);\`) for O(1) amortized append.`,
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanMapBucketSpread(c, nextInLoop));
+    };
+    scanMapBucketSpread(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 199: array-includes-dedup-push-in-loop (Round 1 Kinloom #5, Pi #5)
+  // Flags `if (... !arr.includes(x) ...) arr.push(x)` inside loops (O(N^2) dedup).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".includes(") && sourceText.includes(".push(")) {
+    const scanDedupPush = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (inLoop && ts.isIfStatement(node)) {
+        const condText = node.expression.getText(sf);
+        const thenText = node.thenStatement.getText(sf);
+        const m = condText.match(
+          /!\s*([A-Za-z_$][\w$.]*)\.includes\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/,
+        );
+        if (m) {
+          const [, arrName, itemName] = m;
+          const escArr = arrName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const escItem = itemName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (
+            new RegExp(`\\b${escArr}\\.push\\s*\\(\\s*${escItem}\\s*\\)`).test(thenText) &&
+            !new RegExp(`${escArr}\\.length\\s*<\\s*\\d+`).test(condText)
+          ) {
+            push(
+              "array-includes-dedup-push-in-loop",
+              "high",
+              node,
+              `Deduplicating \`${arrName}\` via \`!${arrName}.includes(${itemName})\` + \`${arrName}.push(${itemName})\` inside a loop degrades to O(N^2).`,
+              `Track seen items in a \`Set\` (or accumulate directly into a \`Set\` and convert with \`[...set]\` once after the loop) for O(N) deduplication.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, (c) => scanDedupPush(c, nextInLoop));
+    };
+    scanDedupPush(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 200: nested-string-includes-over-collection (Round 1 Kinloom #1)
+  // Flags an inner `for (const needle of needles)` loop calling `str.includes(needle)`
+  // inside an outer loop over surfaces/items (O(C * S * K * L)).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".includes(")) {
+    const scanNestedStrIncludes = (node, loopDepth) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (isLoop && loopDepth >= 1 && ts.isForOfStatement(node)) {
+        const iterExpr = node.expression;
+        // Skip small literal arrays
+        if (!ts.isArrayLiteralExpression(iterExpr)) {
+          let loopVar = null;
+          if (
+            ts.isVariableDeclarationList(node.initializer) &&
+            node.initializer.declarations.length === 1 &&
+            ts.isIdentifier(node.initializer.declarations[0].name)
+          ) {
+            loopVar = node.initializer.declarations[0].name.text;
+          }
+          if (loopVar) {
+            const bodyText = node.statement.getText(sf);
+            const escVar = loopVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            if (new RegExp(`\\.includes\\s*\\(\\s*${escVar}\\s*\\)`).test(bodyText)) {
+              push(
+                "nested-string-includes-over-collection",
+                "high",
+                node,
+                `Inner loop over \`${iterExpr.getText(sf)}\` calling \`.includes(${loopVar})\` inside an outer loop scales as O(S * K * L).`,
+                "Precompile a single combined RegExp / Aho-Corasick matcher or index tokens in a `Set` outside the outer loop.",
+              );
+              return;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, (c) => scanNestedStrIncludes(c, isLoop ? loopDepth + 1 : loopDepth));
+    };
+    scanNestedStrIncludes(sf, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 201: sync-write-same-fd-in-loop (Round 1 Pi #9: session-manager.ts)
+  // Flags `writeFileSync(fd, ...)` / `appendFileSync(path, ...)` inside a loop
+  // with a loop-invariant first argument (N blocking kernel syscalls).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("writeFileSync(") || sourceText.includes("appendFileSync(")) {
+    const scanSyncWriteInLoop = (node, loopVars) => {
+      let nextVars = loopVars;
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (isLoop) {
+        nextVars = new Set(loopVars ?? []);
+        if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+          if (
+            ts.isVariableDeclarationList(node.initializer) &&
+            node.initializer.declarations[0] &&
+            ts.isIdentifier(node.initializer.declarations[0].name)
+          ) {
+            nextVars.add(node.initializer.declarations[0].name.text);
+          }
+        }
+      }
+      if (
+        loopVars !== null &&
+        ts.isCallExpression(node) &&
+        node.arguments.length >= 2 &&
+        ((ts.isIdentifier(node.expression) &&
+          (node.expression.text === "writeFileSync" ||
+            node.expression.text === "appendFileSync")) ||
+          (ts.isPropertyAccessExpression(node.expression) &&
+            (node.expression.name.text === "writeFileSync" ||
+              node.expression.name.text === "appendFileSync")))
+      ) {
+        const targetText = node.arguments[0].getText(sf);
+        let dependsOnLoopVar = false;
+        for (const v of loopVars) {
+          if (new RegExp(`\\b${v}\\b`).test(targetText)) {
+            dependsOnLoopVar = true;
+            break;
+          }
+        }
+        if (!dependsOnLoopVar) {
+          const fnName = ts.isIdentifier(node.expression)
+            ? node.expression.text
+            : node.expression.name.text;
+          push(
+            "sync-write-same-fd-in-loop",
+            "high",
+            node,
+            `Calling \`${fnName}(${targetText}, ...)\` per iteration triggers one blocking kernel write syscall per item.`,
+            "Buffer serialized lines into an array or chunked buffer and flush in a single write (or bounded 64KB+ chunks).",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) =>
+        scanSyncWriteInLoop(c, isLoop ? (nextVars ?? new Set()) : loopVars),
+      );
+    };
+    scanSyncWriteInLoop(sf, null);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 202: regexp-compile-replace-in-loop (Round 1 Pi #7, BB #6, Kinloom #8)
+  // Flags `new RegExp(...)` constructed inside a loop and immediately executed
+  // via `.replace`/`.test`/`.exec`/`.match` inside the same loop.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new RegExp(")) {
+    const scanRegexpInLoop = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (
+        inLoop &&
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "RegExp"
+      ) {
+        // Check if executed directly (`new RegExp(...).exec(...)`) or assigned to a local and used in the same block
+        const parent = node.parent;
+        const isDirectExec =
+          parent &&
+          ts.isPropertyAccessExpression(parent) &&
+          /^(?:test|exec|match|replace)$/.test(parent.name.text);
+        let isLocalExec = false;
+        if (
+          parent &&
+          ts.isVariableDeclaration(parent) &&
+          ts.isIdentifier(parent.name) &&
+          parent.parent?.parent?.parent &&
+          ts.isBlock(parent.parent.parent.parent)
+        ) {
+          const varName = parent.name.text;
+          const blockText = parent.parent.parent.parent.getText(sf);
+          const isCached = /\.(?:set)\s*\([^)]*\b/.test(blockText) && blockText.includes(varName);
+          if (
+            !isCached &&
+            (new RegExp(`\\b${varName}\\.(?:test|exec)\\s*\\(`).test(blockText) ||
+              new RegExp(`\\.(?:replace|match|split)\\s*\\(\\s*${varName}\\b`).test(blockText))
+          ) {
+            isLocalExec = true;
+          }
+        }
+        if (isDirectExec || isLocalExec) {
+          push(
+            "regexp-compile-replace-in-loop",
+            "high",
+            node,
+            "`new RegExp(...)` compiled and executed inside a loop incurs per-iteration Irregexp compilation (and O(K^2 * S) scans when replacing on a growing string).",
+            "Hoist a precompiled RegExp outside the loop, cache compiled patterns in a `Map`, or combine patterns into a single alternation RegExp.",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanRegexpInLoop(c, nextInLoop));
+    };
+    scanRegexpInLoop(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 203: interprocedural-rescan-in-loop (Round 1 Pi #6, Kinloom #2, BB #4)
+  // 1-hop same-module call-graph rule: flags a loop over collection `C` calling
+  // a same-file helper `fn(..., C, ...)` whose body contains a loop iterating
+  // over that same parameter `C`, OR a loop over DOM elements calling a helper
+  // that walks `.parentElement` with `getComputedStyle`.
+  // -------------------------------------------------------------------------
+  {
+    const rescanHelpers = new Map(); // fnName -> Set<paramIndex> that it loops over
+    const domAncestorHelpers = new Set();
+    for (const stmt of sf.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+        const bodyText = stmt.body.getText(sf);
+        if (
+          /\bwhile\s*\(/.test(bodyText) &&
+          /\.parentElement\b/.test(bodyText) &&
+          /getComputedStyle\s*\(/.test(bodyText) &&
+          !/\b(?:cache|memo|WeakMap|Map)\b/.test(bodyText)
+        ) {
+          domAncestorHelpers.add(stmt.name.text);
+        }
+        if (/\b(?:for|while)\s*\(/.test(bodyText)) {
+          const loopedParamIdxs = new Set();
+          stmt.parameters.forEach((p, idx) => {
+            if (!ts.isIdentifier(p.name)) return;
+            const pname = p.name.text;
+            const esc = pname.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            if (
+              new RegExp(`\\bfor\\s*\\([^)]*\\b${esc}\\.length\\b`).test(bodyText) ||
+              new RegExp(`\\bfor\\s*\\([^)]*\\bof\\s+${esc}\\b`).test(bodyText)
+            ) {
+              loopedParamIdxs.add(idx);
+            }
+          });
+          if (loopedParamIdxs.size > 0) {
+            rescanHelpers.set(stmt.name.text, loopedParamIdxs);
+          }
+        }
+      }
+    }
+    if (rescanHelpers.size > 0 || domAncestorHelpers.size > 0) {
+      const scanInterproc = (node, activeIterables) => {
+        let nextIterables = activeIterables;
+        const isLoop =
+          ts.isForStatement(node) ||
+          ts.isForOfStatement(node) ||
+          ts.isForInStatement(node) ||
+          ts.isWhileStatement(node) ||
+          ts.isDoStatement(node);
+        if (isLoop) {
+          nextIterables = new Set(activeIterables ?? []);
+          if (ts.isForOfStatement(node)) {
+            nextIterables.add(node.expression.getText(sf));
+          } else if (ts.isForStatement(node) && node.condition) {
+            const condText = node.condition.getText(sf);
+            const m = condText.match(/<\s*([A-Za-z_$][\w$.]*)\.length\b/);
+            if (m) nextIterables.add(m[1]);
+          }
+        }
+        if (
+          activeIterables !== null &&
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression)
+        ) {
+          const calleeName = node.expression.text;
+          if (domAncestorHelpers.has(calleeName)) {
+            push(
+              "interprocedural-rescan-in-loop",
+              "high",
+              node,
+              `Calling \`${calleeName}(...)\` inside a loop repeatedly walks \`.parentElement\` with \`getComputedStyle\` per element (O(N * D) layout/style queries).`,
+              `Memoize \`${calleeName}\` results per parent element in a \`Map\` outside the loop.`,
+            );
+          } else if (rescanHelpers.has(calleeName)) {
+            const idxs = rescanHelpers.get(calleeName);
+            for (const idx of idxs) {
+              const arg = node.arguments[idx];
+              if (arg && activeIterables.has(arg.getText(sf))) {
+                push(
+                  "interprocedural-rescan-in-loop",
+                  "high",
+                  node,
+                  `Calling \`${calleeName}(..., ${arg.getText(sf)}, ...)\` inside a loop over \`${arg.getText(sf)}\` rescans the same collection per iteration (O(N^2)).`,
+                  "Precompute an index/prefix state in a single O(N) pass outside the loop instead of rescanning the full collection per element.",
+                );
+                break;
+              }
+            }
+          }
+        }
+        ts.forEachChild(node, (c) => scanInterproc(c, isLoop ? nextIterables : activeIterables));
+      };
+      scanInterproc(sf, null);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 204: ephemeral-set-single-lookup-in-loop (Round 1 Kinloom #9)
+  // Flags inline `new Set(arr).has(x)` inside loops or array HOF callbacks
+  // (allocating and hashing a throwaway Set for a single membership check).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Set(") && sourceText.includes(".has(")) {
+    const HOF_CB = new Set([
+      "filter",
+      "map",
+      "forEach",
+      "some",
+      "every",
+      "find",
+      "findIndex",
+      "reduce",
+    ]);
+    const scanEphemeralSet = (node, inLoop) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        HOF_CB.has(node.expression.name.text) &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        scanEphemeralSet(node.expression, inLoop);
+        scanEphemeralSet(node.arguments[0], true);
+        return;
+      }
+      if (
+        inLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "has" &&
+        ts.isNewExpression(node.expression.expression) &&
+        ts.isIdentifier(node.expression.expression.expression) &&
+        node.expression.expression.expression.text === "Set"
+      ) {
+        push(
+          "ephemeral-set-single-lookup-in-loop",
+          "medium",
+          node,
+          "`new Set(arr).has(x)` inside a loop allocates and hashes a throwaway `Set` for a single lookup on every iteration.",
+          "Use `arr.includes(x)` directly (or hoist the `Set` outside the loop if `arr` is loop-invariant).",
+        );
+      }
+      ts.forEachChild(node, (c) => scanEphemeralSet(c, inLoop || isLoop));
+    };
+    scanEphemeralSet(sf, false);
+  }
+
   return findings;
 }
 
