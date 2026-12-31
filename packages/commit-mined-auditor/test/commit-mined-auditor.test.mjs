@@ -3486,3 +3486,173 @@ export function hashQueryGood(hashBuffer: ArrayBuffer) {
     },
   );
 });
+
+test("Rules 132-136 (Kysely-mined): reduce-accumulator-linear-find, unreleased-connection-on-throw, pool-acquire-missing-destroy-check, unconditional-await-cached-init, promise-zero-delay-setinterval-poll", () => {
+  withTempRepo(
+    {
+      "kysely-bad.ts": `
+export function parseTableMetadataBad(columns: Array<{ schema: string; table: string; name: string }>) {
+  return columns.reduce<Array<{ schema: string; name: string; columns: string[] }>>((tables, it) => {
+    let table = tables.find((t) => t.name === it.table && t.schema === it.schema);
+    if (!table) {
+      table = { schema: it.schema, name: it.table, columns: [] };
+      tables.push(table);
+    }
+    table.columns.push(it.name);
+    return tables;
+  }, []);
+}
+
+export async function beginTxBad(executor: any, driver: any) {
+  const connection = await executor.provideControlledConnection();
+  await driver.beginTransaction(connection);
+  return connection;
+}
+
+export async function rollbackTxBad(driver: any, connection: any) {
+  await driver.rollbackTransaction(connection);
+  connection.release();
+}
+
+export class PoolDriverBad {
+  #pool?: { connect(): Promise<{ release(): void }>; end(): Promise<void> };
+  async acquireConnection() {
+    const client = await this.#pool!.connect();
+    return client;
+  }
+  async destroy() {
+    await this.#pool?.end();
+    this.#pool = undefined;
+  }
+}
+
+export class RuntimeDriverBad {
+  #initPromise?: Promise<void>;
+  async init() {
+    if (!this.#initPromise) {
+      this.#initPromise = Promise.resolve();
+    }
+    await this.#initPromise;
+  }
+  async acquireConnection() {
+    await this.init();
+    return {};
+  }
+}
+
+export function readChunkBad(state: { done: boolean; rows: unknown[] }, chunkSize: number) {
+  return new Promise((resolve) => {
+    const interval = setInterval(() => {
+      if (state.done || state.rows.length >= chunkSize) {
+        clearInterval(interval);
+        resolve(state.rows.splice(0, chunkSize));
+      }
+    }, 0);
+  });
+}
+`,
+      "kysely-good.ts": `
+export function parseTableMetadataGood(columns: Array<{ schema: string; table: string; name: string }>) {
+  const tables: Array<{ schema: string; name: string; columns: string[] }> = [];
+  const schemas = new Map<string, Map<string, { schema: string; name: string; columns: string[] }>>();
+  for (const col of columns) {
+    let schema = schemas.get(col.schema);
+    if (!schema) {
+      schema = new Map();
+      schemas.set(col.schema, schema);
+    }
+    let table = schema.get(col.table);
+    if (!table) {
+      table = { schema: col.schema, name: col.table, columns: [] };
+      schema.set(col.table, table);
+      tables.push(table);
+    }
+    table.columns.push(col.name);
+  }
+  return tables;
+}
+
+export async function beginTxGood(executor: any, driver: any) {
+  const connection = await executor.provideControlledConnection();
+  try {
+    await driver.beginTransaction(connection);
+  } catch (err) {
+    connection.release();
+    throw err;
+  }
+  return connection;
+}
+
+export async function rollbackTxGood(driver: any, connection: any) {
+  try {
+    await driver.rollbackTransaction(connection);
+  } finally {
+    connection.release();
+  }
+}
+
+export class PoolDriverGood {
+  #pool?: { connect(): Promise<{ release(): void }>; end(): Promise<void> };
+  async acquireConnection() {
+    const client = await this.#pool!.connect();
+    if (!this.#pool) {
+      client.release();
+      throw new Error("driver destroyed");
+    }
+    return client;
+  }
+  async destroy() {
+    const pool = this.#pool;
+    this.#pool = undefined;
+    await pool?.end();
+  }
+}
+
+export class RuntimeDriverGood {
+  #initPromise?: Promise<void>;
+  #initDone = false;
+  async init() {
+    if (!this.#initPromise) {
+      this.#initPromise = Promise.resolve().then(() => {
+        this.#initDone = true;
+      });
+    }
+    await this.#initPromise;
+  }
+  async acquireConnection() {
+    if (!this.#initDone) {
+      await this.init();
+    }
+    return {};
+  }
+}
+
+export function readChunkGood(emitter: { once: (ev: string, fn: (rows: unknown[]) => void) => void }) {
+  return new Promise((resolve) => {
+    emitter.once("chunkReady", resolve);
+  });
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("kysely-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("kysely-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("reduce-accumulator-linear-find"), true);
+      assert.equal(rules.has("unreleased-connection-on-throw"), true);
+      assert.equal(rules.has("pool-acquire-missing-destroy-check"), true);
+      assert.equal(rules.has("unconditional-await-cached-init"), true);
+      assert.equal(rules.has("promise-zero-delay-setinterval-poll"), true);
+      assert.equal(
+        badFindings.filter((f) => f.rule === "unreleased-connection-on-throw").length,
+        2,
+      );
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

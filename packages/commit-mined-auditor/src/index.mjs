@@ -11965,6 +11965,457 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSpreadToHex(sf, new Set());
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 132: reduce-accumulator-linear-find (kysely-org/kysely #1774 50499245)
+  // Flags `arr.reduce((acc, item) => { ... acc.find/some/includes(...) ... }, [])`
+  // where the array accumulator is both linearly scanned and grown on every
+  // element, causing O(N^2) grouping/deduplication.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".reduce")) {
+    const LINEAR_ACC_METHODS = new Set(["find", "findIndex", "some", "includes", "indexOf"]);
+    const scanReduceFind = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "reduce" &&
+        node.arguments.length >= 2 &&
+        ts.isArrayLiteralExpression(node.arguments[1]) &&
+        node.arguments[1].elements.length === 0
+      ) {
+        const cb = node.arguments[0];
+        if (
+          (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) &&
+          cb.parameters.length >= 1 &&
+          ts.isIdentifier(cb.parameters[0].name)
+        ) {
+          const accName = cb.parameters[0].name.text;
+          let scanCall = null;
+          let scanMethod = null;
+          let growsAcc = false;
+
+          const inspectCb = (cur) => {
+            if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+              if (
+                ts.isIdentifier(cur.expression.expression) &&
+                cur.expression.expression.text === accName
+              ) {
+                const m = cur.expression.name.text;
+                if (LINEAR_ACC_METHODS.has(m) && !scanCall) {
+                  scanCall = cur;
+                  scanMethod = m;
+                } else if (m === "push" || m === "unshift" || m === "concat") {
+                  growsAcc = true;
+                }
+              }
+            } else if (
+              ts.isSpreadElement(cur) &&
+              ts.isIdentifier(cur.expression) &&
+              cur.expression.text === accName &&
+              cur.parent &&
+              ts.isArrayLiteralExpression(cur.parent)
+            ) {
+              growsAcc = true;
+            }
+            ts.forEachChild(cur, inspectCb);
+          };
+          inspectCb(cb.body);
+
+          if (scanCall && growsAcc) {
+            push(
+              "reduce-accumulator-linear-find",
+              "high",
+              scanCall,
+              `O(N^2) linear scan \`${accName}.${scanMethod}(...)\` on growing \`.reduce(..., [])\` accumulator.`,
+              `Index grouped/deduplicated items in a \`Map\` or \`Set\` before returning \`Array.from(map.values())\` so each item is O(1).`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanReduceFind);
+    };
+    scanReduceFind(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 133: unreleased-connection-on-throw (kysely-org/kysely #2080 50ccaf8c, #2136 cbe5eb6d)
+  // Flags an unguarded throwing `await` before `<conn|pool|client|lock>.release()`
+  // in the same async block (outside `try/finally`), or acquiring a pooled
+  // connection and awaiting a fallible call without releasing it on throw.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("release(") || sourceText.includes("releaseConnection(")) {
+    const ACQUIRE_RE = /^(?:acquireConnection|provideControlledConnection|getConnection|connect)$/;
+    const RELEASE_RE = /^(?:release|releaseConnection)$/;
+    const CONN_RECEIVER_RE = /(?:conn|connection|client|pool|tx|transaction|driver|lock|mutex)/i;
+
+    const isInFinally = (node) => {
+      let cur = node;
+      while (cur) {
+        if (cur.parent && ts.isTryStatement(cur.parent) && cur.parent.finallyBlock === cur) {
+          return true;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const hasEnclosingReleaseTry = (blockNode, targetText) => {
+      let cur = blockNode;
+      while (cur) {
+        if (ts.isFunctionLike(cur)) break;
+        if (cur.parent && ts.isTryStatement(cur.parent) && cur.parent.tryBlock === cur) {
+          const tryStmt = cur.parent;
+          const cleanupText =
+            (tryStmt.finallyBlock ? tryStmt.finallyBlock.getText(sf) : "") +
+            (tryStmt.catchClause ? tryStmt.catchClause.getText(sf) : "");
+          if (
+            cleanupText.includes(".release(") ||
+            cleanupText.includes(".releaseConnection(") ||
+            (targetText && cleanupText.includes(`${targetText}(`))
+          ) {
+            return true;
+          }
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const isSwallowedAwait = (awaitExpr) => {
+      const inner = awaitExpr.expression;
+      return (
+        ts.isCallExpression(inner) &&
+        ts.isPropertyAccessExpression(inner.expression) &&
+        inner.expression.name.text === "catch"
+      );
+    };
+
+    const alwaysExitsBlock = (stmt) => {
+      if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true;
+      if (ts.isBlock(stmt) && stmt.statements.length > 0) {
+        return alwaysExitsBlock(stmt.statements[stmt.statements.length - 1]);
+      }
+      return false;
+    };
+
+    const stmtHasThrowingAwait = (stmt) => {
+      if (ts.isTryStatement(stmt)) return false;
+      if (ts.isIfStatement(stmt) && !stmt.elseStatement && alwaysExitsBlock(stmt.thenStatement)) {
+        return false;
+      }
+      let found = false;
+      const walk = (n) => {
+        if (found) return;
+        if (ts.isFunctionLike(n)) return;
+        if (ts.isAwaitExpression(n)) {
+          if (!isSwallowedAwait(n)) {
+            found = true;
+          }
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(stmt);
+      return found;
+    };
+
+    const getAcquiredConnVar = (stmt) => {
+      if (!ts.isVariableStatement(stmt)) return null;
+      for (const decl of stmt.declarationList.declarations) {
+        if (
+          !ts.isIdentifier(decl.name) ||
+          !decl.initializer ||
+          !ts.isAwaitExpression(decl.initializer)
+        ) {
+          continue;
+        }
+        const awaited = decl.initializer.expression;
+        if (!ts.isCallExpression(awaited)) continue;
+        const calleeName = ts.isIdentifier(awaited.expression)
+          ? awaited.expression.text
+          : ts.isPropertyAccessExpression(awaited.expression)
+            ? awaited.expression.name.text
+            : null;
+        if (calleeName && ACQUIRE_RE.test(calleeName)) {
+          return { name: decl.name.text, node: decl };
+        }
+      }
+      return null;
+    };
+
+    const getDirectReleaseCall = (stmt) => {
+      if (!ts.isExpressionStatement(stmt)) return null;
+      let expr = stmt.expression;
+      if (ts.isAwaitExpression(expr)) expr = expr.expression;
+      if (!ts.isCallExpression(expr)) return null;
+      if (
+        ts.isPropertyAccessExpression(expr.expression) &&
+        RELEASE_RE.test(expr.expression.name.text)
+      ) {
+        const recv = expr.expression.expression;
+        const recvText = recv.getText(sf);
+        const methodName = expr.expression.name.text;
+        if (methodName !== "releaseConnection" && !CONN_RECEIVER_RE.test(recvText)) {
+          return null;
+        }
+        const varName = ts.isIdentifier(recv) ? recv.text : null;
+        return { node: expr, targetText: expr.expression.getText(sf), varName };
+      }
+      return null;
+    };
+
+    const scanAsyncBlocks = (node) => {
+      if (ts.isBlock(node) && !isInFinally(node)) {
+        const stmts = node.statements;
+        const acquiredVars = new Map();
+        let lastAwaitStmt = null;
+        let lastAwaitIdx = -1;
+
+        for (let i = 0; i < stmts.length; i++) {
+          const stmt = stmts[i];
+          const acq = getAcquiredConnVar(stmt);
+          if (acq) {
+            acquiredVars.set(acq.name, { idx: i, node: acq.node });
+            continue;
+          }
+
+          const rel = getDirectReleaseCall(stmt);
+          if (rel) {
+            if (
+              lastAwaitStmt &&
+              lastAwaitIdx < i &&
+              !hasEnclosingReleaseTry(node, rel.targetText)
+            ) {
+              push(
+                "unreleased-connection-on-throw",
+                "high",
+                rel.node,
+                `\`${rel.targetText}()\` runs after an unguarded \`await\` outside \`try/finally\`, leaking the pooled connection if the awaited call throws.`,
+                `Wrap the awaited operation in \`try { ... } finally { ${rel.targetText}(); }\` so the connection is always released.`,
+              );
+              lastAwaitStmt = null;
+            }
+            if (rel.varName) acquiredVars.delete(rel.varName);
+            continue;
+          }
+
+          if (stmtHasThrowingAwait(stmt)) {
+            if (acquiredVars.size > 0 && !hasEnclosingReleaseTry(node, null)) {
+              for (const [varName, info] of acquiredVars) {
+                if (info.idx < i) {
+                  const restText = stmts
+                    .slice(i)
+                    .map((s) => s.getText(sf))
+                    .join("\n");
+                  if (restText.includes(varName)) {
+                    push(
+                      "unreleased-connection-on-throw",
+                      "high",
+                      stmt,
+                      `Pooled connection \`${varName}\` is held across an unguarded \`await\` outside \`try/catch\` or \`try/finally\`, leaking the connection on throw.`,
+                      `Wrap the post-acquire \`await\` in \`try { ... } catch (err) { ${varName}.release(); throw err; }\` (or \`try/finally\`).`,
+                    );
+                    acquiredVars.delete(varName);
+                  }
+                }
+              }
+            }
+            lastAwaitStmt = stmt;
+            lastAwaitIdx = i;
+          }
+        }
+      }
+      ts.forEachChild(node, scanAsyncBlocks);
+    };
+    scanAsyncBlocks(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 134: pool-acquire-missing-destroy-check (kysely-org/kysely #2088 af446a05)
+  // Flags a driver/pool class that defines `destroy()` tearing down `this.#pool`
+  // (or `this._pool`/`this.pool`) and `acquireConnection()` awaiting a pooled
+  // client without checking if the pool was destroyed during acquisition and
+  // releasing the client.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("acquireConnection") && sourceText.includes("destroy")) {
+    const POOL_FIELD_RE = /this\.([#_]?pool)\b/;
+    const scanPoolDestroyRace = (node) => {
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        let destroyMethod = null;
+        let acquireMethod = null;
+        for (const member of node.members) {
+          if (!ts.isMethodDeclaration(member) || !member.body) continue;
+          const mName = ts.isIdentifier(member.name) ? member.name.text : null;
+          if (mName === "destroy") destroyMethod = member;
+          else if (mName === "acquireConnection") acquireMethod = member;
+        }
+        if (destroyMethod && acquireMethod) {
+          const destroyText = destroyMethod.body.getText(sf);
+          const poolMatch = POOL_FIELD_RE.exec(destroyText);
+          if (
+            poolMatch &&
+            (/\.\s*(?:end|destroy|close)\s*\(/.test(destroyText) ||
+              new RegExp(
+                `this\\.${poolMatch[1].replace("#", "\\#")}\\s*=\\s*(?:undefined|null)`,
+              ).test(destroyText))
+          ) {
+            const poolField = poolMatch[1];
+            const acquireText = acquireMethod.body.getText(sf);
+            const hasAwaitAcquire =
+              /\b(?:const|let|var)\s+\w+\s*=\s*await\s+this\.[#_]?pool\b/.test(acquireText) ||
+              /\b(?:const|let|var)\s+\w+\s*=\s*await\s+this\.[#_]?acquireConnection\s*\(/.test(
+                acquireText,
+              );
+            const escapedField = poolField.replace("#", "\\#");
+            const hasPostAcquireDestroyCheck =
+              new RegExp(`if\\s*\\(\\s*!\\s*this\\.${escapedField}\\b`).test(acquireText) ||
+              /if\s*\(\s*this\.[#_]?destroyed\b/.test(acquireText) ||
+              /if\s*\(\s*this\.[#_]?isDestroyed\b/.test(acquireText);
+            if (hasAwaitAcquire && !hasPostAcquireDestroyCheck) {
+              push(
+                "pool-acquire-missing-destroy-check",
+                "high",
+                acquireMethod,
+                `\`acquireConnection()\` awaits a pooled connection without checking if \`destroy()\` tore down \`this.${poolField}\` while awaiting, leaking the acquired connection.`,
+                `After awaiting the connection, check \`if (!this.${poolField}) { conn.release(); throw new Error('driver destroyed'); }\` (and clear \`this.${poolField} = undefined\` in \`destroy()\`).`,
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanPoolDestroyRace);
+    };
+    scanPoolDestroyRace(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 135: unconditional-await-cached-init (kysely-org/kysely 9577bf7d)
+  // Flags `await this.init()` called unconditionally in an async method when
+  // the same class defines `async init()` caching `this.<initPromise>`, paying
+  // a microtask tick + Promise allocation on every call after init completes.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("await this.")) {
+    const INIT_METHOD_RE = /^(?:init|initialize|ensureInitialized|ready)$/;
+    const scanClassInit = (node) => {
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        const cachedInitMethods = new Set();
+        for (const member of node.members) {
+          if (
+            ts.isMethodDeclaration(member) &&
+            member.body &&
+            member.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+            member.parameters.filter((p) => !p.questionToken && !p.initializer).length === 0
+          ) {
+            const mName = ts.isIdentifier(member.name) ? member.name.text : null;
+            if (!mName || !INIT_METHOD_RE.test(mName)) continue;
+            const bodyText = member.body.getText(sf);
+            if (
+              /this\.[#_]?init\w*Promise|this\.[#_]?readyPromise|this\.[#_]?initializePromise/i.test(
+                bodyText,
+              )
+            ) {
+              cachedInitMethods.add(mName);
+            }
+          }
+        }
+
+        if (cachedInitMethods.size > 0) {
+          for (const member of node.members) {
+            if (!ts.isMethodDeclaration(member) || !member.body) continue;
+            const mName = ts.isIdentifier(member.name) ? member.name.text : null;
+            if (mName && cachedInitMethods.has(mName)) continue;
+            for (const stmt of member.body.statements) {
+              if (
+                ts.isExpressionStatement(stmt) &&
+                ts.isAwaitExpression(stmt.expression) &&
+                ts.isCallExpression(stmt.expression.expression) &&
+                ts.isPropertyAccessExpression(stmt.expression.expression.expression) &&
+                stmt.expression.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+              ) {
+                const called = stmt.expression.expression.expression.name.text;
+                if (cachedInitMethods.has(called)) {
+                  push(
+                    "unconditional-await-cached-init",
+                    "medium",
+                    stmt,
+                    `Unconditional \`await this.${called}()\` allocates a Promise and yields a microtask on every call even after initialization finishes.`,
+                    `Track a synchronous boolean flag (e.g. \`if (!this.#initDone) { await this.${called}(); }\`) set when init resolves.`,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanClassInit);
+    };
+    scanClassInit(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 136: promise-zero-delay-setinterval-poll (kysely-org/kysely #1041 8ae5cf42)
+  // Flags `setInterval(..., 0)` (or <= 5ms / omitted delay) inside
+  // `new Promise((resolve, reject) => ...)` where the timer callback settles
+  // the promise by polling state instead of using event-driven callbacks.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("setInterval(") && sourceText.includes("new Promise")) {
+    const scanPromiseIntervalPoll = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "Promise" &&
+        node.arguments &&
+        node.arguments.length >= 1
+      ) {
+        const exec = node.arguments[0];
+        if (
+          (ts.isArrowFunction(exec) || ts.isFunctionExpression(exec)) &&
+          exec.parameters.length >= 1
+        ) {
+          const resolveName = ts.isIdentifier(exec.parameters[0].name)
+            ? exec.parameters[0].name.text
+            : null;
+          const rejectName =
+            exec.parameters.length >= 2 && ts.isIdentifier(exec.parameters[1].name)
+              ? exec.parameters[1].name.text
+              : null;
+
+          const inspectExec = (cur) => {
+            if (
+              ts.isCallExpression(cur) &&
+              ((ts.isIdentifier(cur.expression) && cur.expression.text === "setInterval") ||
+                (ts.isPropertyAccessExpression(cur.expression) &&
+                  cur.expression.name.text === "setInterval")) &&
+              cur.arguments.length >= 1
+            ) {
+              const delayArg = cur.arguments[1];
+              const isTightDelay =
+                !delayArg || (ts.isNumericLiteral(delayArg) && Number(delayArg.text) <= 5);
+              if (isTightDelay) {
+                const cbText = cur.arguments[0].getText(sf);
+                const settlesPromise =
+                  (resolveName && new RegExp(`\\b${resolveName}\\s*\\(`).test(cbText)) ||
+                  (rejectName && new RegExp(`\\b${rejectName}\\s*\\(`).test(cbText));
+                if (settlesPromise) {
+                  push(
+                    "promise-zero-delay-setinterval-poll",
+                    "high",
+                    cur,
+                    `\`setInterval\` with <= 5ms delay inside \`new Promise\` busy-polls the event loop to settle the promise.`,
+                    `Replace timer polling with an event-driven subscriber/callback or \`Deferred\` resolved when data or completion arrives.`,
+                  );
+                }
+              }
+            }
+            ts.forEachChild(cur, inspectExec);
+          };
+          inspectExec(exec.body);
+        }
+      }
+      ts.forEachChild(node, scanPromiseIntervalPoll);
+    };
+    scanPromiseIntervalPoll(sf);
+  }
+
   return findings;
 }
 
