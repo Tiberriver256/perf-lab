@@ -479,15 +479,60 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     }
 
     // Rule: bytecode-loop-heavy-alloc (>= 3 distinct alloc instructions in tight loop < 250 bytes)
-    if (loop.size < 250 && heavyAllocIndices.length >= 3) {
-      const allocKinds = heavyAllocIndices.map((idx) => instructions[idx].mnemonic);
+    // Ignore allocations whose CFG paths all exit the loop (Return/Throw/break) without ever
+    // reaching the JumpLoop back-edge (they execute at most once per call, never per iteration).
+    const offsetToIdx = new Map();
+    for (let i = 0; i < instructions.length; i++) {
+      offsetToIdx.set(instructions[i].byteOffset, i);
+    }
+    const canReachLoopBackEdge = (startIdx) => {
+      const visited = new Set([startIdx]);
+      const queue = [startIdx];
+      while (queue.length > 0) {
+        const cur = queue.pop();
+        if (cur === loop.jumpIdx) return true;
+        const inst = instructions[cur];
+        if (!inst || inst.byteOffset < loop.start || inst.byteOffset > loop.end) continue;
+        const nm = inst.mnemonic;
+        if (nm === "Return" || nm === "Throw" || nm === "ReThrow") continue;
+        if (nm === "JumpLoop") return true;
+        if (nm.startsWith("Jump")) {
+          const atMatch = inst.operands.match(/@\s*(\d+)\)/);
+          if (atMatch) {
+            const targetIdx = offsetToIdx.get(Number(atMatch[1]));
+            if (targetIdx !== undefined && !visited.has(targetIdx)) {
+              visited.add(targetIdx);
+              queue.push(targetIdx);
+            }
+          }
+          // Conditional jumps can also fall through to the next instruction
+          if (nm !== "Jump" && nm !== "JumpConstant") {
+            if (cur + 1 < instructions.length && !visited.has(cur + 1)) {
+              visited.add(cur + 1);
+              queue.push(cur + 1);
+            }
+          }
+          continue;
+        }
+        if (cur + 1 < instructions.length && !visited.has(cur + 1)) {
+          visited.add(cur + 1);
+          queue.push(cur + 1);
+        }
+      }
+      return false;
+    };
+    const loopingHeavyAllocs = heavyAllocIndices.filter((allocIdx) =>
+      canReachLoopBackEdge(allocIdx),
+    );
+    if (loop.size < 250 && loopingHeavyAllocs.length >= 3) {
+      const allocKinds = loopingHeavyAllocs.map((idx) => instructions[idx].mnemonic);
       emit(
         "bytecode-loop-heavy-alloc",
         "medium",
-        heavyAllocIndices[0],
-        `${heavyAllocIndices.length} heap allocation instructions (${[...new Set(allocKinds)].join(", ")}) inside a tight ${loop.size}-byte V8 bytecode loop [${loop.start}..${loop.end}]`,
+        loopingHeavyAllocs[0],
+        `${loopingHeavyAllocs.length} heap allocation instructions (${[...new Set(allocKinds)].join(", ")}) inside a tight ${loop.size}-byte V8 bytecode loop [${loop.start}..${loop.end}]`,
         {
-          allocCount: heavyAllocIndices.length,
+          allocCount: loopingHeavyAllocs.length,
           loopSize: loop.size,
           loopStart: loop.start,
           loopEnd: loop.end,

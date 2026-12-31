@@ -1530,10 +1530,7 @@ export async function runFullPerfLabScan(options) {
 
   const minSevRank = SEVERITY_RANK[options.minSeverity ?? "low"] ?? 0;
   const baselineSet = new Set(options.baselineFingerprints ?? []);
-  const actionableSymbolic = symResult.ranked.filter(
-    (r) =>
-      r.isSuperlinear || r.isSerialWaterfall || r.riskTier === "critical" || r.riskTier === "high",
-  );
+  const actionableSymbolic = symResult.ranked.filter((r) => r.isSuperlinear || r.isSerialWaterfall);
 
   let symAdded = 0;
   let symBaselined = 0;

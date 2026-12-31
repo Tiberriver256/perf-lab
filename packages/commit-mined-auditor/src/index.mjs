@@ -1426,10 +1426,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const between = sourceText.slice(lastDirectAwaitPos, directIntervalNode.getStart(sf));
         const hasCloseGuard =
           /\b(?:closed|disposed|stopped|aborted|destroyed|cancelled|canceled)\b/i.test(between);
-        const fileHasLifecycleFlag = /\b(?:#?closed|#?disposed|#?stopped|#?destroyed)\b/.test(
-          sourceText,
-        );
-        if (!hasCloseGuard && fileHasLifecycleFlag) {
+        const beforeInterval = sourceText.slice(0, directIntervalNode.getStart(sf));
+        const lifecycleAlreadyReachable = ts.isMethodDeclaration(node)
+          ? /\b(?:#?closed|#?disposed|#?stopped|#?destroyed)\b/.test(sourceText)
+          : /\b(?:#?closed|#?disposed|#?stopped|#?destroyed)\b/.test(beforeInterval);
+        if (!hasCloseGuard && lifecycleAlreadyReachable) {
           push(
             "async-start-timer-leak",
             "high",
@@ -18421,10 +18422,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // block where each is an independent fire-and-forget async task.
   // -------------------------------------------------------------------------
   if (sourceText.includes("try") && sourceText.includes("await")) {
+    const TEARDOWN_CALL_RE =
+      /\b(?:close|dispose|destroy|cleanup|shutdown|disconnect|stop|end|release|abort|terminate|unmount|flush|drain)\s*(?:\?\.)?\(/i;
     const isSingleAwaitTry = (stmt) => {
       if (!ts.isTryStatement(stmt) || stmt.tryBlock.statements.length !== 1) return false;
       const inner = stmt.tryBlock.statements[0];
-      return ts.isExpressionStatement(inner) && ts.isAwaitExpression(inner.expression);
+      if (!ts.isExpressionStatement(inner) || !ts.isAwaitExpression(inner.expression)) return false;
+      // Ordered teardown/cleanup steps must stay sequential
+      if (TEARDOWN_CALL_RE.test(inner.expression.expression.getText(sf))) return false;
+      return true;
     };
     const scanSeqTryAwait = (node) => {
       if (ts.isBlock(node) && node.statements.length >= 3) {
@@ -20012,13 +20018,44 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             new RegExp(`(?:\\b${idxVar}\\s*\\+\\+|\\b${idxVar}\\s*\\+=\\s*1\\b)`).test(bodyText) &&
             !/\.indexOf\s*\(/.test(bodyText)
           ) {
-            push(
-              "framing-scanner-quadratic-prefix-slice",
-              "high",
-              node,
-              `Calling \`${bufExpr}.slice(${idxVar})\` inside a \`while (${idxVar} < ${bufExpr}.length)\` loop that steps \`${idxVar}\` by 1 causes O(N^2) substring allocations on large stream chunks.`,
-              "Index directly via `charCodeAt(pos)` / `indexOf()` and slice only once when extracting a complete token or final remainder.",
-            );
+            // Skip if every `${bufExpr}.slice(${idxVar})` call immediately exits the loop via break/return
+            let hasLoopingSlice = false;
+            const checkSliceCalls = (n) => {
+              if (hasLoopingSlice) return;
+              if (n !== node && ts.isFunctionLike(n)) return;
+              if (
+                ts.isCallExpression(n) &&
+                ts.isPropertyAccessExpression(n.expression) &&
+                n.expression.name.text === "slice" &&
+                n.expression.expression.getText(sf) === bufExpr &&
+                n.arguments.length === 1 &&
+                n.arguments[0].getText(sf) === idxVar
+              ) {
+                let stmt = n;
+                while (stmt && !ts.isStatement(stmt)) stmt = stmt.parent;
+                let immediatelyExits = Boolean(stmt && ts.isReturnStatement(stmt));
+                if (!immediatelyExits && stmt && stmt.parent && ts.isBlock(stmt.parent)) {
+                  const stmts = stmt.parent.statements;
+                  const si = stmts.indexOf(stmt);
+                  const next = si >= 0 ? stmts[si + 1] : null;
+                  if (next && (ts.isBreakStatement(next) || ts.isReturnStatement(next))) {
+                    immediatelyExits = true;
+                  }
+                }
+                if (!immediatelyExits) hasLoopingSlice = true;
+              }
+              ts.forEachChild(n, checkSliceCalls);
+            };
+            checkSliceCalls(node.statement);
+            if (hasLoopingSlice) {
+              push(
+                "framing-scanner-quadratic-prefix-slice",
+                "high",
+                node,
+                `Calling \`${bufExpr}.slice(${idxVar})\` inside a \`while (${idxVar} < ${bufExpr}.length)\` loop that steps \`${idxVar}\` by 1 causes O(N^2) substring allocations on large stream chunks.`,
+                "Index directly via `charCodeAt(pos)` / `indexOf()` and slice only once when extracting a complete token or final remainder.",
+              );
+            }
           }
         }
       }

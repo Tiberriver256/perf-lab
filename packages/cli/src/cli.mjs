@@ -28,12 +28,14 @@ const opts = {
   baseline: null,
   writeBaseline: null,
   listTools: false,
+  version: false,
   help: false,
 };
 
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "-h" || a === "--help") opts.help = true;
+  else if (a === "-v" || a === "--version") opts.version = true;
   else if (a === "--list") opts.listTools = true;
   else if (a === "--include" && argv[i + 1])
     opts.include.push(...argv[++i].split(",").filter(Boolean));
@@ -53,6 +55,13 @@ for (let i = 0; i < argv.length; i++) {
   }
 }
 
+if (opts.version) {
+  const pkgPath = new URL("../../../package.json", import.meta.url);
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  console.log(pkg.version ?? "0.0.0");
+  process.exit(0);
+}
+
 if (opts.help) {
   console.log(`Usage: perf-lab [dir] [options]
 
@@ -68,6 +77,7 @@ Options:
   --baseline <file>         Ignore findings present in a saved baseline JSON file
   --write-baseline <file>   Save current finding fingerprints to a baseline JSON file
   --list                    List all available analyzers
+  -v, --version             Show version
   -h, --help                Show help`);
   process.exit(0);
 }

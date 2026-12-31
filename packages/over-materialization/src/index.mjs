@@ -504,7 +504,7 @@ function isEarlyExitStatement(stmt) {
   return false;
 }
 
-function isDedupOrCacheGuard(ifStmt, sf, cacheLookupVars) {
+function isDedupOrCacheGuard(ifStmt, sf, cacheLookupVars, mutatedSets = new Set()) {
   if (!isEarlyExitStatement(ifStmt.thenStatement)) return null;
 
   const cond = unwrapExpr(ifStmt.expression);
@@ -518,7 +518,7 @@ function isDedupOrCacheGuard(ifStmt, sf, cacheLookupVars) {
       const { full, method } = getCalleeInfo(n, sf);
       if (method === "has" && ts.isPropertyAccessExpression(n.expression)) {
         const recv = n.expression.expression.getText(sf);
-        if (DEDUP_OBJ_RE.test(recv) || /^[a-zA-Z0-9_.$]+$/.test(recv)) {
+        if (DEDUP_OBJ_RE.test(recv) || mutatedSets.has(recv)) {
           reason = `${recv}.has(...)`;
           return;
         }
@@ -612,9 +612,24 @@ export function analyzeOverMaterialization(options = {}) {
     const relFile = path.relative(rootDir, file);
 
     function analyzeBlockForWorkBeforeDedup(block, currentFn, inLoop) {
-      const expensiveVars = []; // { varName, opName, node, stmtIdx }
+      const expensiveVars = []; // { varName, opName, node, stmtIdx, readBeforeGuard }
       const varDeps = new Map(); // varName -> Set<ident>
       const cacheLookupVars = new Set();
+
+      // Collect Set/Map receivers mutated via .add()/.set() in this block (true dedup/cache sets)
+      const mutatedSets = new Set();
+      function collectMutatedSets(n) {
+        if (n !== block && ts.isFunctionLike(n)) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          (n.expression.name.text === "add" || n.expression.name.text === "set")
+        ) {
+          mutatedSets.add(n.expression.expression.getText(sf));
+        }
+        ts.forEachChild(n, collectMutatedSets);
+      }
+      collectMutatedSets(block);
 
       for (let i = 0; i < block.statements.length; i++) {
         const stmt = block.statements[i];
@@ -626,6 +641,10 @@ export function analyzeOverMaterialization(options = {}) {
             const deps = collectIdentifiers(decl.initializer);
             varDeps.set(vName, deps);
 
+            for (const ev of expensiveVars) {
+              if (deps.has(ev.varName)) ev.readBeforeGuard = true;
+            }
+
             if (isCacheLookupInitializer(decl.initializer, sf)) {
               cacheLookupVars.add(vName);
               continue;
@@ -633,12 +652,24 @@ export function analyzeOverMaterialization(options = {}) {
 
             const opName = findExpensiveWorkInInitializer(decl.initializer, sf);
             if (opName) {
-              expensiveVars.push({ varName: vName, opName, node: decl, stmtIdx: i });
+              expensiveVars.push({
+                varName: vName,
+                opName,
+                node: decl,
+                stmtIdx: i,
+                readBeforeGuard: false,
+              });
             }
           }
         } else if (ts.isIfStatement(stmt) && expensiveVars.length > 0) {
-          const guardReason = isDedupOrCacheGuard(stmt, sf, cacheLookupVars);
-          if (!guardReason) continue;
+          const guardReason = isDedupOrCacheGuard(stmt, sf, cacheLookupVars, mutatedSets);
+          const stmtRefs = collectIdentifiers(stmt);
+          if (!guardReason) {
+            for (const ev of expensiveVars) {
+              if (stmtRefs.has(ev.varName)) ev.readBeforeGuard = true;
+            }
+            continue;
+          }
 
           // Compute transitive set of identifiers referenced by the guard condition
           const condRefs = collectIdentifiers(stmt.expression);
@@ -659,7 +690,7 @@ export function analyzeOverMaterialization(options = {}) {
           const thenRefs = collectIdentifiers(stmt.thenStatement);
 
           for (const ev of expensiveVars) {
-            if (ev.reported) continue;
+            if (ev.reported || ev.readBeforeGuard) continue;
             if (transitiveRefs.has(ev.varName)) continue;
             if (thenRefs.has(ev.varName)) continue;
 
@@ -674,6 +705,14 @@ export function analyzeOverMaterialization(options = {}) {
               fn: currentFn,
               message: `Expensive work \`${ev.opName}\` stored in \`${ev.varName}\` before dedup/cache guard \`if (${guardReason})\` that does not depend on \`${ev.varName}\`.`,
             });
+          }
+          for (const ev of expensiveVars) {
+            if (stmtRefs.has(ev.varName)) ev.readBeforeGuard = true;
+          }
+        } else if (expensiveVars.length > 0) {
+          const stmtRefs = collectIdentifiers(stmt);
+          for (const ev of expensiveVars) {
+            if (stmtRefs.has(ev.varName)) ev.readBeforeGuard = true;
           }
         }
       }

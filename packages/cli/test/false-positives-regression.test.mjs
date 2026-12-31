@@ -640,3 +640,107 @@ export function realDiscardedDirent(dir) {
     },
   );
 });
+
+test("0.69.0 mcp-server-azure-devops FPs & CLI --version", () => {
+  // CLI --version and -v exit 0 and print semver
+  const ver = execFileSync(process.execPath, [CLI_PATH, "--version"], {
+    encoding: "utf8",
+  }).trim();
+  assert.match(ver, /^\d+\.\d+\.\d+/);
+
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "mcp-azdo-fp-repro" }),
+      // 1. work-before-dedup: read before unrelated allowlist .has() guard
+      "src/query.js": `const VALID_AUTH_METHODS = new Set(["pat", "entra"]);
+export function filterItems(rows, activitySet, stateSet, normalizeActivityType) {
+  const out = [];
+  for (const raw of rows) {
+    const activityType = normalizeActivityType(raw.activityType);
+    if (activitySet.size > 0 && !activitySet.has(activityType)) continue;
+    if (stateSet.size > 0 && !stateSet.has(raw.state)) continue;
+    out.push(raw);
+  }
+  return out;
+}
+export function checkInit(nodeVersion, opts, parseNodeMajor) {
+  const nodeMajor = parseNodeMajor(nodeVersion);
+  if (nodeMajor > 0 && nodeMajor < 24) return 1;
+  if (opts.auth && !VALID_AUTH_METHODS.has(opts.auth)) return 1;
+  return 0;
+}
+`,
+      // 2. async-start-timer-leak: factory defining close() only AFTER setInterval
+      // 3. sequential-try-await-blocks: ordered teardown steps
+      "src/http.js": `export async function startHttpServer(httpServer) {
+  await httpServer.listen();
+  const reaperTimer = setInterval(() => {}, 5000);
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(reaperTimer);
+  };
+  return { close };
+}
+export async function teardownSession(transport, created) {
+  try {
+    await transport.close();
+  } catch {}
+  try {
+    await created.server.close();
+  } catch {}
+  try {
+    await created.cleanup?.();
+  } catch {}
+}
+`,
+      // 4. framing-scanner-quadratic-prefix-slice: slice(i) immediately followed by break
+      "src/prompts.js": `export function scanEscapes(data, carry) {
+  let i = 0;
+  let out = "";
+  while (i < data.length) {
+    if (data[i] === "\\x1b") {
+      if (i + 1 >= data.length) {
+        carry.escBuffer = data.slice(i);
+        break;
+      }
+      i += 2;
+      continue;
+    }
+    out += data[i];
+    i++;
+  }
+  return out;
+}
+`,
+      // 5. bytecode-loop-heavy-alloc: object literal inside immediate return
+      "src/roots.js": `export function findRoot(candidates, parseUrl) {
+  for (const candidate of candidates) {
+    const parsed = parseUrl(candidate);
+    if (parsed) {
+      return {
+        path: candidate,
+        orgUrl: parsed.orgUrl,
+        project: parsed.project,
+        ...(parsed.repository ? { repository: parsed.repository } : {}),
+      };
+    }
+  }
+  return null;
+}
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: ["over-materialization", "commit-mined", "v8-bytecode"],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}`),
+        [],
+        `Expected 0 false positives across mcp-server-azure-devops 0.69.0 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
