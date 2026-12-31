@@ -72,6 +72,9 @@ public static class RoslynSyntaxAnalyzer
         var deepWalker = new RoslynDeepRulesWalker(relPath);
         deepWalker.Visit(root);
         walker.Findings.AddRange(deepWalker.Findings);
+        var ecoWalker = new RoslynEcosystemRulesWalker(relPath);
+        ecoWalker.Visit(root);
+        walker.Findings.AddRange(ecoWalker.Findings);
         return walker.Findings;
     }
 
@@ -433,11 +436,14 @@ public static class RoslynSyntaxAnalyzer
                     .OfType<InvocationExpressionSyntax>()
                     .Any(inv => inv.Expression is MemberAccessExpressionSyntax ma && ma.Name.Identifier.Text == "Return");
 
-                if (!hasReturnCall)
+                if (!hasReturnCall && !ctx.Name.StartsWith("Rent", StringComparison.Ordinal) && ctx.Name != ".ctor")
                 {
+                    var localNames = new HashSet<string>(
+                        body.DescendantNodes().OfType<VariableDeclaratorSyntax>().Select(v => v.Identifier.Text),
+                        StringComparer.Ordinal);
                     foreach (var rent in rentCalls)
                     {
-                        if (IsStoredInFieldOrReturned(rent, body, ctx)) continue;
+                        if (IsStoredInFieldOrReturned(rent, body, ctx, localNames)) continue;
                         Add(
                             rule: "cs-arraypool-rent-without-return",
                             severity: "high",
@@ -451,7 +457,7 @@ public static class RoslynSyntaxAnalyzer
             }
         }
 
-        private static bool IsStoredInFieldOrReturned(InvocationExpressionSyntax rent, SyntaxNode body, MethodContext ctx)
+        private static bool IsStoredInFieldOrReturned(InvocationExpressionSyntax rent, SyntaxNode body, MethodContext ctx, HashSet<string> localNames)
         {
             // Unwrap transparent wrappers like `cond ? pool.Rent(n) : new T[n]` or `(T[])pool.Rent(n)`
             SyntaxNode cur = rent;
@@ -477,7 +483,8 @@ public static class RoslynSyntaxAnalyzer
                 if (ctx.OutOrRefParams.Contains(left)
                     || left.StartsWith("_", StringComparison.Ordinal)
                     || left.StartsWith("this.", StringComparison.Ordinal)
-                    || left.Contains('.', StringComparison.Ordinal))
+                    || left.Contains('.', StringComparison.Ordinal)
+                    || (assign.Left is IdentifierNameSyntax && !localNames.Contains(left)))
                 {
                     return true;
                 }
@@ -500,7 +507,7 @@ public static class RoslynSyntaxAnalyzer
                 foreach (var assign2 in body.DescendantNodes().OfType<AssignmentExpressionSyntax>())
                 {
                     var l = assign2.Left.ToString();
-                    if ((ctx.OutOrRefParams.Contains(l) || l.StartsWith("_", StringComparison.Ordinal) || l.Contains('.', StringComparison.Ordinal) || assign2.Parent is InitializerExpressionSyntax)
+                    if ((ctx.OutOrRefParams.Contains(l) || l.StartsWith("_", StringComparison.Ordinal) || l.Contains('.', StringComparison.Ordinal) || assign2.Parent is InitializerExpressionSyntax || (assign2.Left is IdentifierNameSyntax && !localNames.Contains(l)))
                         && assign2.Right.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Any(id => id.Identifier.Text == varName))
                     {
                         return true;

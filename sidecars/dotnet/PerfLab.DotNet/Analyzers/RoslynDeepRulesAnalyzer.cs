@@ -782,12 +782,20 @@ internal sealed class RoslynDeepRulesWalker(string relPath) : CSharpSyntaxWalker
                     || mName.StartsWith("Configure", StringComparison.Ordinal)
                     || mName.StartsWith("Build", StringComparison.Ordinal)
                     || mName.StartsWith("Initialize", StringComparison.Ordinal)
-                    || mName.StartsWith("GetDefault", StringComparison.Ordinal);
+                    || mName.StartsWith("GetDefault", StringComparison.Ordinal)
+                    || mName.StartsWith("GetOrCreate", StringComparison.Ordinal)
+                    || mName.StartsWith("GetSerializerOptions", StringComparison.Ordinal)
+                    || mName.StartsWith("SetMessageSerializerOptions", StringComparison.Ordinal)
+                    || mName.StartsWith("Map", StringComparison.Ordinal);
                 var isStaticFieldInit = node.Ancestors().OfType<FieldDeclarationSyntax>()
                     .Any(f => f.Modifiers.Any(SyntaxKind.StaticKeyword));
+                var isLazyCached = IsInsideLazyNullGuard(node)
+                    || node.Parent is AssignmentExpressionSyntax { OperatorToken.RawKind: (int)SyntaxKind.QuestionQuestionEqualsToken }
+                    || (node.Parent is AssignmentExpressionSyntax assignExpr && assignExpr.Left.ToString().StartsWith("_", StringComparison.Ordinal))
+                    || node.Ancestors().Take(4).OfType<InvocationExpressionSyntax>().Any(inv => inv.Expression.ToString().Contains("CompareExchange", StringComparison.Ordinal));
                 var isReturned = node.Parent is ReturnStatementSyntax or ArrowExpressionClauseSyntax;
 
-                if (!isStartupOrConfig && !isStaticFieldInit && !isReturned)
+                if (!isStartupOrConfig && !isStaticFieldInit && !isLazyCached && !isReturned)
                 {
                     Add(
                         rule: "cs-json-serializer-options-new",
@@ -813,10 +821,11 @@ internal sealed class RoslynDeepRulesWalker(string relPath) : CSharpSyntaxWalker
                 && node.Type.RankSpecifiers[0].Sizes[0] is LiteralExpressionSyntax lit
                 && lit.Token.Value is int n && n == 0)
             {
-                // Skip static readonly field initializers (allocated once per process, often intentional sentinel objects)
+                // Skip static readonly field initializers and inline test classes (e.g. runtime/src/mono/mono/mini/objects.cs)
                 var isStaticFieldInit = node.Ancestors().OfType<FieldDeclarationSyntax>()
                     .Any(f => f.Modifiers.Any(SyntaxKind.StaticKeyword));
-                if (!isStaticFieldInit)
+                var isInlineTest = _typeStack.Count > 0 && (_typeStack.Peek() == "Tests" || _typeStack.Peek().EndsWith("Tests", StringComparison.Ordinal));
+                if (!isStaticFieldInit && !isInlineTest)
                 {
                     Add(
                         rule: "cs-new-empty-array",

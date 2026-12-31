@@ -145,6 +145,15 @@ public sealed class IlAndSymbolicTests
                 }
                 return count;
             }
+
+            public int FormatLoop(int[] items) {
+                int total = 0;
+                for (int i = 0; i < items.Length; i++) {
+                    var s = string.Format("item-{0}", items[i]);
+                    total += s.Length;
+                }
+                return total;
+            }
         }
         """;
 
@@ -165,6 +174,7 @@ public sealed class IlAndSymbolicTests
             var findings = IlBytecodeAnalyzer.AnalyzeAssembly(dllPath, tempDir);
             Assert.Contains(findings, f => f.Rule == "il-string-concat-in-loop" && f.Fn.Contains("ConcatLoop"));
             Assert.Contains(findings, f => f.Rule == "il-delegate-alloc-in-loop" && f.Fn.Contains("DelegateLoop"));
+            Assert.Contains(findings, f => f.Rule == "il-string-format-in-loop" && f.Fn.Contains("FormatLoop"));
         }
         finally
         {

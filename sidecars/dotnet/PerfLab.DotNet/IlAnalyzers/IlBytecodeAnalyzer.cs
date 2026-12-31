@@ -393,6 +393,24 @@ public static class IlBytecodeAnalyzer
                                     Fix: "Use `StringBuilder`, `ValueStringBuilder`, `string.Join`, or `string.Create` outside the loop."
                                 ));
                             }
+                            else if (declType == "System.String" && callName == "Format")
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                var rule = "il-string-format-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 82,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `call System.String::Format` inside a loop allocates formatted strings (and often boxed `object[]` arguments) on every iteration.",
+                                    Fix: "Use `StringBuilder.Append($\"...\")` (`AppendInterpolatedStringHandler`), `ISpanFormattable.TryFormat`, or hoist formatting outside the loop."
+                                ));
+                            }
                         }
                     }
                 }
