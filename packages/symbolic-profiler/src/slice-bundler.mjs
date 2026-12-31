@@ -1800,7 +1800,7 @@ const SAFE_HOST_PROCESS = new Proxy(globalThis.process, {
 });
 
 const MISSING_BROWSER_GLOBAL_RE =
-  /\b(?:window|document|navigator|localStorage|sessionStorage|HTMLElement|Element|Node|CustomEvent|MutationObserver|ResizeObserver|IntersectionObserver)\b.*is not defined/i;
+  /\b(?:window|document|navigator|localStorage|sessionStorage|HTMLElement|Element|Node|CustomEvent|MutationObserver|ResizeObserver|IntersectionObserver|customElements)\b.*is not defined/i;
 
 export function isMissingBrowserGlobalError(err) {
   return Boolean(
@@ -2395,9 +2395,11 @@ export function createWorkspaceModuleLoader({
     }
   }
 
-  function transpileToCjsScript(code, absFile) {
+  function transpileToCjsScript(code, absFile, { lazy = true } = {}) {
     const t0 = performance.now();
-    const cacheKey = useAstCache ? hashSourceContent(absFile, code) : null;
+    const cacheKey = useAstCache
+      ? hashSourceContent(lazy ? absFile : `${absFile}#eager`, code)
+      : null;
     let cjsCode = cacheKey ? readDiskCjsCache(cacheKey) : null;
     if (cjsCode === null) {
       const loader = loaderForExt(absFile);
@@ -2431,7 +2433,7 @@ export function createWorkspaceModuleLoader({
         },
         module: {
           type: "commonjs",
-          lazy: true,
+          lazy,
           ignoreDynamic: false,
         },
       });
@@ -2450,7 +2452,7 @@ export function createWorkspaceModuleLoader({
       // Make SWC's top-level `const _foo = require("...");` re-export bindings lazy via a Proxy
       // so giant barrel files (e.g. `api/v1/index.ts`) don't eagerly trigger circular-dependency
       // TDZ errors or load 150 unused submodules when only one export is accessed.
-      if (cjsCode.includes("_export(exports,")) {
+      if (lazy && cjsCode.includes("_export(exports,")) {
         cjsCode = cjsCode.replace(
           /^const (_[A-Za-z0-9_$]+) = require\(("[^"]+")\);$/gm,
           (_m, id, spec) =>
@@ -2613,6 +2615,7 @@ export function createWorkspaceModuleLoader({
     const script = transpileToCjsScript(instRes.code, absFile);
     entry = {
       script,
+      instCode: instRes.code,
       relFile,
       branchMeta: instRes.branchMeta,
       awaitMeta: instRes.awaitMeta,
@@ -2839,6 +2842,9 @@ export function createWorkspaceModuleLoader({
       if (globalThis.self === globalThis.window) delete globalThis.self;
       if (globalThis.document === globalThis.window.document) delete globalThis.document;
       if (globalThis.indexedDB === globalThis.window.indexedDB) delete globalThis.indexedDB;
+      if (globalThis.customElements === globalThis.window.customElements) {
+        delete globalThis.customElements;
+      }
       delete globalThis.window;
     }
 
@@ -3031,6 +3037,31 @@ export function createWorkspaceModuleLoader({
           }
         };
       }
+      if (typeof globalThis.customElements === "undefined") {
+        const registry = new Map();
+        const customElementsStub = {
+          define(name, ctor) {
+            registry.set(String(name), ctor);
+          },
+          get(name) {
+            return registry.get(String(name));
+          },
+          getName(ctor) {
+            for (const [k, v] of registry.entries()) {
+              if (v === ctor) return k;
+            }
+            return null;
+          },
+          whenDefined(name) {
+            return Promise.resolve(registry.get(String(name)));
+          },
+          upgrade() {},
+        };
+        globalThis.customElements = customElementsStub;
+        if (!globalThis.window.customElements) {
+          globalThis.window.customElements = customElementsStub;
+        }
+      }
     } else if (typeof globalThis.self === "undefined" && isWorker) {
       globalThis.self = {
         addEventListener() {},
@@ -3179,9 +3210,9 @@ export function createWorkspaceModuleLoader({
       // Run shared uninstrumented workspace modules in the host realm so Object.prototype,
       // Array.prototype, Map, Set, and instanceof match node_modules 1:1 (avoiding cross-realm
       // isPlainObject / Schema failures) while keeping require/exports/module isolated.
-      const fn = entry.script.runInThisContext();
-      const invokeShared = () =>
-        fn.call(
+      const invokeShared = (scriptToRun = entry.script) => {
+        const fn = scriptToRun.runInThisContext();
+        return fn.call(
           mod.exports,
           mod.exports,
           sharedRequire,
@@ -3204,6 +3235,7 @@ export function createWorkspaceModuleLoader({
           globalThis.queueMicrotask,
           globalThis.Promise,
         );
+      };
       try {
         invokeShared();
       } catch (modErr) {
@@ -3211,13 +3243,31 @@ export function createWorkspaceModuleLoader({
           ensureHostBrowserGlobals(absFile, { force: true });
           mod.exports = {};
           invokeShared();
-        } else if (isDependency && usedUninstalledFallback) {
-          const fallback = createMacroStubObject();
-          sharedFallbackModules.add(absFile);
-          mod.exports = fallback;
-          return fallback;
         } else {
-          throw modErr;
+          let recovered = false;
+          if (!entry.isEager) {
+            try {
+              const eagerScript = transpileToCjsScript(readSourceCached(absFile), absFile, {
+                lazy: false,
+              });
+              mod.exports = {};
+              invokeShared(eagerScript);
+              entry.script = eagerScript;
+              entry.isEager = true;
+              recovered = true;
+            } catch {
+              // Eager evaluation also failed; fall through to uninstalled fallback or rethrow.
+            }
+          }
+          if (!recovered) {
+            if (isDependency && usedUninstalledFallback) {
+              const fallback = createMacroStubObject();
+              sharedFallbackModules.add(absFile);
+              mod.exports = fallback;
+              return fallback;
+            }
+            throw modErr;
+          }
         }
       }
       return mod.exports;
@@ -3512,9 +3562,9 @@ export function createWorkspaceModuleLoader({
                 },
               })
             : Promise;
-        const fn = entry.script.runInThisContext();
-        const invokeModule = () =>
-          fn.call(
+        const invokeModule = (scriptToRun = entry.script) => {
+          const fn = scriptToRun.runInThisContext();
+          return fn.call(
             mod.exports,
             mod.exports,
             childRequire,
@@ -3537,6 +3587,7 @@ export function createWorkspaceModuleLoader({
             ctx.queueMicrotask,
             sandboxPromise,
           );
+        };
         try {
           invokeModule();
         } catch (modErr) {
@@ -3544,10 +3595,30 @@ export function createWorkspaceModuleLoader({
             ensureHostBrowserGlobals(absFile, { force: true });
             mod.exports = {};
             invokeModule();
-          } else if (absFile !== absEntryFile && usedUninstalledFallback) {
-            mod.exports = createMacroStubObject();
           } else {
-            throw modErr;
+            let recovered = false;
+            if (!entry.isEager) {
+              try {
+                const sourceForEager = useInst ? entry.instCode : readSourceCached(absFile);
+                const eagerScript = transpileToCjsScript(sourceForEager, absFile, {
+                  lazy: false,
+                });
+                mod.exports = {};
+                invokeModule(eagerScript);
+                entry.script = eagerScript;
+                entry.isEager = true;
+                recovered = true;
+              } catch {
+                // Eager evaluation also failed; fall through to uninstalled fallback or rethrow.
+              }
+            }
+            if (!recovered) {
+              if (absFile !== absEntryFile && usedUninstalledFallback) {
+                mod.exports = createMacroStubObject();
+              } else {
+                throw modErr;
+              }
+            }
           }
         }
       } else {
