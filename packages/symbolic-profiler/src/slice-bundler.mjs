@@ -1702,7 +1702,8 @@ function ensureReflectMetadataPolyfill() {
 }
 
 const SAFE_UNREF_SET_TIMEOUT = (fn, ms, ...args) => {
-  const h = globalThis.setTimeout(fn, ms, ...args);
+  const cappedDelay = Math.min(Math.max(0, Number(ms) || 0), 5);
+  const h = globalThis.setTimeout(fn, cappedDelay, ...args);
   if (h && typeof h.unref === "function") h.unref();
   return h;
 };

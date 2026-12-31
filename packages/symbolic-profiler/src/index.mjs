@@ -1112,7 +1112,6 @@ async function prepareAndSearchTarget({
                 r,
                 new Promise((resolve) => {
                   t = setTimeout(resolve, 400);
-                  if (typeof t.unref === "function") t.unref();
                 }),
               ]);
             }
@@ -1238,7 +1237,6 @@ async function prepareAndSearchTarget({
                 () => reject(new Error("SYM_UNSETTLED_PROMISE: target awaits external event")),
                 500,
               );
-              if (typeof evalTimer.unref === "function") evalTimer.unref();
             });
             try {
               await Promise.race([ret, evalCap]);
@@ -1393,7 +1391,6 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5, { allowThrow = false
       let timer;
       const cap = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(capMsg)), 800);
-        if (typeof timer.unref === "function") timer.unref();
       });
       try {
         await Promise.race([ret, cap]);

@@ -124,7 +124,6 @@ export async function captureRealV8Profile(
           () => reject(new Error("SYM_UNSETTLED_PROMISE: calibration call awaited external event")),
           800,
         );
-        if (typeof timer.unref === "function") timer.unref();
       });
       try {
         await Promise.race([ret, cap]);
