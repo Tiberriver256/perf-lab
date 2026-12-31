@@ -105,7 +105,14 @@ export function analyzeLoopbackDetours(options) {
       if (nextInLoop && !nextPagination && ts.isCallExpression(node)) {
         const exprText = node.expression.getText(sf);
         const callText = node.getText(sf);
-        if (RPC_CALL_RE.test(exprText) && !/\/health/.test(callText)) {
+        // Skip synchronous in-memory Map/cache/lookup `.get(...)` (e.g. `ctx.lookup.get(key)`)
+        const isSyncMapGet =
+          exprText.endsWith(".get") &&
+          (!ts.isAwaitExpression(node.parent) ||
+            /\.(?:lookup|map|cache|store|registry|byId|byKey|headers|params)\.get$/i.test(
+              exprText,
+            ));
+        if (RPC_CALL_RE.test(exprText) && !isSyncMapGet && !/\/health/.test(callText)) {
           findings.push({
             kind: "n-plus-1-loopback-rpc",
             score: 85,

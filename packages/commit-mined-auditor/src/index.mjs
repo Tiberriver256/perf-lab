@@ -700,13 +700,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         arg0.text === "abort"
       ) {
         if (meth === "addEventListener") {
-          if (!isOwnAbortSignal(node)) {
+          const optsArg = node.arguments[2];
+          const hasAbortSignalOption = optsArg && /\bsignal\s*[:},]/.test(optsArg.getText(sf));
+          if (!isOwnAbortSignal(node) && !hasAbortSignalOption) {
             abortAdds.push(node);
           }
         } else if (meth === "removeEventListener") {
           hasAbortRemove = true;
         }
       }
+    }
+    if (
+      (ts.isPropertyAccessExpression(node) &&
+        node.name.text === "removeEventListener" &&
+        sourceText.includes('"abort"')) ||
+      (ts.isPropertyAccessExpression(node) &&
+        node.name.text === "removeEventListener" &&
+        sourceText.includes("'abort'"))
+    ) {
+      hasAbortRemove = true;
     }
 
     // -----------------------------------------------------------------------
@@ -3153,7 +3165,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isPropertyAccessExpression(n.arguments[1]) &&
           n.arguments[1].name.text === "length" &&
           n.arguments[1].expression.getText(sf) === recv.getText(sf);
-        if (!isDeclaredInsideLoop && !isFullClear && !hasExitInSameBlock(n)) {
+        // Skip O(1) tail splices: `splice(-1, ...)` or `splice(arr.length - 1, ...)`
+        const idxArgText = n.arguments[0].getText(sf).trim();
+        const isTailSplice = idxArgText === "-1" || idxArgText === `${recv.getText(sf)}.length - 1`;
+        if (!isDeclaredInsideLoop && !isFullClear && !isTailSplice && !hasExitInSameBlock(n)) {
           push(
             "array-splice-in-loop",
             "high",
@@ -3905,6 +3920,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
 
       if (isLoopStmt(n)) {
+        // For `for..of`, the iterable expression executes ONCE before the loop, not per iteration.
+        if (ts.isForOfStatement(n)) {
+          scanDomCollections(n.expression, loopDepth);
+          scanDomCollections(n.statement, loopDepth + 1);
+          return;
+        }
         ts.forEachChild(n, (c) => scanDomCollections(c, loopDepth + 1));
         return;
       }
@@ -9806,6 +9827,45 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
       if (domParams.size === 0) return;
 
+      const expandoAliases = new Map(); // aliasVar -> `${objName}.${propName}`
+      const collectAliases = (n) => {
+        if (n !== fn && ts.isFunctionLike(n)) return;
+        if (
+          ts.isVariableDeclaration(n) &&
+          ts.isIdentifier(n.name) &&
+          n.initializer &&
+          ts.isPropertyAccessExpression(n.initializer) &&
+          ts.isIdentifier(n.initializer.expression) &&
+          domParams.has(n.initializer.expression.text) &&
+          EXPANDO_PROP_RE.test(n.initializer.name.text)
+        ) {
+          expandoAliases.set(
+            n.name.text,
+            `${n.initializer.expression.text}.${n.initializer.name.text}`,
+          );
+        }
+        ts.forEachChild(n, collectAliases);
+      };
+      collectAliases(fn.body);
+
+      const isGuardedWithAlias = (n, objName, propName) => {
+        if (isGuardedByPropCheck(n, objName, propName)) return true;
+        const full = `${objName}.${propName}`;
+        let cur = n.parent;
+        while (cur && !ts.isFunctionLike(cur)) {
+          if (ts.isIfStatement(cur)) {
+            const condText = cur.expression.getText(sf);
+            for (const [alias, target] of expandoAliases) {
+              if (target === full && new RegExp(`\\b${alias}\\b`).test(condText)) {
+                return true;
+              }
+            }
+          }
+          cur = cur.parent;
+        }
+        return false;
+      };
+
       const walk = (n) => {
         if (n !== fn && ts.isFunctionLike(n)) return;
         if (
@@ -9820,7 +9880,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ) {
           const objName = n.expression.left.expression.text;
           const propName = n.expression.left.name.text;
-          if (!isGuardedByPropCheck(n, objName, propName)) {
+          if (!isGuardedWithAlias(n, objName, propName)) {
             push(
               "unconditional-dom-expando-undefined-clear",
               "medium",
@@ -10751,8 +10811,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isCallExpression(node.expression) &&
         node.expression.arguments.length === 0 &&
         ts.isPropertyAccessExpression(node.expression.expression) &&
-        (node.expression.expression.name.text === "keys" ||
-          node.expression.expression.name.text === "values")
+        node.expression.expression.name.text === "keys"
       ) {
         const recv = node.expression.expression.expression;
         // Skip Object.keys()/Object.values() — those are plain objects, not Map/Set
@@ -11661,7 +11720,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // tuple per iteration on hot row-mapping and query-building paths. Use an indexed `for` loop.
   if (sourceText.includes(".entries()")) {
     const NON_ARRAY_RECV_RE =
-      /(?:^|_)(?:map|set|cache|headers|params|form|dict|store|registry|lookup|entries|buckets|counts|byId|byKey|byName)(?:$|_)/i;
+      /(?:^|[_.#])(?:map|set|cache|headers|params|searchParams|formData|form|cookies|dict|store|registry|lookup|entries|buckets|counts|byId|byKey|byName)(?:$|_)/i;
     const INDEX_VAR_RE = /^(?:i|j|k|idx|index|[a-z][a-zA-Z0-9]*Index)$/;
     const NON_ARRAY_TYPES = new Set([
       "Map",
@@ -17958,7 +18017,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (loopVar) {
             const bodyText = node.statement.getText(sf);
             const escVar = loopVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            if (new RegExp(`\\.includes\\s*\\(\\s*${escVar}\\s*\\)`).test(bodyText)) {
+            const incMatch = bodyText.match(
+              new RegExp(`([A-Za-z_$][\\w$.]*)\\.includes\\s*\\(\\s*${escVar}\\s*\\)`),
+            );
+            // Skip Array.prototype.includes on ALL_CAPS constant arrays or plural collection names
+            const incRecv = incMatch?.[1] ?? "";
+            const isArrayCollection =
+              /^[A-Z][A-Z0-9_]+$/.test(incRecv) ||
+              /(?:^|[._])(?:keys|items|list|arr|array|entries|modifiers|values|tags|names|ids|fields|props|attrs|tokens|nodes|elements|children|args|params|options|types|kinds|roles|events|handlers|results|errors|warnings)$/i.test(
+                incRecv,
+              );
+            if (incMatch && !isArrayCollection) {
               push(
                 "nested-string-includes-over-collection",
                 "high",
@@ -18791,7 +18860,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const bodyText = node.body.getText(sf);
         if (
           /\bfor\s*\([\s\S]*?\)\s*\{[\s\S]*?\+=\s*String\.fromCharCode\s*\(/.test(bodyText) &&
-          /\bbtoa\s*\(/.test(bodyText)
+          /\bbtoa\s*\(/.test(bodyText) &&
+          !/\.toString\s*\(\s*["']base64["']\s*\)/.test(bodyText)
         ) {
           push(
             "byte-loop-charcode-base64",
@@ -19256,6 +19326,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           /\boffset\s*\+=/i.test(bodyText) &&
           /\bawait\b[\s\S]*\boffset\b/.test(bodyText) &&
+          /(?:\bSELECT\s|\bLIMIT\s|\b(?:db|sql|prisma|drizzle|knex|query|findMany|fetchPage|listPage|paginate)\b)/i.test(
+            bodyText,
+          ) &&
           !/\bcursor\b/i.test(bodyText)
         ) {
           push(
@@ -21553,7 +21626,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isArrowFunction(node) ||
         ts.isMethodDeclaration(node);
       if (isFn && node.body) {
-        const clonedVars = new Set();
+        const clonedVarPos = new Map(); // varName -> earliest spread-clone pos
+        const recordClone = (name, pos) => {
+          const prev = clonedVarPos.get(name);
+          if (prev === undefined || pos < prev) clonedVarPos.set(name, pos);
+        };
         const findClones = (n) => {
           if (
             ts.isVariableDeclaration(n) &&
@@ -21562,7 +21639,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ts.isObjectLiteralExpression(n.initializer) &&
             n.initializer.properties.some((p) => ts.isSpreadAssignment(p))
           ) {
-            clonedVars.add(n.name.text);
+            recordClone(n.name.text, n.getStart(sf));
           }
           if (
             ts.isBinaryExpression(n) &&
@@ -21572,19 +21649,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ts.isObjectLiteralExpression(n.right) &&
             n.right.properties.some((p) => ts.isSpreadAssignment(p))
           ) {
-            clonedVars.add(n.left.text);
+            recordClone(n.left.text, n.getStart(sf));
           }
           ts.forEachChild(n, findClones);
         };
         findClones(node.body);
-        if (clonedVars.size > 0) {
+        if (clonedVarPos.size > 0) {
           const findDeletes = (n) => {
             if (
               ts.isDeleteExpression(n) &&
               (ts.isElementAccessExpression(n.expression) ||
                 ts.isPropertyAccessExpression(n.expression)) &&
               ts.isIdentifier(n.expression.expression) &&
-              clonedVars.has(n.expression.expression.text)
+              clonedVarPos.has(n.expression.expression.text) &&
+              n.getStart(sf) > clonedVarPos.get(n.expression.expression.text)
             ) {
               push(
                 "v8-delete-on-cloned-object-dict-mode",
@@ -21600,7 +21678,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               n.expression.name.text === "deleteProperty" &&
               n.arguments.length >= 2 &&
               ts.isIdentifier(n.arguments[0]) &&
-              clonedVars.has(n.arguments[0].text)
+              clonedVarPos.has(n.arguments[0].text) &&
+              n.getStart(sf) > clonedVarPos.get(n.arguments[0].text)
             ) {
               push(
                 "v8-delete-on-cloned-object-dict-mode",
@@ -21675,7 +21754,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /\bwritable\s*:\s*true\b/.test(descText) &&
           /\bvalue\b/.test(descText) &&
           !/\b(?:get|set)\b/.test(descText) &&
-          !parentText.includes("__proto__")
+          !/__proto__/i.test(parentText)
         ) {
           push(
             "v8-define-property-plain-data-in-loop",
@@ -21975,13 +22054,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isNumericLiteral(node.arguments[1]) &&
         node.arguments[1].text === "0"
       ) {
-        push(
-          "algo-insertion-splice-in-loop",
-          "high",
-          node,
-          "Inserting into an array with `.splice(idx, 0, item)` inside a loop shifts O(N) elements per insertion, degrading to O(k * N) / O(N^2).",
-          "Build the merged array in a single O(N + k) linear pass instead of mutating via `.splice(idx, 0, ...)` inside a loop.",
-        );
+        const recvText = node.expression.expression.getText(sf);
+        const idxText = node.arguments[0].getText(sf).trim();
+        const isTailInsert = idxText === "-1" || idxText === `${recvText}.length - 1`;
+        if (!isTailInsert) {
+          push(
+            "algo-insertion-splice-in-loop",
+            "high",
+            node,
+            "Inserting into an array with `.splice(idx, 0, item)` inside a loop shifts O(N) elements per insertion, degrading to O(k * N) / O(N^2).",
+            "Build the merged array in a single O(N + k) linear pass instead of mutating via `.splice(idx, 0, ...)` inside a loop.",
+          );
+        }
       }
       ts.forEachChild(node, (child) => scanInsertSpliceInLoop(child, nextInLoop));
     };
@@ -23851,7 +23935,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         /^(?:Number\.)?parseInt$/.test(node.expression.getText(sf)) &&
         node.arguments.length === 2 &&
         node.arguments[1].getText(sf) === "16" &&
-        node.arguments[0].getText(sf).includes(".slice(")
+        ts.isCallExpression(node.arguments[0]) &&
+        ts.isPropertyAccessExpression(node.arguments[0].expression) &&
+        node.arguments[0].expression.name.text === "slice" &&
+        node.arguments[0].arguments.length === 2
       ) {
         push(
           "hex-slice-parseint-in-loop",
@@ -24560,11 +24647,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // the entire string N times instead of a single compiled regex pass.
   // -------------------------------------------------------------------------
   if (sourceText.includes(".replaceAll(")) {
-    const scanReplaceAllLoop = (node, inLoop) => {
-      const nextInLoop =
-        inLoop || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+    const collectLoopLocals = (lp) => {
+      const locals = new Set();
+      const walkL = (n) => {
+        if (n !== lp && ts.isFunctionLike(n)) return;
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) locals.add(n.name.text);
+        ts.forEachChild(n, walkL);
+      };
+      walkL(lp.statement);
+      return locals;
+    };
+    const scanReplaceAllLoop = (node, loopLocalsStack) => {
+      const isLoop =
+        ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+      const nextStack = isLoop ? [...loopLocalsStack, collectLoopLocals(node)] : loopLocalsStack;
       if (
-        nextInLoop &&
+        nextStack.length > 0 &&
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         ts.isCallExpression(node.right) &&
@@ -24572,21 +24670,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.right.expression.name.text === "replaceAll" &&
         node.left.getText(sf) === node.right.expression.expression.getText(sf)
       ) {
-        push(
-          "chained-replaceall-in-loop",
-          "high",
-          node,
-          "`" +
-            node.left.getText(sf) +
-            " = " +
-            node.left.getText(sf) +
-            ".replaceAll(...)` inside a loop rescans and reallocates the entire string on every iteration.",
-          "Combine all token replacements into a single precompiled `/g` RegExp with a replacer callback (1 pass instead of N).",
-        );
+        const targetName = ts.isIdentifier(node.left) ? node.left.text : null;
+        const isFreshPerIteration =
+          targetName !== null && nextStack.some((set) => set.has(targetName));
+        if (!isFreshPerIteration) {
+          push(
+            "chained-replaceall-in-loop",
+            "high",
+            node,
+            "`" +
+              node.left.getText(sf) +
+              " = " +
+              node.left.getText(sf) +
+              ".replaceAll(...)` inside a loop rescans and reallocates the entire string on every iteration.",
+            "Combine all token replacements into a single precompiled `/g` RegExp with a replacer callback (1 pass instead of N).",
+          );
+        }
       }
-      ts.forEachChild(node, (c) => scanReplaceAllLoop(c, nextInLoop));
+      ts.forEachChild(node, (c) => scanReplaceAllLoop(c, nextStack));
     };
-    scanReplaceAllLoop(sf, false);
+    scanReplaceAllLoop(sf, []);
   }
 
   // -------------------------------------------------------------------------
@@ -26199,30 +26302,55 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // `for`/`while` loop writing one JSONL/text line per syscall.
   // -------------------------------------------------------------------------
   if (sourceText.includes("writeFileSync(") || sourceText.includes("appendFileSync(")) {
-    const scanWriteSyncPerLine = (node, inLoop) => {
-      const nextInLoop =
-        inLoop || ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node);
+    const scanWriteSyncPerLine = (node, loopVarsStack) => {
+      const isLoop =
+        ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node);
+      let nextStack = loopVarsStack;
+      if (isLoop) {
+        const lvars = new Set();
+        if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
+          for (const d of node.initializer.declarations) {
+            if (ts.isIdentifier(d.name)) lvars.add(d.name.text);
+          }
+        } else if (
+          ts.isForStatement(node) &&
+          node.initializer &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) {
+            if (ts.isIdentifier(d.name)) lvars.add(d.name.text);
+          }
+        }
+        nextStack = [...loopVarsStack, lvars];
+      }
       if (
-        nextInLoop &&
+        nextStack.length > 0 &&
         ts.isCallExpression(node) &&
         /^(?:fs\.)?(?:writeFileSync|appendFileSync)$/.test(node.expression.getText(sf)) &&
         node.arguments.length >= 2 &&
         (node.arguments[1].getText(sf).includes("JSON.stringify") ||
           node.arguments[1].getText(sf).includes("\\n"))
       ) {
-        push(
-          "write-syscall-per-line-in-loop",
-          "high",
-          node,
-          "`" +
-            node.expression.getText(sf) +
-            "(...)` inside a loop issues one blocking OS `write(2)` syscall per entry/line.",
-          "Join lines into buffered chunks (e.g., 256 KiB–1 MiB) and write once per chunk instead of once per line.",
-        );
+        // Skip writeFileSync writing a different file path per loop iteration
+        const pathArgText = node.arguments[0].getText(sf);
+        const isDistinctFilePerIter =
+          node.expression.getText(sf).endsWith("writeFileSync") &&
+          nextStack.some((set) => [...set].some((v) => new RegExp(`\\b${v}\\b`).test(pathArgText)));
+        if (!isDistinctFilePerIter) {
+          push(
+            "write-syscall-per-line-in-loop",
+            "high",
+            node,
+            "`" +
+              node.expression.getText(sf) +
+              "(...)` inside a loop issues one blocking OS `write(2)` syscall per entry/line.",
+            "Join lines into buffered chunks (e.g., 256 KiB–1 MiB) and write once per chunk instead of once per line.",
+          );
+        }
       }
-      ts.forEachChild(node, (c) => scanWriteSyncPerLine(c, nextInLoop));
+      ts.forEachChild(node, (c) => scanWriteSyncPerLine(c, nextStack));
     };
-    scanWriteSyncPerLine(sf, false);
+    scanWriteSyncPerLine(sf, []);
   }
 
   // -------------------------------------------------------------------------

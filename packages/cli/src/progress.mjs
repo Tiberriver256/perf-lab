@@ -140,7 +140,7 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
 
     endStatic(report) {
       const { totalFindings, bySeverity, totalMs } = report.summary;
-      const sevSummary = `critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}`;
+      const sevSummary = `critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}, low=${bySeverity.low}`;
       writeLine(
         `  ${c.green("✓")} Static pass done in ${c.bold(formatDuration(totalMs))} — ${c.bold(String(totalFindings))} findings (${sevSummary})`,
       );

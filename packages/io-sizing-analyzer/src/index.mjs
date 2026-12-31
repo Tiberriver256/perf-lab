@@ -99,15 +99,22 @@ export function analyzeIoSizing(options) {
       }
 
       // 2. Unbounded readFile / readFileSync / response.text() followed by slice/subarray/max-size rejection
-      // Skip /proc/ reads and tiny thumbnail helpers
+      // Skip /proc/ reads and tiny thumbnail helpers; require slice/length check on the SAME read variable.
       if (!/\/proc\/|qlmanage|thumbnail/i.test(fnText)) {
+        const readAssign = fnText.match(
+          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:[A-Za-z_$][\w$.]*\.)?(?:readFile|readFileSync|text)\s*\(/,
+        );
         const hasUnboundedRead = /\b(readFile|readFileSync)\s*\(|\bresponse\.text\s*\(/.test(
           fnText,
         );
-        const hasPostReadCap =
-          /\.(slice|subarray)\s*\(|\.length\s*>\s*[A-Z0-9_]{3,}|\.length\s*<=\s*[A-Z0-9_]{3,}/.test(
-            fnText,
-          );
+        const readVar = readAssign?.[1] ?? null;
+        const hasPostReadCap = readVar
+          ? new RegExp(
+              `\\b${readVar}\\.(?:slice|subarray)\\s*\\(|\\b${readVar}\\.length\\s*(?:>|<=)\\s*[A-Z0-9_]{3,}`,
+            ).test(fnText)
+          : /(?:readFileSync?|response\.text)\([^)]*\)(?:\.toString\([^)]*\))?\.(?:slice|subarray)\s*\(/.test(
+              fnText,
+            );
         const hasPreStatCap = /\b(stat|statSync|fstat|content-length)\b/i.test(fnText);
         if (hasUnboundedRead && hasPostReadCap && !hasPreStatCap) {
           findings.push({

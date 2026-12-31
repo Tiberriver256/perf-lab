@@ -804,3 +804,129 @@ export function Shortcut({ ensureReadings }) {
     },
   );
 });
+
+test("0.72.1 Blind Batch 1 FPs (Svelte, React, Hono, Prettier)", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "blind-batch1-fp-repro" }),
+      "src/svelte.js": `import fs from "node:fs";
+export function render(ctx, keys) {
+  return keys.map((key) => ctx.lookup.get(key)?.stack ?? "");
+}
+export function hasExist(result, target) {
+  for (const exist of result.values()) {
+    if (exist === target) return true;
+  }
+  return false;
+}
+export function clearEvent(dom) {
+  const event = dom.__e;
+  if (event !== undefined) {
+    dom.__e = undefined;
+  }
+}
+export function tailSplice(items, extra) {
+  for (const x of extra) {
+    items.splice(items.length - 1, 0, x);
+    items.splice(-1, 1, x);
+  }
+}
+export function writeTypes(dir, names) {
+  for (const name of names) {
+    fs.writeFileSync(\`\${dir}/\${name}.d.ts\`, "export {};\\n");
+  }
+}
+export function parseCssEscape(seqs) {
+  const out = [];
+  for (const seq of seqs) out.push(parseInt(seq.slice(1), 16));
+  return out;
+}
+export function toBase64(bytes) {
+  if (globalThis.Buffer) return globalThis.Buffer.from(bytes).toString("base64");
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+const EVENT_MODIFIERS = ["once", "passive"];
+export function checkMods(nodes) {
+  for (const n of nodes) {
+    for (const mod of n.mods) {
+      if (!EVENT_MODIFIERS.includes(mod)) return false;
+    }
+  }
+  return true;
+}
+`,
+      "src/react.js": `import { readFileSync } from "node:fs";
+import { execSync } from "node:child_process";
+const __PROTO__ = "__proto__";
+export function assignProp(resolved, key, val) {
+  if (key === __PROTO__) {
+    Object.defineProperty(resolved, key, { value: val, enumerable: true, writable: true, configurable: true });
+  } else {
+    resolved[key] = val;
+  }
+}
+export function attachAbort(signal, controller, onAbort) {
+  signal.addEventListener("abort", onAbort, { signal: controller.signal });
+}
+export function cloneStyles(doc) {
+  const tags = [];
+  for (const linkTag of doc.getElementsByTagName("link")) {
+    tags.push(linkTag);
+  }
+  return tags;
+}
+export function deployInfo(root) {
+  const file = readFileSync(root + "/now.json");
+  const json = JSON.parse(file);
+  const commit = execSync("git rev-parse HEAD").toString().trim().slice(0, 7);
+  return { alias: json.alias[0], commit };
+}
+`,
+      "src/hono.js": `export async function digestStream(reader, CHUNK_SIZE) {
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    let offset = 0;
+    while (offset < value.byteLength) {
+      offset += CHUNK_SIZE;
+    }
+  }
+}
+export function copyHeaders(res) {
+  const out = [];
+  for (const [k, v] of res.headers.entries()) out.push([k, v]);
+  return out;
+}
+`,
+      "src/prettier.js": `export function escapeHtml(components) {
+  for (let i = 0; i < components.length; i++) {
+    let component = components[i];
+    component = component.replaceAll(/<\\/(?=script\\b)/gi, "<\\\\/");
+    components[i] = component;
+  }
+}
+export function parseAngular(parseMethod, text) {
+  let node = parseMethod(text);
+  delete node.comments;
+  if (node.type !== "Chain") {
+    node = { ...node, type: "Chain" };
+  }
+  return node;
+}
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: ["loopback-detours", "io-sizing", "commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}`),
+        [],
+        `Expected 0 false positives across Blind Batch 1 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
