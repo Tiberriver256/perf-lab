@@ -23813,6 +23813,386 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanHexSliceParseInt(sf, 0);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 345: unconsumed-fetch-response-body (Unscoped W6 BB #1:
+  // apps/web/src/landing/endpoints.ts:328-332, apps/telemetry/src/backends.ts)
+  // Flags bare `await fetch(...)` (or `await fetch(...).catch(...)`) whose
+  // Response body is completely discarded without `.body?.cancel()` or reading.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("fetch(")) {
+    const scanUnconsumedFetch = (node) => {
+      if (ts.isExpressionStatement(node) && ts.isAwaitExpression(node.expression)) {
+        let expr = node.expression.expression;
+        if (
+          ts.isCallExpression(expr) &&
+          ts.isPropertyAccessExpression(expr.expression) &&
+          expr.expression.name.text === "catch"
+        ) {
+          expr = expr.expression.expression;
+        }
+        if (
+          ts.isCallExpression(expr) &&
+          ts.isIdentifier(expr.expression) &&
+          expr.expression.text === "fetch"
+        ) {
+          push(
+            "unconsumed-fetch-response-body",
+            "high",
+            node,
+            "`await fetch(...)` discards the returned `Response` without consuming or cancelling `response.body`, leaking connection slots (fatal under Cloudflare Workers' 6-connection limit).",
+            "Consume the body or call `await res.body?.cancel()` in a `finally` block (e.g. `await fetch(...).then((r) => r.body?.cancel())`).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnconsumedFetch);
+    };
+    scanUnconsumedFetch(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 346: char-loop-slice-prefix-check (Unscoped W6 BB #3:
+  // apps/app/src/components/ui/markdown-local-file-link-normalize.ts:369-388)
+  // Flags `str.slice(i, i + k) === ...` / `!== ...` inside a loop (20-60M
+  // short string allocations; use `str.startsWith(..., i)` or `indexOf`).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".slice(")) {
+    const scanCharLoopSlicePrefix = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForStatement(node) || ts.isWhileStatement(node) || ts.isDoStatement(node);
+      if (
+        nextInLoop &&
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
+      ) {
+        const leftText = node.left.getText(sf);
+        if (
+          /\.slice\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*\1\s*\+\s*(?:\d+|[A-Za-z_$][\w$.]*\.length)\s*\)$/.test(
+            leftText,
+          )
+        ) {
+          push(
+            "char-loop-slice-prefix-check",
+            "high",
+            node,
+            "`str.slice(i, i + len) === ...` inside a character loop allocates a substring on every iteration.",
+            "Use zero-allocation `str.startsWith(target, i)` (or jump directly with `str.indexOf(target, i)`).",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanCharLoopSlicePrefix(c, nextInLoop));
+    };
+    scanCharLoopSlicePrefix(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 347: sqlite-like-escape-prefix-scan (Unscoped W6 BB #6:
+  // packages/db/src/data/plugin-storage.ts:56-68)
+  // Flags SQL `LIKE ... ESCAPE '\\'` prefix queries on indexed key columns
+  // where SQLite cannot perform a B-tree range seek.
+  // -------------------------------------------------------------------------
+  if (/\bLIKE\b/i.test(sourceText) && /\bESCAPE\b/i.test(sourceText)) {
+    const scanLikeEscape = (node) => {
+      if (
+        ts.isStringLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateExpression(node)
+      ) {
+        const raw = node.getText(sf);
+        if (/\bLIKE\b[\s\S]{1,80}\bESCAPE\s*['"]\\+['"]/i.test(raw)) {
+          push(
+            "sqlite-like-escape-prefix-scan",
+            "medium",
+            node,
+            "SQLite `LIKE ? ESCAPE '\\'` cannot use a standard B-tree index range seek on TEXT primary keys, forcing a full partition scan.",
+            "Use a binary range predicate (`key >= prefix AND key < prefixUpperBound`) so SQLite seeks directly into the B-tree index.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanLikeEscape);
+    };
+    scanLikeEscape(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 348: db-read-before-memory-cache-fallback (Unscoped W6 BB #6:
+  // plugins/browser-automation/server.ts:119-126)
+  // Flags `const record = ... await ...get(...); ... return cache.get(id) ?? record;`
+  // where the in-memory cache is checked AFTER awaiting a DB/KV read.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".get(") && sourceText.includes("??")) {
+    const scanDbBeforeCache = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body &&
+        ts.isBlock(node.body)
+      ) {
+        const stmts = node.body.statements;
+        let dbVar = null;
+        let dbStmt = null;
+        for (const st of stmts) {
+          const text = st.getText(sf);
+          const m = text.match(
+            /^(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=[\s\S]*\bawait\b[\s\S]*\.get\s*\(/,
+          );
+          if (m) {
+            dbVar = m[1];
+            dbStmt = st;
+          } else if (
+            dbVar &&
+            ts.isReturnStatement(st) &&
+            st.expression &&
+            new RegExp(`\\.get\\s*\\([^)]+\\)\\s*\\?\\?\\s*${dbVar}\\b`).test(
+              st.expression.getText(sf),
+            )
+          ) {
+            push(
+              "db-read-before-memory-cache-fallback",
+              "high",
+              dbStmt,
+              "In-memory cache lookup (`cache.get(id) ?? " +
+                dbVar +
+                "`) runs AFTER awaiting a DB/KV read, discarding the DB query result on every cache hit.",
+              "Check the in-memory cache first and return immediately on hit before querying the database/KV store.",
+            );
+            break;
+          }
+        }
+      }
+      ts.forEachChild(node, scanDbBeforeCache);
+    };
+    scanDbBeforeCache(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 349: dom-parser-from-schema-in-loop (Unscoped W6 BB #7:
+  // plugins/docs/markdown-blocks.ts:23-35, 300x ProseMirror schema compiles)
+  // Flags `DOMParser.fromSchema(...)` called inside a loop or `.forEach`/`.map`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("DOMParser.fromSchema(")) {
+    const scanDomParserLoop = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        (ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          (node.expression.name.text === "forEach" || node.expression.name.text === "map"));
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        node.expression.getText(sf) === "DOMParser.fromSchema"
+      ) {
+        push(
+          "dom-parser-from-schema-in-loop",
+          "high",
+          node,
+          "`DOMParser.fromSchema(schema)` compiles ProseMirror's entire schema parse-rule table on every iteration.",
+          "Hoist `const parser = DOMParser.fromSchema(schema)` outside the loop (or cache it in a `WeakMap<Schema, DOMParser>`).",
+        );
+      }
+      ts.forEachChild(node, (c) => scanDomParserLoop(c, nextInLoop));
+    };
+    scanDomParserLoop(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 350: map-spread-push-in-loop (Unscoped W6 BB #7:
+  // plugins/docs/markdown-blocks.ts:142-146, O(N^2) spread in Map grouping)
+  // Flags `map.set(k, [...(map.get(k) ?? []), item])` inside a loop/callback.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".set(") && sourceText.includes(".get(") && sourceText.includes("...")) {
+    const scanMapSpreadPush = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        (ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          (node.expression.name.text === "forEach" ||
+            node.expression.name.text === "map" ||
+            node.expression.name.text === "reduce"));
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "set" &&
+        node.arguments.length === 2 &&
+        ts.isArrayLiteralExpression(node.arguments[1])
+      ) {
+        const mapName = node.expression.expression.getText(sf);
+        const valText = node.arguments[1].getText(sf);
+        if (valText.includes("...(") && valText.includes(`${mapName}.get(`)) {
+          push(
+            "map-spread-push-in-loop",
+            "high",
+            node,
+            "`" +
+              mapName +
+              ".set(k, [...(" +
+              mapName +
+              ".get(k) ?? []), item])` copies the entire group array on every insertion (O(N^2) when grouping items).",
+            "Mutate the group array in-place: `let list = map.get(k); if (!list) { list = []; map.set(k, list); } list.push(item);`.",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanMapSpreadPush(c, nextInLoop));
+    };
+    scanMapSpreadPush(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 351: buffer-from-literal-in-loop (Unscoped W6 BB #9:
+  // plugins/git/host/git.ts:95, 100k-300k Buffer.from([0]) allocs per cmd)
+  // Flags `Buffer.from([0])` (or any constant numeric byte array) allocated
+  // inside a `for`/`while` loop instead of hoisted to a module constant.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Buffer.from([")) {
+    const scanBufferLiteralLoop = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        node.expression.getText(sf) === "Buffer.from" &&
+        node.arguments.length === 1 &&
+        ts.isArrayLiteralExpression(node.arguments[0]) &&
+        node.arguments[0].elements.length > 0 &&
+        node.arguments[0].elements.every((el) => ts.isNumericLiteral(el))
+      ) {
+        push(
+          "buffer-from-literal-in-loop",
+          "medium",
+          node,
+          "`" +
+            node.getText(sf) +
+            "` allocates a new heap `Buffer` for a constant byte sequence on every loop iteration.",
+          "Hoist the constant `Buffer` (e.g. `const NUL_BYTE = Buffer.from([0]);`) to module scope.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanBufferLiteralLoop(c, nextInLoop));
+    };
+    scanBufferLiteralLoop(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 352: regex-exec-on-remaining-slice-in-loop (Unscoped W6 BB #10:
+  // plugins/inline-vis/assets.ts:345, 400 MB quadratic html.slice(end))
+  // Flags `new RegExp(...).exec(str.slice(pos))` or `re.exec(str.slice(pos))`
+  // inside a `for`/`while` loop (O(T * N) tail-copying).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".exec(") && sourceText.includes(".slice(")) {
+    const scanRegexExecSliceLoop = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "exec" &&
+        node.arguments.length === 1 &&
+        ts.isCallExpression(node.arguments[0]) &&
+        ts.isPropertyAccessExpression(node.arguments[0].expression) &&
+        node.arguments[0].expression.name.text === "slice" &&
+        node.arguments[0].arguments.length === 1
+      ) {
+        push(
+          "regex-exec-on-remaining-slice-in-loop",
+          "high",
+          node,
+          "`.exec(str.slice(pos))` inside a loop copies the entire remaining string tail on every match (O(T * N) memory & CPU).",
+          "Use a precompiled global/sticky `RegExp` and set `regex.lastIndex = pos` directly before calling `regex.exec(str)`.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanRegexExecSliceLoop(c, nextInLoop));
+    };
+    scanRegexExecSliceLoop(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 353: fixed-cap-map-without-eviction (Unscoped W6 Kinloom #5:
+  // packages/worker/src/adapters/d1/sqlHelpers.ts:52-66)
+  // Flags `if (cache.size < LIMIT) { cache.set(k, v); }` with no `else` and
+  // no `.delete(` in the enclosing function (cache freezes permanently).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".size <") && sourceText.includes(".set(")) {
+    const scanFixedCapNoEvict = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\bif\s*\(\s*([A-Za-z_$][\w$]*)\.size\s*<\s*[A-Za-z0-9_$]+\s*\)\s*\{\s*\1\.set\s*\(/.test(
+            bodyText,
+          ) &&
+          !bodyText.includes(".delete(") &&
+          !bodyText.includes(".clear(")
+        ) {
+          push(
+            "fixed-cap-map-without-eviction",
+            "medium",
+            node,
+            "`if (cache.size < LIMIT) { cache.set(...); }` without eviction permanently freezes the cache on the first `LIMIT` cold keys.",
+            "Implement LRU eviction (`if (cache.size >= LIMIT) cache.delete(cache.keys().next().value)`) and promote hits.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanFixedCapNoEvict);
+    };
+    scanFixedCapNoEvict(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 354: map-json-stringify-join-slice-short (Unscoped W6 Pi #3:
+  // packages/coding-agent/src/core/tools/render-utils.ts:107-108, 263x)
+  // Flags `.map(... JSON.stringify(...) ...).join(...)` followed by
+  // `.slice(0, ...)` serializing arbitrarily large values for a short preview.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("JSON.stringify(") &&
+    sourceText.includes(".join(") &&
+    sourceText.includes(".slice(0,")
+  ) {
+    const scanMapStringifyJoinSlice = (node) => {
+      if (ts.isBlock(node)) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const stText = stmts[i].getText(sf);
+          const m = stText.match(
+            /^(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=[\s\S]*\.map\s*\([\s\S]*JSON\.stringify\s*\([\s\S]*\.join\s*\(/,
+          );
+          if (m) {
+            const nextText = stmts[i + 1].getText(sf);
+            if (new RegExp(`\\b${m[1]}\\.slice\\s*\\(\\s*0\\s*,`).test(nextText)) {
+              push(
+                "map-json-stringify-join-slice-short",
+                "high",
+                stmts[i],
+                "`.map(... JSON.stringify(...) ...).join(...)` serializes every entry completely before `" +
+                  m[1] +
+                  ".slice(0, ...)` keeps only a short preview.",
+                "Use a bounded preview formatter that stops accumulating once the preview character budget is reached.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanMapStringifyJoinSlice);
+    };
+    scanMapStringifyJoinSlice(sf);
+  }
+
   return findings;
 }
 

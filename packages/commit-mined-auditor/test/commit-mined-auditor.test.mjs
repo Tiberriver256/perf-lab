@@ -7520,3 +7520,162 @@ export function hexToBytesGood(hex: string) {
     },
   );
 });
+
+test("Unscoped Wave 6 rules (345-354): Worker body leaks, char slices, LIKE ESCAPE, and hot loops", () => {
+  withTempRepo(
+    {
+      "w6-bad.ts": `
+export async function trackClick(url: string, payload: unknown) {
+  await fetch(url, { method: "POST", body: JSON.stringify(payload) }).catch(() => {});
+}
+
+export function scanLinks(value: string) {
+  let hits = 0;
+  for (let i = 0; i < value.length; i++) {
+    if (value.slice(i, i + 2) === "](") hits++;
+  }
+  return hits;
+}
+
+export function listByPrefix(db: any, prefix: string) {
+  return db.prepare("SELECT key FROM plugin_kv WHERE key LIKE ? ESCAPE '\\\\'").all(prefix + "%");
+}
+
+export async function getOwned(kv: any, active: Map<string, any>, id: string) {
+  const record = await kv.get(id);
+  return active.get(id) ?? record;
+}
+
+export function parseBlocks(DOMParser: any, schema: any, blocks: HTMLElement[]) {
+  return blocks.map((b) => DOMParser.fromSchema(schema).parse(b));
+}
+
+export function groupNodes(nodes: Array<{ k: string; v: number }>) {
+  const reusable = new Map<string, number[]>();
+  nodes.forEach((n) => {
+    reusable.set(n.k, [...(reusable.get(n.k) ?? []), n.v]);
+  });
+  return reusable;
+}
+
+export function joinRecords(records: Buffer[]) {
+  const out: Buffer[] = [];
+  for (const r of records) {
+    out.push(r, Buffer.from([0]));
+  }
+  return out;
+}
+
+export function scanRawTags(html: string, tags: Array<{ el: string; end: number }>) {
+  const ends: number[] = [];
+  for (const t of tags) {
+    const close = new RegExp(\`</\${t.el}\\\\s*>\`, "i").exec(html.slice(t.end));
+    ends.push(close ? t.end + close.index : html.length);
+  }
+  return ends;
+}
+
+export function getPrepared(cache: Map<string, any>, db: any, sql: string) {
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    if (cache.size < 64) {
+      cache.set(sql, stmt);
+    }
+  }
+  return stmt;
+}
+
+export function previewArgs(entries: Array<[string, unknown]>) {
+  const pairs = entries.map(([k, v]) => \`\${k}=\${JSON.stringify(v)}\`).join(" ");
+  return pairs.length > 100 ? pairs.slice(0, 97) + "..." : pairs;
+}
+`,
+      "w6-good.ts": `
+export async function trackClickGood(url: string, payload: unknown) {
+  const res = await fetch(url, { method: "POST", body: JSON.stringify(payload) });
+  await res.body?.cancel();
+}
+
+export function scanLinksGood(value: string) {
+  let hits = 0;
+  for (let i = 0; i < value.length; i++) {
+    if (value.startsWith("](", i)) hits++;
+  }
+  return hits;
+}
+
+export async function getOwnedGood(kv: any, active: Map<string, any>, id: string) {
+  const cached = active.get(id);
+  if (cached) return cached;
+  return await kv.get(id);
+}
+
+export function parseBlocksGood(DOMParser: any, schema: any, blocks: HTMLElement[]) {
+  const parser = DOMParser.fromSchema(schema);
+  return blocks.map((b) => parser.parse(b));
+}
+
+export function groupNodesGood(nodes: Array<{ k: string; v: number }>) {
+  const reusable = new Map<string, number[]>();
+  nodes.forEach((n) => {
+    let list = reusable.get(n.k);
+    if (!list) {
+      list = [];
+      reusable.set(n.k, list);
+    }
+    list.push(n.v);
+  });
+  return reusable;
+}
+
+const NUL_BYTE = Buffer.from([0]);
+export function joinRecordsGood(records: Buffer[]) {
+  const out: Buffer[] = [];
+  for (const r of records) {
+    out.push(r, NUL_BYTE);
+  }
+  return out;
+}
+
+export function getPreparedGood(cache: Map<string, any>, db: any, sql: string) {
+  let stmt = cache.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    if (cache.size >= 64) {
+      cache.delete(cache.keys().next().value);
+    }
+    cache.set(sql, stmt);
+  }
+  return stmt;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("w6-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("w6-good."));
+      for (const expected of [
+        "unconsumed-fetch-response-body",
+        "char-loop-slice-prefix-check",
+        "sqlite-like-escape-prefix-scan",
+        "db-read-before-memory-cache-fallback",
+        "dom-parser-from-schema-in-loop",
+        "map-spread-push-in-loop",
+        "buffer-from-literal-in-loop",
+        "regex-exec-on-remaining-slice-in-loop",
+        "fixed-cap-map-without-eviction",
+        "map-json-stringify-join-slice-short",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed w6-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
