@@ -99,6 +99,7 @@ const NODE_BUILTINS = new Set([
 
 const workspaceCache = new Map();
 const tsconfigPathsCache = new Map();
+const packageImportsCache = new Map();
 
 function loadTsconfigPathsForDir(startDir, repoRoot) {
   const absStart = path.resolve(startDir);
@@ -652,6 +653,73 @@ function resolveWorkspacePackageEntry(pkgInfo, subpath, platform = "node") {
   return null;
 }
 
+function findNearestPackageImports(startDir, repoRoot) {
+  if (!startDir) return null;
+  const absStart = path.resolve(startDir);
+  if (packageImportsCache.has(absStart)) {
+    return packageImportsCache.get(absStart);
+  }
+  const stopDir = repoRoot ? path.resolve(repoRoot) : null;
+  const visited = [];
+  let cur = absStart;
+  let found = null;
+  while (true) {
+    if (packageImportsCache.has(cur)) {
+      found = packageImportsCache.get(cur);
+      break;
+    }
+    visited.push(cur);
+    const pkgPath = path.join(cur, "package.json");
+    if (fileExists(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+        if (pkg && typeof pkg.imports === "object" && pkg.imports !== null) {
+          found = { dir: cur, imports: pkg.imports };
+        }
+      } catch {
+        // ignore invalid package.json
+      }
+      break;
+    }
+    if (stopDir && cur === stopDir) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  for (const d of visited) {
+    packageImportsCache.set(d, found);
+  }
+  return found;
+}
+
+function resolvePackageSubpathImport(specifier, resolveDir, repoRoot, platform = "node") {
+  if (!specifier.startsWith("#") || !resolveDir) return null;
+  const info = findNearestPackageImports(resolveDir, repoRoot);
+  if (!info) return null;
+  const { dir, imports } = info;
+  if (Object.prototype.hasOwnProperty.call(imports, specifier)) {
+    const target = pickExportTarget(imports[specifier], platform);
+    if (target && target.startsWith(".")) {
+      const resolved = resolveDistToSrc(dir, target);
+      if (resolved) return resolved;
+    }
+  }
+  for (const [pattern, val] of Object.entries(imports)) {
+    if (!pattern.includes("*")) continue;
+    const [prefix, suffix] = pattern.split("*");
+    if (specifier.startsWith(prefix) && specifier.endsWith(suffix)) {
+      const matched = specifier.slice(prefix.length, specifier.length - suffix.length);
+      const target = pickExportTarget(val, platform);
+      if (target && target.startsWith(".")) {
+        const substituted = target.replace("*", matched);
+        const resolved = resolveDistToSrc(dir, substituted);
+        if (resolved) return resolved;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Resolve a module specifier (relative or monorepo workspace package) to an absolute file path.
  * Returns `null` if the specifier is a Node builtin or external npm package.
@@ -663,6 +731,12 @@ export function resolveWorkspaceSpecifier(
 ) {
   if (!specifier || NODE_BUILTINS.has(specifier) || specifier.startsWith("node:")) {
     return null;
+  }
+
+  // Node.js package.json `imports` subpath alias (e.g. `#compiler/builders`)
+  if (specifier.startsWith("#") && resolveDir) {
+    const subpathResolved = resolvePackageSubpathImport(specifier, resolveDir, repoRoot, platform);
+    if (subpathResolved) return subpathResolved;
   }
 
   // Relative import
@@ -2027,7 +2101,7 @@ export function createWorkspaceModuleLoader({
 
   function getFallbackUninstalledModule(spec, err, root) {
     if (
-      err?.code !== "MODULE_NOT_FOUND" ||
+      (err?.code !== "MODULE_NOT_FOUND" && err?.code !== "ERR_MODULE_NOT_FOUND") ||
       !spec ||
       spec.startsWith("/") ||
       spec.startsWith("node:") ||

@@ -701,8 +701,32 @@ async function runTargetsInWorkerPool({
   }
   signal?.addEventListener("abort", onAbort, { once: true });
 
+  const workerExecArgv = [];
+  for (let i = 0; i < process.execArgv.length; i++) {
+    const arg = process.execArgv[i];
+    if (
+      arg === "--input-type" ||
+      arg === "-e" ||
+      arg === "--eval" ||
+      arg === "-p" ||
+      arg === "--print"
+    ) {
+      i++;
+      continue;
+    }
+    if (
+      arg.startsWith("--input-type=") ||
+      arg.startsWith("--eval=") ||
+      arg.startsWith("--print=")
+    ) {
+      continue;
+    }
+    workerExecArgv.push(arg);
+  }
+
   const spawnWorker = () => {
     const w = fork(WORKER_PATH, [], {
+      execArgv: workerExecArgv,
       stdio: ["ignore", "ignore", "ignore", "ipc"],
     });
     activeWorkers.add(w);
