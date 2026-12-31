@@ -52,7 +52,7 @@ A **zero-execution** static analyzer that transpiles JS/TS/TSX files and feeds t
 
 ```bash
 # Via unified CLI
-perf-lab /path/to/repo --fast --only v8-bytecode
+perf-lab /path/to/repo --only v8-bytecode
 
 # Standalone (in-repo)
 pnpm v8-bytecode-scan -- --root /path/to/repo --include src

@@ -27,18 +27,18 @@ npx @tiberriver256/perf-lab [rootDir] [options]
 
 ### Symbolic Profiling (JS/TS)
 
-| Flag                       | Default        | Description                                                       |
-| -------------------------- | -------------- | ----------------------------------------------------------------- |
-| `--no-symbolic` / `--fast` | off            | Skip symbolic profiling (static + bytecode only)                  |
-| `--symbolic`               | on             | Explicitly enable symbolic profiling                              |
-| `--symbolic-only`          | off            | Run only symbolic profiling (skip static analyzers)               |
-| `--symbolic-max <n>`       | `0` (all)      | Maximum candidate exports to symbolically profile                 |
-| `--symbolic-all`           | on             | Profile all non-trivial candidate exports (`--symbolic-max 0`)    |
-| `--include-trivial`        | off            | Include trivial exports without loops/HOFs/recursion/awaits       |
-| `--include-scripts`        | off            | Include `scripts/` and CLI command entrypoints in symbolic sweeps |
-| `--concurrency <n>`        | `min(4, cpus)` | Worker processes for parallel symbolic profiling                  |
-| `--symbolic-timeout <ms>`  | `5000`         | Per-target symbolic profiling timeout in milliseconds             |
-| `--symbolic-large-n <n>`   | `200`          | Target `N` for latency projection                                 |
+| Flag                      | Default        | Description                                                       |
+| ------------------------- | -------------- | ----------------------------------------------------------------- |
+| `--no-symbolic`           | off            | Skip symbolic profiling (static + bytecode only)                  |
+| `--symbolic`              | on             | Explicitly enable symbolic profiling                              |
+| `--symbolic-only`         | off            | Run only symbolic profiling (skip static analyzers)               |
+| `--symbolic-max <n>`      | `0` (all)      | Maximum candidate exports to symbolically profile                 |
+| `--symbolic-all`          | on             | Profile all non-trivial candidate exports (`--symbolic-max 0`)    |
+| `--include-trivial`       | off            | Include trivial exports without loops/HOFs/recursion/awaits       |
+| `--include-scripts`       | off            | Include `scripts/` and CLI command entrypoints in symbolic sweeps |
+| `--concurrency <n>`       | `min(4, cpus)` | Worker processes for parallel symbolic profiling                  |
+| `--symbolic-timeout <ms>` | `5000`         | Per-target symbolic profiling timeout in milliseconds             |
+| `--symbolic-large-n <n>`  | `200`          | Target `N` for latency projection                                 |
 
 ### .NET / C# Sidecar
 
@@ -125,7 +125,7 @@ jobs:
           node-version: 22
       - name: Run perf-lab with baseline gate
         run: |
-          npx @tiberriver256/perf-lab . --fast \
+          npx @tiberriver256/perf-lab . \
             --baseline .perf-lab-baseline.json \
             --fail-on high \
             --format sarif \

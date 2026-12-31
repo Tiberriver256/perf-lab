@@ -64,15 +64,12 @@ flowchart LR
 # Run full scan (static + V8 bytecode + hotspot-prioritized symbolic profiling)
 npx @tiberriver256/perf-lab /path/to/repo
 
-# Fast scan (static + V8 bytecode only; skips symbolic profiling)
-npx @tiberriver256/perf-lab /path/to/repo --fast
-
 # Focus on React or backend/context-switch analyzers
 npx @tiberriver256/perf-lab /path/to/repo --react-only
 npx @tiberriver256/perf-lab /path/to/repo --context-only
 
 # Run only the 166+ commit-mined zero-FP rules
-npx @tiberriver256/perf-lab /path/to/repo --fast --only commit-mined
+npx @tiberriver256/perf-lab /path/to/repo --only commit-mined
 
 # List all 30 registered analyzers
 npx @tiberriver256/perf-lab --list
@@ -99,13 +96,13 @@ perf-lab /path/to/dotnet-repo --dotnet-only \
 
 ```bash
 # 1. Snapshot existing findings once
-perf-lab . --fast --write-baseline .perf-lab-baseline.json
+perf-lab . --write-baseline .perf-lab-baseline.json
 
 # 2. Fail CI only on NEW high/critical regressions
-perf-lab . --fast --baseline .perf-lab-baseline.json --fail-on high
+perf-lab . --baseline .perf-lab-baseline.json --fail-on high
 
 # 3. Export SARIF 2.1.0 for GitHub Code Scanning
-perf-lab . --fast --format sarif --out perf-lab.sarif
+perf-lab . --format sarif --out perf-lab.sarif
 
 # 4. Generate a GitHub-ready Markdown audit report
 perf-lab . --format markdown --out perf-report.md

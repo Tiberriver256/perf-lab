@@ -69,7 +69,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--no-dotnet-il") opts.dotnetIl = false;
   else if (a === "--dotnet-il") opts.dotnetIl = true;
   else if (a === "--dotnet-symbolic") opts.dotnetSymbolic = true;
-  else if (a === "--no-symbolic" || a === "--fast") opts.symbolic = false;
+  else if (a === "--no-symbolic") opts.symbolic = false;
   else if (a === "--symbolic") opts.symbolic = true;
   else if (a === "--symbolic-only") {
     opts.symbolic = true;
@@ -116,7 +116,7 @@ Options:
   --dotnet-assembly <path>  Explicit compiled .dll assembly for IL / symbolic passes (repeatable)
   --no-dotnet-il            Skip .NET IL bytecode analysis
   --dotnet-symbolic         Enable .NET reflection CPU & GC allocation scaling profiler
-  --no-symbolic, --fast     Skip JS/TS symbolic profiling (static + bytecode only)
+  --no-symbolic             Skip JS/TS symbolic profiling (static + bytecode only)
   --symbolic-only           Run only symbolic profiling (skip static analyzers)
   --symbolic-max <n>        Max candidate exports to symbolically profile (default: 0 = all)
   --symbolic-all            Profile all non-trivial candidate exports (default; same as --symbolic-max 0)

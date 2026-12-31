@@ -65,7 +65,7 @@ stateDiagram-v2
    ```bash
    perf-lab /path/to/target-repo --format json --out /tmp/target-scan.json
    ```
-   - For **TS/JS repos**: use `--fast` for an initial static + V8 bytecode baseline
+   - For **TS/JS repos**: run the full unified scan (or `--no-symbolic` if isolating static + V8 bytecode first)
      (<15s), then run the symbolic pass to expose synthesis, bundling, or TypeChecker
      blind spots.
    - For **.NET/C# repos**: `perf-lab` auto-detects `.sln`/`.slnx`/`.csproj`/`.cs`
