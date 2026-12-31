@@ -16270,6 +16270,420 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanUrlInCallback(sf);
   }
 
+  /**
+   * Rule 172: dynamic-import-already-static (VS Code #354652, extensionsWorkbenchService.ts)
+   * Flags `import("<spec>")` when the same file already has a value-level (non-`import type`)
+   * static `import` of the exact same relative specifier. Dynamic `import()` of an already-bundled
+   * module provides zero code-splitting benefit while forcing bundlers (esbuild/Rollup/webpack)
+   * to wrap the module and its transitive dependencies in lazy module initializers.
+   */
+  if (sourceText.includes("import(")) {
+    const staticValueSpecs = new Set();
+    for (const stmt of sf.statements) {
+      if (
+        ts.isImportDeclaration(stmt) &&
+        ts.isStringLiteral(stmt.moduleSpecifier) &&
+        (!stmt.importClause || !stmt.importClause.isTypeOnly)
+      ) {
+        const named = stmt.importClause?.namedBindings;
+        if (
+          stmt.importClause &&
+          !stmt.importClause.name &&
+          named &&
+          ts.isNamedImports(named) &&
+          named.elements.length > 0 &&
+          named.elements.every((el) => el.isTypeOnly)
+        ) {
+          continue;
+        }
+        staticValueSpecs.add(stmt.moduleSpecifier.text);
+      }
+    }
+    if (staticValueSpecs.size > 0) {
+      const scanDupDynamicImport = (node) => {
+        if (
+          ts.isCallExpression(node) &&
+          node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          node.arguments.length >= 1 &&
+          ts.isStringLiteral(node.arguments[0]) &&
+          node.arguments[0].text.startsWith(".") &&
+          staticValueSpecs.has(node.arguments[0].text)
+        ) {
+          const spec = node.arguments[0].text;
+          push(
+            "dynamic-import-already-static",
+            "medium",
+            node,
+            `Dynamic \`import('${spec}')\` targets a module already statically imported in this file, forcing bundlers to wrap it in lazy initializers without code-splitting.`,
+            "Import the needed symbol from the existing static `import` declaration instead of calling `import(...)` dynamically.",
+          );
+        }
+        ts.forEachChild(node, scanDupDynamicImport);
+      };
+      scanDupDynamicImport(sf);
+    }
+  }
+
+  /**
+   * Rule 173: spread-collections-in-for-of (VS Code #352153, baseWatcher.ts)
+   * Flags `for (const x of [...a, ...b])` where an array literal spreads 2+ collections solely
+   * to iterate them in a single `for...of` loop (without mutating the spread sources inside
+   * the loop body). Spreading multiple Maps/Sets/arrays allocates a temporary combined array
+   * on every call.
+   */
+  if (sourceText.includes("...")) {
+    const MUTATING_COLLECTION_METHODS = new Set([
+      "delete",
+      "set",
+      "add",
+      "clear",
+      "push",
+      "pop",
+      "splice",
+      "shift",
+      "unshift",
+    ]);
+    const scanSpreadForOf = (node, inLoop) => {
+      const isLoopNode =
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+
+      if (
+        ts.isForOfStatement(node) &&
+        ts.isArrayLiteralExpression(node.expression) &&
+        node.expression.elements.length >= 2 &&
+        node.expression.elements.every((el) => ts.isSpreadElement(el))
+      ) {
+        let hasHeavyCollectionSpread = inLoop;
+        const sourceRoots = new Set();
+        for (const el of node.expression.elements) {
+          let expr = el.expression;
+          if (
+            ts.isCallExpression(expr) &&
+            ts.isPropertyAccessExpression(expr.expression) &&
+            /^(?:values|keys|entries)$/.test(expr.expression.name.text)
+          ) {
+            hasHeavyCollectionSpread = true;
+            expr = expr.expression.expression;
+          }
+          const txt = expr.getText(sf);
+          if (txt.startsWith("this.")) {
+            hasHeavyCollectionSpread = true;
+          }
+          sourceRoots.add(txt);
+        }
+        if (hasHeavyCollectionSpread) {
+          let mutatesSource = false;
+          const checkMutation = (sub) => {
+            if (mutatesSource) return;
+            if (
+              ts.isCallExpression(sub) &&
+              ts.isPropertyAccessExpression(sub.expression) &&
+              MUTATING_COLLECTION_METHODS.has(sub.expression.name.text) &&
+              sourceRoots.has(sub.expression.expression.getText(sf))
+            ) {
+              mutatesSource = true;
+              return;
+            }
+            ts.forEachChild(sub, checkMutation);
+          };
+          checkMutation(node.statement);
+          if (!mutatesSource) {
+            push(
+              "spread-collections-in-for-of",
+              "medium",
+              node.expression,
+              `\`for (... of ${node.expression.getText(sf)})\` allocates a temporary combined array on every call just to iterate multiple collections.`,
+              "Iterate each collection sequentially (`for (const coll of [a, b]) for (const item of coll)`) to avoid intermediate array allocation.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, (child) => scanSpreadForOf(child, inLoop || isLoopNode));
+    };
+    scanSpreadForOf(sf, false);
+  }
+
+  /**
+   * Rule 174: eager-snapshot-before-debounced-trigger (VS Code #352153, baseWatcher.ts)
+   * Flags building a local array from `this.<field>` inside a loop immediately before passing
+   * that array to a debounced/delayed scheduler (`.trigger(...)`, `.schedule(...)`, or
+   * `setTimeout(...)`) when the array is only consumed inside that delayed callback. During
+   * event bursts, every coalesced trigger allocates and retains a wasted snapshot array.
+   */
+  if (/\b(?:trigger|schedule|debounce|setTimeout)\s*\(/.test(sourceText)) {
+    const SCHEDULER_RECV_RE = /(?:delayer|debouncer|throttler|scheduler|timer)/i;
+    const scanEagerDebouncedSnapshot = (node) => {
+      if (ts.isBlock(node) && node.statements.length >= 2) {
+        const localArrays = new Map();
+        for (let i = 0; i < node.statements.length; i++) {
+          const stmt = node.statements[i];
+          if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+              if (
+                ts.isIdentifier(decl.name) &&
+                decl.initializer &&
+                ts.isArrayLiteralExpression(decl.initializer) &&
+                decl.initializer.elements.length === 0
+              ) {
+                localArrays.set(decl.name.text, {
+                  declStmtIndex: i,
+                  populatedFromThisLoop: false,
+                  usedOutsideTrigger: false,
+                  node: decl,
+                });
+              }
+            }
+          }
+        }
+        if (localArrays.size > 0) {
+          for (let i = 0; i < node.statements.length; i++) {
+            const stmt = node.statements[i];
+            if (
+              ts.isForOfStatement(stmt) ||
+              ts.isForStatement(stmt) ||
+              ts.isForInStatement(stmt) ||
+              ts.isWhileStatement(stmt)
+            ) {
+              const stmtText = stmt.getText(sf);
+              if (stmtText.includes("this.")) {
+                for (const [name, info] of localArrays) {
+                  if (
+                    i > info.declStmtIndex &&
+                    new RegExp(`\\b${name}\\.push\\s*\\(`).test(stmtText)
+                  ) {
+                    info.populatedFromThisLoop = true;
+                    info.loopStmtIndex = i;
+                  }
+                }
+              }
+            }
+          }
+          for (const [name, info] of localArrays) {
+            if (!info.populatedFromThisLoop) continue;
+            const identRe = new RegExp(`\\b${name}\\b`);
+            let triggerCallNode = null;
+            for (let i = info.declStmtIndex + 1; i < node.statements.length; i++) {
+              if (i === info.loopStmtIndex) continue;
+              const stmt = node.statements[i];
+              const stmtText = stmt.getText(sf);
+              if (!identRe.test(stmtText)) continue;
+              let matchedTrigger = null;
+              const findTrigger = (sub) => {
+                if (matchedTrigger) return;
+                if (ts.isCallExpression(sub)) {
+                  const isSchedMethod =
+                    ts.isPropertyAccessExpression(sub.expression) &&
+                    /^(?:trigger|schedule|debounce)$/.test(sub.expression.name.text) &&
+                    SCHEDULER_RECV_RE.test(sub.expression.expression.getText(sf));
+                  const isSetTimeout =
+                    ts.isIdentifier(sub.expression) && sub.expression.text === "setTimeout";
+                  if (
+                    (isSchedMethod || isSetTimeout) &&
+                    sub.arguments.length >= 1 &&
+                    (ts.isArrowFunction(sub.arguments[0]) ||
+                      ts.isFunctionExpression(sub.arguments[0])) &&
+                    identRe.test(sub.arguments[0].getText(sf))
+                  ) {
+                    matchedTrigger = sub;
+                    return;
+                  }
+                }
+                ts.forEachChild(sub, findTrigger);
+              };
+              findTrigger(stmt);
+              if (matchedTrigger && !triggerCallNode) {
+                triggerCallNode = matchedTrigger;
+              } else {
+                info.usedOutsideTrigger = true;
+                break;
+              }
+            }
+            if (triggerCallNode && !info.usedOutsideTrigger) {
+              push(
+                "eager-snapshot-before-debounced-trigger",
+                "medium",
+                triggerCallNode,
+                `Snapshot array \`${name}\` is built eagerly from \`this.*\` before a debounced/delayed callback, allocating and retaining wasted copies during event bursts.`,
+                "Compute the filtered/collected array lazily inside the delayed callback so coalesced burst triggers pay the allocation cost once.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanEagerDebouncedSnapshot);
+    };
+    scanEagerDebouncedSnapshot(sf);
+  }
+
+  /**
+   * Rule 175: config-inspect-in-render-or-loop (VS Code #352186, accessibilityService.ts / editorConfiguration.ts)
+   * Flags calling `.inspect("literal.key")` or `.getValue("literal.key")` on a configuration
+   * service receiver with a constant string literal key inside a loop or hot render/layout
+   * method. Multi-scope configuration resolution should be hoisted outside loops or cached
+   * and updated via `onDidChangeConfiguration`.
+   */
+  if (/\.(?:inspect|getValue)\s*\(/.test(sourceText) && /config/i.test(sourceText)) {
+    const HOT_RENDER_METHOD_RE =
+      /^(?:render|doRender|renderElement|renderNode|renderRow|renderBody|paint|draw|layout|updateScreenReaderContent|onRender)\b/;
+    const scanConfigInHotPath = (node, inLoop, inRenderMethod) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+
+      let nextInRender = inRenderMethod;
+      if (
+        (ts.isMethodDeclaration(node) || ts.isFunctionDeclaration(node)) &&
+        node.name &&
+        ts.isIdentifier(node.name) &&
+        HOT_RENDER_METHOD_RE.test(node.name.text)
+      ) {
+        nextInRender = true;
+      }
+
+      if (
+        (inLoop || inRenderMethod) &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "inspect" || node.expression.name.text === "getValue") &&
+        node.arguments.length >= 1 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        /config/i.test(node.expression.expression.getText(sf))
+      ) {
+        const hasDynamicSecondArg =
+          node.arguments.length >= 2 && !ts.isStringLiteral(node.arguments[1]);
+        if (!hasDynamicSecondArg) {
+          const where = inLoop ? "inside a loop" : "inside a render/layout method";
+          push(
+            "config-inspect-in-render-or-loop",
+            "medium",
+            node,
+            `\`${node.expression.getText(sf)}('${node.arguments[0].text}')\` resolves configuration ${where} with a constant key.`,
+            "Hoist constant configuration lookups outside loops or cache the resolved value and update it on configuration change events.",
+          );
+        }
+      }
+
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        LOOP_HOFS.has(node.expression.name.text)
+      ) {
+        scanConfigInHotPath(node.expression, inLoop, nextInRender);
+        for (const arg of node.arguments) {
+          const isCb = ts.isArrowFunction(arg) || ts.isFunctionExpression(arg);
+          scanConfigInHotPath(arg, isCb ? true : inLoop, nextInRender);
+        }
+        return;
+      }
+
+      ts.forEachChild(node, (child) => scanConfigInHotPath(child, nextInLoop, nextInRender));
+    };
+    scanConfigInHotPath(sf, false, false);
+  }
+
+  /**
+   * Rule 176: inflight-map-entry-missing-finally-delete (VS Code #353803 extHostTreeViews.ts & #354025 extHostTunnelService.ts)
+   * Flags a `try { ... } finally { ... }` block where an instance `Map` (`this.<map>.set(key, ...)`)
+   * records an in-flight request/token/controller immediately before or inside `try`, and the
+   * `finally` block disposes a token/resource (`.dispose()`, `.abort()`, `.release()`) without
+   * ever deleting from that `Map` in `finally` or anywhere in the enclosing method.
+   */
+  if (sourceText.includes("finally") && sourceText.includes(".set(")) {
+    const FINALLY_CLEANUP_RE = /\.(?:dispose|abort|release|close)\s*\(/;
+    const scanInflightMapLeak = (node) => {
+      if (
+        (ts.isMethodDeclaration(node) ||
+          ts.isFunctionDeclaration(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isFunctionExpression(node)) &&
+        node.body &&
+        ts.isBlock(node.body)
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (bodyText.includes("finally") && bodyText.includes(".set(")) {
+          const stmts = node.body.statements;
+          const setMapsBeforeTry = new Map();
+          for (const stmt of stmts) {
+            if (ts.isTryStatement(stmt) && stmt.finallyBlock) {
+              const finallyText = stmt.finallyBlock.getText(sf);
+              if (!FINALLY_CLEANUP_RE.test(finallyText)) continue;
+              const candidateMaps = new Map(setMapsBeforeTry);
+              const collectSets = (sub) => {
+                if (
+                  ts.isCallExpression(sub) &&
+                  ts.isPropertyAccessExpression(sub.expression) &&
+                  sub.expression.name.text === "set" &&
+                  sub.arguments.length >= 2 &&
+                  ts.isPropertyAccessExpression(sub.expression.expression) &&
+                  sub.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+                ) {
+                  const mapName = sub.expression.expression.getText(sf);
+                  if (
+                    /(?:token|request|fetch|inflight|inFlight|pending|active|cts|cancel)/i.test(
+                      mapName,
+                    )
+                  ) {
+                    candidateMaps.set(mapName, sub);
+                  }
+                }
+                ts.forEachChild(sub, collectSets);
+              };
+              collectSets(stmt.tryBlock);
+
+              for (const [mapName, setNode] of candidateMaps) {
+                const escaped = mapName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                const hasDeleteOrClear = new RegExp(
+                  `${escaped}\\.(?:delete|clear|deleteAndDispose|clearAndDisposeAll)\\s*\\(`,
+                ).test(bodyText);
+                if (!hasDeleteOrClear) {
+                  push(
+                    "inflight-map-entry-missing-finally-delete",
+                    "high",
+                    setNode,
+                    `\`${mapName}.set(...)\` tracks an in-flight token/request across a \`try/finally\` block whose \`finally\` disposes resources without deleting the map entry.`,
+                    `Delete the entry from \`${mapName}\` inside \`finally\` (guarding with identity check if newer requests can overwrite the same key) to prevent unbounded map growth.`,
+                  );
+                }
+              }
+            } else {
+              const collectTopSets = (sub) => {
+                if (
+                  ts.isCallExpression(sub) &&
+                  ts.isPropertyAccessExpression(sub.expression) &&
+                  sub.expression.name.text === "set" &&
+                  sub.arguments.length >= 2 &&
+                  ts.isPropertyAccessExpression(sub.expression.expression) &&
+                  sub.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+                ) {
+                  const mapName = sub.expression.expression.getText(sf);
+                  if (
+                    /(?:token|request|fetch|inflight|inFlight|pending|active|cts|cancel)/i.test(
+                      mapName,
+                    )
+                  ) {
+                    setMapsBeforeTry.set(mapName, sub);
+                  }
+                }
+                ts.forEachChild(sub, collectTopSets);
+              };
+              collectTopSets(stmt);
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanInflightMapLeak);
+    };
+    scanInflightMapLeak(sf);
+  }
+
   return findings;
 }
 

@@ -4740,3 +4740,171 @@ export function buildUrlsGood(paths: string[], base: string): string[] {
     },
   );
 });
+
+test("detects VS Code extensions/files/editor-mined patterns (Rules 172-176) with zero false positives on fixed code", () => {
+  withTempRepo(
+    {
+      "vscode-ext-files-bad.ts": `
+import { ExtensionAction } from "./extensionsActions.js";
+
+// Rule 172: dynamic-import-already-static (VS Code #354652)
+async function promptInstallFailureBad() {
+  const { PromptExtensionInstallFailureAction } = await import("./extensionsActions.js");
+  return [ExtensionAction, PromptExtensionInstallFailureAction];
+}
+
+// Rule 173 & 174: spread-collections-in-for-of & eager-snapshot-before-debounced-trigger (VS Code #352153)
+class BaseWatcherBad {
+  private readonly nonCorrelated = new Map<number, string>();
+  private readonly correlated = new Map<number, string>();
+  private readonly suspended = new Set<number>();
+  private readonly updateWatchersDelayer = { trigger: (fn: () => void, _ms: number) => fn() };
+
+  updateWatchers(delayed: boolean) {
+    const active: string[] = [];
+    for (const [id, req] of [...this.nonCorrelated, ...this.correlated]) {
+      if (!this.suspended.has(id)) {
+        active.push(req);
+      }
+    }
+    return this.updateWatchersDelayer.trigger(() => this.doWatch(active), delayed ? 100 : 0);
+  }
+
+  doWatch(_reqs: string[]) {}
+}
+
+// Rule 175: config-inspect-in-render-or-loop (VS Code #352186)
+class EditorScreenReaderBad {
+  constructor(private readonly configurationService: { inspect(k: string): unknown; getValue(k: string): unknown }) {}
+
+  renderElement(items: string[]) {
+    const cfg = this.configurationService.inspect("editor.accessibilitySupport");
+    for (let i = 0; i < items.length; i++) {
+      const enabled = this.configurationService.getValue("editor.wordWrap");
+      if (enabled && cfg) items[i] = items[i];
+    }
+  }
+}
+
+// Rule 176: inflight-map-entry-missing-finally-delete (VS Code #353803 / #354025)
+class TreeViewFetcherBad {
+  private readonly _childrenFetchTokens = new Map<string, number>();
+  private _counter = 0;
+
+  async getChildren(fetchKey: string, load: () => Promise<string[]>) {
+    const cts = { dispose() {} };
+    const reqId = ++this._counter;
+    this._childrenFetchTokens.set(fetchKey, reqId);
+    try {
+      return await load();
+    } finally {
+      cts.dispose();
+    }
+  }
+}
+
+export { promptInstallFailureBad, BaseWatcherBad, EditorScreenReaderBad, TreeViewFetcherBad };
+`,
+      "vscode-ext-files-good.ts": `
+import { ExtensionAction, PromptExtensionInstallFailureAction } from "./extensionsActions.js";
+import type { LazyOnlyType } from "./lazyOnly.js";
+import { readFile } from "node:fs/promises";
+
+// Rule 172 fixed: static import reused; type-only import + dynamic import allowed; node:* builtin allowed
+async function promptInstallFailureGood(): Promise<unknown[]> {
+  const lazyMod = await import("./lazyOnly.js");
+  const { stat } = await import("node:fs/promises");
+  const _t: LazyOnlyType | null = null;
+  return [ExtensionAction, PromptExtensionInstallFailureAction, lazyMod, readFile, stat, _t];
+}
+
+// Rule 173 & 174 fixed: iterate collections sequentially inside delayed callback; mutating snapshot allowed
+class BaseWatcherGood {
+  private readonly nonCorrelated = new Map<number, string>();
+  private readonly correlated = new Map<number, string>();
+  private readonly suspended = new Set<number>();
+  private readonly updateWatchersDelayer = { trigger: (fn: () => void, _ms: number) => fn() };
+
+  updateWatchers(delayed: boolean) {
+    return this.updateWatchersDelayer.trigger(() => this.doWatch(this.getActive()), delayed ? 100 : 0);
+  }
+
+  private getActive(): string[] {
+    const active: string[] = [];
+    for (const map of [this.nonCorrelated, this.correlated]) {
+      for (const [id, req] of map) {
+        if (!this.suspended.has(id)) {
+          active.push(req);
+        }
+      }
+    }
+    return active;
+  }
+
+  clearAll() {
+    for (const [id] of [...this.nonCorrelated, ...this.correlated]) {
+      this.nonCorrelated.delete(id);
+      this.correlated.delete(id);
+    }
+  }
+
+  doWatch(_reqs: string[]) {}
+}
+
+// Rule 175 fixed: read config outside render/loop, or pass dynamic scope resource
+class EditorScreenReaderGood {
+  private cachedSupport: unknown;
+  constructor(private readonly configurationService: { inspect(k: string): unknown; getValue(k: string, scope?: unknown): unknown }) {
+    this.cachedSupport = this.configurationService.inspect("editor.accessibilitySupport");
+  }
+
+  renderElement(items: Array<{ uri: string }>) {
+    const wrap = this.cachedSupport;
+    for (let i = 0; i < items.length; i++) {
+      const scoped = this.configurationService.getValue("editor.wordWrap", items[i].uri);
+      if (wrap && scoped) items[i] = items[i];
+    }
+  }
+}
+
+// Rule 176 fixed: delete entry in finally with request identity check
+class TreeViewFetcherGood {
+  private readonly _childrenFetchTokens = new Map<string, number>();
+  private _counter = 0;
+
+  async getChildren(fetchKey: string, load: () => Promise<string[]>) {
+    const cts = { dispose() {} };
+    const reqId = ++this._counter;
+    this._childrenFetchTokens.set(fetchKey, reqId);
+    try {
+      return await load();
+    } finally {
+      if (this._childrenFetchTokens.get(fetchKey) === reqId) {
+        this._childrenFetchTokens.delete(fetchKey);
+      }
+      cts.dispose();
+    }
+  }
+}
+
+export { promptInstallFailureGood, BaseWatcherGood, EditorScreenReaderGood, TreeViewFetcherGood };
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.includes("vscode-ext-files-bad."));
+      const goodFindings = res.findings.filter((f) => f.file.includes("vscode-ext-files-good."));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("dynamic-import-already-static"), true);
+      assert.equal(rules.has("spread-collections-in-for-of"), true);
+      assert.equal(rules.has("eager-snapshot-before-debounced-trigger"), true);
+      assert.equal(rules.has("config-inspect-in-render-or-loop"), true);
+      assert.equal(rules.has("inflight-map-entry-missing-finally-delete"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
