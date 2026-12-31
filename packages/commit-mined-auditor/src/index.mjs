@@ -265,7 +265,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ) {
           const lhs = stmt.expression.left.getText(sf);
           const rhs = stmt.expression.right.getText(sf);
-          if (/(?:buf|buffer|pending|partial|remainder|lineBuf|chunkBuf|acc)/i.test(lhs)) {
+          if (
+            /(?:buf|buffer|pending|partial|remainder|lineBuf|chunkBuf|acc|aggregate)/i.test(lhs)
+          ) {
             appendedBuf = lhs;
             appendedChunk = rhs;
             appendStmt = stmt;
@@ -285,7 +287,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const singleArgIndexOf = new RegExp(
           `${escapedBuf}\\.indexOf\\(\\s*["'\`]\\\\n(?:\\\\n)?["'\`]\\s*\\)`,
         );
-        const fullSplit = new RegExp(`${escapedBuf}\\.split\\(\\s*["'\`]\\\\r?\\\\n["'\`]`);
+        const fullSplit = new RegExp(`${escapedBuf}\\.split\\(\\s*["'\`](?:\\\\r)?\\\\n["'\`]`);
         if (singleArgIndexOf.test(trailingText) || fullSplit.test(trailingText)) {
           push(
             "stream-buffer-rescan",
@@ -6444,6 +6446,357 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ts.forEachChild(n, (c) => scanLocalObjectCreate(c, nextVars));
     };
     scanLocalObjectCreate(sf, null);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 85: array-from-iterator-short-circuit (trpc/trpc #8234 f322de5a)
+  // Flags `Array.from(map.values()).every(cb)` / `[...set.keys()].some(cb)`
+  // / `.find(cb)` / `.findIndex(cb)` that materialize an entire Map/Set
+  // iterator into a temporary Array only to run a short-circuiting predicate.
+  // Skips callbacks that mutate the underlying collection (where a snapshot
+  // array is intentionally required).
+  // -------------------------------------------------------------------------
+  {
+    const SHORT_CIRCUIT_METHODS = new Set(["every", "some", "find", "findIndex"]);
+    const ITER_METHODS = new Set(["values", "keys", "entries"]);
+    const MUTATING_METHODS = new Set(["delete", "clear", "set", "add"]);
+
+    const getIteratorSourceName = (expr) => {
+      // Array.from(x.values())
+      if (
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        ts.isIdentifier(expr.expression.expression) &&
+        expr.expression.expression.text === "Array" &&
+        expr.expression.name.text === "from" &&
+        expr.arguments.length === 1
+      ) {
+        const arg = expr.arguments[0];
+        if (
+          ts.isCallExpression(arg) &&
+          arg.arguments.length === 0 &&
+          ts.isPropertyAccessExpression(arg.expression) &&
+          ITER_METHODS.has(arg.expression.name.text)
+        ) {
+          return {
+            receiverText: arg.expression.expression.getText(sf),
+            iterMethod: arg.expression.name.text,
+            form: "Array.from",
+          };
+        }
+      }
+      // [...x.values()]
+      if (
+        ts.isArrayLiteralExpression(expr) &&
+        expr.elements.length === 1 &&
+        ts.isSpreadElement(expr.elements[0])
+      ) {
+        const spreadExpr = expr.elements[0].expression;
+        if (
+          ts.isCallExpression(spreadExpr) &&
+          spreadExpr.arguments.length === 0 &&
+          ts.isPropertyAccessExpression(spreadExpr.expression) &&
+          ITER_METHODS.has(spreadExpr.expression.name.text)
+        ) {
+          return {
+            receiverText: spreadExpr.expression.expression.getText(sf),
+            iterMethod: spreadExpr.expression.name.text,
+            form: "spread",
+          };
+        }
+      }
+      return null;
+    };
+
+    const callbackMutatesReceiver = (cb, receiverText) => {
+      let mutates = false;
+      const walkCb = (n) => {
+        if (mutates) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          MUTATING_METHODS.has(n.expression.name.text) &&
+          n.expression.expression.getText(sf) === receiverText
+        ) {
+          mutates = true;
+          return;
+        }
+        ts.forEachChild(n, walkCb);
+      };
+      walkCb(cb);
+      return mutates;
+    };
+
+    const scanIteratorShortCircuit = (n) => {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        SHORT_CIRCUIT_METHODS.has(n.expression.name.text) &&
+        n.arguments.length >= 1
+      ) {
+        const iterInfo = getIteratorSourceName(n.expression.expression);
+        if (iterInfo && !callbackMutatesReceiver(n.arguments[0], iterInfo.receiverText)) {
+          const method = n.expression.name.text;
+          push(
+            "array-from-iterator-short-circuit",
+            "medium",
+            n,
+            `${iterInfo.form === "Array.from" ? "Array.from" : "Array spread"} materializes all elements of \`${iterInfo.receiverText}.${iterInfo.iterMethod}()\` into a temporary array before calling short-circuiting \`.${method}()\`.`,
+            `Iterate \`${iterInfo.receiverText}.${iterInfo.iterMethod}()\` directly with a \`for...of\` loop (or maintain an O(1) counter) to short-circuit with zero array allocation.`,
+          );
+        }
+      }
+      ts.forEachChild(n, scanIteratorShortCircuit);
+    };
+    scanIteratorShortCircuit(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 86: promise-race-outer-promise-in-loop (trpc/trpc ws.ts / sse.ts / Unpromise)
+  // Flags `Promise.race([...])` or `Promise.any([...])` inside a loop where an
+  // array element is a Promise identifier declared OUTSIDE the loop and never
+  // reassigned inside it. Each iteration attaches a permanent `.then()`/`.catch()`
+  // reaction to the long-lived promise that cannot be GC'd until it settles.
+  // -------------------------------------------------------------------------
+  {
+    const isLoopNode = (n) =>
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n) ||
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n);
+
+    const collectDeclaredNamesInSubtree = (root, stopAtNestedFn = true) => {
+      const names = new Set();
+      const walk = (n) => {
+        if (stopAtNestedFn && n !== root && ts.isFunctionLike(n)) return;
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+          names.add(n.name.text);
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(root);
+      return names;
+    };
+
+    const isReassignedInSubtree = (root, identName) => {
+      let reassigned = false;
+      const walk = (n) => {
+        if (reassigned) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(n.left) &&
+          n.left.text === identName
+        ) {
+          reassigned = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(root);
+      return reassigned;
+    };
+
+    const scanPromiseRaceLoop = (n, outerDecls, activeLoop) => {
+      let nextOuter = outerDecls;
+      if (ts.isFunctionLike(n)) {
+        nextOuter = new Set(outerDecls);
+        for (const p of n.parameters) {
+          if (ts.isIdentifier(p.name)) nextOuter.add(p.name.text);
+        }
+        // Reset activeLoop across nested function boundaries
+        ts.forEachChild(n, (c) => scanPromiseRaceLoop(c, nextOuter, null));
+        return;
+      }
+      if (ts.isBlock(n) && !activeLoop) {
+        nextOuter = new Set(outerDecls);
+        for (const stmt of n.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(d.name)) nextOuter.add(d.name.text);
+            }
+          }
+        }
+      }
+      if (isLoopNode(n)) {
+        const loopLocalDecls = collectDeclaredNamesInSubtree(n);
+        const loopMeta = { node: n, outerDecls: nextOuter, localDecls: loopLocalDecls };
+        ts.forEachChild(n, (c) => scanPromiseRaceLoop(c, nextOuter, loopMeta));
+        return;
+      }
+      if (
+        activeLoop &&
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Promise" &&
+        (n.expression.name.text === "race" || n.expression.name.text === "any") &&
+        n.arguments.length >= 1 &&
+        ts.isArrayLiteralExpression(n.arguments[0])
+      ) {
+        for (const el of n.arguments[0].elements) {
+          if (!ts.isIdentifier(el)) continue;
+          const name = el.text;
+          if (
+            activeLoop.outerDecls.has(name) &&
+            !activeLoop.localDecls.has(name) &&
+            !isReassignedInSubtree(activeLoop.node, name)
+          ) {
+            push(
+              "promise-race-outer-promise-in-loop",
+              "high",
+              n,
+              `\`Promise.${n.expression.name.text}([..., ${name}])\` inside a loop attaches a new \`.then()\`/\`.catch()\` handler to outer promise \`${name}\` on every iteration, leaking memory until \`${name}\` settles.`,
+              `Use an unsubscribe-capable race helper (e.g. \`Unpromise.race\`), attach an \`AbortSignal\` listener cleaned up per iteration, or settle via a single reusable deferred.`,
+            );
+            break;
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanPromiseRaceLoop(c, nextOuter, activeLoop));
+    };
+    scanPromiseRaceLoop(sf, new Set(), null);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 87: abort-listener-after-await (trpc/trpc #8296 f5394450)
+  // Flags registering `signal.addEventListener("abort", ...)` or
+  // `signal.onabort = ...` AFTER an `await` inside an `async` function when
+  // the signal was already in scope before the `await` and there is no
+  // `.aborted` / `throwIfAborted` check in the function (so an abort that
+  // fires during the `await` is permanently missed, leaking resources).
+  // -------------------------------------------------------------------------
+  {
+    const getRootIdent = (expr) => {
+      let cur = expr;
+      while (ts.isPropertyAccessExpression(cur)) cur = cur.expression;
+      return ts.isIdentifier(cur) ? cur.text : null;
+    };
+
+    const getAbortRegistrationTarget = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "addEventListener" &&
+        node.arguments.length >= 2
+      ) {
+        const arg0 = node.arguments[0];
+        if (
+          (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) &&
+          arg0.text === "abort"
+        ) {
+          return {
+            node,
+            targetText: node.expression.expression.getText(sf),
+            root: getRootIdent(node.expression.expression),
+          };
+        }
+      }
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        node.left.name.text === "onabort" &&
+        node.right.kind !== ts.SyntaxKind.NullKeyword &&
+        !(ts.isIdentifier(node.right) && node.right.text === "undefined")
+      ) {
+        return {
+          node,
+          targetText: node.left.expression.getText(sf),
+          root: getRootIdent(node.left.expression),
+        };
+      }
+      return null;
+    };
+
+    const checkAsyncFnForPostAwaitAbort = (fn) => {
+      if (!fn.body || !ts.isBlock(fn.body)) return;
+      const isAsync = Boolean(fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+      if (!isAsync) return;
+
+      let firstAwaitPos = Infinity;
+      let hasAbortedGuard = false;
+      const postAwaitDecls = new Set();
+      const abortRegs = [];
+
+      const scanBody = (n) => {
+        if (n !== fn.body && ts.isFunctionLike(n)) return;
+        if (ts.isAwaitExpression(n) && n.pos < firstAwaitPos) {
+          firstAwaitPos = n.pos;
+        }
+        if (
+          ts.isPropertyAccessExpression(n) &&
+          (n.name.text === "aborted" || n.name.text === "throwIfAborted")
+        ) {
+          hasAbortedGuard = true;
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          /(?:throwIfAborted|isAborted|checkAbort|stoppedByAbort|assertNotAborted)/i.test(
+            n.expression.text,
+          )
+        ) {
+          hasAbortedGuard = true;
+        }
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.pos > firstAwaitPos) {
+          postAwaitDecls.add(n.name.text);
+        }
+        const reg = getAbortRegistrationTarget(n);
+        if (reg) abortRegs.push(reg);
+        ts.forEachChild(n, scanBody);
+      };
+      scanBody(fn.body);
+
+      if (firstAwaitPos === Infinity || hasAbortedGuard || abortRegs.length === 0) return;
+      for (const reg of abortRegs) {
+        if (reg.node.pos <= firstAwaitPos) continue;
+        if (reg.root && postAwaitDecls.has(reg.root)) continue;
+        push(
+          "abort-listener-after-await",
+          "high",
+          reg.node,
+          `Abort listener registered on \`${reg.targetText}\` after an \`await\` with no \`.aborted\` guard — if the signal aborts during the \`await\`, the listener never fires and the resource leaks.`,
+          `Register the abort listener (or check \`${reg.targetText}.aborted\`) before the first \`await\`, and re-check \`${reg.targetText}.aborted\` immediately after awaiting.`,
+        );
+      }
+    };
+
+    const walkAsyncFns = (n) => {
+      if (ts.isFunctionLike(n)) checkAsyncFnForPostAwaitAbort(n);
+      ts.forEachChild(n, walkAsyncFns);
+    };
+    walkAsyncFns(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 88: discarded-array-map (trpc/trpc #7704 b135fde4)
+  // Flags `.map(fn)` called as a standalone ExpressionStatement whose newly
+  // allocated return Array is immediately discarded.
+  // -------------------------------------------------------------------------
+  {
+    const scanDiscardedMap = (n) => {
+      if (
+        ts.isExpressionStatement(n) &&
+        ts.isCallExpression(n.expression) &&
+        ts.isPropertyAccessExpression(n.expression.expression) &&
+        n.expression.expression.name.text === "map" &&
+        n.expression.arguments.length >= 1 &&
+        (ts.isArrowFunction(n.expression.arguments[0]) ||
+          ts.isFunctionExpression(n.expression.arguments[0]))
+      ) {
+        push(
+          "discarded-array-map",
+          "medium",
+          n,
+          `\`${n.expression.expression.getText(sf)}(...)\` allocates a new array and immediately discards the return value.`,
+          `Use a \`for...of\` loop (or \`.forEach()\`) for side effects so no throwaway array is allocated.`,
+        );
+      }
+      ts.forEachChild(n, scanDiscardedMap);
+    };
+    scanDiscardedMap(sf);
   }
 
   return findings;

@@ -2035,3 +2035,168 @@ export function createNullProtoGood() {
     },
   );
 });
+
+test("Rules 85-88 (tRPC-mined): iterator short-circuit, Promise.race outer promise in loop, post-await abort listener, discarded .map, and lineAggregate rescan", () => {
+  withTempRepo(
+    {
+      "trpc-bad.ts": `
+export function isAllClosedBad(controllers: Map<number, { closed: boolean }>): boolean {
+  return Array.from(controllers.values()).every((c) => c.closed);
+}
+
+export function hasActiveKeyBad(items: Map<string, number>): boolean {
+  return [...items.keys()].some((k) => k.startsWith("active:"));
+}
+
+export async function consumeStreamBad(
+  iterator: AsyncIterator<string>,
+  signal: AbortSignal,
+): Promise<string[]> {
+  const out: string[] = [];
+  const signalPromise = new Promise<never>((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  });
+  while (true) {
+    const res = await Promise.race([iterator.next(), signalPromise]);
+    if (res.done) break;
+    out.push(res.value);
+  }
+  return out;
+}
+
+export async function connectSseBad(
+  getUrl: () => Promise<string>,
+  signal: AbortSignal,
+  close: () => void,
+) {
+  const url = await getUrl();
+  signal.addEventListener("abort", () => close(), { once: true });
+  return url;
+}
+
+export function dispatchMessagesBad(msgs: string[], handle: (m: string, i: number) => void) {
+  msgs.map((msg, idx) => handle(msg, idx));
+}
+
+export function createLineParserBad() {
+  let lineAggregate = "";
+  return function onChunk(chunk: string): string[] {
+    lineAggregate += chunk;
+    const parts = lineAggregate.split("\\n");
+    lineAggregate = parts.pop() ?? "";
+    return parts;
+  };
+}
+`,
+      "trpc-good.ts": `
+export function isAllClosedGood(controllers: Map<number, { closed: boolean }>): boolean {
+  for (const c of controllers.values()) {
+    if (!c.closed) return false;
+  }
+  return true;
+}
+
+export function deleteMatchingSnapshotGood(items: Map<string, number>): boolean {
+  return [...items.keys()].some((k) => {
+    if (k.startsWith("dead:")) {
+      items.delete(k);
+      return true;
+    }
+    return false;
+  });
+}
+
+export async function consumeStreamGood(
+  iterator: AsyncIterator<string>,
+  raceUnsubscribable: <T>(ps: Promise<T>[]) => Promise<T>,
+  signalPromise: Promise<never>,
+): Promise<string[]> {
+  const out: string[] = [];
+  while (true) {
+    const res = await raceUnsubscribable([iterator.next(), signalPromise]);
+    if (res.done) break;
+    out.push(res.value);
+  }
+  return out;
+}
+
+export async function connectSseGood(
+  getUrl: () => Promise<string>,
+  signal: AbortSignal,
+  close: () => void,
+) {
+  if (signal.aborted) {
+    close();
+    return null;
+  }
+  const onAbort = () => close();
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    const url = await getUrl();
+    if (signal.aborted) return null;
+    return url;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export async function connectWithHelperGuardGood(
+  getUrl: () => Promise<string>,
+  signal: AbortSignal,
+  stoppedByAbort: () => boolean,
+  close: () => void,
+) {
+  const url = await getUrl();
+  if (stoppedByAbort()) return null;
+  const onAbort = () => close();
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return url;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export function dispatchMessagesGood(msgs: string[], handle: (m: string, i: number) => void) {
+  for (let i = 0; i < msgs.length; i++) {
+    handle(msgs[i], i);
+  }
+}
+
+export function mapResultsGood(msgs: string[]): number[] {
+  return msgs.map((m) => m.length);
+}
+
+export function createLineParserGood() {
+  let lineAggregate = "";
+  return function onChunk(chunk: string): string[] {
+    const parts = chunk.split("\\n");
+    const rest = parts.pop() ?? "";
+    const out: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      out.push(i === 0 ? lineAggregate + parts[i] : parts[i]);
+    }
+    lineAggregate = parts.length === 0 ? lineAggregate + rest : rest;
+    return out;
+  };
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("trpc-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("trpc-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("array-from-iterator-short-circuit"), true);
+      assert.equal(rules.has("promise-race-outer-promise-in-loop"), true);
+      assert.equal(rules.has("abort-listener-after-await"), true);
+      assert.equal(rules.has("discarded-array-map"), true);
+      assert.equal(rules.has("stream-buffer-rescan"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
