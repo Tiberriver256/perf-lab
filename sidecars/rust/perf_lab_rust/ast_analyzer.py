@@ -275,6 +275,13 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
         and b"thread::spawn" not in source
         and b"buffer_init" not in source
         and b"ScrollArea::" not in source
+        and b"par_" not in source
+        and b".contains_key(" not in source
+        and b".powf(" not in source
+        and b".to_ne_bytes(" not in source
+        and b".to_le_bytes(" not in source
+        and b".to_be_bytes(" not in source
+        and b".or_default()" not in source
     ):
         return []
 
@@ -1042,6 +1049,20 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
             walk(ch, cur_fn, loop_depth, next_cold)
 
     walk(tree.root_node, "<module>", 0, False)
+
+    from .ast_escalation_r1_rules import analyze_r1_rules
+
+    findings.extend(
+        analyze_r1_rules(
+            rel_path,
+            source,
+            tree.root_node,
+            _has_test_attr,
+            _is_cold_node,
+            _ident_escapes_loop,
+            LOOP_NODES,
+        )
+    )
     return findings
 
 

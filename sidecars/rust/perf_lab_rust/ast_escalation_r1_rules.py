@@ -1,0 +1,315 @@
+"""Round 1 escalating-ladder generic Rust AST performance rules.
+
+Extracted from empirical `dmtrKovalenko/fframes` audits and generalized for
+cross-codebase Rust scanning with high precision:
+
+- `rust-r1-alloc-in-par-for-each`: Per-item heap `Vec` allocation inside Rayon
+  `par_iter`/`into_par_iter`/`par_chunks*` `.for_each(...)` (direct or via
+  same-file helper) instead of `.for_each_init(|| Scratch::new(), ...)`.
+- `rust-r1-to-vec-into-copy-from-slice`: Throwaway `.to_{ne,le,be}_bytes().to_vec()`
+  or `.flat_map(...to_*_bytes()).collect()` inside a loop solely fed into
+  `copy_from_slice` / `extend_from_slice`.
+- `rust-r1-redundant-map-double-probe`: Redundant sequential hash probes on the
+  same map + key (`contains_key(&k)` + `get`/`remove`/`insert`) where `.entry(k)`
+  avoids extra probes on `Copy`/owned keys.
+- `rust-r1-powf-base10-in-loop`: Base-10 `10f32.powf(...)` / `10f64.powf(...)`
+  inside a loop (or helper called inside a loop) where `(x * LN_10).exp()` is ~2x
+  faster and flat-region guards skip transcendentals completely.
+- `rust-r1-hashmap-vec-adjacency`: Local `HashMap<_, Vec<usize|u32>>` populated
+  via `.entry(...).or_default().push(...)` in a loop and dropped at function exit
+  instead of a flat CSR (Compressed Sparse Row) adjacency array.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Callable
+
+from tree_sitter import Node
+
+from .models import Finding
+from .rule_catalog import AST_TOOL
+
+PAR_FOR_EACH_RE = re.compile(
+    r"\.(?:into_par_iter|par_iter|par_iter_mut|par_chunks|par_chunks_mut|par_chunks_exact_mut)\s*\([^)]*\)"
+    r"[\s\S]{0,160}?\.for_each\s*\("
+)
+VEC_ALLOC_IN_BODY_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=]+)?=\s*(?:vec!\s*\[|Vec::with_capacity\s*\()"
+)
+TO_BYTES_TO_VEC_RE = re.compile(r"\.to_(?:ne|le|be)_bytes\s*\(\s*\)\s*\.to_vec\s*\(\s*\)")
+FLAT_MAP_BYTES_COLLECT_RE = re.compile(
+    r"\.flat_map\s*\([^)]*\.to_(?:ne|le|be)_bytes\s*\(\s*\)[^)]*\)\s*\.collect(?:::<[^>]+>)?\s*\(\s*\)"
+)
+POWF_BASE10_RE = re.compile(r"\b10(?:\.0)?(?:_?f32|_?f64)?\.powf\s*\(")
+MAP_PROBE_RE = re.compile(
+    r"\b((?:self\.)?[a-zA-Z_]\w*)\.(contains_key|get|get_mut|remove|insert)\s*\(\s*(&?\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*[,)]"
+)
+HASHMAP_VEC_DECL_RE = re.compile(
+    r"\blet\s+mut\s+([a-zA-Z_]\w*)\s*:\s*(?:[a-zA-Z0-9_:]+::)?(?:HashMap|AHashMap|FxHashMap|BTreeMap)\s*<[^,>]+,\s*Vec\s*<\s*(?:usize|u32|i32)\s*>\s*>"
+)
+DIRECT_CALL_NAME_RE = re.compile(r"\b([a-z_][a-z0-9_]{2,})\s*\(")
+
+
+def _nt(node: Node, src: bytes) -> str:
+    return src[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def analyze_r1_rules(
+    rel_path: str,
+    source: bytes,
+    root: Node,
+    has_test_attr: Callable[[Node, bytes], bool],
+    is_cold_node: Callable[[Node, bytes], bool],
+    ident_escapes_loop: Callable[[str, Node, Node, bytes], bool],
+    loop_nodes: set[str],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    seen: set[tuple[str, int]] = set()
+
+    def emit(rule: str, severity: str, score: int, node: Node, fn_name: str, msg: str, fix: str) -> None:
+        line = node.start_point[0] + 1
+        key = (rule, line)
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append(
+            Finding(
+                tool=AST_TOOL,
+                rule=rule,
+                severity=severity,
+                score=score,
+                file=rel_path,
+                line=line,
+                fn=fn_name,
+                message=msg,
+                fix=fix,
+            )
+        )
+
+    # Pre-index same-file non-test functions so we can detect helpers allocating non-escaping Vecs
+    # or running base-10 powf when called directly from Rayon `.for_each` / hot loops.
+    fn_nodes: dict[str, tuple[Node, Node]] = {}
+    fn_vec_allocs: dict[str, list[str]] = {}
+    fn_has_powf10: set[str] = set()
+    fn_has_flat_bytes_vec: set[str] = set()
+
+    def index_fns(n: Node) -> None:
+        nt = n.type
+        if nt in {"mod_item", "function_item"} and has_test_attr(n, source):
+            return
+        if nt == "function_item":
+            nm = n.child_by_field_name("name")
+            bd = n.child_by_field_name("body")
+            if nm is not None and bd is not None:
+                fname = _nt(nm, source)
+                fn_nodes[fname] = (n, bd)
+                braw = source[bd.start_byte : bd.end_byte]
+                if b"vec![" in braw or b"Vec::with_capacity" in braw:
+                    btxt = braw.decode("utf-8", errors="replace")
+                    non_esc: list[str] = []
+                    for st in bd.children:
+                        if st.type != "let_declaration":
+                            continue
+                        stxt = _nt(st, source)
+                        m = VEC_ALLOC_IN_BODY_RE.search(stxt)
+                        if m and not ident_escapes_loop(m.group(1), bd, st, source):
+                            non_esc.append(m.group(1))
+                    if non_esc:
+                        fn_vec_allocs[fname] = non_esc
+                if b".powf(" in braw and POWF_BASE10_RE.search(braw.decode("utf-8", errors="replace")):
+                    fn_has_powf10.add(fname)
+                if b".to_" in braw and b".collect" in braw:
+                    if FLAT_MAP_BYTES_COLLECT_RE.search(braw.decode("utf-8", errors="replace")):
+                        fn_has_flat_bytes_vec.add(fname)
+        for ch in n.children:
+            index_fns(ch)
+
+    index_fns(root)
+
+    def check_function(fn_node: Node, body: Node, fn_name: str) -> None:
+        braw = source[body.start_byte : body.end_byte]
+        btxt = braw.decode("utf-8", errors="replace")
+
+        # 1) Redundant map double-probe (`contains_key` + `get`/`remove`/`insert` on same map & key)
+        if b".contains_key(" in braw and (
+            b".get(" in braw or b".get_mut(" in braw or b".remove(" in braw or b".insert(" in braw
+        ):
+            probes: dict[tuple[str, str], set[str]] = {}
+            probe_counts: dict[tuple[str, str], int] = {}
+            has_owned_insert: set[tuple[str, str]] = set()
+            for m in MAP_PROBE_RE.finditer(btxt):
+                recv, method, raw_key = m.group(1), m.group(2), m.group(3).strip()
+                norm_key = raw_key.lstrip("&").strip()
+                # Skip borrowed string literals or `.as_str()` where `.entry(...)` would force owned String alloc
+                if ".as_str" in norm_key or raw_key.startswith('"'):
+                    continue
+                k = (recv, norm_key)
+                probes.setdefault(k, set()).add(method)
+                probe_counts[k] = probe_counts.get(k, 0) + 1
+                if method == "insert" and not raw_key.startswith("&") and ".clone" not in raw_key:
+                    has_owned_insert.add(k)
+            for (recv, norm_key), methods in probes.items():
+                if (
+                    "contains_key" in methods
+                    and len(methods) >= 2
+                    and probe_counts[(recv, norm_key)] >= 3
+                    and (recv, norm_key) in has_owned_insert
+                    and ".entry(" not in btxt
+                ):
+                    emit(
+                        "rust-r1-redundant-map-double-probe",
+                        "high",
+                        86,
+                        fn_node,
+                        fn_name,
+                        f"Map `{recv}` is probed {probe_counts[(recv, norm_key)]} times for key `{norm_key}` ({', '.join(sorted(methods))})",
+                        f"Collapse repeated `{recv}` probes into a single `{recv}.entry({norm_key})` lookup.",
+                    )
+                    break
+
+        # 2) Local `HashMap<_, Vec<usize|u32>>` adjacency built via `.entry(...).or_default().push(...)`
+        if b".or_default()" in braw and b".push(" in braw and b"Vec<" in braw:
+            m_adj = HASHMAP_VEC_DECL_RE.search(btxt)
+            if m_adj:
+                map_var = m_adj.group(1)
+                if (
+                    re.search(
+                        rf"\b{re.escape(map_var)}\s*\.entry\s*\([\s\S]{{0,180}}?\.or_default\s*\(\s*\)\s*\.push\s*\(",
+                        btxt,
+                    )
+                    and not re.search(rf"\breturn\s+{re.escape(map_var)}\b", btxt)
+                    and not btxt.rstrip().rstrip("}").rstrip().endswith(map_var)
+                ):
+                    emit(
+                        "rust-r1-hashmap-vec-adjacency",
+                        "high",
+                        87,
+                        fn_node,
+                        fn_name,
+                        f"Local adjacency map `{map_var}: HashMap<_, Vec<_>>` allocates O(V) separate heap `Vec`s in `{fn_name}`",
+                        "Replace `HashMap<K, Vec<usize>>` with a flat CSR (Compressed Sparse Row) offsets+indices buffer to reduce O(V) heap allocations to O(1).",
+                    )
+
+    def walk(node: Node, fn_name: str, loop_depth: int, in_cold: bool) -> None:
+        nt = node.type
+        if nt in {"mod_item", "function_item"} and has_test_attr(node, source):
+            return
+
+        cur_fn = fn_name
+        if nt == "function_item":
+            nm = node.child_by_field_name("name")
+            if nm is not None:
+                cur_fn = _nt(nm, source)
+            bd = node.child_by_field_name("body")
+            if bd is not None:
+                check_function(node, bd, cur_fn)
+
+        if nt in loop_nodes:
+            next_depth = loop_depth + 1
+            bd = node.child_by_field_name("body")
+            if bd is not None and not in_cold:
+                braw = source[bd.start_byte : bd.end_byte]
+                btxt = braw.decode("utf-8", errors="replace")
+
+                # 3) Throwaway `.to_*_bytes().to_vec()` or helper returning `Vec<u8>` copied via `copy_from_slice`
+                if (b".copy_from_slice(" in braw or b".extend_from_slice(" in braw) and (
+                    b".to_ne_bytes().to_vec()" in braw
+                    or b".to_le_bytes().to_vec()" in braw
+                    or b".to_be_bytes().to_vec()" in braw
+                    or any(h.encode("utf-8") in braw for h in fn_has_flat_bytes_vec)
+                ):
+                    if TO_BYTES_TO_VEC_RE.search(btxt) or any(
+                        f"{h}(" in btxt for h in fn_has_flat_bytes_vec
+                    ):
+                        emit(
+                            "rust-r1-to-vec-into-copy-from-slice",
+                            "high",
+                            90,
+                            node,
+                            cur_fn,
+                            "Per-iteration `.to_*_bytes().to_vec()` allocates throwaway heap `Vec<u8>` solely to copy into a destination slice",
+                            "Write `&val.to_ne_bytes()` directly into `&mut dst[offset..offset + N]` (or reuse a stack array) with zero heap allocations.",
+                        )
+
+                # 4) Base-10 `10.0.powf(...)` inside hot loop (direct or via same-file helper)
+                if b".powf(" in braw and POWF_BASE10_RE.search(btxt):
+                    emit(
+                        "rust-r1-powf-base10-in-loop",
+                        "high",
+                        88,
+                        node,
+                        cur_fn,
+                        f"Base-10 `10.powf(...)` transcendental evaluated inside loop (depth {next_depth})",
+                        "Replace `10.0.powf(x / c)` with `(x * (LN_10 / c)).exp()` (~2x faster) and guard constant/zero plateau inputs.",
+                    )
+                elif fn_has_powf10:
+                    for cm in DIRECT_CALL_NAME_RE.finditer(btxt):
+                        callee = cm.group(1)
+                        if callee in fn_has_powf10 and callee != cur_fn:
+                            emit(
+                                "rust-r1-powf-base10-in-loop",
+                                "high",
+                                88,
+                                node,
+                                cur_fn,
+                                f"Loop calls `{callee}(...)` which evaluates base-10 `10.powf(...)` on every iteration (depth {next_depth})",
+                                f"Replace `10.powf(x / c)` in `{callee}` with `(x * (LN_10 / c)).exp()` and fast-path zero/constant input plateaus.",
+                            )
+                            break
+
+            for ch in node.children:
+                walk(ch, cur_fn, next_depth, in_cold)
+            return
+
+        next_cold = in_cold or is_cold_node(node, source)
+
+        # 5) Rayon `.par_iter*().for_each(|...| ...)` with per-item non-escaping `vec![...]` / `Vec::with_capacity`
+        if not next_cold and nt == "call_expression":
+            raw = source[node.start_byte : node.end_byte]
+            if b"par_" in raw and b".for_each(" in raw and b"for_each_init" not in raw:
+                txt = raw.decode("utf-8", errors="replace")
+                if PAR_FOR_EACH_RE.search(txt):
+                    # Inspect closure body inside `.for_each(...)`
+                    args = node.child_by_field_name("arguments")
+                    closure = None
+                    if args is not None:
+                        for ch in args.children:
+                            if ch.type == "closure_expression":
+                                closure = ch
+                                break
+                    if closure is not None:
+                        cbody = closure.child_by_field_name("body")
+                        if cbody is not None:
+                            cbraw = source[cbody.start_byte : cbody.end_byte]
+                            cbtxt = cbraw.decode("utf-8", errors="replace")
+                            flagged_allocs: list[str] = []
+                            if b"vec![" in cbraw or b"Vec::with_capacity" in cbraw:
+                                for st in cbody.children:
+                                    if st.type != "let_declaration":
+                                        continue
+                                    m = VEC_ALLOC_IN_BODY_RE.search(_nt(st, source))
+                                    if m and not ident_escapes_loop(m.group(1), cbody, st, source):
+                                        flagged_allocs.append(m.group(1))
+                            if not flagged_allocs and fn_vec_allocs:
+                                for cm in DIRECT_CALL_NAME_RE.finditer(cbtxt):
+                                    callee = cm.group(1)
+                                    if callee in fn_vec_allocs:
+                                        flagged_allocs = [f"{callee}::{v}" for v in fn_vec_allocs[callee][:3]]
+                                        break
+                            if flagged_allocs:
+                                emit(
+                                    "rust-r1-alloc-in-par-for-each",
+                                    "critical",
+                                    93,
+                                    node,
+                                    cur_fn,
+                                    f"Rayon `.for_each(...)` allocates non-escaping heap `Vec` ({', '.join(flagged_allocs[:3])}) on every parallel work item",
+                                    "Switch to `.for_each_init(|| Scratch::new(), |scratch, item| ...)` so each Rayon worker thread reuses one scratch buffer.",
+                                )
+
+        for ch in node.children:
+            walk(ch, cur_fn, loop_depth, next_cold)
+
+    walk(root, "<module>", 0, False)
+    return findings

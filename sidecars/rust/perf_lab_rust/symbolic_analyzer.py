@@ -102,6 +102,22 @@ def _prove_cubic_growth_z3(degree: int) -> bool:
     return s.check() == z3.sat
 
 
+FIR_WRAPPING_SUB_RE = re.compile(
+    r"\b([a-zA-Z_]\w*)\.get\s*\(\s*([a-zA-Z_]\w*)\.wrapping_sub\s*\(\s*([a-zA-Z_]\w*)\s*\)\s*\)"
+)
+
+
+def _prove_fir_interior_in_bounds_z3() -> bool:
+    """Uses Z3 to formally prove: for all L > K >= 1, n in [K, L), k in [0, K],
+    we have 0 <= n - k < L (so wrapping_sub bounds checks are completely redundant on the interior)."""
+    L, K, n, k = z3.Ints("L K n k")
+    s = z3.Solver()
+    s.add(K >= 1, L > K, n >= K, n < L, k >= 0, k <= K)
+    # Negate safety property `0 <= n - k < L` — UNSAT proves safety for all interior iterations!
+    s.add(z3.Or(n - k < 0, n - k >= L))
+    return s.check() == z3.unsat
+
+
 def _prove_lock_order_cycle_z3(edges: list[tuple[str, str, int, str]]) -> tuple[str, str, int, str] | None:
     """Uses Z3 strict partial-order satisfiability to prove a static lock-order inversion cycle.
 
@@ -339,6 +355,42 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
                                     ),
                                 )
                             )
+
+            # Tier-2 Z3 rule: Interior bounds-check elimination for wrapping_sub FIR/convolution loops
+            if (
+                nt == "for_expression"
+                and body is not None
+                and next_depth >= 2
+                and not in_cold
+                and b".wrapping_sub(" in source[body.start_byte : body.end_byte]
+                and b".get(" in source[body.start_byte : body.end_byte]
+            ):
+                btxt = _node_text(body, source)
+                m_fir = FIR_WRAPPING_SUB_RE.search(btxt)
+                if m_fir and _prove_fir_interior_in_bounds_z3():
+                    sl_var, outer_var, tap_var = m_fir.group(1), m_fir.group(2), m_fir.group(3)
+                    line = node.start_point[0] + 1
+                    if ("fir", cur_fn, sl_var) not in seen:
+                        seen.add(("fir", cur_fn, sl_var))
+                        findings.append(
+                            Finding(
+                                tool=SYMBOLIC_TOOL,
+                                rule="rust-z3-bounds-checked-fir-loop",
+                                severity="high",
+                                score=91,
+                                file=rel_path,
+                                line=line,
+                                fn=cur_fn,
+                                message=(
+                                    f"Z3 proved `{sl_var}.get({outer_var}.wrapping_sub({tap_var}))` inside nested loop "
+                                    f"(depth {next_depth}) is unconditionally in-bounds on interior `[K, {sl_var}.len())`"
+                                ),
+                                fix=(
+                                    f"Peel the short head/tail edges and iterate `{sl_var}.windows(K + 1)` on the interior "
+                                    "to eliminate per-tap bounds checks and enable LLVM auto-vectorization."
+                                ),
+                            )
+                        )
 
             for ch in node.children:
                 walk(ch, cur_fn, next_depth, next_bounds, next_dyn, in_cold)

@@ -1,0 +1,2 @@
+[console_scripts]
+perf-lab-rust = perf_lab_rust.cli:main
