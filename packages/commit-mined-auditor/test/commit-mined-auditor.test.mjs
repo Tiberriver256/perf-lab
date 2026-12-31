@@ -4908,3 +4908,56 @@ export { promptInstallFailureGood, BaseWatcherGood, EditorScreenReaderGood, Tree
     },
   );
 });
+
+test("Rules 177-179: CLI/MCP cold-start rules detect blocking startup I/O, heavy eager SDK imports, and unbounded DefaultAzureCredential with 0 FPs", () => {
+  withTempRepo(
+    {
+      "cli-startup-bad.ts": `#!/usr/bin/env node
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { WebApi } from "azure-devops-node-api";
+import { DefaultAzureCredential } from "@azure/identity";
+
+export function makeCred() {
+  return new DefaultAzureCredential();
+}
+
+export async function main(server: any, orgName: string, getOrgTenant: (o: string) => Promise<string>) {
+  const tenantId = await getOrgTenant(orgName);
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  return { tenantId, WebApi };
+}
+`,
+      "cli-startup-good.ts": `#!/usr/bin/env node
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { WebApi } from "azure-devops-node-api";
+
+export async function makeCred() {
+  const { AzureCliCredential } = await import("@azure/identity");
+  return new AzureCliCredential();
+}
+
+export async function main(server: any, orgName: string, getOrgTenant: (o: string) => Promise<string>) {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  const lazyTenant = () => getOrgTenant(orgName);
+  return { lazyTenant } as unknown as WebApi;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.includes("cli-startup-bad."));
+      const goodFindings = res.findings.filter((f) => f.file.includes("cli-startup-good."));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("startup-io-before-server-ready"), true);
+      assert.equal(rules.has("cli-eager-heavy-sdk-import"), true);
+      assert.equal(rules.has("default-azure-credential-unbounded-chain"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

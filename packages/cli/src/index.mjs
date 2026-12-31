@@ -1140,25 +1140,6 @@ export async function runFullPerfLabScan(options) {
     return report;
   }
 
-  // Fail fast with a clear DX message if the target repo declares dependencies but has no node_modules installed.
-  const rootPkgPath = path.join(rootDir, "package.json");
-  if (fs.existsSync(rootPkgPath) && !fs.existsSync(path.join(rootDir, "node_modules"))) {
-    try {
-      const pkg = JSON.parse(fs.readFileSync(rootPkgPath, "utf8"));
-      const hasDeps =
-        (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) ||
-        (pkg.devDependencies && Object.keys(pkg.devDependencies).length > 0) ||
-        Boolean(pkg.workspaces);
-      if (hasDeps) {
-        throw new Error(
-          `Missing node_modules in ${rootDir}. Run your package manager install (e.g. npm/pnpm install) before symbolic profiling, or pass --no-symbolic for static-only analysis.`,
-        );
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith("Missing node_modules")) throw err;
-    }
-  }
-
   // Convert top-level include dirs (e.g. ["apps", "packages"]) into path-prefix matchers for scanDirectory.
   const symInclude =
     include.length > 0 && !(include.length === 1 && include[0] === ".")

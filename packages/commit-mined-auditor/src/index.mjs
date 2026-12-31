@@ -16693,6 +16693,129 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanInflightMapLeak(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 177: startup-io-before-server-ready (microsoft/azure-devops-mcp src/index.ts)
+  // Flags awaited network/auth/tenant calls executed before `server.connect(...)`
+  // inside a startup function without a timeout/race guard, blocking MCP/CLI initialize.
+  // -------------------------------------------------------------------------
+  if (/\bconnect\s*\(/.test(sourceText) && /\bawait\b/.test(sourceText)) {
+    const STARTUP_IO_CALLEE_RE =
+      /^(?:fetch|getOrgTenant|fetchTenant|getToken|acquireToken|authenticate|authenticator|login|resolveTenant|discoverTenant)$/i;
+    const scanStartupBlockingIo = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isMethodDeclaration(node)) &&
+        node.body &&
+        ts.isBlock(node.body)
+      ) {
+        const stmts = node.body.statements;
+        const connectIdx = stmts.findIndex((s) =>
+          /\b(?:server|mcpServer|app)\s*\.\s*connect\s*\(/.test(s.getText(sf)),
+        );
+        if (connectIdx > 0) {
+          for (let i = 0; i < connectIdx; i++) {
+            const stmt = stmts[i];
+            const stmtText = stmt.getText(sf);
+            if (!/\bawait\b/.test(stmtText)) continue;
+            if (/AbortSignal\.timeout|Promise\.race|setTimeout/.test(stmtText)) continue;
+            const checkAwait = (sub) => {
+              if (ts.isFunctionLike(sub)) return;
+              if (ts.isAwaitExpression(sub) && ts.isCallExpression(sub.expression)) {
+                const calleeExpr = sub.expression.expression;
+                const calleeName = ts.isIdentifier(calleeExpr)
+                  ? calleeExpr.text
+                  : ts.isPropertyAccessExpression(calleeExpr)
+                    ? calleeExpr.name.text
+                    : "";
+                if (STARTUP_IO_CALLEE_RE.test(calleeName)) {
+                  push(
+                    "startup-io-before-server-ready",
+                    "high",
+                    sub,
+                    `Awaited \`${calleeName}(...)\` runs before \`server.connect(...)\` with no timeout guard, blocking CLI/MCP startup and initialize handshakes.`,
+                    "Connect the transport first and resolve tenant/auth lazily on first tool call (or wrap startup network probes in `AbortSignal.timeout(...)`).",
+                  );
+                }
+              }
+              ts.forEachChild(sub, checkAwait);
+            };
+            checkAwait(stmt);
+          }
+        }
+      }
+      ts.forEachChild(node, scanStartupBlockingIo);
+    };
+    scanStartupBlockingIo(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 178: cli-eager-heavy-sdk-import (microsoft/azure-devops-mcp src/index.ts)
+  // Flags static top-level value imports of heavy cloud/browser/native SDKs in
+  // CLI or MCP server entrypoints (defer via dynamic `import()` to cut cold start).
+  // -------------------------------------------------------------------------
+  const isCliEntrypoint =
+    sourceText.startsWith("#!/") ||
+    /\bStdioServerTransport\b/.test(sourceText) ||
+    /(?:^|\/)(?:cli|bin)\.[cm]?[jt]s$/i.test(relPath);
+  if (isCliEntrypoint) {
+    const HEAVY_CLI_SDK_RE =
+      /^(?:@azure\/identity|@azure\/msal-node|@azure\/msal-node-extensions|azure-devops-node-api|aws-sdk|puppeteer|playwright|googleapis|firebase-admin|keytar|sharp|canvas)(?:\/|$)/;
+    for (const stmt of sf.statements) {
+      if (
+        ts.isImportDeclaration(stmt) &&
+        stmt.importClause &&
+        !stmt.importClause.isTypeOnly &&
+        ts.isStringLiteral(stmt.moduleSpecifier) &&
+        HEAVY_CLI_SDK_RE.test(stmt.moduleSpecifier.text)
+      ) {
+        const mod = stmt.moduleSpecifier.text;
+        push(
+          "cli-eager-heavy-sdk-import",
+          "high",
+          stmt,
+          `CLI entrypoint eagerly imports heavy SDK \`${mod}\` at top level, inflating cold-start parse/load time before any command or tool runs.`,
+          `Lazy-load \`${mod}\` inside the command or tool handler via dynamic \`await import("${mod}")\` (or use \`import type\` for types).`,
+        );
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 179: default-azure-credential-unbounded-chain (microsoft/azure-devops-mcp src/auth.ts)
+  // Flags `new DefaultAzureCredential()` with no options/exclusions, which probes
+  // IMDS, Managed Identity, Azure CLI, PowerShell, etc. sequentially on startup.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("DefaultAzureCredential")) {
+    const scanDefaultAzureCred = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        ((ts.isIdentifier(node.expression) && node.expression.text === "DefaultAzureCredential") ||
+          (ts.isPropertyAccessExpression(node.expression) &&
+            node.expression.name.text === "DefaultAzureCredential"))
+      ) {
+        const args = node.arguments ?? [];
+        const hasRestriction =
+          args.length > 0 &&
+          /\b(?:exclude|managedIdentityClientId|authorityHost|additionallyAllowedTenants)\b/.test(
+            args[0].getText(sf),
+          );
+        if (!hasRestriction) {
+          push(
+            "default-azure-credential-unbounded-chain",
+            "high",
+            node,
+            "`new DefaultAzureCredential()` probes IMDS, Managed Identity, Azure CLI, and PowerShell sequentially, causing multi-second to multi-minute cold-start stalls on developer machines.",
+            "Use an explicit credential (e.g. `AzureCliCredential` or `ChainedTokenCredential` with only the needed providers) or pass `exclude*` options.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanDefaultAzureCred);
+    };
+    scanDefaultAzureCred(sf);
+  }
+
   return findings;
 }
 
