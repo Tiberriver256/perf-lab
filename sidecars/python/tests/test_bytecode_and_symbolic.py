@@ -15,17 +15,19 @@ from perf_lab_python.symbolic_profiler import profile_source
 
 
 class TestBytecodeAndSymbolic(unittest.TestCase):
-    def test_all_10_bytecode_rules_detect_real_issues(self) -> None:
+    def test_all_13_bytecode_rules_detect_real_issues(self) -> None:
         bad = """
 import copy
 import re
 import time
+from datetime import datetime
 
 async def blocking_coro():
     time.sleep(0.1)
 
 def bad_loops(items, df):
     s = ""
+    groups = {}
     for x in items:
         def helper(v):
             return v + 1
@@ -37,6 +39,9 @@ def bad_loops(items, df):
         s += str(x)
         copy.deepcopy(x)
         items.insert(0, x)
+        items.remove(x)
+        groups.setdefault(x, []).append(x)
+        datetime.strptime(str(x), "%Y-%m-%d")
         _ = (helper, DynBox, math)
     for _, row in df.iterrows():
         _ = row
@@ -55,16 +60,27 @@ def bad_loops(items, df):
             "pybc-deepcopy-in-loop",
             "pybc-list-insert-zero-in-loop",
             "pybc-pandas-iterrows-in-code",
+            "pybc-list-remove-or-index-in-loop",
+            "pybc-dict-setdefault-alloc-in-loop",
+            "pybc-strptime-in-loop",
         }
         for rid in expected:
             self.assertIn(rid, rules, f"Missing bytecode rule: {rid}")
 
-    def test_bytecode_zero_false_positives_on_clean_code(self) -> None:
+    def test_bytecode_zero_false_positives_on_clean_code_and_python312_try_except(self) -> None:
         good = """
 import asyncio
 import re
 
+try:
+    import ssl
+except ImportError:
+    ssl = None
+
 PAT = re.compile(r"\\d+")
+
+class TopLevelError(Exception):
+    pass
 
 async def clean_coro():
     await asyncio.sleep(0)

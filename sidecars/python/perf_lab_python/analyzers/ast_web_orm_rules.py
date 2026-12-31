@@ -168,18 +168,6 @@ def check_web_orm_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
     recv = node.func.value
     dotted = _dotted(node.func)
 
-    # Rule 38: list.extend([...]) / set.update([...])
-    if attr in {"extend", "update"} and len(node.args) == 1 and isinstance(node.args[0], ast.ListComp):
-        v.add(
-            rule="py-list-extend-listcomp",
-            severity="high" if v.loop_depth > 0 else "medium",
-            score=78 if v.loop_depth > 0 else 66,
-            node=node,
-            message=f"Calling `.{attr}([...])` allocates a throwaway intermediate `list` before copying elements.",
-            fix=f"Pass a generator expression directly: `.{attr}(... for ... in ...)`.",
-        )
-        return
-
     # Rule 36: SQL string formatting inside .execute(f"SELECT ...") or .execute("SELECT ...".format(...))
     if attr in {"execute", "executemany"} and node.args:
         sql_arg = node.args[0]

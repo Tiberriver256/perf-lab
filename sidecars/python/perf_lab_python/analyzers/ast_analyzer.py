@@ -36,6 +36,12 @@ from .ast_web_orm_rules import (
     check_web_orm_compare,
     check_web_orm_subscript,
 )
+from .ast_wave1_rules import (
+    check_wave1_await,
+    check_wave1_call,
+    check_wave1_compare,
+    check_wave1_loop_body,
+)
 
 
 @dataclass(slots=True)
@@ -208,7 +214,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
                 elif fn == "dict":
                     scope.dict_vars.add(name)
                     scope.non_str_vars.add(name)
-                elif fn in {"set", "frozenset"}:
+                elif fn in {"set", "frozenset", "range"}:
                     scope.set_vars.add(name)
                     scope.non_str_vars.add(name)
                 elif fn == "str":
@@ -347,6 +353,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         self.visit(node.iter)
         check_core_for(self, node)
         check_async_io_for(self, node)
+        check_wave1_loop_body(self, node)
         self.loop_depth += 1
         for stmt in node.body:
             self.visit(stmt)
@@ -358,6 +365,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         self.visit(node.iter)
         check_core_for(self, node)
         check_async_io_for(self, node)
+        check_wave1_loop_body(self, node)
         self.loop_depth += 1
         for stmt in node.body:
             self.visit(stmt)
@@ -367,6 +375,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
 
     def visit_While(self, node: ast.While) -> None:
         self.visit(node.test)
+        check_wave1_loop_body(self, node)
         self.loop_depth += 1
         for stmt in node.body:
             self.visit(stmt)
@@ -397,9 +406,14 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_async_io_expr(self, node)
         self.generic_visit(node)
 
+    def visit_Await(self, node: ast.Await) -> None:
+        check_wave1_await(self, node)
+        self.generic_visit(node)
+
     def visit_Compare(self, node: ast.Compare) -> None:
         check_core_compare(self, node)
         check_web_orm_compare(self, node)
+        check_wave1_compare(self, node)
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
@@ -428,6 +442,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_async_io_call(self, node)
         check_data_science_call(self, node)
         check_web_orm_call(self, node)
+        check_wave1_call(self, node)
         self.generic_visit(node)
 
 

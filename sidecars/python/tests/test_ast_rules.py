@@ -230,7 +230,7 @@ def evaluate_model(model, batches, df: pd.DataFrame):
         good_rules = {f.rule for f in analyze_source(good, "good_ds.py")}
         self.assertEqual(good_rules & expected, set())
 
-    def test_web_orm_8_rules_detect_and_clean(self) -> None:
+    def test_web_orm_7_rules_detect_and_clean(self) -> None:
         bad = """
 import django
 import sqlalchemy
@@ -242,8 +242,6 @@ def bad_web(session, ids, User):
     first_row = session.query(User).all()[0]
     count_rows = len(session.query(User).all())
     session.execute(f"SELECT * FROM users WHERE id = {ids[0]}")
-    out = []
-    out.extend([i * 2 for i in ids])
     for uid in ids:
         u = User.objects.get(id=uid)
         u.save()
@@ -251,7 +249,7 @@ def bad_web(session, ids, User):
         session.commit()
         adapter = TypeAdapter(dict)
         _ = adapter
-    return total_users, has_any, first_row, count_rows, out
+    return total_users, has_any, first_row, count_rows
 """
         rules = {f.rule for f in analyze_source(bad, "bad_web.py")}
         expected = {
@@ -262,7 +260,6 @@ def bad_web(session, ids, User):
             "py-pydantic-typeadapter-in-loop",
             "py-sql-string-format-query",
             "py-sqlalchemy-all-then-len-or-first",
-            "py-list-extend-listcomp",
         }
         for rid in expected:
             self.assertIn(rid, rules, f"Missing expected rule: {rid}")
@@ -281,13 +278,95 @@ def good_web(session, ids, User):
     count_rows = session.query(User).count()
     session.execute("SELECT * FROM users WHERE id = :id", {"id": ids[0]})
     out = []
-    out.extend(i * 2 for i in ids)
+    # CPython 3.12 PEP 709: list.extend([listcomp]) & sum([listcomp]) are faster than genexpr
+    out.extend([i * 2 for i in ids])
+    total = sum([i * 2 for i in ids])
     objs = [User(name=str(uid)) for uid in ids]
     User.objects.bulk_create(objs)
     session.commit()
-    return total_users, has_any, first_row, count_rows, out, DICT_ADAPTER
+    return total_users, has_any, first_row, count_rows, out, total, DICT_ADAPTER
 """
         good_rules = {f.rule for f in analyze_source(good, "good_web.py")}
+        self.assertEqual(good_rules & (expected | {"py-list-comp-in-any-all-sum"}), set())
+
+    def test_wave1_14_rules_detect_and_clean(self) -> None:
+        bad = """
+import inspect
+import os
+import re
+import subprocess
+import typing
+import yaml
+from datetime import datetime
+from pathlib import Path
+
+async def bad_wave1(items: list[str], nested: list[list[int]], mapping: dict[str, list[str]], paths: list[Path], http_client):
+    flat = sum(nested, [])
+    uniq = set([x.lower() for x in items])
+    mapped = list(map(lambda x: x.strip(), items))
+    cleaned = re.sub("foo", "bar", "hello foo")
+    for x in items:
+        dt = datetime.strptime(x, "%Y-%m-%d")
+        cfg = yaml.safe_load(x)
+        subprocess.run(f"echo {x}", shell=True)
+        hints = typing.get_type_hints(bad_wave1)
+        items.remove(x)
+        idx = items.index(x)
+        mapping.setdefault(x, []).append(x)
+        if x in list(mapping):
+            pass
+        await http_client.get(x)
+        _ = (dt, cfg, hints, idx)
+    for p in paths:
+        if p.exists() and p.is_file():
+            pass
+    return flat, uniq, mapped, cleaned
+"""
+        rules = {f.rule for f in analyze_source(bad, "bad_wave1.py")}
+        expected = {
+            "py-sum-of-lists-quadratic",
+            "py-redundant-list-around-comp-for-set-dict",
+            "py-map-filter-lambda",
+            "py-re-sub-plain-literal",
+            "py-datetime-strptime-in-loop",
+            "py-yaml-load-without-cloader",
+            "py-subprocess-shell-true-in-loop",
+            "py-typing-get-type-hints-in-loop",
+            "py-list-remove-in-loop",
+            "py-list-index-in-loop",
+            "py-dict-setdefault-alloc-in-loop",
+            "py-membership-on-dict-keys-or-list",
+            "py-sequential-await-in-loop",
+            "py-pathlib-stat-calls-repeated-in-loop",
+        }
+        for rid in expected:
+            self.assertIn(rid, rules, f"Missing expected Wave 1 rule: {rid}")
+
+        good = """
+import asyncio
+import os
+import re
+from collections import defaultdict
+from datetime import datetime
+
+async def good_wave1(items: list[str], nested: list[list[int]], http_client, root_dir: str):
+    flat = [v for sub in nested for v in sub]
+    uniq = {x.lower() for x in items}
+    mapped = [x.strip() for x in items]
+    cleaned = "hello foo".replace("foo", "bar")
+    pattern_sub = re.sub(r"\\s+", " ", "a   b")
+    grouped: dict[str, list[str]] = defaultdict(list)
+    for x in items:
+        dt = datetime.fromisoformat(x)
+        grouped[x].append(x)
+        _ = dt
+    await asyncio.gather(*(http_client.get(x) for x in items))
+    for entry in os.scandir(root_dir):
+        if entry.is_file() or entry.is_dir():
+            pass
+    return flat, uniq, mapped, cleaned, pattern_sub, grouped
+"""
+        good_rules = {f.rule for f in analyze_source(good, "good_wave1.py")}
         self.assertEqual(good_rules & expected, set())
 
 

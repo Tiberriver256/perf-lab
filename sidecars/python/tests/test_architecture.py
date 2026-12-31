@@ -20,10 +20,10 @@ from perf_lab_python.rule_catalog import ALL_RULES, AST_TOOL, BYTECODE_TOOL, RUL
 
 class TestArchitecture(unittest.TestCase):
     def test_rule_catalog_counts_and_uniqueness(self) -> None:
-        self.assertEqual(len(ALL_RULES), 50)
-        self.assertEqual(len(RULES_BY_ID), 50)
-        self.assertEqual(sum(1 for r in ALL_RULES if r.tool == AST_TOOL), 38)
-        self.assertEqual(sum(1 for r in ALL_RULES if r.tool == BYTECODE_TOOL), 10)
+        self.assertEqual(len(ALL_RULES), 66)
+        self.assertEqual(len(RULES_BY_ID), 66)
+        self.assertEqual(sum(1 for r in ALL_RULES if r.tool == AST_TOOL), 51)
+        self.assertEqual(sum(1 for r in ALL_RULES if r.tool == BYTECODE_TOOL), 13)
         self.assertEqual(sum(1 for r in ALL_RULES if r.tool == SYMBOLIC_TOOL), 2)
 
     def test_suppressions_ignore_disable_next_line_and_block(self) -> None:
@@ -68,7 +68,7 @@ def sample(items):
             check=True,
         )
         rules = json.loads(res.stdout)
-        self.assertEqual(len(rules), 50)
+        self.assertEqual(len(rules), 66)
 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "app.py"

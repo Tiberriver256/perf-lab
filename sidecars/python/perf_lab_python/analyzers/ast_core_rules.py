@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from .ast_analyzer import UnifiedPerfAstVisitor
 
 _RE_METHODS = frozenset({"compile", "match", "search", "sub", "subn", "findall", "finditer", "split", "fullmatch"})
-_GEN_PREF_BUILTINS = frozenset({"any", "all", "sum", "min", "max"})
+_GEN_PREF_BUILTINS = frozenset({"any", "all"})
 _LOGGER_METHODS = frozenset({"debug", "info", "warning", "warn", "error", "critical", "exception", "log"})
 
 

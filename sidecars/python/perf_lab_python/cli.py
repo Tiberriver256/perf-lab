@@ -46,6 +46,12 @@ def _canonical_bucket(rule: str) -> str:
         return "pandas-iterrows"
     if rule in {"py-sync-sleep-in-async", "py-blocking-http-in-async", "py-blocking-subprocess-in-async", "pybc-blocking-call-in-coroutine"}:
         return "blocking-in-async"
+    if rule in {"py-list-remove-in-loop", "py-list-index-in-loop", "pybc-list-remove-or-index-in-loop"}:
+        return "list-remove-index-in-loop"
+    if rule in {"py-dict-setdefault-alloc-in-loop", "pybc-dict-setdefault-alloc-in-loop"}:
+        return "dict-setdefault-alloc-in-loop"
+    if rule in {"py-datetime-strptime-in-loop", "pybc-strptime-in-loop"}:
+        return "strptime-in-loop"
     return rule
 
 

@@ -1,9 +1,12 @@
-"""Zero-execution CPython bytecode CFG natural-loop analyzer (10 rules).
+"""Zero-execution CPython bytecode CFG natural-loop analyzer (13 rules).
 
 Compiles `.py` source directly via `compile(..., 'exec')` without executing target code,
 recursively walks all nested `types.CodeType` objects (functions, coroutines, methods,
-comprehensions), identifies real bytecode back-edge loop spans, and detects allocations,
-closures, imports, regexes, blocking coroutine calls, and quadratic shifts directly in CPython bytecode.
+comprehensions), builds a true basic-block Control-Flow Graph (CFG) with iterative
+dominators to isolate genuine natural loops (immune to CPython 3.11+/3.12+ out-of-line
+zero-cost `except` handler `JUMP_BACKWARD` instructions), and detects allocations,
+closures, imports, regexes, blocking coroutine calls, and quadratic shifts directly in
+CPython bytecode.
 """
 
 from __future__ import annotations
@@ -21,33 +24,162 @@ from .suppression import SuppressionMap
 _RE_ATTRS = frozenset({"compile", "match", "search", "sub", "subn", "findall", "finditer", "fullmatch"})
 _HTTP_ATTRS = frozenset({"get", "post", "put", "delete", "patch", "head", "request"})
 _SUBPROC_ATTRS = frozenset({"run", "call", "check_call", "check_output", "Popen"})
-_BACKWARD_JUMP_OPS = frozenset(
+
+_UNCONDITIONAL_JUMPS = frozenset(
     {
+        "JUMP_FORWARD",
         "JUMP_BACKWARD",
         "JUMP_BACKWARD_NO_INTERRUPT",
         "JUMP_BACKWARD_QUICK",
+        "JUMP_ABSOLUTE",
+    }
+)
+_TERMINATORS = frozenset(
+    {
+        "RETURN_VALUE",
+        "RETURN_CONST",
+        "RAISE_VARARGS",
+        "RERAISE",
+    }
+)
+_JUMP_OPS = _UNCONDITIONAL_JUMPS | frozenset(
+    {
+        "POP_JUMP_IF_FALSE",
+        "POP_JUMP_IF_TRUE",
+        "POP_JUMP_IF_NONE",
+        "POP_JUMP_IF_NOT_NONE",
+        "POP_JUMP_FORWARD_IF_FALSE",
+        "POP_JUMP_FORWARD_IF_TRUE",
+        "POP_JUMP_FORWARD_IF_NONE",
+        "POP_JUMP_FORWARD_IF_NOT_NONE",
+        "POP_JUMP_BACKWARD_IF_FALSE",
+        "POP_JUMP_BACKWARD_IF_TRUE",
+        "POP_JUMP_BACKWARD_IF_NONE",
+        "POP_JUMP_BACKWARD_IF_NOT_NONE",
+        "JUMP_IF_FALSE_OR_POP",
+        "JUMP_IF_TRUE_OR_POP",
+        "FOR_ITER",
+        "SEND",
     }
 )
 
 
 def _find_natural_loop_offsets(instructions: list[dis.Instruction]) -> set[int]:
-    """Computes instruction offsets belonging to natural bytecode loops via backward jump edges."""
+    """Computes instruction offsets belonging to genuine natural loops via CFG dominators.
+
+    Why CFG dominators instead of naive `target <= offset <= jump_offset`:
+    In CPython 3.11+ zero-cost exception handling, `except` handler blocks are laid out
+    out-of-line at the end of the code object (after `RETURN_CONST None`) and jump back
+    to the post-`try` statement using `JUMP_BACKWARD`. Naive range checks falsely classify
+    the entire module/function between `try` and the bottom of the code object as a loop.
+    With true basic-block CFG + dominators, a jump `u -> h` is a loop back-edge iff `h`
+    is reachable from entry AND `h` dominates `u`, and the natural loop body is computed
+    by backward DFS from `u` stopping at `h`.
+    """
+    if not instructions:
+        return set()
+
+    offset_to_idx = {ins.offset: i for i, ins in enumerate(instructions)}
+    n = len(instructions)
+
+    # 1. Identify basic block leaders
+    leaders: set[int] = {0}
+    for i, ins in enumerate(instructions):
+        if ins.opname in _JUMP_OPS:
+            target = ins.argval if isinstance(ins.argval, int) else None
+            if target is not None and target in offset_to_idx:
+                leaders.add(offset_to_idx[target])
+            if i + 1 < n:
+                leaders.add(i + 1)
+        elif ins.opname in _TERMINATORS and i + 1 < n:
+            leaders.add(i + 1)
+
+    sorted_leaders = sorted(leaders)
+    leader_to_block = {idx: b for b, idx in enumerate(sorted_leaders)}
+    num_blocks = len(sorted_leaders)
+
+    block_ranges: list[tuple[int, int]] = []
+    for b, start in enumerate(sorted_leaders):
+        end = sorted_leaders[b + 1] if b + 1 < num_blocks else n
+        block_ranges.append((start, end))
+
+    # 2. Build normal CFG edges (succs / preds)
+    succs: list[list[int]] = [[] for _ in range(num_blocks)]
+    preds: list[list[int]] = [[] for _ in range(num_blocks)]
+
+    for b, (start, end) in enumerate(block_ranges):
+        last_ins = instructions[end - 1]
+        op = last_ins.opname
+        if op in _JUMP_OPS:
+            target = last_ins.argval if isinstance(last_ins.argval, int) else None
+            if target is not None and target in offset_to_idx:
+                tb = leader_to_block[offset_to_idx[target]]
+                if tb not in succs[b]:
+                    succs[b].append(tb)
+                    preds[tb].append(b)
+            # Conditional jumps & FOR_ITER/SEND also fall through
+            if op not in _UNCONDITIONAL_JUMPS and b + 1 < num_blocks:
+                if (b + 1) not in succs[b]:
+                    succs[b].append(b + 1)
+                    preds[b + 1].append(b)
+        elif op not in _TERMINATORS and b + 1 < num_blocks:
+            succs[b].append(b + 1)
+            preds[b + 1].append(b)
+
+    # 3. Reachability from entry block 0 (excludes out-of-line cold `except` blocks!)
+    reachable: set[int] = set()
+    stack = [0]
+    while stack:
+        cur = stack.pop()
+        if cur in reachable:
+            continue
+        reachable.add(cur)
+        for nxt in succs[cur]:
+            if nxt not in reachable:
+                stack.append(nxt)
+
+    # 4. Iterative dominators on reachable subgraph
+    reach_list = sorted(reachable)
+    dom: dict[int, set[int]] = {b: set(reachable) for b in reach_list}
+    dom[0] = {0}
+    changed = True
+    while changed:
+        changed = False
+        for b in reach_list:
+            if b == 0:
+                continue
+            r_preds = [p for p in preds[b] if p in reachable]
+            if not r_preds:
+                continue
+            new_dom = set(dom[r_preds[0]])
+            for p in r_preds[1:]:
+                new_dom &= dom[p]
+            new_dom.add(b)
+            if new_dom != dom[b]:
+                dom[b] = new_dom
+                changed = True
+
+    # 5. Collect natural loops for every back-edge u -> h where h dominates u
+    loop_blocks: set[int] = set()
+    for u in reach_list:
+        for h in succs[u]:
+            if h in reachable and h in dom[u]:
+                # Standard natural loop body: backward DFS from u stopping at h
+                body = {h, u}
+                work = [u] if u != h else []
+                while work:
+                    node = work.pop()
+                    for p in preds[node]:
+                        if p in reachable and p not in body:
+                            body.add(p)
+                            work.append(p)
+                loop_blocks |= body
+
     loop_offsets: set[int] = set()
-    offsets = [ins.offset for ins in instructions]
-
-    for ins in instructions:
-        target = ins.argval if isinstance(ins.argval, int) else None
-        is_back_edge = False
-        if ins.opname in _BACKWARD_JUMP_OPS and target is not None and target <= ins.offset:
-            is_back_edge = True
-        elif ins.opname == "JUMP_ABSOLUTE" and target is not None and target <= ins.offset:
-            is_back_edge = True
-
-        if is_back_edge and target is not None:
-            for off in offsets:
-                if target <= off <= ins.offset:
-                    loop_offsets.add(off)
-
+    for b in loop_blocks:
+        start, end = block_ranges[b]
+        for i in range(start, end):
+            loop_offsets.add(instructions[i].offset)
     return loop_offsets
 
 
@@ -61,7 +193,6 @@ def _walk_code_object(
     name = code.co_name
     qual = f"{parent_qual}.{name}" if parent_qual and name != "<module>" else name
 
-    # Skip comprehensions/genexprs as separate loop owners (their parent/own loop already runs)
     instructions = list(dis.get_instructions(code))
     loop_offsets = _find_natural_loop_offsets(instructions)
     is_coroutine = bool(code.co_flags & inspect.CO_COROUTINE)
@@ -69,7 +200,7 @@ def _walk_code_object(
     reported: set[tuple[str, int]] = set()
     cur_line = code.co_firstlineno or 1
 
-    # Track which local names are initialized as strings (for accurate pybc-string-concat-in-loop)
+    # Track local variables initialized as strings (for accurate pybc-string-concat-in-loop)
     str_locals: set[str] = set()
     for idx, ins in enumerate(instructions):
         if (
@@ -78,7 +209,9 @@ def _walk_code_object(
             and idx + 1 < len(instructions)
             and instructions[idx + 1].opname in {"STORE_FAST", "STORE_NAME"}
         ):
-            str_locals.add(str(instructions[idx + 1].argval))
+            # Only track locals declared outside the loop body
+            if ins.offset not in loop_offsets:
+                str_locals.add(str(instructions[idx + 1].argval))
 
     def emit(rule: str, severity: str, score: int, line: int, message: str, fix: str) -> None:
         if (rule, line) in reported:
@@ -143,7 +276,6 @@ def _walk_code_object(
 
         # Rule 1 (bytecode): MAKE_FUNCTION inside a natural loop
         if op == "MAKE_FUNCTION":
-            # Exclude comprehension/genexpr code objects (in Python <3.12 they used MAKE_FUNCTION)
             prev_const = instructions[idx - 1].argval if idx > 0 else None
             is_comp_code = isinstance(prev_const, types.CodeType) and prev_const.co_name in {
                 "<listcomp>",
@@ -198,7 +330,6 @@ def _walk_code_object(
 
         # Rule 5 (bytecode): eval() / exec() / compile() inside a natural loop
         elif op in {"LOAD_GLOBAL", "LOAD_NAME"} and str(ins.argval) in {"eval", "exec", "compile"}:
-            # Ensure it is followed by a CALL instruction within a few opcodes
             if any(
                 instructions[k].opname.startswith("CALL")
                 for k in range(idx + 1, min(len(instructions), idx + 8))
@@ -248,58 +379,98 @@ def _walk_code_object(
                 emit(
                     rule="pybc-list-insert-zero-in-loop",
                     severity="critical",
-                    score=92,
+                    score=90,
                     line=cur_line,
-                    message=f"CPython bytecode calls `.{ins.argval}(0, ...)` inside a natural loop, shifting elements O(N^2).",
+                    message=f"CPython bytecode calls `.{ins.argval}(0, ...)` inside a natural loop (O(N^2) list shift).",
                     fix="Use `collections.deque` (`appendleft` / `popleft`) for O(1) head operations.",
                 )
 
-    # Recursively inspect nested function/class/coroutine code objects
+        # Rule 11 (bytecode, Wave 1): list.remove(...) / list.index(...) inside a natural loop
+        elif op in {"LOAD_ATTR", "LOAD_METHOD"} and ins.argval in {"remove", "index"}:
+            # Verify there is a CALL shortly after (and not a dict/set/path/os.remove)
+            prev_op = instructions[idx - 1] if idx > 0 else None
+            prev_name = str(prev_op.argval).lower() if prev_op and prev_op.argval else ""
+            if prev_name not in {"os", "path", "shutil", "set", "seen", "visited", "keys", "ids", "re", "str"}:
+                if any(
+                    instructions[k].opname.startswith("CALL")
+                    for k in range(idx + 1, min(len(instructions), idx + 6))
+                ):
+                    if prev_name.endswith(("list", "items", "rows", "entries", "nodes", "elements", "values", "argv")):
+                        emit(
+                            rule="pybc-list-remove-or-index-in-loop",
+                            severity="high",
+                            score=84,
+                            line=cur_line,
+                            message=f"CPython bytecode calls `.{ins.argval}(...)` on `{prev_name}` inside a natural loop (O(N^2) linear scan).",
+                            fix="Use a `set` / index `dict` or build a filtered list comprehension instead.",
+                        )
+
+        # Rule 12 (bytecode, Wave 1): dict.setdefault(k, []/{}/set()) inside a natural loop
+        elif op in {"LOAD_ATTR", "LOAD_METHOD"} and ins.argval == "setdefault":
+            window = instructions[idx + 1 : min(len(instructions), idx + 8)]
+            alloc_ops = {"BUILD_LIST", "BUILD_MAP", "BUILD_SET"}
+            if any(w.opname in alloc_ops for w in window) and any(w.opname.startswith("CALL") for w in window):
+                emit(
+                    rule="pybc-dict-setdefault-alloc-in-loop",
+                    severity="medium",
+                    score=74,
+                    line=cur_line,
+                    message="CPython bytecode builds a fresh container (`BUILD_LIST`/`BUILD_MAP`/`BUILD_SET`) for `dict.setdefault(...)` on every loop iteration.",
+                    fix="Use `collections.defaultdict(...)` or `if key not in d: d[key] = ...`.",
+                )
+
+        # Rule 13 (bytecode, Wave 1): datetime.strptime(...) inside a natural loop
+        elif op in {"LOAD_ATTR", "LOAD_METHOD"} and ins.argval == "strptime":
+            emit(
+                rule="pybc-strptime-in-loop",
+                severity="high",
+                score=82,
+                line=cur_line,
+                message="CPython bytecode invokes `strptime(...)` inside a natural loop, reparsing the format regex on every iteration.",
+                fix="Use `datetime.fromisoformat(...)` (30x+ faster for ISO-8601) or cache/parse outside the hot loop.",
+            )
+
+    # Recursively inspect nested compiled code objects (functions, methods, classes)
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
-            if const.co_name in {"<listcomp>", "<setcomp>", "<dictcomp>", "<genexpr>"}:
-                continue
-            _walk_code_object(const, rel_path, suppressions, findings, parent_qual=qual if name != "<module>" else "")
+            _walk_code_object(const, rel_path, suppressions, findings, parent_qual=qual)
 
 
 def analyze_source_bytecode(source: str, rel_path: str) -> list[Finding]:
-    """Compiles source to CPython bytecode (zero execution) and inspects CFG loops."""
     if not source or PathFilters.is_generated_source(source):
         return []
     try:
-        code_obj = compile(source, rel_path, "exec")
-    except (SyntaxError, ValueError):
+        code = compile(source, rel_path, "exec")
+    except (SyntaxError, ValueError, TypeError):
         return []
 
     suppressions = SuppressionMap.parse(source)
     findings: list[Finding] = []
-    _walk_code_object(code_obj, rel_path, suppressions, findings)
+    _walk_code_object(code, rel_path, suppressions, findings)
     return findings
 
 
-def _analyze_bytecode_worker(item: tuple[str, str]) -> list[Finding]:
-    abs_path, rel_path = item
+def analyze_single_file_bytecode(task: tuple[str, str]) -> list[Finding]:
+    full_path, rel_path = task
     try:
-        with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
-            source = fh.read()
+        with open(full_path, encoding="utf-8", errors="ignore") as f:
+            source = f.read()
     except OSError:
         return []
     return analyze_source_bytecode(source, rel_path)
 
 
-def analyze_files_bytecode(files: list[tuple[str, str]]) -> list[Finding]:
-    """Analyzes CPython bytecode across all files in parallel."""
+def analyze_files_bytecode(files: list[tuple[str, str]], max_workers: int | None = None) -> list[Finding]:
     if not files:
         return []
-    if len(files) < 64:
-        findings: list[Finding] = []
-        for item in files:
-            findings.extend(_analyze_bytecode_worker(item))
+    workers = max_workers or min(os.cpu_count() or 2, 8)
+    findings: list[Finding] = []
+    if len(files) < 16 or workers <= 1:
+        for task in files:
+            findings.extend(analyze_single_file_bytecode(task))
         return findings
 
-    workers = min(os.cpu_count() or 2, 8)
-    findings = []
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        for batch in pool.map(_analyze_bytecode_worker, files, chunksize=16):
-            findings.extend(batch)
+        for file_findings in pool.map(analyze_single_file_bytecode, files, chunksize=8):
+            findings.extend(file_findings)
     return findings
