@@ -448,6 +448,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor XmlSerializerAssemblyLeak = new(
+        id: "PLAB055",
+        title: "Cache non-cached XmlSerializer constructor overloads to avoid assembly leaks",
+        messageFormat: "Constructing XmlSerializer with a non-cached overload dynamically emits and permanently leaks an assembly on every call; cache the instance",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SelectBeforeCountOrAny = new(
+        id: "PLAB056",
+        title: "Avoid LINQ Select before element-independent Count or Any",
+        messageFormat: "Calling Select() before {0}() allocates a projection iterator unnecessarily; call {0}() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor DistinctBeforeToHashSet = new(
+        id: "PLAB057",
+        title: "Avoid Distinct().ToHashSet() double hash-set allocation",
+        messageFormat: "Calling Distinct().ToHashSet() builds two hash sets; call ToHashSet() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SingleCharStringSearchInLoop = new(
+        id: "PLAB058",
+        title: "Use char overload instead of 1-char string literal in loop",
+        messageFormat: "Calling string.{0} with a single-character string literal inside a loop misses the vectorized char overload; pass a char literal",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TaskWhenAllToListAlloc = new(
+        id: "PLAB059",
+        title: "Avoid Task.WhenAll/WhenAny(seq.ToList()) double collection allocation",
+        messageFormat: "Task.{0}(seq.ToList()) allocates a List<Task> that Task.{0} immediately copies into a Task[]; pass seq directly or use ToArray()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor RedundantSubstringZero = new(
+        id: "PLAB060",
+        title: "Avoid redundant string.Substring(0)",
+        messageFormat: "Calling Substring(0) on an immutable string is redundant; use the string directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -502,7 +550,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         LinqFirstPredicateInLoop,
         TaskFromResultConstantInLoop,
         SpanToArrayBeforeConvertOrEncoding,
-        TrimBeforeNullOrEmpty);
+        TrimBeforeNullOrEmpty,
+        XmlSerializerAssemblyLeak,
+        SelectBeforeCountOrAny,
+        DistinctBeforeToHashSet,
+        SingleCharStringSearchInLoop,
+        TaskWhenAllToListAlloc,
+        RedundantSubstringZero);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -549,7 +603,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 StopwatchType: c.GetTypeByMetadataName("System.Diagnostics.Stopwatch"),
                 ConvertType: c.GetTypeByMetadataName("System.Convert"),
                 SpanGeneric: c.GetTypeByMetadataName("System.Span`1"),
-                ReadOnlySpanGeneric: c.GetTypeByMetadataName("System.ReadOnlySpan`1"));
+                ReadOnlySpanGeneric: c.GetTypeByMetadataName("System.ReadOnlySpan`1"),
+                XmlSerializerType: c.GetTypeByMetadataName("System.Xml.Serialization.XmlSerializer"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
@@ -597,7 +652,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? StopwatchType,
         INamedTypeSymbol? ConvertType,
         INamedTypeSymbol? SpanGeneric,
-        INamedTypeSymbol? ReadOnlySpanGeneric)
+        INamedTypeSymbol? ReadOnlySpanGeneric,
+        INamedTypeSymbol? XmlSerializerType)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -636,6 +692,7 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? ConvertType { get; } = ConvertType;
         public INamedTypeSymbol? SpanGeneric { get; } = SpanGeneric;
         public INamedTypeSymbol? ReadOnlySpanGeneric { get; } = ReadOnlySpanGeneric;
+        public INamedTypeSymbol? XmlSerializerType { get; } = XmlSerializerType;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -776,7 +833,37 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && creation.Parent is not IReturnOperation)
         {
             ctx.ReportDiagnostic(Diagnostic.Create(StopwatchAllocInLoop, creation.Syntax.GetLocation()));
+            return;
         }
+
+        // PLAB055: Non-cached XmlSerializer constructor overload (2+ args, excluding (Type, string defaultNamespace) and cache factory lambdas)
+        if (SymbolEqualityComparer.Default.Equals(type, s.XmlSerializerType)
+            && creation.Arguments.Length >= 2
+            && ctx.ContainingSymbol is not IFieldSymbol { IsStatic: true }
+            && ctx.ContainingSymbol is not IMethodSymbol { MethodKind: MethodKind.StaticConstructor }
+            && !IsInsideCacheFactoryOperation(creation))
+        {
+            var isCachedDefaultNs = creation.Arguments.Length == 2
+                && creation.Arguments[1].Value.Type?.SpecialType == SpecialType.System_String;
+            if (!isCachedDefaultNs)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(XmlSerializerAssemblyLeak, creation.Syntax.GetLocation()));
+            }
+        }
+    }
+
+    private static bool IsInsideCacheFactoryOperation(IOperation op)
+    {
+        for (var cur = op.Parent; cur != null; cur = cur.Parent)
+        {
+            if (cur is IAnonymousFunctionOperation
+                && cur.Parent is IDelegateCreationOperation { Parent: IArgumentOperation { Parent: IInvocationOperation inv } }
+                && inv.TargetMethod.Name is "GetOrAdd" or "AddOrUpdate" or "GetOrCreate" or "GetOrCreateAsync")
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void AnalyzePropertyReference(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -1377,6 +1464,66 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && trimInv.Arguments.Length == 0)
         {
             ctx.ReportDiagnostic(Diagnostic.Create(TrimBeforeNullOrEmpty, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB056: seq.Select(...).Count() / .LongCount() / .Any()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "Count" or "LongCount" or "Any"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation selInv
+            && SymbolEqualityComparer.Default.Equals(selInv.TargetMethod.ContainingType, s.Enumerable)
+            && selInv.TargetMethod.Name == "Select")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(SelectBeforeCountOrAny, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB057: seq.Distinct().ToHashSet()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "ToHashSet"
+            && inv.Arguments.Length >= 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation distinctInv
+            && SymbolEqualityComparer.Default.Equals(distinctInv.TargetMethod.ContainingType, s.Enumerable)
+            && distinctInv.TargetMethod.Name == "Distinct")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(DistinctBeforeToHashSet, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB058: string.IndexOf("x") / LastIndexOf / StartsWith / EndsWith / Contains with 1-char ASCII string literal in loop
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name is "IndexOf" or "LastIndexOf" or "StartsWith" or "EndsWith" or "Contains"
+            && inv.Arguments.Length == 1
+            && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: string singleStr }
+            && singleStr.Length == 1
+            && singleStr[0] < 128
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(SingleCharStringSearchInLoop, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB059: Task.WhenAll(seq.ToList()) / Task.WhenAny(seq.ToList())
+        if (method.IsStatic
+            && method.Name is "WhenAll" or "WhenAny"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.TaskType)
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation whenToListInv
+            && SymbolEqualityComparer.Default.Equals(whenToListInv.TargetMethod.ContainingType, s.Enumerable)
+            && whenToListInv.TargetMethod.Name == "ToList")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(TaskWhenAllToListAlloc, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB060: str.Substring(0)
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name == "Substring"
+            && inv.Arguments.Length == 1
+            && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: 0 })
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(RedundantSubstringZero, inv.Syntax.GetLocation()));
         }
     }
 

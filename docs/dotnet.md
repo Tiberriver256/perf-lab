@@ -9,16 +9,16 @@
 The .NET stack lives under [`sidecars/dotnet/`](../sidecars/dotnet) and consists of three projects in [`PerfLab.DotNet.slnx`](../sidecars/dotnet/PerfLab.DotNet.slnx):
 
 1. **`PerfLab.DotNet`** — Standalone CLI sidecar invoked on demand by [`packages/cli/src/dotnet-bridge.mjs`](../packages/cli/src/dotnet-bridge.mjs) when `.sln`, `.slnx`, `.csproj`, `.cs`, or `Directory.Build.props` markers are detected. Streams JSON findings into the unified `perf-lab` text, Markdown, JSON, and SARIF reports.
-2. **`PerfLab.DotNet.Analyzer`** — First-class **Roslyn `DiagnosticAnalyzer`** (`PLAB001`–`PLAB054`, 54 semantic rules) for live IDE squiggles in Visual Studio, Rider, VS Code, and `dotnet build` enforcement.
+2. **`PerfLab.DotNet.Analyzer`** — First-class **Roslyn `DiagnosticAnalyzer`** (`PLAB001`–`PLAB060`, 60 semantic rules) for live IDE squiggles in Visual Studio, Rider, VS Code, and `dotnet build` enforcement.
 3. **`PerfLab.DotNet.Tests`** — Comprehensive xUnit test suite covering every Roslyn AST rule, IL bytecode rule, symbolic scaling profiler, and semantic IDE analyzer.
 
 ```mermaid
 flowchart LR
     CLI["perf-lab CLI<br/>(dotnet-bridge.mjs)"] -->|auto-detects .sln / .csproj / .cs| SIDECAR["PerfLab.DotNet Sidecar"]
-    SIDECAR --> ROS["dotnet-roslyn<br/>121 zero-build AST rules<br/>(parallel CSharpSyntaxTree)"]
+    SIDECAR --> ROS["dotnet-roslyn<br/>129 zero-build AST rules<br/>(parallel CSharpSyntaxTree)"]
     SIDECAR --> IL["dotnet-il<br/>16 zero-exec ECMA-335 IL rules<br/>(PEReader + Portable PDB)"]
     SIDECAR --> SYM["dotnet-symbolic<br/>2 CPU α & GC α_alloc rules<br/>(GC.GetAllocatedBytesForCurrentThread)"]
-    IDE["Visual Studio / Rider / dotnet build"] --> ANA["PerfLab.DotNet.Analyzer<br/>54 semantic IDE rules<br/>(PLAB001–PLAB054)"]
+    IDE["Visual Studio / Rider / dotnet build"] --> ANA["PerfLab.DotNet.Analyzer<br/>60 semantic IDE rules<br/>(PLAB001–PLAB060)"]
 ```
 
 ---
@@ -64,11 +64,11 @@ PERF_LAB_DOTNET_BIN=/path/to/PerfLab.DotNet perf-lab /path/to/dotnet-repo --dotn
 
 ---
 
-## Complete .NET Rule Catalog (139 CLI Rules)
+## Complete .NET Rule Catalog (147 CLI Rules)
 
-All 139 rules are registered centrally in [`sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs`](../sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs) and have been cross-vetted across **112+ .NET repositories**.
+All 147 rules are registered centrally in [`sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs`](../sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs) and have been cross-vetted across **122+ .NET repositories**.
 
-### 1. `dotnet-roslyn` — 121 Zero-Build Roslyn AST Rules
+### 1. `dotnet-roslyn` — 129 Zero-Build Roslyn AST Rules
 
 Runs `CSharpSyntaxTree.ParseText` in parallel across CPU cores with **zero `dotnet build` or NuGet restore required**.
 
@@ -229,6 +229,17 @@ Runs `CSharpSyntaxTree.ParseText` in parallel across CPU cores with **zero `dotn
 - `cs-linq-first-predicate-in-loop` — `.First`/`.FirstOrDefault`/`.Single(predicate)` inside a loop performs $O(N \cdot M)$ linear scans
 - `cs-sync-primitive-without-dispose` — `Timer`/`PeriodicTimer`/`SemaphoreSlim`/`ManualResetEventSlim`/`ReaderWriterLockSlim` without `using`/`Dispose` leaks handles
 
+#### XmlSerializer Leaks, Dictionary Iteration, Stream I/O & SIMD Strings (8 rules)
+
+- `cs-new-xmlserializer-assembly-leak` (**critical**) — Non-cached `new XmlSerializer(type, ...)` overload dynamically emits and permanently leaks assemblies
+- `cs-dictionary-keys-then-indexer-loop` — Iterating `dict.Keys` and indexing `dict[key]` re-hashes every key instead of `foreach (var (k, v) in dict)`
+- `cs-linq-select-then-count-or-any` — Calling `.Select(...).Count()` / `.Any()` allocates a projection iterator unnecessarily
+- `cs-linq-distinct-tohashset` — Calling `.Distinct().ToHashSet()` or `new HashSet<T>(seq.Distinct())` builds two hash sets
+- `cs-stream-readbyte-in-loop` — Calling `Stream.ReadByte()`/`WriteByte()` inside a loop incurs virtual/syscall overhead per byte
+- `cs-string-single-char-search-in-loop` — `IndexOf`/`StartsWith`/`EndsWith`/`Contains` with a 1-char string literal in a loop misses vectorized `char` overloads
+- `cs-task-whenall-tolist-alloc` — `Task.WhenAll(seq.ToList())` / `Task.WhenAny(seq.ToList())` allocates `List<Task>` then copies into `Task[]`
+- `cs-string-substring-full-copy` — Redundant `.Substring(0)` or `.Substring(0, str.Length)` on an immutable string
+
 ---
 
 ### 2. `dotnet-il` — 16 Zero-Execution ECMA-335 IL Bytecode Rules
@@ -265,7 +276,7 @@ Opt-in via `--dotnet-symbolic`. Invokes pure/testable public methods across scal
 
 ## Roslyn IDE Analyzer (`PerfLab.DotNet.Analyzer`)
 
-[`sidecars/dotnet/PerfLab.DotNet.Analyzer`](../sidecars/dotnet/PerfLab.DotNet.Analyzer) ships **54 semantic Roslyn diagnostics (`PLAB001`–`PLAB054`)** that surface live warnings directly in Visual Studio, Rider, VS Code, and `dotnet build`.
+[`sidecars/dotnet/PerfLab.DotNet.Analyzer`](../sidecars/dotnet/PerfLab.DotNet.Analyzer) ships **60 semantic Roslyn diagnostics (`PLAB001`–`PLAB060`)** that surface live warnings directly in Visual Studio, Rider, VS Code, and `dotnet build`.
 
 To attach it to a local `.csproj` during development:
 

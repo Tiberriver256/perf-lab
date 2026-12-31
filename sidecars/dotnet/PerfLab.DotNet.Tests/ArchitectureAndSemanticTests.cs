@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(139, RuleCatalog.All.Count);
-        Assert.Equal(139, RuleCatalog.ById.Count);
-        Assert.Equal(121, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(147, RuleCatalog.All.Count);
+        Assert.Equal(147, RuleCatalog.ById.Count);
+        Assert.Equal(129, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
         Assert.Equal(16, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(139, roundTrip!.Count);
+        Assert.Equal(147, roundTrip!.Count);
     }
 
     [Fact]
@@ -735,6 +735,75 @@ public class ArchitectureAndSemanticTests
                     if (byLen.ContainsKey(xs[i]) && TrueTask.IsCompleted) found++;
                 }
                 return $"{c}:{b64}:{decoded}:{empty}:{found}";
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave15_PLAB055_Through_PLAB060()
+    {
+        var bad = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+        using System.Threading.Tasks;
+        using System.Xml.Serialization;
+
+        public class Wave15SemanticBad
+        {
+            public async Task<string> RunAsync(string[] lines, IEnumerable<Task> tasks)
+            {
+                var xs = new XmlSerializer(typeof(string), new XmlRootAttribute("R"));
+                var count = lines.Select(l => l.Length).Count();
+                var uniq = lines.Distinct().ToHashSet();
+                var copy = lines[0].Substring(0);
+                int hits = 0;
+                foreach (var line in lines)
+                {
+                    if (line.IndexOf(",") >= 0) hits++;
+                }
+                await Task.WhenAll(tasks.ToList());
+                return $"{xs}:{count}:{uniq.Count}:{copy}:{hits}";
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB055", ids);
+        Assert.Contains("PLAB056", ids);
+        Assert.Contains("PLAB057", ids);
+        Assert.Contains("PLAB058", ids);
+        Assert.Contains("PLAB059", ids);
+        Assert.Contains("PLAB060", ids);
+
+        var good = """
+        using System;
+        using System.Collections.Generic;
+        using System.Linq;
+        using System.Threading.Tasks;
+        using System.Xml.Serialization;
+
+        public class Wave15SemanticGood
+        {
+            private static readonly XmlSerializer Cached = new(typeof(string), new XmlRootAttribute("R"));
+
+            public async Task<string> RunAsync(string[] lines, IEnumerable<Task> tasks)
+            {
+                var cachedNs = new XmlSerializer(typeof(string), "urn:default");
+                var count = lines.Length;
+                var uniq = lines.ToHashSet();
+                int hits = 0;
+                foreach (var line in lines)
+                {
+                    if (line.IndexOf(',') >= 0) hits++;
+                }
+                await Task.WhenAll(tasks);
+                return $"{Cached}:{cachedNs}:{count}:{uniq.Count}:{hits}";
             }
         }
         """;

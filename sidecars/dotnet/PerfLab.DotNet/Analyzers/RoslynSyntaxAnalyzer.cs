@@ -6,16 +6,31 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace PerfLab.DotNet.Analyzers;
 
 /// <summary>
-/// Zero-build, single-pass Roslyn C# AST performance analyzer (49 rules).
-/// Parses each C# file once into a SyntaxTree and walks it exactly once via
-/// <see cref="UnifiedPerfSyntaxWalker"/> across CPU cores.
+/// Zero-build, single-pass Roslyn C# AST performance analyzer.
+/// Parses each C# file once into a SyntaxTree (with modern .NET preprocessor symbols)
+/// and walks it exactly once via <see cref="UnifiedPerfSyntaxWalker"/> across CPU cores.
 /// </summary>
 public static class RoslynSyntaxAnalyzer
 {
     public const string ToolId = "dotnet-roslyn";
 
     private static readonly CSharpParseOptions ParseOptions =
-        CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview);
+        CSharpParseOptions.Default
+            .WithLanguageVersion(LanguageVersion.Preview)
+            .WithPreprocessorSymbols(
+                "NET",
+                "NETCOREAPP",
+                "NETCOREAPP2_0_OR_GREATER",
+                "NETCOREAPP2_1_OR_GREATER",
+                "NETCOREAPP3_0_OR_GREATER",
+                "NETCOREAPP3_1_OR_GREATER",
+                "NET5_0_OR_GREATER",
+                "NET6_0_OR_GREATER",
+                "NET7_0_OR_GREATER",
+                "NET8_0_OR_GREATER",
+                "NET9_0_OR_GREATER",
+                "NET9_0",
+                "RELEASE");
 
     public static (List<Finding> Findings, int FilesScanned) AnalyzeDirectory(
         string rootDir,
@@ -409,6 +424,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckQuadraticMethodBody(body);
             CheckLoggingAndResourceMethodBody(body, ctx);
             CheckRuntimeAndSpanMethodBody(body, ctx);
+            CheckModernDotNetMethodBody(body);
             Visit(body);
         }
         else if (exprBody != null)
@@ -938,6 +954,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
                 CheckMilestoneObjectCreation(node, simpleType);
                 CheckAdvancedObjectCreation(node, simpleType);
                 CheckLoggingAndResourceObjectCreation(node, simpleType);
+                CheckModernDotNetObjectCreation(node, simpleType);
             }
         }
 
@@ -1147,6 +1164,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckLoggingAndResourceInvocation(node, ma, methodName);
             // Wave 14 Runtime, Span/Memory, LINQ & Kernel Sync-Primitive Rules (129–136)
             CheckRuntimeAndSpanInvocation(node, ma, methodName);
+            // Wave 15 XmlSerializer Leaks, Dictionary Iteration, Stream I/O & SIMD String Rules (137–144)
+            CheckModernDotNetInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

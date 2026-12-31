@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 139 .NET sidecar performance rules (121 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 147 .NET sidecar performance rules (129 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -162,6 +162,16 @@ public static class RuleCatalog
         new("cs-recursive-skip-materialize", "dotnet-roslyn", "linq", "high", "Materializing .Skip().ToList()/ToArray() in a loop or recursive method causes O(N^2) tail copies"),
         new("cs-linq-first-predicate-in-loop", "dotnet-roslyn", "collections", "high", "LINQ First/FirstOrDefault/Single(predicate) inside a loop causes O(N*M) linear scans"),
         new("cs-sync-primitive-without-dispose", "dotnet-roslyn", "disposables", "high", "Timer/PeriodicTimer/SemaphoreSlim/ManualResetEventSlim/ReaderWriterLockSlim without using/Dispose leaks handles"),
+
+        // Wave 15 XmlSerializer Leaks, Dictionary Iteration, Stream I/O & SIMD String rules (8 -> 129 Roslyn AST, 147 total)
+        new("cs-new-xmlserializer-assembly-leak", "dotnet-roslyn", "serialization", "critical", "Non-cached new XmlSerializer(type, ...) overload leaks dynamically emitted assemblies forever"),
+        new("cs-dictionary-keys-then-indexer-loop", "dotnet-roslyn", "collections", "high", "Iterating Dictionary.Keys and indexing dict[key] re-hashes every key instead of enumerating pairs"),
+        new("cs-linq-select-then-count-or-any", "dotnet-roslyn", "linq", "medium", "Calling .Select(...).Count()/.Any() allocates a projection iterator unnecessarily"),
+        new("cs-linq-distinct-tohashset", "dotnet-roslyn", "linq", "medium", "Calling .Distinct().ToHashSet() or new HashSet(seq.Distinct()) builds two hash sets"),
+        new("cs-stream-readbyte-in-loop", "dotnet-roslyn", "io", "high", "Calling Stream.ReadByte()/WriteByte() inside a loop incurs virtual/syscall overhead per byte"),
+        new("cs-string-single-char-search-in-loop", "dotnet-roslyn", "strings", "medium", "Calling IndexOf/StartsWith/EndsWith/Contains with a 1-char string literal in a loop misses SIMD char overload"),
+        new("cs-task-whenall-tolist-alloc", "dotnet-roslyn", "async", "medium", "Task.WhenAll(seq.ToList()) / Task.WhenAny(seq.ToList()) allocates List<Task> then copies into Task[]"),
+        new("cs-string-substring-full-copy", "dotnet-roslyn", "strings", "medium", "Redundant .Substring(0) or .Substring(0, str.Length) on immutable string"),
 
         // ECMA-335 IL bytecode rules (16)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
