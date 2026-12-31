@@ -570,6 +570,71 @@ def good_wave3(chunks: list[bytes], sets: list[set[int]], dicts: list[dict], ite
         good_rules = {f.rule for f in analyze_source(good, "good_wave3.py")}
         self.assertEqual(good_rules & expected, set())
 
+    def test_waves4_6_rules_detect_and_clean(self) -> None:
+        bad = """
+from __future__ import annotations
+import re
+import uuid
+from pathlib import Path
+
+def rare_uuid_helper(s: str) -> str:
+    return str(uuid.UUID(s))
+
+def bad_waves4_6(text: str, reload_dir: Path, a: list[int], b: list[int]):
+    acc: list[int] = []
+    pos = 0
+    while pos < len(text):
+        m = re.match(r"\\w+", text[pos:])
+        acc = [*acc, pos]
+        for x in a + b:
+            _ = x
+        pos += 1 if not m else len(m.group(0))
+    for p in list(reload_dir.rglob("*.py")):
+        _ = p.resolve()
+    return acc
+"""
+        rules = {f.rule for f in analyze_source(bad, "bad_w46.py")}
+        expected = {
+            "py-eager-heavy-stdlib-import-cold-only",
+            "py-star-unpack-concat-in-loop",
+            "py-regex-match-slice-in-loop",
+            "py-redundant-list-around-generator-in-for",
+            "py-path-resolve-in-walk-loop",
+            "py-list-concat-in-for-iter",
+        }
+        for rid in expected:
+            self.assertIn(rid, rules, f"Missing Waves 4-6 rule: {rid}")
+
+        good = """
+from __future__ import annotations
+import itertools
+import re
+from pathlib import Path
+
+WORD_RE = re.compile(r"\\w+")
+SAFE_PR_RE = re.compile(r" *\\(#[0-9]+\\) *$")
+
+def rare_uuid_helper(s: str) -> str:
+    import uuid
+    return str(uuid.UUID(s))
+
+def good_waves4_6(text: str, reload_dir: Path, a: list[int], b: list[int]):
+    acc: list[int] = []
+    pos = 0
+    while pos < len(text):
+        m = WORD_RE.match(text, pos)
+        acc.append(pos)
+        for x in itertools.chain(a, b):
+            _ = x
+        pos += 1 if not m else (m.end() - pos)
+    root = reload_dir.resolve()
+    for p in root.rglob("*.py"):
+        _ = p
+    return acc, SAFE_PR_RE
+"""
+        good_rules = {f.rule for f in analyze_source(good, "good_w46.py")}
+        self.assertEqual(good_rules & (expected | {"py-re-catastrophic-backtracking"}), set())
+
 
 if __name__ == "__main__":
     unittest.main()

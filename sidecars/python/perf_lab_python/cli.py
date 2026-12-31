@@ -62,6 +62,10 @@ def _canonical_bucket(rule: str) -> str:
         return "list-sort-in-loop"
     if rule in {"py-set-union-in-loop", "py-dict-merge-copy-in-loop", "pybc-set-or-dict-copy-in-loop"}:
         return "set-dict-copy-in-loop"
+    if rule in {"py-bytes-concat-in-loop", "pybc-bytes-concat-in-loop"}:
+        return "bytes-concat-in-loop"
+    if rule in {"py-star-unpack-concat-in-loop", "pybc-star-unpack-in-loop"}:
+        return "star-unpack-in-loop"
     return rule
 
 

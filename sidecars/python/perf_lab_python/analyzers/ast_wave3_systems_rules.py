@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from .ast_analyzer import UnifiedPerfAstVisitor
 
 _NESTED_QUANTIFIER_RE = re.compile(
-    r"\([^()]*[+*][^()]*\)\s*[+*]|\([^()]*\{[0-9]+,\}[^()]*\)\s*[+*]"
+    r"(?<!\\)\([^()]*[+*][^()]*?(?<!\\)\)\s*[+*]|(?<!\\)\([^()]*\{[0-9]+,\}[^()]*?(?<!\\)\)\s*[+*]"
 )
 _STRUCT_FUNCS = frozenset({"pack", "unpack", "pack_into", "unpack_from", "calcsize", "iter_unpack"})
 _LOCK_NAME_HINTS = ("lock", "mutex", "rlock", "semaphore", "sem")

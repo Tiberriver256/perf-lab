@@ -98,7 +98,14 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-redundant-slice-copy-in-loop", AST_TOOL, "collections", "medium", "Iterating 'for x in items[:]:' allocates a full shallow list copy even when items is never mutated"),
     RuleDescriptor("py-listcomp-index-zero", AST_TOOL, "allocations", "high", "[expr for ...][0] materializes the entire list solely for the first match; use next(expr for ...)"),
     RuleDescriptor("py-list-sort-in-loop", AST_TOOL, "algorithms", "high", "Calling outer_list.sort() inside a loop re-sorts on every iteration (O(N^2 log N)); sort once or use heapq"),
-    # CPython Bytecode CFG Natural-Loop rules (18)
+    # Waves 4-6 Deep Flywheel AST rules (6) — CLI startup, Black, Click, Mypy, Pytest, Uvicorn, Starlette
+    RuleDescriptor("py-eager-heavy-stdlib-import-cold-only", AST_TOOL, "imports", "medium", "Top-level import of heavy stdlib module (inspect/uuid/difflib/platform/etc.) used in only one function slows CLI startup"),
+    RuleDescriptor("py-star-unpack-concat-in-loop", AST_TOOL, "collections", "high", "Star-unpacking acc = [*acc, x] inside a loop copies the entire list per iteration (O(N^2))"),
+    RuleDescriptor("py-regex-match-slice-in-loop", AST_TOOL, "regex", "high", "Passing suffix slice s[pos:] to re.match/search inside a loop copies O(N^2) chars; use PATTERN.match(s, pos)"),
+    RuleDescriptor("py-redundant-list-around-generator-in-for", AST_TOOL, "allocations", "medium", "Wrapping lazy iterator (rglob/glob/map/filter/zip) in list(...) inside a for header materializes needlessly"),
+    RuleDescriptor("py-path-resolve-in-walk-loop", AST_TOOL, "io", "medium", "Calling path.resolve() on every entry inside rglob/glob/iterdir issues O(depth) lstat syscalls per file"),
+    RuleDescriptor("py-list-concat-in-for-iter", AST_TOOL, "collections", "medium", "Concatenating sequences (a + b) inside a nested for header copies a temporary list per outer iteration; use itertools.chain"),
+    # CPython Bytecode CFG Natural-Loop rules (20)
     RuleDescriptor("pybc-closure-or-func-alloc-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython MAKE_FUNCTION inside a natural loop allocates a function/closure object per iteration"),
     RuleDescriptor("pybc-class-def-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython LOAD_BUILD_CLASS inside a natural loop dynamically creates a class per iteration"),
     RuleDescriptor("pybc-import-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython IMPORT_NAME inside a natural loop repeats module import lookup per iteration"),
@@ -117,6 +124,8 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("pybc-struct-pack-unpack-in-loop", BYTECODE_TOOL, "bytecode", "medium", "CPython bytecode invoking struct.pack/unpack() inside a natural loop"),
     RuleDescriptor("pybc-list-sort-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode invoking outer_list.sort() inside a natural loop (O(N^2 log N))"),
     RuleDescriptor("pybc-set-or-dict-copy-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode BINARY_OP (|) copying a set/dict on every loop iteration (O(N^2))"),
+    RuleDescriptor("pybc-bytes-concat-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode BINARY_OP (+=) accumulating bytes inside a natural loop (O(N^2))"),
+    RuleDescriptor("pybc-star-unpack-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode LIST_EXTEND rebuilding outer list [*acc, ...] inside a natural loop (O(N^2))"),
     # Symbolic CPU & tracemalloc Allocation Scaling rules (2)
     RuleDescriptor("py-symbolic-superlinear-cpu", SYMBOLIC_TOOL, "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),
     RuleDescriptor("py-symbolic-superlinear-alloc", SYMBOLIC_TOOL, "scaling", "critical", "Measured tracemalloc heap allocation scaling exponent alpha_alloc >= 1.75 (superlinear)"),

@@ -58,6 +58,12 @@ from .ast_wave3_systems_rules import (
     check_wave3_subscript,
     check_wave3_with,
 )
+from .ast_wave4_6_rules import (
+    check_wave4_6_assign,
+    check_wave4_6_call,
+    check_wave4_6_for,
+    check_wave4_6_module,
+)
 
 
 @dataclass(slots=True)
@@ -444,6 +450,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_async_io_for(self, node)
         check_wave1_loop_body(self, node)
         check_wave3_for(self, node)
+        check_wave4_6_for(self, node)
         added_vars: list[str] = []
         added_range_vars: list[str] = []
         is_range_iter = (
@@ -475,6 +482,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_async_io_for(self, node)
         check_wave1_loop_body(self, node)
         check_wave3_for(self, node)
+        check_wave4_6_for(self, node)
         added_vars: list[str] = []
         if isinstance(node.target, ast.Name) and node.target.id not in self.active_loop_vars:
             self.active_loop_vars.add(node.target.id)
@@ -511,6 +519,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_data_science_assign(self, node)
         check_wave2_assign(self, node)
         check_wave3_assign(self, node)
+        check_wave4_6_assign(self, node)
         self._assign_target_stack.append(target_names)
         try:
             self.generic_visit(node)
@@ -583,6 +592,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave1_call(self, node)
         check_wave2_call(self, node)
         check_wave3_call(self, node)
+        check_wave4_6_call(self, node)
         self.generic_visit(node)
 
 
@@ -597,6 +607,7 @@ def analyze_source(source: str, rel_path: str) -> list[Finding]:
 
     suppressions = SuppressionMap.parse(source)
     visitor = UnifiedPerfAstVisitor(rel_path, suppressions)
+    check_wave4_6_module(visitor, tree)
     visitor.visit(tree)
     return visitor.findings
 

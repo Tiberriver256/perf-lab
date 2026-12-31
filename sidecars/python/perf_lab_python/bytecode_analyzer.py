@@ -200,8 +200,9 @@ def _walk_code_object(
     reported: set[tuple[str, int]] = set()
     cur_line = code.co_firstlineno or 1
 
-    # Track local variables initialized outside loops (strings, lists, sets/dicts)
+    # Track local variables initialized outside loops (strings, bytes, lists, sets/dicts)
     str_locals: set[str] = set()
+    bytes_locals: set[str] = set()
     outer_list_locals: set[str] = set()
     outer_set_or_dict_locals: set[str] = set()
     for idx, ins in enumerate(instructions):
@@ -213,6 +214,8 @@ def _walk_code_object(
         target_name = str(nxt.argval)
         if ins.opname == "LOAD_CONST" and isinstance(ins.argval, str):
             str_locals.add(target_name)
+        elif ins.opname == "LOAD_CONST" and isinstance(ins.argval, bytes):
+            bytes_locals.add(target_name)
         elif ins.opname in {"BUILD_LIST", "LIST_EXTEND"}:
             outer_list_locals.add(target_name)
         elif ins.opname in {"BUILD_SET", "BUILD_MAP", "SET_UPDATE", "DICT_UPDATE"}:
@@ -354,7 +357,7 @@ def _walk_code_object(
                     fix="Compile once outside the loop or replace dynamic evaluation with direct dispatch/lookup tables.",
                 )
 
-        # Rule 7 (bytecode): String += accumulation in a natural loop
+        # Rule 7 & Rule 19 (bytecode): String / Bytes += accumulation in a natural loop
         elif (op == "BINARY_OP" and ins.argrepr == "+=") or op == "INPLACE_ADD":
             if idx + 1 < len(instructions) and instructions[idx + 1].opname in {"STORE_FAST", "STORE_NAME"}:
                 target_var = str(instructions[idx + 1].argval)
@@ -366,6 +369,15 @@ def _walk_code_object(
                         line=cur_line,
                         message=f"CPython bytecode `BINARY_OP (+=)` accumulates into string local `{target_var}` inside a natural loop.",
                         fix="Collect chunks in a `list` and join once after the loop with `''.join(...)`.",
+                    )
+                elif target_var in bytes_locals:
+                    emit(
+                        rule="pybc-bytes-concat-in-loop",
+                        severity="high",
+                        score=88,
+                        line=cur_line,
+                        message=f"CPython bytecode `BINARY_OP (+=)` accumulates into `bytes` local `{target_var}` inside a natural loop (O(N^2)).",
+                        fix="Use `bytearray()` with `.extend(...)` or `b''.join(chunks)` after the loop.",
                     )
 
         # Rule 8 (bytecode): deepcopy inside a natural loop
@@ -509,6 +521,25 @@ def _walk_code_object(
                         message=f"CPython bytecode `BINARY_OP (|)` copies `{var_name}` on every loop iteration (O(N^2)).",
                         fix=f"Use in-place `{var_name} |= ...` / `.update(...)`.",
                     )
+
+        # Rule 20 (bytecode, Wave 4): acc = [*acc, x] via LIST_EXTEND inside a natural loop
+        elif op == "LIST_EXTEND":
+            if idx >= 1 and instructions[idx - 1].opname in {"LOAD_FAST", "LOAD_NAME"}:
+                src_var = str(instructions[idx - 1].argval)
+                if src_var in outer_list_locals:
+                    # Check if stored back into the same variable within the next 6 opcodes
+                    if any(
+                        instructions[k].opname in {"STORE_FAST", "STORE_NAME"} and str(instructions[k].argval) == src_var
+                        for k in range(idx + 1, min(len(instructions), idx + 7))
+                    ):
+                        emit(
+                            rule="pybc-star-unpack-in-loop",
+                            severity="high",
+                            score=86,
+                            line=cur_line,
+                            message=f"CPython bytecode `LIST_EXTEND` rebuilds `{src_var} = [*{src_var}, ...]` inside a natural loop (O(N^2)).",
+                            fix=f"Mutate in place with `{src_var}.append(...)` or `{src_var}.extend(...)`.",
+                        )
 
     # Recursively inspect nested compiled code objects (functions, methods, classes)
     for const in code.co_consts:
