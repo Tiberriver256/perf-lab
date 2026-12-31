@@ -6137,6 +6137,315 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSseCloseListeners(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 81: per-call-generator-in-function (prisma/prisma #31681 8ea2243eb)
+  // Flags generator or async generator functions (`function*` / `async function*`
+  // or object method `*foo()`) declared inside a function or method body.
+  // In V8, each invocation allocates a new generator prototype and hidden class
+  // (Map) in old-generation space, pinning the enclosing closure scope until
+  // major GC (17-28% CPU overhead in Prisma 8 benchmarks).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("*") &&
+    /(?:function\s*\*|\*\s*(?:\[Symbol\.(?:asyncIterator|iterator)\]|[A-Za-z_$][\w$]*)\s*\()/.test(
+      sourceText,
+    )
+  ) {
+    const ONE_TIME_FACTORY_RE =
+      /^(?:create|make|build|init|setup|configure|define|register|bootstrap|mount|plugin)[A-Z_]/;
+    const getEnclosingFnName = (fn) => {
+      if (ts.isFunctionDeclaration(fn) || ts.isMethodDeclaration(fn)) {
+        return fn.name && ts.isIdentifier(fn.name) ? fn.name.text : "";
+      }
+      if (fn.parent && ts.isVariableDeclaration(fn.parent) && ts.isIdentifier(fn.parent.name)) {
+        return fn.parent.name.text;
+      }
+      if (fn.parent && ts.isPropertyAssignment(fn.parent) && ts.isIdentifier(fn.parent.name)) {
+        return fn.parent.name.text;
+      }
+      return "";
+    };
+    const isNestedInsideFunction = (node) => {
+      let cur = node.parent;
+      while (cur) {
+        if (
+          ts.isFunctionDeclaration(cur) ||
+          ts.isFunctionExpression(cur) ||
+          ts.isArrowFunction(cur) ||
+          ts.isMethodDeclaration(cur) ||
+          ts.isConstructorDeclaration(cur) ||
+          ts.isGetAccessorDeclaration(cur) ||
+          ts.isSetAccessorDeclaration(cur)
+        ) {
+          const fnName = getEnclosingFnName(cur);
+          if (ONE_TIME_FACTORY_RE.test(fnName)) return false;
+          return true;
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+    const COROUTINE_DSL_CALLEE_RE =
+      /(?:^|\.)(?:gen|fn|fnUntraced|scoped|tryPromise|all|fork|spawn|takeEvery|takeLatest|takeLeading|debounce|throttle)$|^co$/;
+    const isCoroutineDslArg = (node) => {
+      if (!node.parent || !ts.isCallExpression(node.parent)) return false;
+      if (!node.parent.arguments.includes(node)) return false;
+      const calleeText = node.parent.expression.getText(sf);
+      return COROUTINE_DSL_CALLEE_RE.test(calleeText);
+    };
+    const scanNestedGenerators = (n) => {
+      if (!n) return;
+      const isGenFn =
+        (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) && Boolean(n.asteriskToken);
+      const isObjGenMethod =
+        ts.isMethodDeclaration(n) &&
+        Boolean(n.asteriskToken) &&
+        n.parent &&
+        ts.isObjectLiteralExpression(n.parent);
+      if ((isGenFn || isObjGenMethod) && !isCoroutineDslArg(n) && isNestedInsideFunction(n)) {
+        push(
+          "per-call-generator-in-function",
+          "medium",
+          n,
+          "Generator function declared inside a function or method allocates a new V8 hidden class (Map) in old-generation space on every call, pinning its closure until major GC.",
+          "Hoist the generator to a module-level function or class method and pass its inputs as explicit parameters.",
+        );
+        return;
+      }
+      ts.forEachChild(n, scanNestedGenerators);
+    };
+    scanNestedGenerators(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 82: weakmap-value-retains-key (prisma/prisma #31681 8ea2243eb)
+  // Flags `weakMap.set(key, { ... key ... })` where a WeakMap entry's value
+  // directly references its own key without deleting the entry in the same scope.
+  // During V8's minor GC (Scavenger), WeakMap values are treated as live roots;
+  // a value referencing its key promotes both to old-gen until a major GC pass.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("WeakMap") && sourceText.includes(".set(")) {
+    const weakMapNames = new Set();
+    const collectWeakMaps = (n) => {
+      if (!n) return;
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        ts.isNewExpression(n.initializer) &&
+        ts.isIdentifier(n.initializer.expression) &&
+        n.initializer.expression.text === "WeakMap"
+      ) {
+        weakMapNames.add(n.name.text);
+      }
+      if (
+        ts.isPropertyDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        ts.isNewExpression(n.initializer) &&
+        ts.isIdentifier(n.initializer.expression) &&
+        n.initializer.expression.text === "WeakMap"
+      ) {
+        weakMapNames.add(n.name.text);
+      }
+      ts.forEachChild(n, collectWeakMaps);
+    };
+    collectWeakMaps(sf);
+
+    const exprDirectlyReferencesKey = (expr, keyName) => {
+      if (!expr) return false;
+      if (ts.isObjectLiteralExpression(expr)) {
+        for (const prop of expr.properties) {
+          if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === keyName) return true;
+          if (
+            ts.isPropertyAssignment(prop) &&
+            ts.isIdentifier(prop.initializer) &&
+            prop.initializer.text === keyName
+          ) {
+            return true;
+          }
+        }
+      } else if (ts.isArrayLiteralExpression(expr)) {
+        for (const el of expr.elements) {
+          if (ts.isIdentifier(el) && el.text === keyName) return true;
+        }
+      }
+      return false;
+    };
+
+    const scopeHasDelete = (node, mapName, keyName) => {
+      let cur = node.parent;
+      while (cur) {
+        if (
+          ts.isFunctionDeclaration(cur) ||
+          ts.isFunctionExpression(cur) ||
+          ts.isArrowFunction(cur) ||
+          ts.isMethodDeclaration(cur) ||
+          ts.isSourceFile(cur)
+        ) {
+          const text = cur.getText(sf);
+          return (
+            text.includes(`${mapName}.delete(${keyName})`) ||
+            text.includes(`.${mapName}.delete(${keyName})`)
+          );
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const scanWeakMapSets = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "set" &&
+        n.arguments.length >= 2 &&
+        ts.isIdentifier(n.arguments[0])
+      ) {
+        const recv = n.expression.expression;
+        let mapName = null;
+        if (ts.isIdentifier(recv) && weakMapNames.has(recv.text)) {
+          mapName = recv.text;
+        } else if (
+          ts.isPropertyAccessExpression(recv) &&
+          recv.expression.kind === ts.SyntaxKind.ThisKeyword &&
+          weakMapNames.has(recv.name.text)
+        ) {
+          mapName = recv.name.text;
+        }
+        if (mapName) {
+          const keyName = n.arguments[0].text;
+          if (
+            exprDirectlyReferencesKey(n.arguments[1], keyName) &&
+            !scopeHasDelete(n, mapName, keyName)
+          ) {
+            push(
+              "weakmap-value-retains-key",
+              "high",
+              n,
+              `\`${mapName}.set(${keyName}, ...)\` stores a direct reference to its own key \`${keyName}\` inside the WeakMap value, preventing V8 young-gen GC from reclaiming the key until a full major GC cycle.`,
+              `Omit \`${keyName}\` from the stored value (callers already hold \`${keyName}\` when looking it up) or explicitly call \`${mapName}.delete(${keyName})\` when done.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(n, scanWeakMapSets);
+    };
+    scanWeakMapSets(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 83: per-call-getter-in-object-literal (prisma/prisma #31681 8ea2243eb)
+  // Flags object-literal `get`/`set` accessors created inside a loop (where
+  // every iteration allocates a new getter closure and a distinct V8 hidden
+  // class in old-gen, pinning the captured loop/function scope until major GC).
+  // -------------------------------------------------------------------------
+  if (/(?:\bget\s+[A-Za-z_$[\]]|\bset\s+[A-Za-z_$[\]])/.test(sourceText)) {
+    const scanLoopGetters = (n, inLoop) => {
+      if (!n) return;
+      const isLoop =
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n);
+      const isLoopCallback =
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        /^(?:map|forEach|flatMap|reduce|filter)$/.test(n.expression.name.text);
+      const nextInLoop = inLoop || isLoop || isLoopCallback;
+
+      if (
+        nextInLoop &&
+        (ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)) &&
+        n.parent &&
+        ts.isObjectLiteralExpression(n.parent)
+      ) {
+        push(
+          "per-call-getter-in-object-literal",
+          "medium",
+          n,
+          "Object-literal getter/setter created inside a loop allocates a fresh V8 hidden class (Map) in old-generation space per iteration, retaining its closure scope until major GC.",
+          "Use a plain data property, a class with a prototype getter/setter, or a single module-level shared getter function.",
+        );
+        return;
+      }
+      ts.forEachChild(n, (c) => scanLoopGetters(c, nextInLoop));
+    };
+    scanLoopGetters(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 84: per-call-object-create-prototype (prisma/prisma #31681 8ea2243eb)
+  // Flags `Object.create(proto)` inside a function or loop where `proto` is a
+  // freshly allocated local object literal (or local variable initialized to an
+  // object literal). In V8, turning a per-call object into a prototype allocates
+  // a new hidden class in old-gen on every call and pins it until major GC.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Object.create(")) {
+    const scanLocalObjectCreate = (n, fnLocalObjVars) => {
+      if (!n) return;
+      const isFn =
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n) ||
+        ts.isConstructorDeclaration(n);
+      let nextVars = fnLocalObjVars;
+      if (isFn) {
+        nextVars = new Set();
+        const collectLocals = (cur) => {
+          if (!cur) return;
+          if (
+            cur !== n &&
+            (ts.isFunctionDeclaration(cur) ||
+              ts.isFunctionExpression(cur) ||
+              ts.isArrowFunction(cur) ||
+              ts.isMethodDeclaration(cur))
+          ) {
+            return;
+          }
+          if (
+            ts.isVariableDeclaration(cur) &&
+            ts.isIdentifier(cur.name) &&
+            cur.initializer &&
+            ts.isObjectLiteralExpression(cur.initializer)
+          ) {
+            nextVars.add(cur.name.text);
+          }
+          ts.forEachChild(cur, collectLocals);
+        };
+        if (n.body) collectLocals(n.body);
+      }
+
+      if (
+        nextVars !== null &&
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Object" &&
+        n.expression.name.text === "create" &&
+        n.arguments.length >= 1
+      ) {
+        const arg0 = n.arguments[0];
+        const isInlineObj = ts.isObjectLiteralExpression(arg0);
+        const isLocalObjIdent = ts.isIdentifier(arg0) && nextVars.has(arg0.text);
+        if (isInlineObj || isLocalObjIdent) {
+          push(
+            "per-call-object-create-prototype",
+            "medium",
+            n,
+            "`Object.create(...)` with a freshly allocated local object as its prototype creates a new V8 prototype hidden class in old-generation space on every call, pinning the object until major GC.",
+            "Copy properties into a plain object (`{ ...base, ...extra }`) or share a single module-level prototype or class.",
+          );
+        }
+      }
+      ts.forEachChild(n, (c) => scanLocalObjectCreate(c, nextVars));
+    };
+    scanLocalObjectCreate(sf, null);
+  }
+
   return findings;
 }
 

@@ -1925,3 +1925,113 @@ export function registerEventsRouteGood(router: any, authorize: (req: any) => Pr
     },
   );
 });
+
+test("Rules 81-84: prisma-mined V8 hidden-class and WeakMap GC retention rules detect anti-patterns with 0 FPs on fixed code", () => {
+  withTempRepo(
+    {
+      "prisma-bad.ts": `
+const txCache = new WeakMap<object, { tx: object; startedAt: number }>();
+
+export function runQueryBad(cursor: AsyncIterable<unknown>) {
+  async function* read() {
+    yield* cursor;
+  }
+  return read();
+}
+
+export function trackTransactionBad(driverTx: object) {
+  txCache.set(driverTx, { tx: driverTx, startedAt: Date.now() });
+}
+
+export function buildRowResultsBad(batches: Array<{ rows: unknown[] }>) {
+  const out = [];
+  for (const batch of batches) {
+    out.push({
+      get rowCount() {
+        return batch.rows.length;
+      },
+    });
+  }
+  return out;
+}
+
+export function extendContextBad(base: Record<string, unknown>, txId: string) {
+  const proto = { txId, active: true };
+  return Object.create(proto);
+}
+`,
+      "prisma-good.ts": `
+const txMetaCache = new WeakMap<object, { startedAt: number }>();
+const scopedTxCache = new WeakMap<object, { tx: object; startedAt: number }>();
+
+async function* readHoisted(cursor: AsyncIterable<unknown>) {
+  yield* cursor;
+}
+
+export function runQueryGood(cursor: AsyncIterable<unknown>) {
+  return readHoisted(cursor);
+}
+
+export function runEffectGood(Effect: { gen: (fn: () => Generator) => unknown }) {
+  return Effect.gen(function* () {
+    return 42;
+  });
+}
+
+export function trackTransactionGood(driverTx: object) {
+  txMetaCache.set(driverTx, { startedAt: Date.now() });
+}
+
+export async function runWithScopedTxGood(driverTx: object, work: () => Promise<void>) {
+  scopedTxCache.set(driverTx, { tx: driverTx, startedAt: Date.now() });
+  try {
+    await work();
+  } finally {
+    scopedTxCache.delete(driverTx);
+  }
+}
+
+class RowResult {
+  constructor(private readonly rows: unknown[]) {}
+  get rowCount() {
+    return this.rows.length;
+  }
+}
+
+export function buildRowResultsGood(batches: Array<{ rows: unknown[] }>) {
+  const out = [];
+  for (const batch of batches) {
+    out.push(new RowResult(batch.rows));
+  }
+  return out;
+}
+
+const SHARED_PROTO = { active: true };
+export function extendContextGood(base: Record<string, unknown>, txId: string) {
+  return { ...base, txId, active: true };
+}
+export function createFromSharedProtoGood() {
+  return Object.create(SHARED_PROTO);
+}
+export function createNullProtoGood() {
+  return Object.create(null);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("prisma-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("prisma-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("per-call-generator-in-function"), true);
+      assert.equal(rules.has("weakmap-value-retains-key"), true);
+      assert.equal(rules.has("per-call-getter-in-object-literal"), true);
+      assert.equal(rules.has("per-call-object-create-prototype"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
