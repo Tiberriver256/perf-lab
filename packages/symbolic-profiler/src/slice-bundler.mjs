@@ -3807,30 +3807,59 @@ export function createWorkspaceModuleLoader({
           }
         }
       } else {
-        const fn = entry.script.runInContext(ctx);
-        fn.call(
-          mod.exports,
-          mod.exports,
-          childRequire,
-          mod,
-          absFile,
-          dir,
-          {
-            DEV: false,
-            PROD: true,
-            MODE: "production",
-            SSR: true,
-          },
-          instrumented ? tracer.__SYM__ : undefined,
-          ctx.process,
-          ctx.console,
-          ctx.fetch ?? globalThis.fetch,
-          ctx.setTimeout,
-          ctx.setInterval,
-          ctx.setImmediate,
-          ctx.queueMicrotask,
-          ctx.Promise ?? Promise,
-        );
+        const invokeContextModule = (scriptToRun = entry.script) => {
+          const fn = scriptToRun.runInContext(ctx);
+          return fn.call(
+            mod.exports,
+            mod.exports,
+            childRequire,
+            mod,
+            absFile,
+            dir,
+            {
+              DEV: false,
+              PROD: true,
+              MODE: "production",
+              SSR: true,
+            },
+            instrumented ? tracer.__SYM__ : undefined,
+            ctx.process,
+            ctx.console,
+            ctx.fetch ?? globalThis.fetch,
+            ctx.setTimeout,
+            ctx.setInterval,
+            ctx.setImmediate,
+            ctx.queueMicrotask,
+            ctx.Promise ?? Promise,
+          );
+        };
+        try {
+          invokeContextModule();
+        } catch (modErr) {
+          let recovered = false;
+          if (!entry.isEager) {
+            try {
+              const sourceForEager = useInst ? entry.instCode : readSourceCached(absFile);
+              const eagerScript = transpileToCjsScript(sourceForEager, absFile, {
+                lazy: false,
+              });
+              mod.exports = {};
+              invokeContextModule(eagerScript);
+              entry.script = eagerScript;
+              entry.isEager = true;
+              recovered = true;
+            } catch {
+              // Eager evaluation also failed; fall through to uninstalled fallback or rethrow.
+            }
+          }
+          if (!recovered) {
+            if (absFile !== absEntryFile && usedUninstalledFallback) {
+              mod.exports = createMacroStubObject();
+            } else {
+              throw modErr;
+            }
+          }
+        }
       }
       return mod.exports;
     }

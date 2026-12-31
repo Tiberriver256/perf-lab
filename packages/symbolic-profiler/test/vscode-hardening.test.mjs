@@ -76,6 +76,67 @@ describe("vscode-hardening: eager ESM side-effect fallback and DOM event/customE
     }
   });
 
+  it("retries with eager ESM import order inside vm.Context when entry uses I/O builtins", async () => {
+    const root = makeTempProject({
+      "package.json": JSON.stringify({ name: "fixture-esm-order-vm-ctx", type: "module" }),
+      "src/registryUtil.ts": `
+        const entries: Record<string, number> = Object.create(null);
+        export function register(id: string, value: number | string) {
+          if (typeof value === "string") {
+            const resolved = entries[value];
+            if (resolved === undefined) {
+              throw new Error(\`\${id} references an unknown entry: \${value}\`);
+            }
+            value = resolved;
+          }
+          entries[id] = value;
+          return { id, value };
+        }
+      `,
+      "src/baseLibrary.ts": `
+        import { register } from "./registryUtil.js";
+        export const baseLibrary = {
+          error: register("error", 0xea87),
+        };
+      `,
+      "src/derivedIcons.ts": `
+        import { register } from "./registryUtil.js";
+        import { baseLibrary } from "./baseLibrary.js";
+        export const derived = {
+          dialogError: register("dialog-error", "error"),
+        };
+        export const AllIcons = { ...baseLibrary, ...derived };
+      `,
+      "src/ioConsumer.ts": `
+        import { AllIcons } from "./derivedIcons.js";
+        export async function fetchIconCount(items: string[]) {
+          let total = AllIcons.dialogError.value > 0 ? 1 : 0;
+          if (items.length === 0) {
+            await fetch("https://example.invalid/icons");
+          }
+          for (let i = 0; i < items.length; i++) {
+            total += items[i].length;
+          }
+          return total;
+        }
+      `,
+    });
+
+    try {
+      const res = await scanDirectory({
+        dir: path.join(root, "src"),
+        repoRoot: root,
+        include: ["ioConsumer.ts"],
+        concurrency: 1,
+        fastSweep: true,
+      });
+      assert.equal(res.targetsFailed, 0, JSON.stringify(res.summary?.failures));
+      assert.equal(res.targetsProfiled, 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("provides MouseEvent and customElements globals for browser-oriented TypeScript modules", async () => {
     const root = makeTempProject({
       "package.json": JSON.stringify({ name: "fixture-dom-globals", type: "module" }),
