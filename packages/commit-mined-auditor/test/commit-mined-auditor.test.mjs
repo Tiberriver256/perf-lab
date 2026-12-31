@@ -2534,3 +2534,128 @@ export function enumerateBytesGood(bytes: Uint8Array) {
     },
   );
 });
+
+test("Svelte-mined rules (Rules 98-102): spread-map-key-find, regex-exec-on-sliced-input, recursive-array-slice-shift, const-array-linear-includes, define-property-getter-retains-closure", () => {
+  withTempRepo(
+    {
+      "src/svelte-bad.ts": `
+const TAG_NAMES = [
+  "a", "b", "c", "d", "e", "f",
+  "g", "h", "i", "j", "k", "l",
+];
+
+export function isKnownTag(tag: string) {
+  return TAG_NAMES.includes(tag);
+}
+
+export function findStatementBad(statements: Map<object, string>, target: object) {
+  const entry = [...statements].find(([n]) => n === target);
+  const hasKey = [...statements.keys()].includes(target);
+  return hasKey ? entry?.[1] : undefined;
+}
+
+export function readRegexBad(pattern: RegExp, source: string, index: number) {
+  return pattern.exec(source.slice(index));
+}
+
+export function applySelectorBad(selectors: string[], node: unknown): boolean {
+  if (selectors.length === 0) return false;
+  const rest = selectors.slice();
+  const current = rest.shift();
+  if (!current || !node) return false;
+  return applySelectorBad(rest, node);
+}
+
+export function dispatchEventBad(event: Record<string, unknown>, path: unknown[], doc: unknown) {
+  let currentTarget: unknown = path[0];
+  const ownerDocument = doc;
+  Object.defineProperty(event, "currentTarget", {
+    configurable: true,
+    get() {
+      return currentTarget || ownerDocument;
+    },
+  });
+  try {
+    for (let i = 0; i < path.length; i++) {
+      currentTarget = path[i];
+    }
+  } finally {
+    delete event.currentTarget;
+  }
+}
+`,
+      "src/svelte-good.ts": `
+const TAG_NAMES = new Set([
+  "a", "b", "c", "d", "e", "f",
+  "g", "h", "i", "j", "k", "l",
+]);
+
+export function isKnownTagGood(tag: string) {
+  return TAG_NAMES.has(tag);
+}
+
+export function findStatementGood(statements: Map<object, string>, target: object) {
+  return statements.has(target) ? statements.get(target) : undefined;
+}
+
+export function readRegexGood(pattern: RegExp, source: string, index: number) {
+  pattern.lastIndex = index;
+  return pattern.exec(source);
+}
+
+export function applySelectorGood(
+  selectors: string[],
+  node: unknown,
+  from = 0,
+): boolean {
+  if (from >= selectors.length) return false;
+  const current = selectors[from];
+  if (!current || !node) return false;
+  return applySelectorGood(selectors, node, from + 1);
+}
+
+export function dispatchCommandGood(cmd: string, args: string[]): string {
+  if (cmd === "records" && args[0]) {
+    return dispatchCommandGood(args[0], args.slice(1));
+  }
+  return cmd;
+}
+
+export function dispatchEventGood(event: Record<string, unknown>, path: unknown[], doc: unknown) {
+  let currentTarget: unknown = path[0];
+  const ownerDocument = doc;
+  Object.defineProperty(event, "currentTarget", {
+    configurable: true,
+    get() {
+      return currentTarget || ownerDocument;
+    },
+  });
+  try {
+    for (let i = 0; i < path.length; i++) {
+      currentTarget = path[i];
+    }
+  } finally {
+    currentTarget = null;
+    delete event.currentTarget;
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("svelte-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("svelte-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("spread-map-key-find"), true);
+      assert.equal(rules.has("regex-exec-on-sliced-input"), true);
+      assert.equal(rules.has("recursive-array-slice-shift"), true);
+      assert.equal(rules.has("const-array-linear-includes"), true);
+      assert.equal(rules.has("define-property-getter-retains-closure"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

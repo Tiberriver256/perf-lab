@@ -8154,6 +8154,584 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanForInTypedArray(sf, new Set());
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 98: spread-map-key-find (sveltejs/svelte #18602 f5f70343)
+  // Flags `[...map.keys()].includes(k)`, `Array.from(map.keys()).includes(k)`,
+  // `[...map.entries()].find(([k]) => k === target)`, and
+  // `[...map].find(([k]) => k === target)` (where `map` is used as a Map).
+  // Turns an O(1) `Map.has`/`Map.get` into an O(N) array allocation + linear scan.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes(".find(") || sourceText.includes(".includes(")) &&
+    (sourceText.includes("...") || sourceText.includes("Array.from("))
+  ) {
+    const unwrapSpreadOrArrayFrom = (expr) => {
+      if (
+        ts.isArrayLiteralExpression(expr) &&
+        expr.elements.length === 1 &&
+        ts.isSpreadElement(expr.elements[0])
+      ) {
+        return expr.elements[0].expression;
+      }
+      if (
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        ts.isIdentifier(expr.expression.expression) &&
+        expr.expression.expression.text === "Array" &&
+        expr.expression.name.text === "from" &&
+        expr.arguments.length === 1
+      ) {
+        return expr.arguments[0];
+      }
+      return null;
+    };
+
+    const isKeyEqualityCallback = (cb) => {
+      if (!cb || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb))) return false;
+      if (cb.parameters.length === 0) return false;
+      const firstParam = cb.parameters[0].name;
+      if (!ts.isArrayBindingPattern(firstParam) || firstParam.elements.length === 0) return false;
+      const firstEl = firstParam.elements[0];
+      if (!ts.isBindingElement(firstEl) || !ts.isIdentifier(firstEl.name)) return false;
+      const keyIdent = firstEl.name.text;
+      let expr = cb.body;
+      if (ts.isBlock(expr)) {
+        if (expr.statements.length !== 1 || !ts.isReturnStatement(expr.statements[0])) return false;
+        expr = expr.statements[0].expression;
+      }
+      while (expr && ts.isParenthesizedExpression(expr)) expr = expr.expression;
+      if (
+        !expr ||
+        !ts.isBinaryExpression(expr) ||
+        (expr.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+          expr.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsToken)
+      ) {
+        return false;
+      }
+      const leftIsKey = ts.isIdentifier(expr.left) && expr.left.text === keyIdent;
+      const rightIsKey = ts.isIdentifier(expr.right) && expr.right.text === keyIdent;
+      return leftIsKey !== rightIsKey;
+    };
+
+    const scanSpreadMapFind = (n) => {
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+        const method = n.expression.name.text;
+        const inner = unwrapSpreadOrArrayFrom(n.expression.expression);
+        if (inner) {
+          if (
+            method === "includes" &&
+            n.arguments.length === 1 &&
+            ts.isCallExpression(inner) &&
+            ts.isPropertyAccessExpression(inner.expression) &&
+            inner.expression.name.text === "keys" &&
+            inner.arguments.length === 0 &&
+            !(
+              ts.isIdentifier(inner.expression.expression) &&
+              inner.expression.expression.text === "Object"
+            )
+          ) {
+            push(
+              "spread-map-key-find",
+              "high",
+              n,
+              `\`${n.expression.expression.getText(sf)}.includes(...)\` materializes all keys into an Array for an O(N) scan instead of O(1) \`.has(key)\`.`,
+              "Call `collection.has(key)` directly instead of spreading `.keys()` into an array.",
+            );
+          } else if (
+            method === "find" &&
+            n.arguments.length >= 1 &&
+            isKeyEqualityCallback(n.arguments[0])
+          ) {
+            const isEntriesCall =
+              ts.isCallExpression(inner) &&
+              ts.isPropertyAccessExpression(inner.expression) &&
+              inner.expression.name.text === "entries" &&
+              inner.arguments.length === 0 &&
+              !(
+                ts.isIdentifier(inner.expression.expression) &&
+                inner.expression.expression.text === "Object"
+              );
+            const innerText = inner.getText(sf);
+            const looksLikeMap =
+              isEntriesCall ||
+              new RegExp(
+                `\\b${innerText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.(?:get|set|has)\\s*\\(`,
+              ).test(sourceText);
+            if (looksLikeMap) {
+              push(
+                "spread-map-key-find",
+                "high",
+                n,
+                `\`${n.expression.expression.getText(sf)}.find(([k]) => ...)\` materializes a Map into an Array for an O(N) key scan instead of O(1) \`.get(key)\`.`,
+                "Use `map.get(key)` (or `map.has(key)`) directly for O(1) lookup.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, scanSpreadMapFind);
+    };
+    scanSpreadMapFind(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 99: regex-exec-on-sliced-input (sveltejs/svelte #17811 efb651cd)
+  // Flags `regex.exec(str.slice(index))` where `slice` takes a single non-zero
+  // cursor argument, allocating a full suffix substring on every regex match.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".exec(") && sourceText.includes(".slice(")) {
+    const scanRegexExecSlice = (n) => {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "exec" &&
+        n.arguments.length === 1 &&
+        ts.isCallExpression(n.arguments[0]) &&
+        ts.isPropertyAccessExpression(n.arguments[0].expression) &&
+        n.arguments[0].expression.name.text === "slice" &&
+        n.arguments[0].arguments.length === 1
+      ) {
+        const sliceArg = n.arguments[0].arguments[0];
+        const isZeroOrNegLiteral =
+          (ts.isNumericLiteral(sliceArg) && Number(sliceArg.text) === 0) ||
+          (ts.isPrefixUnaryExpression(sliceArg) && sliceArg.operator === ts.SyntaxKind.MinusToken);
+        const recv = n.expression.expression;
+        const recvText = recv.getText(sf);
+        const isDbOrChildProc =
+          /\b(?:stmt|statement|db|sql|sqlite|pg|pool|conn|connection|client|child_process|cp|execFile)\b/i.test(
+            recvText,
+          );
+        if (!isZeroOrNegLiteral && !isDbOrChildProc) {
+          push(
+            "regex-exec-on-sliced-input",
+            "medium",
+            n,
+            `\`${recvText}.exec(${n.arguments[0].getText(sf)})\` allocates a suffix substring on every match instead of matching in-place at the cursor.`,
+            "Use a sticky (`/y`) RegExp and set `regex.lastIndex = index` before calling `regex.exec(str)` to avoid O(N) substring allocation.",
+          );
+        }
+      }
+      ts.forEachChild(n, scanRegexExecSlice);
+    };
+    scanRegexExecSlice(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 100: recursive-array-slice-shift (sveltejs/svelte #17846 0965028d)
+  // Flags named recursive functions that copy an array parameter with `.slice()`
+  // + `.shift()`/`.pop()` (or pass `param.slice(1)` / `param.slice(0, -1)`) on
+  // every recursive call, causing O(N^2) array allocations.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".slice(")) {
+    const checkRecursiveSlice = (fnNode, fnName) => {
+      if (!fnName || !fnNode.body) return;
+      const paramNames = new Set();
+      for (const p of fnNode.parameters) {
+        if (ts.isIdentifier(p.name)) paramNames.add(p.name.text);
+      }
+      if (paramNames.size === 0) return;
+
+      // Track local variables initialized from `param.slice()` and mutated with `.shift()`/`.pop()`
+      const slicedLocals = new Map(); // localName -> initNode
+      const shiftedLocals = new Set();
+      let directRecursiveSliceNode = null;
+      let localRecursiveSliceNode = null;
+
+      const isLengthGuardOrLoop = (node) => {
+        let cur = node.parent;
+        while (cur && cur !== fnNode.body) {
+          if (
+            ts.isForStatement(cur) ||
+            ts.isForOfStatement(cur) ||
+            ts.isForInStatement(cur) ||
+            ts.isWhileStatement(cur)
+          ) {
+            return true;
+          }
+          if (ts.isIfStatement(cur) || ts.isConditionalExpression(cur)) {
+            const condText = (ts.isIfStatement(cur) ? cur.expression : cur.condition).getText(sf);
+            let testsParamLen = false;
+            for (const p of paramNames) {
+              if (condText.includes(`${p}.length`)) {
+                testsParamLen = true;
+                break;
+              }
+            }
+            if (!testsParamLen) return false;
+          }
+          cur = cur.parent;
+        }
+        return true;
+      };
+
+      const walkBody = (c) => {
+        if (!c) return;
+        if (c !== fnNode.body && ts.isFunctionLike(c)) return;
+
+        if (
+          ts.isVariableDeclaration(c) &&
+          ts.isIdentifier(c.name) &&
+          c.initializer &&
+          ts.isCallExpression(c.initializer) &&
+          ts.isPropertyAccessExpression(c.initializer.expression) &&
+          c.initializer.expression.name.text === "slice" &&
+          ts.isIdentifier(c.initializer.expression.expression) &&
+          paramNames.has(c.initializer.expression.expression.text)
+        ) {
+          if (c.initializer.arguments.length === 0) {
+            slicedLocals.set(c.name.text, c.initializer);
+          } else if (
+            c.initializer.arguments.length === 1 &&
+            ts.isNumericLiteral(c.initializer.arguments[0]) &&
+            c.initializer.arguments[0].text === "1"
+          ) {
+            slicedLocals.set(c.name.text, c.initializer);
+            shiftedLocals.add(c.name.text);
+          }
+        }
+
+        if (
+          ts.isCallExpression(c) &&
+          ts.isPropertyAccessExpression(c.expression) &&
+          (c.expression.name.text === "shift" || c.expression.name.text === "pop") &&
+          c.arguments.length === 0 &&
+          ts.isIdentifier(c.expression.expression) &&
+          slicedLocals.has(c.expression.expression.text)
+        ) {
+          shiftedLocals.add(c.expression.expression.text);
+        }
+
+        if (
+          ts.isCallExpression(c) &&
+          ts.isIdentifier(c.expression) &&
+          c.expression.text === fnName
+        ) {
+          for (const arg of c.arguments) {
+            if (
+              !directRecursiveSliceNode &&
+              ts.isCallExpression(arg) &&
+              ts.isPropertyAccessExpression(arg.expression) &&
+              arg.expression.name.text === "slice" &&
+              ts.isIdentifier(arg.expression.expression) &&
+              paramNames.has(arg.expression.expression.text) &&
+              ((arg.arguments.length === 1 &&
+                ts.isNumericLiteral(arg.arguments[0]) &&
+                arg.arguments[0].text === "1") ||
+                (arg.arguments.length === 2 &&
+                  ts.isNumericLiteral(arg.arguments[0]) &&
+                  arg.arguments[0].text === "0" &&
+                  ts.isPrefixUnaryExpression(arg.arguments[1]) &&
+                  arg.arguments[1].operator === ts.SyntaxKind.MinusToken &&
+                  ts.isNumericLiteral(arg.arguments[1].operand) &&
+                  arg.arguments[1].operand.text === "1")) &&
+              isLengthGuardOrLoop(c)
+            ) {
+              directRecursiveSliceNode = arg;
+            } else if (
+              !localRecursiveSliceNode &&
+              ts.isIdentifier(arg) &&
+              shiftedLocals.has(arg.text)
+            ) {
+              localRecursiveSliceNode = slicedLocals.get(arg.text);
+            }
+          }
+        }
+
+        ts.forEachChild(c, walkBody);
+      };
+      walkBody(fnNode.body);
+
+      const hit = directRecursiveSliceNode || localRecursiveSliceNode;
+      if (hit) {
+        push(
+          "recursive-array-slice-shift",
+          "high",
+          hit,
+          `Recursive function \`${fnName}\` slices/copies its array argument on every call, turning O(N) recursion into O(N²) array allocations.`,
+          "Pass an index cursor parameter (`from = 0` / `to = arr.length`) through the recursive calls instead of copying the array with `.slice()`.",
+        );
+      }
+    };
+
+    const scanRecFns = (n) => {
+      if (ts.isFunctionDeclaration(n) && n.name) {
+        checkRecursiveSlice(n, n.name.text);
+      } else if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        (ts.isArrowFunction(n.initializer) || ts.isFunctionExpression(n.initializer))
+      ) {
+        checkRecursiveSlice(n.initializer, n.name.text);
+      }
+      ts.forEachChild(n, scanRecFns);
+    };
+    scanRecFns(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 101: const-array-linear-includes (sveltejs/svelte #18250 e6110d31)
+  // Flags non-exported `const` arrays of >= 12 primitive literals whose ONLY
+  // usages in the file are `.includes(...)` or `.indexOf(...)` membership checks.
+  // Replacing with `new Set([...])` + `.has(...)` is an unconditional O(N)->O(1) win.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes(".includes(") || sourceText.includes(".indexOf(")) &&
+    sourceText.includes("const ")
+  ) {
+    const candidates = new Map(); // name -> { declNode, len }
+    for (const stmt of sf.statements) {
+      if (!ts.isVariableStatement(stmt)) continue;
+      const isExported = stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+      if (isExported) continue;
+      if (!(stmt.declarationList.flags & ts.NodeFlags.Const)) continue;
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+        let init = decl.initializer;
+        if (ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) {
+          init = init.expression;
+        }
+        if (!ts.isArrayLiteralExpression(init) || init.elements.length < 12) continue;
+        const allPrimitiveLiterals = init.elements.every(
+          (el) =>
+            ts.isStringLiteral(el) ||
+            ts.isNoSubstitutionTemplateLiteral(el) ||
+            ts.isNumericLiteral(el),
+        );
+        if (!allPrimitiveLiterals) continue;
+        candidates.set(decl.name.text, { declNode: decl, len: init.elements.length });
+      }
+    }
+
+    if (candidates.size > 0) {
+      const lookupNodes = new Map(); // name -> CallExpression[]
+      const disqualified = new Set();
+
+      const walkUsages = (n) => {
+        if (ts.isIdentifier(n) && candidates.has(n.text)) {
+          const parent = n.parent;
+          // Skip the declaration name itself
+          if (ts.isVariableDeclaration(parent) && parent.name === n) {
+            return;
+          }
+          // Skip property names in member expressions (`obj.NAME`) and object literal keys (`{ NAME: ... }`)
+          if (ts.isPropertyAccessExpression(parent) && parent.name === n) {
+            return;
+          }
+          if (ts.isPropertyAssignment(parent) && parent.name === n) {
+            return;
+          }
+          if (
+            ts.isPropertyAccessExpression(parent) &&
+            parent.expression === n &&
+            (parent.name.text === "includes" || parent.name.text === "indexOf") &&
+            ts.isCallExpression(parent.parent) &&
+            parent.parent.expression === parent
+          ) {
+            let arr = lookupNodes.get(n.text);
+            if (!arr) {
+              arr = [];
+              lookupNodes.set(n.text, arr);
+            }
+            arr.push(parent.parent);
+            return;
+          }
+          // Any other usage (indexing, iteration, passing to a function, exporting, etc.) disqualifies
+          disqualified.add(n.text);
+          return;
+        }
+        ts.forEachChild(n, walkUsages);
+      };
+      walkUsages(sf);
+
+      for (const [name, info] of candidates.entries()) {
+        if (disqualified.has(name)) continue;
+        const calls = lookupNodes.get(name);
+        if (!calls || calls.length === 0) continue;
+        push(
+          "const-array-linear-includes",
+          "medium",
+          calls[0],
+          `\`${name}\` is a constant ${info.len}-element literal array used only for O(N) \`.includes()\`/\`.indexOf()\` membership checks.`,
+          `Store \`${name}\` as a \`new Set([...])\` and replace \`.includes(x)\`/\`.indexOf(x)\` with O(1) \`${name}.has(x)\`.`,
+        );
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 102: define-property-getter-retains-closure (sveltejs/svelte #19504 7a7f22fc)
+  // Flags `Object.defineProperty(obj, prop, { get() { ... localVar ... } })`
+  // paired with `delete obj.prop` in a `finally` block without nulling `localVar`.
+  // V8 keeps the getter in the object's cached descriptor array after `delete`,
+  // retaining the closed-over object/DOM subtree until GC or next overwrite.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("defineProperty(") || sourceText.includes("define_property(")) &&
+    sourceText.includes("finally") &&
+    sourceText.includes("delete ")
+  ) {
+    const isDefinePropCall = (n) => {
+      if (!ts.isCallExpression(n) || n.arguments.length < 3) return false;
+      if (ts.isIdentifier(n.expression) && n.expression.text === "define_property") return true;
+      if (
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Object" &&
+        n.expression.name.text === "defineProperty"
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const getGetterBody = (descArg) => {
+      if (!ts.isObjectLiteralExpression(descArg)) return null;
+      for (const prop of descArg.properties) {
+        if (
+          ts.isMethodDeclaration(prop) &&
+          ts.isIdentifier(prop.name) &&
+          prop.name.text === "get"
+        ) {
+          return prop.body ?? null;
+        }
+        if (
+          ts.isPropertyAssignment(prop) &&
+          ts.isIdentifier(prop.name) &&
+          prop.name.text === "get" &&
+          (ts.isFunctionExpression(prop.initializer) || ts.isArrowFunction(prop.initializer))
+        ) {
+          return prop.initializer.body ?? null;
+        }
+      }
+      return null;
+    };
+
+    const scanDefinePropLeak = (fnNode) => {
+      if (!fnNode.body || !ts.isBlock(fnNode.body)) return;
+      const mutableLocals = new Set();
+      const reassignedLocals = new Set();
+      const defineCalls = [];
+      const finallyBlocks = [];
+
+      const collect = (c) => {
+        if (!c) return;
+        if (c !== fnNode.body && ts.isFunctionLike(c)) return;
+        if (ts.isVariableDeclarationList(c) && !(c.flags & ts.NodeFlags.Const)) {
+          for (const d of c.declarations) {
+            if (ts.isIdentifier(d.name)) mutableLocals.add(d.name.text);
+          }
+        }
+        if (
+          ts.isBinaryExpression(c) &&
+          c.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(c.left)
+        ) {
+          reassignedLocals.add(c.left.text);
+        }
+        if (isDefinePropCall(c)) {
+          const getterBody = getGetterBody(c.arguments[2]);
+          if (getterBody && ts.isIdentifier(c.arguments[0])) {
+            const propName =
+              ts.isStringLiteral(c.arguments[1]) ||
+              ts.isNoSubstitutionTemplateLiteral(c.arguments[1])
+                ? c.arguments[1].text
+                : null;
+            if (propName) {
+              defineCalls.push({
+                node: c,
+                targetName: c.arguments[0].text,
+                propName,
+                getterBody,
+              });
+            }
+          }
+        }
+        if (ts.isTryStatement(c) && c.finallyBlock) {
+          finallyBlocks.push(c.finallyBlock);
+        }
+        ts.forEachChild(c, collect);
+      };
+      collect(fnNode.body);
+
+      if (defineCalls.length === 0 || finallyBlocks.length === 0 || mutableLocals.size === 0)
+        return;
+
+      for (const def of defineCalls) {
+        // Find mutable locals that are actually reassigned and referenced inside the getter
+        const capturedLocals = new Set();
+        const walkGetter = (g) => {
+          if (ts.isIdentifier(g) && mutableLocals.has(g.text) && reassignedLocals.has(g.text)) {
+            const p = g.parent;
+            if (!(ts.isPropertyAccessExpression(p) && p.name === g)) {
+              capturedLocals.add(g.text);
+            }
+          }
+          ts.forEachChild(g, walkGetter);
+        };
+        walkGetter(def.getterBody);
+        if (capturedLocals.size === 0) continue;
+
+        for (const fin of finallyBlocks) {
+          let deletesTargetProp = false;
+          const clearedLocals = new Set();
+          const walkFinally = (f) => {
+            if (ts.isDeleteExpression(f)) {
+              const expr = f.expression;
+              if (
+                ts.isPropertyAccessExpression(expr) &&
+                ts.isIdentifier(expr.expression) &&
+                expr.expression.text === def.targetName &&
+                expr.name.text === def.propName
+              ) {
+                deletesTargetProp = true;
+              } else if (
+                ts.isElementAccessExpression(expr) &&
+                ts.isIdentifier(expr.expression) &&
+                expr.expression.text === def.targetName &&
+                ts.isStringLiteral(expr.argumentExpression) &&
+                expr.argumentExpression.text === def.propName
+              ) {
+                deletesTargetProp = true;
+              }
+            }
+            if (
+              ts.isBinaryExpression(f) &&
+              f.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isIdentifier(f.left) &&
+              capturedLocals.has(f.left.text) &&
+              (f.right.kind === ts.SyntaxKind.NullKeyword ||
+                (ts.isIdentifier(f.right) && f.right.text === "undefined"))
+            ) {
+              clearedLocals.add(f.left.text);
+            }
+            ts.forEachChild(f, walkFinally);
+          };
+          walkFinally(fin);
+
+          if (deletesTargetProp) {
+            const leaked = [...capturedLocals].filter((v) => !clearedLocals.has(v));
+            if (leaked.length > 0) {
+              push(
+                "define-property-getter-retains-closure",
+                "high",
+                def.node,
+                `\`defineProperty(${def.targetName}, "${def.propName}", { get })\` closes over mutable \`${leaked.join(", ")}\` and deletes the property in \`finally\` without clearing \`${leaked[0]} = null\`. V8 retains the getter in the descriptor cache after \`delete\`, leaking the closed-over object graph.`,
+                `Set \`${leaked[0]} = null\` inside the \`finally\` block alongside \`delete ${def.targetName}.${def.propName}\` so the cached getter cannot retain the object.`,
+              );
+            }
+          }
+        }
+      }
+    };
+
+    const walkFns = (n) => {
+      if (ts.isFunctionLike(n)) scanDefinePropLeak(n);
+      ts.forEachChild(n, walkFns);
+    };
+    walkFns(sf);
+  }
+
   return findings;
 }
 
