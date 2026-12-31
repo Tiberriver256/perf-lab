@@ -1697,7 +1697,13 @@ function setNestedProp(obj, parts, value) {
     }
     return { ok: false, value: obj };
   }
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+  if (
+    !obj ||
+    typeof obj !== "object" ||
+    Array.isArray(obj) ||
+    (typeof AbortSignal === "function" && obj instanceof AbortSignal) ||
+    (typeof AbortController === "function" && obj instanceof AbortController)
+  ) {
     return { ok: false, value: obj };
   }
   const clone = { ...obj };

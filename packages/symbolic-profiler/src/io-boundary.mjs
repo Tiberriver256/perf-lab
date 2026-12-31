@@ -208,8 +208,28 @@ export function createIoBoundary(options = {}) {
   let ops = [];
   let byKind = makeEmptyByKind();
   let clockBridge = options.clockBridge ?? null;
+  const abortControllers = new Set();
+
+  function trackAbortController(ac) {
+    if (ac && typeof ac.abort === "function") {
+      abortControllers.add(ac);
+    }
+    return ac;
+  }
+
+  function abortAll() {
+    for (const ac of abortControllers) {
+      try {
+        if (!ac.signal?.aborted) ac.abort();
+      } catch {
+        // Ignore listener errors during teardown.
+      }
+    }
+    abortControllers.clear();
+  }
 
   function reset() {
+    abortAll();
     nextOpId = 1;
     ops = [];
     byKind = makeEmptyByKind();
@@ -1622,6 +1642,8 @@ export function createIoBoundary(options = {}) {
     mocks,
     globals: { fetch: symbolicFetch },
     attachClockBridge,
+    trackAbortController,
+    abortAll,
     reset,
     getStats,
   };
@@ -1672,6 +1694,38 @@ export function createLoggerProxy() {
     },
   );
   return logger;
+}
+
+/**
+ * Synchronous read-only Config proxy (`has`, `keys`, `getOptional*`, `getString`, `getNumber`,
+ * `getBoolean`, `getConfig`, `getConfigArray`, `get`, `subscribe`).
+ * Returns false/undefined/empty defaults so default code paths execute cleanly without
+ * receiving Promises from async client proxies.
+ */
+export function createConfigProxy() {
+  const configProxy = new Proxy(
+    {},
+    {
+      get(_target, prop) {
+        if (prop === "then" || prop === Symbol.toStringTag || typeof prop === "symbol") {
+          return undefined;
+        }
+        const name = String(prop);
+        if (name === "has") return () => false;
+        if (name === "keys") return () => [];
+        if (name.startsWith("getOptional")) return () => undefined;
+        if (name === "getString") return () => "";
+        if (name === "getNumber") return () => 0;
+        if (name === "getBoolean") return () => false;
+        if (name === "getStringArray" || name === "getConfigArray") return () => [];
+        if (name === "getConfig") return () => configProxy;
+        if (name === "get") return () => ({});
+        if (name === "subscribe") return () => ({ unsubscribe() {} });
+        return () => undefined;
+      },
+    },
+  );
+  return configProxy;
 }
 
 /**

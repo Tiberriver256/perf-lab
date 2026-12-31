@@ -1,6 +1,7 @@
 import { types as utilTypes } from "node:util";
 import ts from "typescript";
 import {
+  createConfigProxy,
   createFluentDbProxy,
   createLoggerProxy,
   createSymbolicClientProxy,
@@ -1578,6 +1579,7 @@ const CLOUD_BINDING_TYPE_RE =
 const SYNC_DB_TYPE_RE =
   /^(?:DbConnection|DbQueryConnection|Drizzle.*|BetterSQLite.*|SqliteDatabase|Database|Transaction)$/i;
 const LOGGER_TYPE_RE = /^(?:Logger|Log|PinoLogger|ConsolaInstance|.*Logger)$/;
+const CONFIG_TYPE_RE = /^(?:Config|RootConfigService|ConfigService|ConfigReader|AppConfig)$/;
 const DB_PARAM_NAME_RE = /^(?:db|tx|conn|connection|store)$/i;
 const LOGGER_PARAM_NAME_RE = /^(?:logger|log)$/i;
 const FLUENT_DB_METHOD_RE = /^(?:select|insert|update|delete|transaction)$/;
@@ -1831,6 +1833,13 @@ export function inferParameterSchemas(
           ...(schema.optional ? { optional: true } : {}),
         };
       }
+      if (shortName && CONFIG_TYPE_RE.test(shortName)) {
+        return {
+          kind: "config",
+          name: shortName || paramName || "config",
+          ...(schema.optional ? { optional: true } : {}),
+        };
+      }
       const hasFluentHint = hint?.methods
         ? [...hint.methods].some((m) => FLUENT_DB_METHOD_RE.test(m))
         : false;
@@ -1877,7 +1886,11 @@ export function inferParameterSchemas(
         promoteExternalSdkClients(m, hint, depth + 1, paramName),
       );
       const clientMember = promotedMembers.find(
-        (m) => m?.kind === "async-client" || m?.kind === "fluent-db" || m?.kind === "logger",
+        (m) =>
+          m?.kind === "async-client" ||
+          m?.kind === "fluent-db" ||
+          m?.kind === "logger" ||
+          m?.kind === "config",
       );
       if (clientMember) {
         return {
@@ -1915,6 +1928,17 @@ export function inferParameterSchemas(
         return {
           kind: "logger",
           name: schema.name || paramName || "logger",
+          ...(schema.optional ? { optional: true } : {}),
+        };
+      }
+      if (
+        Object.keys(schema.props).length === 0 &&
+        schema.name &&
+        CONFIG_TYPE_RE.test(schema.name)
+      ) {
+        return {
+          kind: "config",
+          name: schema.name || paramName || "config",
           ...(schema.optional ? { optional: true } : {}),
         };
       }
@@ -2449,7 +2473,7 @@ function schemaContainsRecursiveRef(schema, depth = 0) {
   return false;
 }
 
-function makeBuiltinExternalValue(typeName, index = 0) {
+function makeBuiltinExternalValue(typeName, index = 0, ioBoundary = null) {
   if (!typeName) return undefined;
   const short = typeName.includes(".") ? typeName.split(".").pop() : typeName;
   switch (short) {
@@ -2666,11 +2690,16 @@ function makeBuiltinExternalValue(typeName, index = 0) {
       return new Request(`https://example.com/item/${index}`);
     case "Blob":
       return new Blob(["sample"], { type: "application/octet-stream" });
-    case "AbortController":
-      return new AbortController();
+    case "AbortController": {
+      const ac = new AbortController();
+      ioBoundary?.trackAbortController?.(ac);
+      return ac;
+    }
     case "AbortSignal":
       if (typeof AbortController === "function") {
-        return new AbortController().signal;
+        const ac = new AbortController();
+        ioBoundary?.trackAbortController?.(ac);
+        return ac.signal;
       }
       return {
         aborted: false,
@@ -2693,6 +2722,7 @@ function schemaNeedsDiscovery(schema) {
     schema.kind === "async-client" ||
     schema.kind === "fluent-db" ||
     schema.kind === "logger" ||
+    schema.kind === "config" ||
     schema.kind === "query-client" ||
     schema.kind === "function" ||
     schema.kind === "react-node" ||
@@ -2846,11 +2876,14 @@ function buildProbeValue(
   if (schema?.kind === "logger") {
     return createLoggerProxy();
   }
+  if (schema?.kind === "config") {
+    return createConfigProxy();
+  }
   if (schema?.kind === "query-client") {
     return createQueryClientMock();
   }
   if (schema?.kind === "external") {
-    const builtin = makeBuiltinExternalValue(schema.name, 0);
+    const builtin = makeBuiltinExternalValue(schema.name, 0, ioBoundary);
     if (builtin !== undefined) {
       if (
         builtin &&
@@ -3173,6 +3206,9 @@ function generateValueFromSchema(
   }
   if (schema.kind === "logger") {
     return createLoggerProxy();
+  }
+  if (schema.kind === "config") {
+    return createConfigProxy();
   }
   if (
     propName &&
@@ -3593,7 +3629,7 @@ function generateValueFromSchema(
       return obj;
     }
     case "external": {
-      const builtin = makeBuiltinExternalValue(schema.name, index);
+      const builtin = makeBuiltinExternalValue(schema.name, index, ioBoundary);
       if (builtin !== undefined) return builtin;
       if (hint?.literals?.size > 0) {
         const first = [...hint.literals][0];
@@ -4314,7 +4350,9 @@ function isPlainScalableObject(v) {
     !(v instanceof Map) &&
     !(v instanceof Set) &&
     !(v instanceof Date) &&
-    !(v instanceof RegExp)
+    !(v instanceof RegExp) &&
+    !(typeof AbortSignal === "function" && v instanceof AbortSignal) &&
+    !(typeof AbortController === "function" && v instanceof AbortController)
   );
 }
 

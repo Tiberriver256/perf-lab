@@ -1639,8 +1639,38 @@ export function isMissingBrowserGlobalError(err) {
   );
 }
 
+const NON_CALLBACK_STUB_METHODS = new Set([
+  "on",
+  "once",
+  "off",
+  "addListener",
+  "removeListener",
+  "addEventListener",
+  "removeEventListener",
+  "subscribe",
+  "watch",
+  "use",
+  "map",
+  "filter",
+  "forEach",
+  "reduce",
+  "reduceRight",
+  "flatMap",
+  "some",
+  "every",
+  "find",
+  "findIndex",
+  "sort",
+  "toSorted",
+  "then",
+  "catch",
+  "finally",
+  "register",
+  "define",
+]);
+
 function createMacroStubObject() {
-  const makeStub = () => {
+  const makeStub = (propName = "") => {
     const fn = function () {
       return makeStub();
     };
@@ -1697,9 +1727,21 @@ function createMacroStubObject() {
         ) {
           return target[prop];
         }
-        return makeStub();
+        return makeStub(typeof prop === "string" ? prop : "");
       },
-      apply() {
+      apply(_target, _thisArg, args) {
+        if (Array.isArray(args) && args.length > 0 && !NON_CALLBACK_STUB_METHODS.has(propName)) {
+          const lastArg = args[args.length - 1];
+          if (typeof lastArg === "function" && lastArg.length >= 2) {
+            queueMicrotask(() => {
+              try {
+                lastArg(null, makeStub());
+              } catch {
+                // Ignore callback errors if the function was not a Node error-first callback.
+              }
+            });
+          }
+        }
         return makeStub();
       },
       construct() {

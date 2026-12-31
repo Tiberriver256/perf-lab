@@ -63,6 +63,7 @@ import {
 import {
   IO_PROMISE_META,
   computeIoWallTimeModel,
+  createConfigProxy,
   createFluentDbProxy,
   createIoBoundary,
   createLoggerProxy,
@@ -236,6 +237,7 @@ export {
   resolveWorkspaceSpecifier,
   IO_PROMISE_META,
   computeIoWallTimeModel,
+  createConfigProxy,
   createFluentDbProxy,
   createIoBoundary,
   createLoggerProxy,
@@ -988,6 +990,40 @@ async function prepareAndSearchTarget({
             const rawCtorArgs = makeArgs(RawClass, rawIoBoundary);
             return [new InstClass(...instCtorArgs), new RawClass(...rawCtorArgs)];
           }
+          // If direct construction fails (e.g. constructor validates an enum/store key or is
+          // intended to be invoked via a static factory), try standard static factories.
+          for (const factoryName of ["fromConfig", "create", "createDefault", "default", "from"]) {
+            if (
+              typeof InstClass[factoryName] === "function" &&
+              typeof RawClass[factoryName] === "function"
+            ) {
+              const candidateArgs =
+                factoryName === "fromConfig"
+                  ? [[createConfigProxy(), {}], [createConfigProxy()]]
+                  : [
+                      [],
+                      [createConfigProxy()],
+                      [{ config: createConfigProxy(), logger: createLoggerProxy() }],
+                    ];
+              for (const args of candidateArgs) {
+                try {
+                  const instObj = InstClass[factoryName](...args);
+                  const rawObj = RawClass[factoryName](...args);
+                  if (
+                    instObj &&
+                    rawObj &&
+                    typeof instObj.then !== "function" &&
+                    typeof instObj[methodName] === "function" &&
+                    typeof rawObj[methodName] === "function"
+                  ) {
+                    return [instObj, rawObj];
+                  }
+                } catch {
+                  // Try next candidate factory / argument shape.
+                }
+              }
+            }
+          }
           throw ctorErr;
         }
       };
@@ -1258,6 +1294,7 @@ async function prepareAndSearchTarget({
     instHookDispatcher,
     rawHookDispatcher,
     instIoBoundary,
+    rawIoBoundary,
     resolvedInitialInput,
     resolvedInvoke,
     resolvedScale,
@@ -1319,6 +1356,7 @@ async function projectSinglePath({
     instHookDispatcher,
     rawHookDispatcher,
     instIoBoundary,
+    rawIoBoundary,
     resolvedInvoke,
     resolvedScale,
     bundleInfo,
@@ -1593,23 +1631,10 @@ export async function profileTarget({
     prepared;
   const bestInput = search.best ? search.best.input : resolvedInitialInput;
 
-  const { scaling, calN, calProfile, projection, ioBreakdown, effectiveLargeN, largeNRec } =
-    await (async () => {
-      try {
-        return await projectSinglePath({
-          prepared,
-          templateInput: bestInput,
-          smallNs,
-          largeN,
-          calibrationDurationMs,
-          samplingIntervalUs,
-          fastSweep,
-        });
-      } catch (err) {
-        if (isMissingBrowserGlobalError(err)) {
-          getSharedWorkspaceLoader(repoRoot ?? process.cwd()).ensureBrowserGlobals(
-            resolvedFilename,
-          );
+  try {
+    const { scaling, calN, calProfile, projection, ioBreakdown, effectiveLargeN, largeNRec } =
+      await (async () => {
+        try {
           return await projectSinglePath({
             prepared,
             templateInput: bestInput,
@@ -1619,70 +1644,88 @@ export async function profileTarget({
             samplingIntervalUs,
             fastSweep,
           });
+        } catch (err) {
+          if (isMissingBrowserGlobalError(err)) {
+            getSharedWorkspaceLoader(repoRoot ?? process.cwd()).ensureBrowserGlobals(
+              resolvedFilename,
+            );
+            return await projectSinglePath({
+              prepared,
+              templateInput: bestInput,
+              smallNs,
+              largeN,
+              calibrationDurationMs,
+              samplingIntervalUs,
+              fastSweep,
+            });
+          }
+          throw err;
         }
-        throw err;
-      }
-    })();
+      })();
 
-  const seedCost = search.discovered[0]?.cost ?? 0;
-  const bestCost = search.best?.cost ?? 0;
+    const seedCost = search.discovered[0]?.cost ?? 0;
+    const bestCost = search.best?.cost ?? 0;
 
-  return {
-    filename: resolvedFilename,
-    exportName,
-    bundle: bundleSummary,
-    synthesis: synthesisSummary,
-    concolic: {
-      pathsExplored: search.discovered.length,
-      solverSolved: search.solverSolved ?? 0,
-      unsatPruned: search.unsatPruned ?? 0,
-      seedCost,
-      bestCost,
-      slowPathGain: seedCost > 0 ? +(bestCost / seedCost).toFixed(1) : 0,
-      bestInput,
-    },
-    scaling: {
-      smallNs,
-      globalAlpha: scaling.globalAlpha,
-      globalR2: scaling.globalFit.r2,
-      recommendedLargeN: largeNRec,
-      symPoints: scaling.symPoints,
-      fnAlphas: Object.fromEntries(
-        [...scaling.fnAlphas.entries()].map(([fn, info]) => [
-          fn,
-          {
-            alpha: info.alpha,
-            callAlpha: info.callAlpha,
-            r2: info.r2,
-            isOpaqueWrapper: info.isOpaqueWrapper,
-          },
-        ]),
-      ),
-    },
-    calibration: {
-      calN,
-      calPerCallMs: calProfile.perCallMs,
-      iters: calProfile.iters,
-      totalHits: calProfile.totalHits,
-      rawHotspots: calProfile.hotspots,
-    },
-    projection: {
-      largeN: effectiveLargeN,
-      predictedLargeMs: projection.predictedLargeMs,
-      predictedCpuMs: ioBreakdown.predictedCpuMs,
-      predictedIoWallMs: ioBreakdown.predictedIoWallMs,
-      predictedTotalWallMs: ioBreakdown.predictedTotalWallMs,
-      wallAlpha: ioBreakdown.wallAlpha,
-      effectiveScale: projection.effectiveScale,
-      hotspots: projection.hotspots,
-      frameScales: projection.frameScales,
-    },
-    ioBreakdown,
-    ...(prepared.instHookDispatcher
-      ? { hookDiagnostics: prepared.instHookDispatcher.getStats() }
-      : {}),
-    cpuProfile: projection.cpuProfile,
-  };
+    return {
+      filename: resolvedFilename,
+      exportName,
+      bundle: bundleSummary,
+      synthesis: synthesisSummary,
+      concolic: {
+        pathsExplored: search.discovered.length,
+        solverSolved: search.solverSolved ?? 0,
+        unsatPruned: search.unsatPruned ?? 0,
+        seedCost,
+        bestCost,
+        slowPathGain: seedCost > 0 ? +(bestCost / seedCost).toFixed(1) : 0,
+        bestInput,
+      },
+      scaling: {
+        smallNs,
+        globalAlpha: scaling.globalAlpha,
+        globalR2: scaling.globalFit.r2,
+        recommendedLargeN: largeNRec,
+        symPoints: scaling.symPoints,
+        fnAlphas: Object.fromEntries(
+          [...scaling.fnAlphas.entries()].map(([fn, info]) => [
+            fn,
+            {
+              alpha: info.alpha,
+              callAlpha: info.callAlpha,
+              r2: info.r2,
+              isOpaqueWrapper: info.isOpaqueWrapper,
+            },
+          ]),
+        ),
+      },
+      calibration: {
+        calN,
+        calPerCallMs: calProfile.perCallMs,
+        iters: calProfile.iters,
+        totalHits: calProfile.totalHits,
+        rawHotspots: calProfile.hotspots,
+      },
+      projection: {
+        largeN: effectiveLargeN,
+        predictedLargeMs: projection.predictedLargeMs,
+        predictedCpuMs: ioBreakdown.predictedCpuMs,
+        predictedIoWallMs: ioBreakdown.predictedIoWallMs,
+        predictedTotalWallMs: ioBreakdown.predictedTotalWallMs,
+        wallAlpha: ioBreakdown.wallAlpha,
+        effectiveScale: projection.effectiveScale,
+        hotspots: projection.hotspots,
+        frameScales: projection.frameScales,
+      },
+      ioBreakdown,
+      ...(prepared.instHookDispatcher
+        ? { hookDiagnostics: prepared.instHookDispatcher.getStats() }
+        : {}),
+      cpuProfile: projection.cpuProfile,
+    };
+  } finally {
+    prepared.instIoBoundary?.abortAll?.();
+    prepared.rawIoBoundary?.abortAll?.();
+  }
 }
 
 /**
