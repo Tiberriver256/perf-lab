@@ -1,6 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 
+function safeIsThenable(val) {
+  if (val == null || (typeof val !== "object" && typeof val !== "function")) return false;
+  try {
+    return typeof val.then === "function";
+  } catch {
+    return false;
+  }
+}
+
 function safeErrorMessage(err) {
   try {
     const msg = err?.message;
@@ -1221,7 +1230,7 @@ async function prepareAndSearchTarget({
       let error = null;
       try {
         const ret = resolvedInvoke(instFn, inp);
-        if (ret && typeof ret.then === "function") {
+        if (safeIsThenable(ret)) {
           if (fastSweep) {
             let evalTimer;
             const evalCap = new Promise((_, reject) => {
@@ -1380,7 +1389,7 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5, { allowThrow = false
       }
       throw err;
     }
-    if (ret && typeof ret.then === "function") {
+    if (safeIsThenable(ret)) {
       let timer;
       const cap = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(capMsg)), 800);
@@ -1532,7 +1541,7 @@ async function projectSinglePath({
     ? () => {
         try {
           const r = rawInvokeCal();
-          if (r && typeof r.then === "function") {
+          if (safeIsThenable(r)) {
             return r.catch(() => undefined);
           }
           return r;

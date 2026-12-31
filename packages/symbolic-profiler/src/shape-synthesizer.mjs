@@ -4548,10 +4548,28 @@ function isCapLimitField(propName) {
   );
 }
 
+function safeObjectEntries(obj) {
+  let keys;
+  try {
+    keys = Object.keys(obj);
+  } catch {
+    return [];
+  }
+  const entries = [];
+  for (const k of keys) {
+    try {
+      entries.push([k, obj[k]]);
+    } catch {
+      // Skip properties with throwing getters (e.g. target-mutated reactive getters).
+    }
+  }
+  return entries;
+}
+
 function objectHasCollection(obj, depth = 0) {
   if (!isPlainScalableObject(obj) || depth > 3) return false;
-  return Object.values(obj).some(
-    (v) =>
+  return safeObjectEntries(obj).some(
+    ([, v]) =>
       Array.isArray(v) ||
       v instanceof Map ||
       v instanceof Set ||
@@ -4566,20 +4584,19 @@ function scaleObjectWithCollections(
   keyCtx = { primaryKeys: null, primaryKeyField: null },
   objSchema = null,
 ) {
-  const result = { ...tmpl };
-  const arrayEntries = Object.entries(tmpl).filter(([, v]) => Array.isArray(v));
-  const mapEntries = Object.entries(tmpl).filter(([, v]) => v instanceof Map);
-  const setEntries = Object.entries(tmpl).filter(([, v]) => v instanceof Set);
+  const entries = safeObjectEntries(tmpl);
+  const result = Object.fromEntries(entries);
+  const arrayEntries = entries.filter(([, v]) => Array.isArray(v));
+  const mapEntries = entries.filter(([, v]) => v instanceof Map);
+  const setEntries = entries.filter(([, v]) => v instanceof Set);
   const nestedObjEntries =
     depth < 3
-      ? Object.entries(tmpl).filter(
-          ([, v]) => isPlainScalableObject(v) && objectHasCollection(v, depth + 1),
-        )
+      ? entries.filter(([, v]) => isPlainScalableObject(v) && objectHasCollection(v, depth + 1))
       : [];
 
   // Raise positive cap/limit fields (e.g. requestedMaxResults, limitPerKind, topRuns)
   // so scaled collections are not truncated at N=1.
-  for (const [k, v] of Object.entries(tmpl)) {
+  for (const [k, v] of entries) {
     if (typeof v === "number" && Number.isFinite(v) && v > 0 && v < n && isCapLimitField(k)) {
       result[k] = Math.max(v, n * 4);
     }

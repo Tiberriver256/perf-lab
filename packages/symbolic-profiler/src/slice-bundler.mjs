@@ -2839,9 +2839,11 @@ export function createWorkspaceModuleLoader({
       };
     }
 
-    // Define standard bundler compile-time feature flags when absent (React, Relay, Angular, Vite, Webpack).
+    // Define standard bundler compile-time feature flags when absent (React, Solid, Relay, Angular, Vite, Webpack).
     for (const flag of [
       "__DEV__",
+      "__OBSERVE__",
+      "__TEST__",
       "__EXPERIMENTAL__",
       "__PROFILE__",
       "__UMD__",
@@ -3500,29 +3502,51 @@ export function createWorkspaceModuleLoader({
         stubs: optStubs = null,
       } = {},
     ) {
-      const inst = executeInSandbox(absEntryFile, {
-        instrumented: true,
-        mocks: instMocks,
-        extraGlobals,
-        maxLoops,
-        ioBoundary: instIoBoundary,
-        includeDirectHelpers: optIncludeHelpers,
-        stubs: optStubs,
-      });
-      const rawRes = executeInSandbox(absEntryFile, {
-        instrumented: false,
-        mocks: rawMocks,
-        extraGlobals,
-        ioBoundary: rawIoBoundary,
-        stubs: optStubs,
-      });
-      return {
-        inst,
-        raw: rawRes.exports,
-        loadedFiles: rawRes.loadedFiles,
-        instrumentedFiles: inst.instrumentedFiles,
-        repoRoot: inst.repoRoot,
+      const runLoadBoth = (globalsOverride) => {
+        const inst = executeInSandbox(absEntryFile, {
+          instrumented: true,
+          mocks: instMocks,
+          extraGlobals: globalsOverride,
+          maxLoops,
+          ioBoundary: instIoBoundary,
+          includeDirectHelpers: optIncludeHelpers,
+          stubs: optStubs,
+        });
+        const rawRes = executeInSandbox(absEntryFile, {
+          instrumented: false,
+          mocks: rawMocks,
+          extraGlobals: globalsOverride,
+          ioBoundary: rawIoBoundary,
+          stubs: optStubs,
+        });
+        return {
+          inst,
+          raw: rawRes.exports,
+          loadedFiles: rawRes.loadedFiles,
+          instrumentedFiles: inst.instrumentedFiles,
+          repoRoot: inst.repoRoot,
+        };
       };
+      try {
+        return runLoadBoth(extraGlobals);
+      } catch (err) {
+        const msg = err?.message ? String(err.message) : String(err);
+        const isTypeErr = err instanceof TypeError || err?.name === "TypeError";
+        const canRetryDevObserve =
+          isTypeErr &&
+          /Cannot (?:read|set) properties of undefined/i.test(msg) &&
+          !(extraGlobals && ("__DEV__" in extraGlobals || "__OBSERVE__" in extraGlobals));
+        if (!canRetryDevObserve) throw err;
+        // Dev-only or observe-only modules (e.g. attribution/diagnostics entrypoints) expect
+        // __DEV__/__OBSERVE__ exports from peer modules to be populated during module init.
+        // Retrying with explicit extraGlobals isolates execution in a fresh VM sandbox without
+        // mutating globalThis or sharedRawModules.
+        return runLoadBoth({
+          ...extraGlobals,
+          __DEV__: true,
+          __OBSERVE__: true,
+        });
+      }
     },
     ensureBrowserGlobals(absFile = "browser.tsx") {
       ensureHostBrowserGlobals(absFile, { force: true });

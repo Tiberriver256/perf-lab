@@ -854,6 +854,13 @@ function makeSandboxGlobals(
     __dirname: resolvedDirname,
     __SYM_IMPORT_META_URL__: pathToFileURL(resolvedFilename).href,
     __SYM_IMPORT_META_ENV__: DEFAULT_IMPORT_META_ENV,
+    __DEV__: false,
+    __OBSERVE__: false,
+    __TEST__: false,
+    __EXPERIMENTAL__: false,
+    __PROFILE__: false,
+    __UMD__: false,
+    __VARIANT__: false,
     ...(typeof globalThis.Event === "function" ? { Event: globalThis.Event } : {}),
     ...(typeof globalThis.CustomEvent === "function"
       ? { CustomEvent: globalThis.CustomEvent }

@@ -2095,7 +2095,21 @@ function collectInputStrings(val, out = [], depth = 0) {
     return out;
   }
   if (typeof val === "object" && !(val instanceof Map) && !(val instanceof Set)) {
-    for (const v of Object.values(val)) collectInputStrings(v, out, depth + 1);
+    let keys;
+    try {
+      keys = Object.keys(val);
+    } catch {
+      return out;
+    }
+    for (const k of keys) {
+      let v;
+      try {
+        v = val[k];
+      } catch {
+        continue;
+      }
+      collectInputStrings(v, out, depth + 1);
+    }
   }
   return out;
 }

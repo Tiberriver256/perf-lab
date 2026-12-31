@@ -140,6 +140,15 @@ function finalizeScaling(
  * Returns synchronously when `invoke(instFn, scaled)` is synchronous,
  * and returns a Promise when `invoke(instFn, scaled)` is async.
  */
+function safeIsThenable(val) {
+  if (val == null || (typeof val !== "object" && typeof val !== "function")) return false;
+  try {
+    return typeof val.then === "function";
+  } catch {
+    return false;
+  }
+}
+
 function awaitWithSettleCap(promise, capMs = 1500) {
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -175,7 +184,7 @@ export function measureParametricScaling({
     for (let r = 0; r < reps; r++) {
       try {
         const res = invoke(instFn, templateInput);
-        if (res && typeof res.then === "function") await awaitWithSettleCap(res);
+        if (safeIsThenable(res)) await awaitWithSettleCap(res);
       } catch (err) {
         const msg = safeErrorMessage(err);
         if (msg.includes("SYM_LOOP_LIMIT") || msg.includes("SYM_UNSETTLED_PROMISE")) {
@@ -288,7 +297,7 @@ export function measureParametricScaling({
       })();
     }
 
-    if (ret && typeof ret.then === "function") {
+    if (safeIsThenable(ret)) {
       return (async () => {
         try {
           await awaitWithSettleCap(ret);

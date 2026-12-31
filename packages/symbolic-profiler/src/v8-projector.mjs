@@ -109,7 +109,15 @@ export async function captureRealV8Profile(
   let iters = 0;
   while (performance.now() - t0 < minDurationMs || iters < minIters) {
     const ret = workloadFn();
-    if (ret && typeof ret.then === "function") {
+    let isThenable = false;
+    if (ret != null && (typeof ret === "object" || typeof ret === "function")) {
+      try {
+        isThenable = typeof ret.then === "function";
+      } catch {
+        isThenable = false;
+      }
+    }
+    if (isThenable) {
       let timer;
       const cap = new Promise((_, reject) => {
         timer = setTimeout(
