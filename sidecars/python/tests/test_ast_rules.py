@@ -795,6 +795,56 @@ async def good_waves13_15(d: dict[str, int], items: list[str], raw_json: str, lo
         good_rules = {f.rule for f in analyze_source(good, "good_w1315.py")}
         self.assertEqual(good_rules & expected, set())
 
+    def test_waves16_18_rules_detect_and_clean(self) -> None:
+        bad = """
+import copy
+import re
+
+def bad_waves16_18(lines: list[str], raw_items: list[dict], keys: list[str], nums: list[int]):
+    first = lines[0].split(",")[0]
+    buckets = dict.fromkeys(keys, [])
+    cloned = [copy.deepcopy(x) for x in raw_items]
+    for line in lines:
+        parts = re.split(",", line)
+        rt = line.encode().decode()
+        ordered = sorted(nums)
+        _ = (parts, rt, ordered)
+    return first, buckets, cloned
+"""
+        rules = {f.rule for f in analyze_source(bad, "bad_w1618.py")}
+        expected = {
+            "py-str-split-without-maxsplit",
+            "py-re-split-plain-literal-in-loop",
+            "py-redundant-encode-decode-roundtrip",
+            "py-dict-fromkeys-mutable-default",
+            "py-deepcopy-in-comprehension",
+            "py-loop-invariant-sorted",
+        }
+        for rid in expected:
+            self.assertIn(rid, rules, f"Missing Waves 16-18 rule: {rid}")
+
+        good = """
+import functools
+
+class Singleton:
+    @functools.lru_cache  # noqa: B019
+    def cached(self, x: int) -> int:
+        return x
+
+def good_waves16_18(lines: list[str], raw_items: list[dict], keys: list[str], nums: list[int]):
+    first = lines[0].partition(",")[0]
+    second = lines[0].split(",", 1)[1]
+    buckets = {k: [] for k in keys}
+    cloned = [dict(x) for x in raw_items]
+    ordered = sorted(nums)
+    for line in lines:
+        parts = line.split(",")
+        _ = (parts, ordered)
+    return first, second, buckets, cloned
+"""
+        good_rules = {f.rule for f in analyze_source(good, "good_w1618.py")}
+        self.assertEqual(good_rules & (expected | {"py-lru-cache-on-method"}), set())
+
 
 if __name__ == "__main__":
     unittest.main()

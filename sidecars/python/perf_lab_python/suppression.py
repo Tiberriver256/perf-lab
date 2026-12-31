@@ -81,6 +81,14 @@ class SuppressionMap:
                 if raw_codes:
                     ids = _parse_ids(raw_codes)
                     perf_ids = {i for i in ids if i.startswith(("py-", "pybc-", "plpy"))}
+                    if "b019" in ids:
+                        perf_ids.add("py-lru-cache-on-method")
+                    if "ruf006" in ids:
+                        perf_ids.add("py-asyncio-create-task-unreferenced")
+                    if "s307" in ids:
+                        perf_ids.update({"py-eval-in-loop", "pybc-eval-or-exec-in-loop"})
+                    if "s608" in ids:
+                        perf_ids.add("py-sql-string-format-query")
                     if perf_ids:
                         line_rules.setdefault(lineno, set()).update(perf_ids)
 

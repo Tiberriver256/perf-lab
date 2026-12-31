@@ -113,6 +113,17 @@ def clean_loop(items):
         if PAT.search(str(x)):
             parts.append(str(x))
     return "".join(parts)
+
+def clean_bytearray_promotion(chunks):
+    ret = b""
+    for c in chunks:
+        if not ret:
+            ret = c
+        else:
+            if isinstance(ret, bytes):
+                ret = bytearray(ret)
+            ret += c
+    return bytes(ret)
 """
         findings = analyze_source_bytecode(good, "clean_bc.py")
         self.assertEqual(findings, [])

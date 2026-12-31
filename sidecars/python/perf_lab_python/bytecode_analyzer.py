@@ -203,9 +203,16 @@ def _walk_code_object(
     # Track local variables initialized outside loops (strings, bytes, lists, sets/dicts)
     str_locals: set[str] = set()
     bytes_locals: set[str] = set()
+    bytearray_promoted: set[str] = set()
     outer_list_locals: set[str] = set()
     outer_set_or_dict_locals: set[str] = set()
     for idx, ins in enumerate(instructions):
+        # Detect bytearray promotion anywhere in function (e.g. `ret = bytearray(ret)` in urllib3)
+        if ins.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and ins.argval == "bytearray":
+            for k in range(idx + 1, min(len(instructions), idx + 6)):
+                if instructions[k].opname in {"STORE_FAST", "STORE_NAME"}:
+                    bytearray_promoted.add(str(instructions[k].argval))
+                    break
         if ins.offset in loop_offsets or idx + 1 >= len(instructions):
             continue
         nxt = instructions[idx + 1]
@@ -226,6 +233,7 @@ def _walk_code_object(
                 outer_set_or_dict_locals.add(target_name)
             elif idx >= 3 and instructions[idx - 2].opname in {"LOAD_GLOBAL", "LOAD_NAME"} and instructions[idx - 2].argval in {"set", "dict"}:
                 outer_set_or_dict_locals.add(target_name)
+    bytes_locals -= bytearray_promoted
 
     def emit(rule: str, severity: str, score: int, line: int, message: str, fix: str) -> None:
         if (rule, line) in reported:

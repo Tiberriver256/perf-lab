@@ -82,6 +82,11 @@ from .ast_wave13_15_rules import (
     check_wave13_15_call,
     check_wave13_15_for,
 )
+from .ast_wave16_18_rules import (
+    check_wave16_18_call,
+    check_wave16_18_comprehension,
+    check_wave16_18_subscript,
+)
 
 
 @dataclass(slots=True)
@@ -598,26 +603,31 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_web_orm_subscript(self, node)
         check_wave3_subscript(self, node)
         check_wave10_12_subscript(self, node)
+        check_wave16_18_subscript(self, node)
         self.generic_visit(node)
 
     def visit_ListComp(self, node: ast.ListComp) -> None:
         check_core_comprehension(self, node)
         check_wave7_9_comprehension(self, node)
+        check_wave16_18_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_SetComp(self, node: ast.SetComp) -> None:
         check_core_comprehension(self, node)
         check_wave7_9_comprehension(self, node)
+        check_wave16_18_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_DictComp(self, node: ast.DictComp) -> None:
         check_core_comprehension(self, node)
         check_wave7_9_comprehension(self, node)
+        check_wave16_18_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
         check_core_comprehension(self, node)
         check_wave7_9_comprehension(self, node)
+        check_wave16_18_comprehension(self, node)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -632,6 +642,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_wave7_9_call(self, node)
         check_wave10_12_call(self, node)
         check_wave13_15_call(self, node)
+        check_wave16_18_call(self, node)
         self.generic_visit(node)
 
 
