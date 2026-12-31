@@ -96,9 +96,9 @@ npx @tiberriver256/perf-lab [rootDir] [options]
 | `react-render`          | `react`    | JSX `.map()` work amplifiers & Compiler-aware `React.memo` defeats                                           |
 | `ui-mount-motion`       | `react`    | Eager closed `<details>`, static gated modals & scroll history writes                                        |
 | `tanstack-query`        | `react`    | TanStack Query inverted overrides & inline `combine`                                                         |
-| `commit-mined`          | `core`     | 166+ commit-mined zero-FP perf & leak anti-patterns                                                          |
-| `dotnet-roslyn`         | `dotnet`   | Zero-build Roslyn C# AST perf & allocation analyzer (89 rules)                                               |
-| `dotnet-il`             | `dotnet`   | Zero-exec ECMA-335 IL bytecode loop boxing, closure & `params` scanner (9 rules)                             |
+| `commit-mined`          | `core`     | 176 commit-mined zero-FP perf & leak anti-patterns                                                           |
+| `dotnet-roslyn`         | `dotnet`   | Zero-build Roslyn C# AST perf & allocation analyzer (137 rules)                                              |
+| `dotnet-il`             | `dotnet`   | Zero-exec ECMA-335 IL bytecode loop boxing, closure & `params` scanner (16 rules)                            |
 | `dotnet-symbolic`       | `dotnet`   | Compiled .NET reflection CPU ($\alpha$) & GC allocation ($\alpha_{\text{alloc}}$) scaling profiler (2 rules) |
 | `symbolic-profiler`     | `symbolic` | Concolic + V8-calibrated scaling exponent ($\alpha$) & serial I/O waterfall profiler                         |
 

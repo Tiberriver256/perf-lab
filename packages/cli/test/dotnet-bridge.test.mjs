@@ -175,6 +175,21 @@ public class HotService
     const parsed = JSON.parse(jsonOut);
     assert.ok(parsed.findings.length >= 3);
     assert.equal(parsed.dotnet.filesScanned, 1);
+
+    // Explicit --dotnet-only with missing sidecar binary must exit non-zero and warn clearly
+    let failedExit = null;
+    try {
+      execFileSync(
+        process.execPath,
+        [CLI_PATH, dir, "--dotnet-only", "--dotnet-bin", "/nonexistent/perf-lab-dotnet"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+    } catch (err) {
+      failedExit = err;
+    }
+    assert.ok(failedExit && failedExit.status === 1, "expected exit code 1 when sidecar missing");
+    assert.match(String(failedExit.stdout), /WARNING \(\.NET sidecar unavailable\)/);
+    assert.match(String(failedExit.stderr), /\.NET analysis skipped/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

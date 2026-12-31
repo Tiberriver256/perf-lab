@@ -59,7 +59,7 @@ perf-lab /path/to/dotnet-repo --dotnet-only \
   --dotnet-symbolic
 
 # Point to an explicit sidecar binary
-PERF_LAB_DOTNET_BIN=/path/to/PerfLab.DotNet perf-lab /path/to/dotnet-repo --dotnet-only
+PERF_LAB_DOTNET_BIN=/path/to/perf-lab-dotnet perf-lab /path/to/dotnet-repo --dotnet-only
 ```
 
 ---

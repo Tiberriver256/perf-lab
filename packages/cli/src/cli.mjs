@@ -251,6 +251,16 @@ if (opts.outFile) {
   console.log(output);
 }
 
+if (report.dotnet && report.dotnet.available === false) {
+  const reason = report.dotnet.reason || "perf-lab-dotnet sidecar binary not found";
+  if (!opts.quiet) {
+    console.error(`\n⚠️  .NET analysis skipped: ${reason}`);
+  }
+  if (opts.lang === "dotnet" || opts.group === "dotnet") {
+    process.exit(1);
+  }
+}
+
 if (opts.failOn && SEVERITY_RANK[opts.failOn] !== undefined) {
   const minRank = SEVERITY_RANK[opts.failOn];
   const failing = report.findings.filter((f) => SEVERITY_RANK[f.severity] >= minRank);

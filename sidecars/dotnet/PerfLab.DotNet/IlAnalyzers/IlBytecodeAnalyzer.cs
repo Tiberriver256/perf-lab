@@ -1059,10 +1059,35 @@ public static class IlBytecodeAnalyzer
             else break;
         }
 
-        var file = best.File;
+        var file = best.File.Replace('\\', '/');
         try
         {
-            if (Path.IsPathRooted(file))
+            // Strip deterministic SourceLink / ContinuousIntegrationBuild PDB prefixes (e.g. "/_/" or "/_1/")
+            if (file.StartsWith("/_/", StringComparison.Ordinal))
+            {
+                file = file.Substring(3);
+            }
+            else if (file.Length > 3 && file[0] == '/' && file[1] == '_')
+            {
+                var slash = file.IndexOf('/', 2);
+                if (slash > 2)
+                {
+                    var allDigits = true;
+                    for (var idx = 2; idx < slash; idx++)
+                    {
+                        if (!char.IsAsciiDigit(file[idx]))
+                        {
+                            allDigits = false;
+                            break;
+                        }
+                    }
+                    if (allDigits)
+                    {
+                        file = file.Substring(slash + 1);
+                    }
+                }
+            }
+            else if (Path.IsPathRooted(file))
             {
                 var rel = Path.GetRelativePath(rootDir, file).Replace('\\', '/');
                 if (!rel.StartsWith("..", StringComparison.Ordinal))
@@ -1076,7 +1101,7 @@ public static class IlBytecodeAnalyzer
             // Keep original path on invalid path characters.
         }
 
-        return (file.Replace('\\', '/'), Math.Max(1, best.Line));
+        return (file, Math.Max(1, best.Line));
     }
 
     private static string ResolveTypeName(MetadataReader md, int token)

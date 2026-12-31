@@ -944,15 +944,35 @@ export function runPerfLabScan(options) {
   const findings = [];
   let baselinedCount = 0;
 
-  for (const f of rawFindings) {
+  // Sort rawFindings descending by severity/score first so cross-tool deduplication keeps the strongest finding
+  const sortedRaw = rawFindings.toSorted(
+    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || b.score - a.score,
+  );
+
+  // Map overlapping dotnet-il + dotnet-roslyn rules on the exact same file:line to one canonical bucket
+  const canonicalOverlapKey = (f) => {
+    if (f.tool === "dotnet-il" || f.tool === "dotnet-roslyn") {
+      if (f.rule === "il-linq-in-loop" || /^cs-linq-.*-in-loop$/.test(f.rule)) {
+        return `${f.file}:${f.line}:dotnet-linq-in-loop`;
+      }
+      if (f.rule === "il-string-concat-in-loop" || f.rule === "cs-string-concat-in-loop") {
+        return `${f.file}:${f.line}:dotnet-string-concat-in-loop`;
+      }
+    }
+    return null;
+  };
+
+  for (const f of sortedRaw) {
     const fileIsTest = isTestFile(f.file);
     if (testsOnly && !fileIsTest) continue;
     if (!includeTests && !testsOnly && fileIsTest) continue;
     if (SEVERITY_RANK[f.severity] < minSevRank) continue;
     const fp = fingerprint(f);
     const dedupKey = `${f.file}:${f.line}:${f.rule}`;
-    if (seen.has(dedupKey)) continue;
+    const overlapKey = canonicalOverlapKey(f);
+    if (seen.has(dedupKey) || (overlapKey && seen.has(overlapKey))) continue;
     seen.add(dedupKey);
+    if (overlapKey) seen.add(overlapKey);
     if (baselineSet.has(fp)) {
       baselinedCount++;
       continue;
@@ -1329,6 +1349,13 @@ export function formatMarkdown(report, limit = 30) {
     lines.push(``);
   }
 
+  if (report.dotnet && report.dotnet.available === false) {
+    lines.push(
+      `> **Warning (.NET sidecar unavailable):** ${report.dotnet.reason || "perf-lab-dotnet sidecar binary not found"}`,
+      ``,
+    );
+  }
+
   if (activeRuns.length > 0) {
     lines.push(
       `## Analyzer Breakdown`,
@@ -1398,6 +1425,12 @@ export function formatText(report, limit = 25) {
     `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.hasDotnet ? ` dotnet=true` : ""}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
     `  findings: ${totalFindings} (critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}, low=${bySeverity.low})${baselinedCount ? ` | baselined=${baselinedCount}` : ""} | ${totalMs}ms`,
   ];
+
+  if (report.dotnet && report.dotnet.available === false) {
+    lines.push(
+      `  WARNING (.NET sidecar unavailable): ${report.dotnet.reason || "perf-lab-dotnet sidecar binary not found"}`,
+    );
+  }
 
   if (activeRuns.length > 0) {
     const summaryParts = activeRuns
