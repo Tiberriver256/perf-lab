@@ -6508,3 +6508,161 @@ export function parseBlocksGood(DOMParser: any, schema: any, blocks: HTMLElement
     },
   );
 });
+
+test("Round 9 rules (275-284): cross-module architectural and multi-hop systemic bottlenecks", () => {
+  withTempRepo(
+    {
+      "r9-bad.ts": `
+export const wsHandlers = {
+  handleConnected: (event: { reconnected: boolean }, queryClient: any, applySystemChanges: any) => {
+    applySystemChanges(["plugins-changed"]);
+    if (event.reconnected) {
+      queryClient.invalidateQueries();
+      return;
+    }
+    queryClient.invalidateQueries();
+  },
+};
+
+export function acquireEnvironment(env: Record<string, string>) {
+  for (const [k, v] of Object.entries(env)) {
+    process.env[k] = v;
+  }
+}
+
+export function listPaths(cachedListings: Map<string, any>, key: string, startedAt: number, paths: string[]) {
+  const completedAt = Date.now();
+  if (completedAt - startedAt >= 500) {
+    cachedListings.set(key, paths);
+  } else {
+    cachedListings.delete(key);
+  }
+}
+
+export async function handleWorkerApi(env: any, openGateDb: any) {
+  const { db } = openGateDb(env);
+  return db.query("SELECT 1");
+}
+
+export async function sweepCandidates(ctx: any, candidates: any[], readThreads: any) {
+  for (const candidate of candidates) {
+    const threads = await readThreads(ctx);
+    const fresh = threads.find((t: any) => t.id === candidate.id);
+    if (fresh) await ctx.archive(fresh.id);
+  }
+}
+
+export const worker = {
+  async fetch(request: Request, env: any) {
+    const server = createKinloomServer({ env });
+    return server.handle(request);
+  },
+};
+
+export const statsPlugin = {
+  async onResponse(event: any) {
+    await event.store.incrementVisit({ path: event.path });
+  },
+};
+
+export async function runSandboxScript(Worker: any, url: string) {
+  const worker = new Worker(url);
+  try {
+    return await worker.run();
+  } finally {
+    await worker.terminate();
+  }
+}
+
+export function findMatchingSessions(db: any, match: string) {
+  return db.prepare("SELECT DISTINCT session FROM messages WHERE body MATCH ?").all(match);
+}
+
+export class FileIndex {
+  #current: { folder: string; close: () => void } | undefined;
+  close() {
+    this.#current?.close();
+    this.#current = undefined;
+  }
+  search(folder: string, start: (f: string) => any) {
+    let walk = this.#current;
+    if (walk === undefined || walk.folder !== folder) {
+      this.close();
+      walk = start(folder);
+      this.#current = walk;
+    }
+    return walk;
+  }
+}
+`,
+      "r9-good.ts": `
+export const wsHandlersGood = {
+  handleConnected: (event: { reconnected: boolean }, queryClient: any) => {
+    if (event.reconnected) {
+      queryClient.invalidateQueries();
+    }
+  },
+};
+
+export function initEnvironmentGood(env: Record<string, string>) {
+  for (const [k, v] of Object.entries(env)) {
+    process.env[k] = v;
+  }
+}
+
+export async function handleWorkerApiGood(env: any, openGateDb: any) {
+  const { db, close } = openGateDb(env);
+  try {
+    return await db.query("SELECT 1");
+  } finally {
+    await close();
+  }
+}
+
+let cachedServer: any;
+export const workerGood = {
+  async fetch(request: Request, env: any) {
+    cachedServer ??= createKinloomServer({ env });
+    return cachedServer.handle(request);
+  },
+};
+
+export const statsPluginGood = {
+  async onResponse(event: any) {
+    event.waitUntil(event.store.incrementVisit({ path: event.path }));
+  },
+};
+
+export function findMatchingSessionsGood(db: any, match: string) {
+  return db.prepare("SELECT DISTINCT session FROM messages WHERE body MATCH ? LIMIT 50").all(match);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r9-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r9-good."));
+      for (const expected of [
+        "ws-initial-connect-full-cache-invalidation",
+        "per-request-env-mutation-in-worker",
+        "duration-gated-cache-refusal",
+        "unclosed-db-client-destructure",
+        "full-collection-rescan-in-candidate-loop",
+        "ephemeral-server-in-worker-fetch",
+        "blocking-db-write-in-onresponse-hook",
+        "cold-worker-spawn-terminate-per-call",
+        "unbounded-select-distinct-prepare-all",
+        "single-slot-cache-evict-on-key-mismatch",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r9-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

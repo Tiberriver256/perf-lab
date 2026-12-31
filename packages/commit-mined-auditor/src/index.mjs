@@ -20836,6 +20836,371 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanParserInLoop(sf, false);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 275: ws-initial-connect-full-cache-invalidation (Round 9 BB #3:
+  // apps/app/src/hooks/realtime-cache-effects.ts:700-724)
+  // Flags WebSocket `handleConnected`/`onConnected` handlers that invalidate
+  // query caches or synthesize change events on initial connect (`!reconnected`),
+  // triggering a 2x cold-start thundering herd that defeats SSR/prefetch.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("reconnected") &&
+    /(?:invalidateQueries|invalidateRealtimeQueries|applySystemChanges)/.test(sourceText)
+  ) {
+    const scanWsInitialConnect = (node) => {
+      const isNamedHandler =
+        (ts.isPropertyAssignment(node) &&
+          ts.isIdentifier(node.name) &&
+          /^(?:handleConnected|onConnected|onOpen|onopen)$/.test(node.name.text) &&
+          (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) ||
+        (ts.isFunctionDeclaration(node) &&
+          node.name &&
+          /^(?:handleConnected|onConnected|onOpen|onopen)$/.test(node.name.text));
+      if (isNamedHandler) {
+        const fn = ts.isPropertyAssignment(node) ? node.initializer : node;
+        if (fn.body && ts.isBlock(fn.body)) {
+          for (const stmt of fn.body.statements) {
+            if (ts.isIfStatement(stmt) && stmt.expression.getText(sf).includes("reconnected")) {
+              continue;
+            }
+            const stmtText = stmt.getText(sf);
+            if (
+              /\b(?:invalidateQueries|invalidateRealtimeQueries\w*|applySystemChanges)\s*\(/.test(
+                stmtText,
+              )
+            ) {
+              push(
+                "ws-initial-connect-full-cache-invalidation",
+                "high",
+                stmt,
+                "Invalidating query caches or synthesizing system change events on initial WebSocket connect (`!event.reconnected`) triggers a 2x cold-start refetch thundering herd.",
+                "Restrict full cache invalidation to `if (event.reconnected)` (disconnect recovery) or gate catch-up behind a server-sent revision watermark.",
+              );
+              break;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanWsInitialConnect);
+    };
+    scanWsInitialConnect(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 276: per-request-env-mutation-in-worker (Round 9 BB #1:
+  // apps/host-daemon/src/plugin-host-worker.ts:6-30)
+  // Flags mutating `process.env[k] = v` inside a `for..of Object.entries(...)`
+  // loop in a per-call/per-request helper, causing hundreds of native C++
+  // `setenv`/`unsetenv` syscalls per RPC.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("process.env[") && sourceText.includes("Object.entries(")) {
+    const scanProcessEnvLoop = (node, fnName) => {
+      let nextFnName = fnName;
+      if (ts.isFunctionDeclaration(node) && node.name) nextFnName = node.name.text;
+      else if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name))
+        nextFnName = node.name.text;
+      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name))
+        nextFnName = node.name.text;
+
+      if (
+        ts.isForOfStatement(node) &&
+        node.expression.getText(sf).includes("Object.entries(") &&
+        !/^(?:init|boot|loadEnv|setup|configure)/i.test(nextFnName) &&
+        /process\.env\[[^\]]+\]\s*=/.test(node.statement.getText(sf))
+      ) {
+        push(
+          "per-request-env-mutation-in-worker",
+          "high",
+          node,
+          "Mutating `process.env[k] = v` in a loop over `Object.entries(...)` executes hundreds of native C++ `setenv`/`unsetenv` calls per RPC.",
+          "Apply environment updates only when an env revision changes (or pass explicit `env` maps to child processes instead of mutating global `process.env`).",
+        );
+      }
+      ts.forEachChild(node, (child) => scanProcessEnvLoop(child, nextFnName));
+    };
+    scanProcessEnvLoop(sf, "");
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 277: duration-gated-cache-refusal (Round 9 BB #9:
+  // apps/host-daemon/src/command-handlers/file-list.ts:165-170)
+  // Flags `if (elapsed >= THRESHOLD) cache.set(...) else cache.delete(...)`,
+  // which discards 50–499 ms walks and causes full re-scans on every keystroke.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".delete(") && />=/.test(sourceText)) {
+    const scanDurationGatedCache = (node) => {
+      if (ts.isIfStatement(node) && node.elseStatement) {
+        const condText = node.expression.getText(sf);
+        const thenText = node.thenStatement.getText(sf);
+        const elseText = node.elseStatement.getText(sf);
+        const isDurationCond =
+          /(?:completedAt\s*-\s*startedAt|Date\.now\(\)\s*-\s*\w+|elapsed|duration)\s*>=/.test(
+            condText,
+          );
+        if (
+          isDurationCond &&
+          /(?:cache\w*\s*\(|\.\s*set\s*\()/i.test(thenText) &&
+          /\.\s*delete\s*\(/.test(elseText)
+        ) {
+          push(
+            "duration-gated-cache-refusal",
+            "high",
+            node,
+            "Gating cache insertion behind a minimum execution duration (`elapsed >= THRESHOLD`) and deleting faster results forces repeated full rescans on interactive typeahead/polling endpoints.",
+            "Cache every result with a short TTL regardless of duration so subsequent keystrokes hit memory in O(1).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanDurationGatedCache);
+    };
+    scanDurationGatedCache(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 278: unclosed-db-client-destructure (Round 9 BB #10:
+  // apps/connect/src/worker.ts:506, servers.ts:146,187, machine-label.ts:144)
+  // Flags `const { db } = open*Db(...)` / `connect*Db(...)` destructuring that
+  // discards the `close`/`end`/`dispose` handle, leaking per-request DB sockets.
+  // -------------------------------------------------------------------------
+  if (/(?:open|connect)[A-Z]\w*Db\s*\(/.test(sourceText)) {
+    const scanUnclosedDb = (node) => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isObjectBindingPattern(node.name) &&
+        node.initializer &&
+        ts.isCallExpression(node.initializer)
+      ) {
+        const callee = node.initializer.expression.getText(sf);
+        if (/(?:^|\.)(?:open|connect)[A-Z]\w*Db$/.test(callee)) {
+          const boundNames = node.name.elements.map((el) =>
+            (el.propertyName ?? el.name).getText(sf),
+          );
+          const hasCleanup = boundNames.some((n) =>
+            /^(?:close|end|dispose|cleanup|release)$/i.test(n),
+          );
+          if (!hasCleanup && boundNames.length > 0) {
+            push(
+              "unclosed-db-client-destructure",
+              "high",
+              node,
+              `Destructuring \`${callee}(...)\` without binding its \`close\`/\`end\` cleanup handle leaks per-request database connections (especially harmful on Cloudflare Hyperdrive / Workers).`,
+              "Bind `close` and call `await close()` inside a `try/finally` block (or `ctx.waitUntil(close())`).",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanUnclosedDb);
+    };
+    scanUnclosedDb(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 279: full-collection-rescan-in-candidate-loop (Round 9 BB #5:
+  // plugins/storage-retention/src/service.ts:62-104)
+  // Flags `for..of` loops that call a full-collection loader (`readThreads`,
+  // `listAll*`, `fetchAll*`) on every candidate and immediately `.find(...)` one item.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("await") && sourceText.includes(".find(")) {
+    const scanRescanInLoop = (node) => {
+      if (ts.isForOfStatement(node)) {
+        const bodyText = node.statement.getText(sf);
+        const match = bodyText.match(
+          /\bawait\s+(?:readThreads|listAll\w*|fetchAll\w*|loadAll\w*)\s*\(/,
+        );
+        if (match && bodyText.includes(".find(")) {
+          push(
+            "full-collection-rescan-in-candidate-loop",
+            "high",
+            node,
+            `Calling full-collection loader inside a \`for..of\` loop and filtering to one item with \`.find()\` causes O(B * T) full-table scans.`,
+            "Fetch only the candidate ID (e.g., `readThreadsById([candidate.id])` / `getById`) or reuse a single batched lookup.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanRescanInLoop);
+    };
+    scanRescanInLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 280: ephemeral-server-in-worker-fetch (Round 9 Kinloom #1 & #3:
+  // packages/worker/src/index.ts:979)
+  // Flags Cloudflare Worker `fetch(request, env, ctx)` handlers that unconditionally
+  // call `create*Server(...)` or `new Hono()` on every request without isolate caching.
+  // -------------------------------------------------------------------------
+  if (
+    /\bfetch\s*\(/.test(sourceText) &&
+    /(?:create[A-Z]\w*Server|new\s+Hono)\s*\(/.test(sourceText)
+  ) {
+    const scanWorkerFetchRebuild = (node) => {
+      const isFetchFn =
+        (ts.isMethodDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === "fetch") ||
+        (ts.isFunctionDeclaration(node) && node.name?.text === "fetch");
+      if (isFetchFn && node.parameters.length >= 2 && node.body) {
+        const p0 = node.parameters[0].name.getText(sf);
+        const p1 = node.parameters[1].name.getText(sf);
+        if (/req/i.test(p0) && /env/i.test(p1)) {
+          const bodyText = node.body.getText(sf);
+          if (
+            /(?:create[A-Z]\w*Server|new\s+Hono)\s*\(/.test(bodyText) &&
+            !/\bcached\w*|\?\?=|WeakMap/i.test(bodyText)
+          ) {
+            push(
+              "ephemeral-server-in-worker-fetch",
+              "high",
+              node,
+              "Constructing a fresh server/router instance unconditionally inside a Worker `fetch(request, env, ctx)` handler rebuilds services and wipes instance-scoped caches on every request (0% cache hit rate).",
+              "Cache the compiled server/router instance at isolate scope keyed by `(env binding, config fingerprint)`.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanWorkerFetchRebuild);
+    };
+    scanWorkerFetchRebuild(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 281: blocking-db-write-in-onresponse-hook (Round 9 Kinloom #10:
+  // packages/server/src/plugins/pageVisitStats.ts:1229-1263)
+  // Flags `async onResponse(...)` hooks that directly `await` unbatched DB/analytics
+  // writes on the critical response path instead of deferring via `waitUntil`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("onResponse") && sourceText.includes("await")) {
+    const scanOnResponseDbWrite = (node) => {
+      const isOnResponse =
+        (ts.isMethodDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === "onResponse") ||
+        (ts.isPropertyAssignment(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === "onResponse") ||
+        (ts.isFunctionDeclaration(node) && node.name?.text === "onResponse");
+      if (isOnResponse) {
+        const fnText = node.getText(sf);
+        if (
+          /\bawait\s+[\w$.]+\.(?:increment\w*|record\w*Event|insert\w*|run)\s*\(/i.test(fnText) &&
+          !/waitUntil\s*\(/.test(fnText)
+        ) {
+          push(
+            "blocking-db-write-in-onresponse-hook",
+            "high",
+            node,
+            "`onResponse` hook directly `await`s an unbatched database write on the critical response path, adding write-lock latency to every GET/304 response.",
+            "Buffer/sample metrics in memory or defer telemetry writes via `ctx.waitUntil(...)` / Analytics Engine.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanOnResponseDbWrite);
+    };
+    scanOnResponseDbWrite(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 282: cold-worker-spawn-terminate-per-call (Round 9 Pi #8:
+  // packages/codemode/src/runtime/host.ts:20-67)
+  // Flags functions that unconditionally `new Worker(...)` and `.terminate()`
+  // inside the same execution function (30-120ms OS thread + V8 isolate cold boot
+  // on every single tool/RPC call).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Worker(") && sourceText.includes(".terminate(")) {
+    const scanColdWorkerPerCall = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const fnName =
+          ts.isFunctionDeclaration(node) && node.name
+            ? node.name.text
+            : ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)
+              ? node.name.text
+              : "";
+        if (!/pool|shutdown|dispose|cleanup/i.test(fnName)) {
+          const bodyText = node.body.getText(sf);
+          if (bodyText.includes("new Worker(") && bodyText.includes(".terminate(")) {
+            push(
+              "cold-worker-spawn-terminate-per-call",
+              "high",
+              node,
+              "Cold-spawning `new Worker(...)` and calling `.terminate()` inside a single execution function pays 30–120 ms of OS thread + V8 isolate bootstrap on every call.",
+              "Reuse a warm idle `Worker` from a pool and only terminate it on timeout, abort, or fatal error.",
+            );
+            return;
+          }
+        }
+      }
+      ts.forEachChild(node, scanColdWorkerPerCall);
+    };
+    scanColdWorkerPerCall(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 283: unbounded-select-distinct-prepare-all (Round 9 Pi #6:
+  // apps/roam/plugins/search/database.ts:106)
+  // Flags `.prepare("SELECT DISTINCT ...").all(...)` without a `LIMIT` clause,
+  // returning unbounded rows that trigger O(N) downstream auth/RPC storms.
+  // -------------------------------------------------------------------------
+  if (/SELECT\s+DISTINCT\b/i.test(sourceText) && sourceText.includes(".all(")) {
+    const scanUnboundedSelectDistinct = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "all" &&
+        ts.isCallExpression(node.expression.expression) &&
+        ts.isPropertyAccessExpression(node.expression.expression.expression) &&
+        node.expression.expression.expression.name.text === "prepare"
+      ) {
+        const sqlText = node.expression.expression.arguments[0]?.getText(sf) ?? "";
+        if (/\bSELECT\s+DISTINCT\b/i.test(sqlText) && !/\bLIMIT\b/i.test(sqlText)) {
+          push(
+            "unbounded-select-distinct-prepare-all",
+            "medium",
+            node,
+            "Unbounded `SELECT DISTINCT ...` without `LIMIT` materializes every matching row/session at once and amplifies downstream per-item authorization or RPC work.",
+            "Paginate with `ORDER BY ... LIMIT ?` (cursor/keyset pagination) and check permissions incrementally per page.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnboundedSelectDistinct);
+    };
+    scanUnboundedSelectDistinct(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 284: single-slot-cache-evict-on-key-mismatch (Round 9 Pi #7:
+  // apps/roam/plugins/files/file-index.ts:29-56)
+  // Flags single-slot `#current` / `current` caches that close and replace the
+  // active handle whenever a different key arrives (`walk.folder !== folder`),
+  // causing 100% mutual eviction thrashing under 2+ concurrent scopes.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".close()") && /this\.(?:#?current)\s*=/.test(sourceText)) {
+    const scanSingleSlotThrash = (node) => {
+      if (ts.isIfStatement(node)) {
+        const condText = node.expression.getText(sf);
+        const thenText = node.thenStatement.getText(sf);
+        if (
+          /\.([A-Za-z_$][\w$]*)\s*!==\s*\1\b/.test(condText) &&
+          thenText.includes(".close()") &&
+          /this\.(?:#?current)\s*=/.test(thenText)
+        ) {
+          push(
+            "single-slot-cache-evict-on-key-mismatch",
+            "high",
+            node,
+            "Single-slot `#current` cache closes and restarts on any key mismatch, causing 100% mutual-eviction thrashing when 2+ concurrent scopes query different keys.",
+            "Replace the single slot with a small bounded LRU `Map<string, Handle>` (e.g. 8–16 entries) keyed by scope.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSingleSlotThrash);
+    };
+    scanSingleSlotThrash(sf);
+  }
+
   return findings;
 }
 
