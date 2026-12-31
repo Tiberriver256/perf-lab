@@ -7387,3 +7387,136 @@ export function inspectPdfGood(decoder: TextDecoder, bytes: Uint8Array) {
     },
   );
 });
+
+test("Unscoped Wave 5 rules (335-344): base64, surrogates, DOM observers, R2 HEAD, and hot loops", () => {
+  withTempRepo(
+    {
+      "w5-bad.ts": `
+export function decodeImg(b64: string) {
+  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+export function sanitizeSurrogates(text: string) {
+  return text.replace(/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/g, "");
+}
+
+export function watchPluginScopes() {
+  const observer = new MutationObserver((records) => {
+    for (const r of records) {
+      for (const node of r.addedNodes) {
+        if (node instanceof Element) node.querySelectorAll("[data-plugin]");
+      }
+    }
+  });
+  observer.observe(document, { subtree: true, childList: true });
+}
+
+export async function serveObject(args: any, key: string) {
+  const object = await args.bucket.get(key);
+  if (!object) return new Response("not found", { status: 404 });
+  if (args.request.method === "HEAD") {
+    return new Response(null, { status: 200 });
+  }
+  return new Response(object.body, { status: 200 });
+}
+
+export function readHeaderLine(fs: any, sessionFile: string) {
+  const contents = fs.readFileSync(sessionFile, "utf8");
+  const newline = contents.indexOf("\\n");
+  return JSON.parse(newline < 0 ? contents : contents.slice(0, newline));
+}
+
+export function resolveColor(probe: HTMLElement, raw: string) {
+  probe.style.color = raw;
+  return getComputedStyle(probe).color;
+}
+
+export function formatToolCall(name: string, args: unknown) {
+  const argsStr = JSON.stringify(args).slice(0, 40);
+  return \`[\${name}: \${argsStr}\${JSON.stringify(args).length > 40 ? "..." : ""}]\`;
+}
+
+export function renderFence(hljs: any, code: string) {
+  return hljs.highlightAuto(code).value;
+}
+
+export function dpPaginate(rows: number[], k: number) {
+  let best = Infinity;
+  for (let p = 1; p <= k; p++) {
+    for (let i = p; i < rows.length; i++) {
+      best = Math.min(best, Number((rows[i] + p * 0.5).toFixed(2)));
+    }
+  }
+  return best;
+}
+
+export function hexToBytes(hex: string) {
+  const out = new Uint8Array(hex.length >>> 1);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+`,
+      "w5-good.ts": `
+export function decodeImgGood(b64: string) {
+  return Buffer.from(b64, "base64");
+}
+
+export function sanitizeSurrogatesGood(text: string) {
+  if (text.isWellFormed()) return text;
+  return text.replace(/[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/g, "");
+}
+
+export async function serveObjectGood(args: any, key: string) {
+  if (args.request.method === "HEAD") {
+    const meta = await args.bucket.head(key);
+    return meta ? new Response(null, { status: 200 }) : new Response("not found", { status: 404 });
+  }
+  const object = await args.bucket.get(key);
+  return object ? new Response(object.body, { status: 200 }) : new Response("not found", { status: 404 });
+}
+
+export function formatToolCallGood(name: string, args: unknown) {
+  const full = JSON.stringify(args);
+  return \`[\${name}: \${full.slice(0, 40)}\${full.length > 40 ? "..." : ""}]\`;
+}
+
+export function renderFenceGood(hljs: any, code: string) {
+  if (code.length > 2048) return code;
+  return hljs.highlightAuto(code, ["typescript", "json"]).value;
+}
+
+export function hexToBytesGood(hex: string) {
+  return Buffer.from(hex, "hex");
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("w5-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("w5-good."));
+      for (const expected of [
+        "uint8array-from-atob-charcode",
+        "surrogate-regex-without-is-well-formed",
+        "document-mutation-observer-queryselectorall",
+        "r2-get-body-dropped-on-head",
+        "readfilesync-full-file-for-first-line",
+        "write-then-getcomputedstyle-thrash",
+        "double-json-stringify-for-short-slice",
+        "unbounded-hljs-highlight-auto",
+        "number-to-fixed-in-nested-loop",
+        "hex-slice-parseint-in-loop",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed w5-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

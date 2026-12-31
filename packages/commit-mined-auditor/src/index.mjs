@@ -23435,6 +23435,384 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanFullPdfDecode(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 335: uint8array-from-atob-charcode (Unscoped W5 Pi #1:
+  // apps/roam/plugins/sessions/image-references.ts:167, 188x slower)
+  // Flags `Uint8Array.from(atob(...), c => c.charCodeAt(0))` or
+  // `const b = atob(...); Uint8Array.from(b, c => c.charCodeAt(0))`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("atob(") && sourceText.includes("Uint8Array.from(")) {
+    const scanAtobUint8From = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.getText(sf) === "Uint8Array.from" &&
+        node.arguments.length >= 2 &&
+        node.arguments[1].getText(sf).includes("charCodeAt")
+      ) {
+        const arg0 = node.arguments[0].getText(sf);
+        if (arg0.includes("atob(")) {
+          push(
+            "uint8array-from-atob-charcode",
+            "high",
+            node,
+            "`Uint8Array.from(atob(...), c => c.charCodeAt(0))` allocates a 1-char string and invokes a JS callback per byte (~188x slower than native base64 decoding).",
+            "Use `Uint8Array.fromBase64(str)` (ES2025) or `Buffer.from(str, 'base64')` in Node.js.",
+          );
+        } else if (ts.isIdentifier(node.arguments[0])) {
+          // Check enclosing block for `const <arg0> = atob(...)`
+          let cur = node.parent;
+          while (cur && !ts.isBlock(cur)) cur = cur.parent;
+          if (cur && new RegExp(`\\b${arg0}\\s*=\\s*atob\\s*\\(`).test(cur.getText(sf))) {
+            push(
+              "uint8array-from-atob-charcode",
+              "high",
+              node,
+              "`Uint8Array.from(" +
+                arg0 +
+                ", c => c.charCodeAt(0))` after `atob(...)` allocates a 1-char string per byte (~188x slower than native base64 decoding).",
+              "Use `Uint8Array.fromBase64(str)` (ES2025) or `Buffer.from(str, 'base64')` in Node.js.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanAtobUint8From);
+    };
+    scanAtobUint8From(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 336: surrogate-regex-without-is-well-formed (Unscoped W5 Pi #2:
+  // packages/ai/src/utils/sanitize-unicode.ts:21-25, 57x slower on 100% turns)
+  // Flags `.replace(/...\\uD800...\\uDFFF.../g, ...)` without an
+  // `isWellFormed()` fast-path check in the enclosing function.
+  // -------------------------------------------------------------------------
+  if (/\\uD800/i.test(sourceText) && /\\uDFFF/i.test(sourceText)) {
+    const scanSurrogateRegex = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\.replace\s*\(\s*\/[^/\n]*\\uD800[^/\n]*\\uDFFF[^/\n]*\/[gimsuy]*/i.test(bodyText) &&
+          !bodyText.includes("isWellFormed(")
+        ) {
+          push(
+            "surrogate-regex-without-is-well-formed",
+            "high",
+            node,
+            "Unconditional lone-surrogate regex `.replace(/[\\uD800-\\uDBFF].../)` runs backtracking regex scans over every string (~57x slower on well-formed text).",
+            "Add `if (text.isWellFormed()) return text;` before the `.replace(...)` so well-formed strings take V8's C++/SIMD fast path.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSurrogateRegex);
+    };
+    scanSurrogateRegex(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 337: document-mutation-observer-queryselectorall (Unscoped W5 BB #2:
+  // apps/app/src/lib/plugin-scope-attributes.ts:23-61)
+  // Flags `MutationObserver` observing `document` with `subtree: true` whose
+  // callback invokes `querySelectorAll(` on `record.addedNodes`.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("MutationObserver") &&
+    sourceText.includes("querySelectorAll(") &&
+    sourceText.includes("addedNodes")
+  ) {
+    const scanDocMoQsa = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "observe" &&
+        node.arguments.length >= 2 &&
+        /^(?:document|document\.body|document\.documentElement)$/.test(
+          node.arguments[0].getText(sf),
+        ) &&
+        /\bsubtree\s*:\s*true\b/.test(node.arguments[1].getText(sf))
+      ) {
+        let cur = node.parent;
+        while (cur && !ts.isBlock(cur) && !ts.isSourceFile(cur)) cur = cur.parent;
+        const scopeText = cur ? cur.getText(sf) : "";
+        if (scopeText.includes("addedNodes") && scopeText.includes("querySelectorAll(")) {
+          push(
+            "document-mutation-observer-queryselectorall",
+            "high",
+            node,
+            "Document-wide `MutationObserver({ subtree: true })` runs `querySelectorAll(...)` over `record.addedNodes` on every DOM insertion across the entire app.",
+            "Apply attributes directly in the owning component/portal wrapper instead of observing the entire `document` subtree.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanDocMoQsa);
+    };
+    scanDocMoQsa(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 338: r2-get-body-dropped-on-head (Unscoped W5 BB #8:
+  // apps/web/src/server/marketplace.ts:64-88, 6-conn Worker exhaustion)
+  // Flags `bucket.get(...)` followed by `method === "HEAD"` returning
+  // `new Response(null, ...)` without cancelling `object.body`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".get(") && /["']HEAD["']/.test(sourceText)) {
+    const scanR2HeadLeak = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        const getMatch = bodyText.match(/(?:\.bucket|bucket)\.get\s*\(/);
+        const headMatch = bodyText.match(/\.method\s*===\s*["']HEAD["']/);
+        if (
+          getMatch &&
+          headMatch &&
+          getMatch.index !== undefined &&
+          headMatch.index !== undefined &&
+          getMatch.index < headMatch.index &&
+          /new\s+Response\s*\(\s*null\b/.test(bodyText.slice(headMatch.index)) &&
+          !bodyText.includes(".body.cancel(") &&
+          !bodyText.includes(".cancel(")
+        ) {
+          push(
+            "r2-get-body-dropped-on-head",
+            "high",
+            node,
+            "`bucket.get(...)` opens a live R2 body stream that is dropped without `.body.cancel()` on `HEAD` requests, leaking Cloudflare Worker's 6-connection I/O pool.",
+            "Use `bucket.head(key)` for `HEAD` requests, or `await object.body.cancel()` before returning `new Response(null, ...)`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanR2HeadLeak);
+    };
+    scanR2HeadLeak(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 339: readfilesync-full-file-for-first-line (Unscoped W5 BB #7:
+  // plugins/provider-pi/src/bridge/session-cwd.ts:21-31)
+  // Flags `const s = readFileSync(p, "utf8")` followed by `s.indexOf("\n")`
+  // and `s.slice(0, ...)` reading an entire multi-MB file just for line 1.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("readFileSync(") && sourceText.includes(".indexOf(")) {
+    const scanReadFileSyncFirstLine = (node) => {
+      if (ts.isBlock(node)) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const stText = stmts[i].getText(sf);
+          const m = stText.match(
+            /(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:fs\.)?readFileSync\s*\(/,
+          );
+          if (m) {
+            const varName = m[1];
+            const restText = stmts
+              .slice(i + 1, i + 4)
+              .map((s) => s.getText(sf))
+              .join("\n");
+            if (
+              new RegExp(`\\b${varName}\\.indexOf\\s*\\(\\s*["']\\\\n["']\\s*\\)`).test(restText) &&
+              new RegExp(`\\b${varName}\\.slice\\s*\\(\\s*0\\s*,`).test(restText)
+            ) {
+              push(
+                "readfilesync-full-file-for-first-line",
+                "high",
+                stmts[i],
+                "`readFileSync(...)` synchronously loads the entire file into RAM just to slice up to the first newline.",
+                "Open the file asynchronously (`fs.promises.open`) and read only the first 4–8 KiB chunk to parse line 1.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanReadFileSyncFirstLine);
+    };
+    scanReadFileSyncFirstLine(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 340: write-then-getcomputedstyle-thrash (Unscoped W5 BB #10:
+  // apps/app/src/components/ui/markdown-mermaid-diagram.tsx:194-201)
+  // Flags a function that writes `el.style.<prop> = ...` and then calls
+  // `getComputedStyle(el)` on the same element, forcing sync style recalc.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("getComputedStyle(") && sourceText.includes(".style.")) {
+    const scanWriteReadComputedStyle = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body &&
+        ts.isBlock(node.body)
+      ) {
+        const bodyText = node.body.getText(sf);
+        const m = bodyText.match(/\b([A-Za-z_$][\w$]*)\.style\.[A-Za-z_$][\w$]*\s*=/);
+        if (m) {
+          const el = m[1];
+          const writeIdx = bodyText.indexOf(m[0]);
+          const readRe = new RegExp(`\\bgetComputedStyle\\s*\\(\\s*${el}\\b`);
+          const afterWrite = bodyText.slice(writeIdx + m[0].length);
+          if (readRe.test(afterWrite)) {
+            push(
+              "write-then-getcomputedstyle-thrash",
+              "high",
+              node,
+              "Mutating `" +
+                el +
+                ".style.*` and immediately calling `getComputedStyle(" +
+                el +
+                ")` forces a synchronous browser style recalculation on every call.",
+              "Batch all DOM style writes before reading `getComputedStyle(...)` (e.g., use multiple probe elements written in one batch) and memoize resolved theme tokens.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanWriteReadComputedStyle);
+    };
+    scanWriteReadComputedStyle(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 341: double-json-stringify-for-short-slice (Unscoped W5 Pi #8:
+  // packages/coding-agent/src/modes/interactive/components/tree-selector.ts:989)
+  // Flags `JSON.stringify(x).slice(0, N)` paired with a second
+  // `JSON.stringify(x).length` in the same block (290x slower on large args).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("JSON.stringify(") && sourceText.includes(".slice(0,")) {
+    const scanDoubleStringifySlice = (node) => {
+      if (ts.isBlock(node)) {
+        const text = node.getText(sf);
+        const m = text.match(/JSON\.stringify\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)\.slice\s*\(\s*0\s*,/);
+        if (m) {
+          const argEsc = m[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (new RegExp(`JSON\\.stringify\\s*\\(\\s*${argEsc}\\s*\\)\\.length`).test(text)) {
+            push(
+              "double-json-stringify-for-short-slice",
+              "high",
+              node,
+              "`JSON.stringify(" +
+                m[1] +
+                ")` is called twice (once for `.slice(0, N)` and again for `.length > N`), serializing potentially multi-MB objects twice just for a short preview.",
+              "Use a bounded preview serializer that stops at N+1 chars, or serialize once into a local variable.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanDoubleStringifySlice);
+    };
+    scanDoubleStringifySlice(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 342: unbounded-hljs-highlight-auto (Unscoped W5 Pi #8:
+  // packages/coding-agent/src/core/export-html/template.js:1788)
+  // Flags `hljs.highlightAuto(code)` with 1 arg and no `.length` size cap.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("highlightAuto(")) {
+    const scanUnboundedHljsAuto = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "highlightAuto" &&
+        node.arguments.length === 1
+      ) {
+        let cur = node.parent;
+        while (
+          cur &&
+          !ts.isFunctionDeclaration(cur) &&
+          !ts.isMethodDeclaration(cur) &&
+          !ts.isArrowFunction(cur) &&
+          !ts.isFunctionExpression(cur)
+        ) {
+          cur = cur.parent;
+        }
+        const fnText = cur ? cur.getText(sf) : "";
+        if (!/\.length\s*(?:>|>=|<|<=)/.test(fnText)) {
+          push(
+            "unbounded-hljs-highlight-auto",
+            "high",
+            node,
+            "`hljs.highlightAuto(code)` runs every registered grammar across the entire code block without a size cap or language subset, freezing the main thread on large untagged fences.",
+            "Fall back to plain escaped text when language is unknown, or guard `highlightAuto` with a small byte cap (e.g., `< 2048`) and explicit `languageSubset`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnboundedHljsAuto);
+    };
+    scanUnboundedHljsAuto(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 343: number-to-fixed-in-nested-loop (Unscoped W5 Kinloom #10:
+  // packages/server/src/plugins/bookPublishing/bookBackMatter.ts:740-780)
+  // Flags `Number((...).toFixed(...))` inside nested loops (depth >= 2).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".toFixed(")) {
+    const scanToFixedNested = (node, loopDepth) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      const nextDepth = loopDepth + (isLoop ? 1 : 0);
+      if (
+        nextDepth >= 2 &&
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "Number" &&
+        node.arguments.length === 1 &&
+        node.arguments[0].getText(sf).includes(".toFixed(")
+      ) {
+        push(
+          "number-to-fixed-in-nested-loop",
+          "high",
+          node,
+          "`Number((...).toFixed(...))` inside a nested loop allocates a formatted decimal string and parses it back to a float on every inner iteration.",
+          "Use integer fixed-point scaling (`Math.round(val * 100)`) or plain IEEE-754 arithmetic with an epsilon instead of string round-tripping.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanToFixedNested(c, nextDepth));
+    };
+    scanToFixedNested(sf, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 344: hex-slice-parseint-in-loop (Unscoped W5 Kinloom #8:
+  // packages/ui/src/components/wallPrint/wallPrintExport.ts:20-32)
+  // Flags `Number.parseInt(hex.slice(...), 16)` / `parseInt(hex.slice(...), 16)`
+  // inside a loop (allocating a 2-char string per byte).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("parseInt(") && sourceText.includes(".slice(")) {
+    const scanHexSliceParseInt = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForStatement(node) || ts.isWhileStatement(node) || ts.isDoStatement(node);
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        /^(?:Number\.)?parseInt$/.test(node.expression.getText(sf)) &&
+        node.arguments.length === 2 &&
+        node.arguments[1].getText(sf) === "16" &&
+        node.arguments[0].getText(sf).includes(".slice(")
+      ) {
+        push(
+          "hex-slice-parseint-in-loop",
+          "high",
+          node,
+          "`parseInt(hex.slice(...), 16)` inside a loop allocates a temporary 2-char substring per byte.",
+          "Use `Uint8Array.fromHex(hex)` (ES2025), `Buffer.from(hex, 'hex')`, or a zero-allocation `charCodeAt` nibble lookup table (or store binary assets as base64 directly).",
+        );
+      }
+      ts.forEachChild(node, (c) => scanHexSliceParseInt(c, nextInLoop));
+    };
+    scanHexSliceParseInt(sf, 0);
+  }
+
   return findings;
 }
 
