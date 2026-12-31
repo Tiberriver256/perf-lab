@@ -2945,3 +2945,145 @@ export function keepPendingGood(value: any[], current: any[]) {
     },
   );
 });
+
+test("Hono-mined rules detect object-keys-index-zero, mutate-options-array-param, static-array-join-in-handler, single-char-regex-test, and request-reuse-in-loop with 0 FPs on fixed code", () => {
+  withTempRepo(
+    {
+      "hono-bad.ts": `
+export function probeFirstCacheKey(bodyCache: Record<string, Promise<string>>) {
+  const first = Object.keys(bodyCache)[0];
+  return first ? bodyCache[first] : null;
+}
+
+export function probeFirstValue(map: Record<string, number>) {
+  return Object.values(map).at(0);
+}
+
+export async function verifyWithJwksBad(
+  options: { keys?: string[]; jwks_uri?: string },
+  fetchedKeys: string[],
+) {
+  if (options.keys) {
+    options.keys.push(...fetchedKeys);
+  }
+  return options.keys;
+}
+
+export function corsMiddlewareBad(options?: { allowHeaders?: string[] }) {
+  const opts = { allowHeaders: ["X-Custom"], ...options };
+  return async (headers: Headers) => {
+    if (opts.allowHeaders.length) {
+      headers.set("Access-Control-Allow-Headers", opts.allowHeaders.join(","));
+    }
+  };
+}
+
+export function hasPercentEncoded(param: string): boolean {
+  return /%/.test(param);
+}
+
+export function hasColonSegment(segment: string): boolean {
+  return /\\:/.test(segment);
+}
+
+export async function fetchAllRoutesBad(
+  routes: string[],
+  fetchFn: (url: string, init: RequestInit) => Promise<Response>,
+) {
+  const baseReq = new Request("http://localhost/", { headers: { "x-ssg": "1" } });
+  const results = [];
+  for (const r of routes) {
+    results.push(await fetchFn(r, baseReq));
+  }
+  return results;
+}
+
+export async function cloneRequestInLoopBad(
+  urls: string[],
+  send: (req: Request) => Promise<Response>,
+) {
+  const templateReq = new Request("http://localhost/base");
+  for (const _u of urls) {
+    await send(templateReq.clone());
+  }
+}
+`,
+      "hono-good.ts": `
+export function probeFirstCacheKeyGood(bodyCache: Record<string, Promise<string>>) {
+  for (const key in bodyCache) {
+    return bodyCache[key];
+  }
+  return null;
+}
+
+export async function verifyWithJwksGood(
+  options: { keys?: string[]; jwks_uri?: string },
+  fetchedKeys: string[],
+) {
+  const verifyKeys = options.keys ? [...options.keys] : [];
+  verifyKeys.push(...fetchedKeys);
+  return verifyKeys;
+}
+
+export function addOptionKey(options: { keys: string[] }, key: string) {
+  options.keys.push(key);
+}
+
+export function corsMiddlewareGood(options?: { allowHeaders?: string[] }) {
+  const opts = { allowHeaders: ["X-Custom"], ...options };
+  const allowHeadersStr = opts.allowHeaders.join(",");
+  return async (headers: Headers) => {
+    if (allowHeadersStr) {
+      headers.set("Access-Control-Allow-Headers", allowHeadersStr);
+    }
+  };
+}
+
+export function dynamicJoinInHandlerGood() {
+  const items: string[] = [];
+  return (x: string) => {
+    items.push(x);
+    return items.join(",");
+  };
+}
+
+export function hasPercentEncodedGood(param: string): boolean {
+  return param.indexOf("%") !== -1;
+}
+
+export function regexWithClassOrFlagsGood(param: string): boolean {
+  return /\\d/.test(param) || /a/i.test(param) || /ab/.test(param);
+}
+
+export async function fetchAllRoutesGood(
+  routes: string[],
+  fetchFn: (url: string, init: RequestInit) => Promise<Response>,
+) {
+  const baseReq = new Request("http://localhost/", { headers: { "x-ssg": "1" } });
+  const requestInit = { method: baseReq.method, headers: baseReq.headers };
+  const results = [];
+  for (const r of routes) {
+    results.push(await fetchFn(r, requestInit));
+  }
+  return results;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("hono-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("hono-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("object-keys-index-zero"), true);
+      assert.equal(rules.has("mutate-options-array-param"), true);
+      assert.equal(rules.has("static-array-join-in-handler"), true);
+      assert.equal(rules.has("single-char-regex-test"), true);
+      assert.equal(rules.has("request-reuse-in-loop"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

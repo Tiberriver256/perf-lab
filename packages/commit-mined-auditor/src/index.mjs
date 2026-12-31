@@ -9934,6 +9934,482 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     walkFns(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 112: object-keys-index-zero (honojs/hono #5176 fc8bd834)
+  // Flags `Object.keys(obj)[0]`, `Object.values(obj)[0]`, `Object.entries(obj)[0]`
+  // (and `.at(0)`), which allocate an intermediate O(K) array on every call just
+  // to read the first own enumerable key/value/entry.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("Object.keys(") ||
+    sourceText.includes("Object.values(") ||
+    sourceText.includes("Object.entries(")
+  ) {
+    const OBJECT_FIRST_METHODS = new Set(["keys", "values", "entries"]);
+    const isObjectStaticCall = (expr) =>
+      ts.isCallExpression(expr) &&
+      ts.isPropertyAccessExpression(expr.expression) &&
+      ts.isIdentifier(expr.expression.expression) &&
+      expr.expression.expression.text === "Object" &&
+      OBJECT_FIRST_METHODS.has(expr.expression.name.text) &&
+      expr.arguments.length === 1;
+
+    const scanObjectFirstElem = (n) => {
+      if (
+        ts.isElementAccessExpression(n) &&
+        n.argumentExpression &&
+        ts.isNumericLiteral(n.argumentExpression) &&
+        n.argumentExpression.text === "0" &&
+        isObjectStaticCall(n.expression)
+      ) {
+        const method = n.expression.expression.name.text;
+        push(
+          "object-keys-index-zero",
+          "medium",
+          n,
+          `\`Object.${method}(...)[0]\` allocates an array of all own enumerable entries just to read the first element.`,
+          `Use a \`for (const key in obj)\` loop that breaks/returns on the first iteration to probe the first entry with zero allocations.`,
+        );
+      } else if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "at" &&
+        n.arguments.length === 1 &&
+        ts.isNumericLiteral(n.arguments[0]) &&
+        n.arguments[0].text === "0" &&
+        isObjectStaticCall(n.expression.expression)
+      ) {
+        const method = n.expression.expression.expression.name.text;
+        push(
+          "object-keys-index-zero",
+          "medium",
+          n,
+          `\`Object.${method}(...).at(0)\` allocates an array of all own enumerable entries just to read the first element.`,
+          `Use a \`for (const key in obj)\` loop that breaks/returns on the first iteration to probe the first entry with zero allocations.`,
+        );
+      }
+      ts.forEachChild(n, scanObjectFirstElem);
+    };
+    scanObjectFirstElem(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 113: mutate-options-array-param (honojs/hono #4759 bda46ac1)
+  // Flags pushing into an array property of a caller-supplied options/config
+  // parameter (`options.keys.push(...)`), which mutates long-lived caller state
+  // across calls and causes unbounded memory growth.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".push(") || sourceText.includes(".unshift(")) {
+    const OPTIONS_PARAM_RE = /^(?:options|opts|config|cfg|settings)$/i;
+    const MUTATOR_FN_NAME_RE =
+      /^(?:add|register|push|append|set|init|configure|merge|normalize|mutate|apply|patch|update|extend|populate|collect|build|define|install|mount|use|with)/i;
+
+    const getFnName = (fn) => {
+      if (fn.name && ts.isIdentifier(fn.name)) return fn.name.text;
+      if (fn.parent && ts.isVariableDeclaration(fn.parent) && ts.isIdentifier(fn.parent.name)) {
+        return fn.parent.name.text;
+      }
+      if (fn.parent && ts.isPropertyAssignment(fn.parent) && ts.isIdentifier(fn.parent.name)) {
+        return fn.parent.name.text;
+      }
+      return "";
+    };
+
+    const scanMutateOptionsParam = (fn) => {
+      if (!fn.body || ts.isConstructorDeclaration(fn)) return;
+      const fnName = getFnName(fn);
+      if (fnName && MUTATOR_FN_NAME_RE.test(fnName)) return;
+
+      const optParams = new Set();
+      for (const p of fn.parameters || []) {
+        if (ts.isIdentifier(p.name) && OPTIONS_PARAM_RE.test(p.name.text)) {
+          optParams.add(p.name.text);
+        }
+      }
+      if (optParams.size === 0) return;
+
+      // Track if `options` or `options.prop` is reassigned to a local clone before mutation.
+      const reassignedParams = new Set();
+      const reassignedProps = new Set();
+      const checkNode = (n) => {
+        if (n !== fn && ts.isFunctionLike(n)) return;
+        if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+          if (ts.isIdentifier(n.left) && optParams.has(n.left.text)) {
+            reassignedParams.add(n.left.text);
+          } else if (
+            ts.isPropertyAccessExpression(n.left) &&
+            ts.isIdentifier(n.left.expression) &&
+            optParams.has(n.left.expression.text)
+          ) {
+            reassignedProps.add(`${n.left.expression.text}.${n.left.name.text}`);
+          }
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          (n.expression.name.text === "push" || n.expression.name.text === "unshift") &&
+          ts.isPropertyAccessExpression(n.expression.expression) &&
+          ts.isIdentifier(n.expression.expression.expression)
+        ) {
+          const rootName = n.expression.expression.expression.text;
+          const propName = n.expression.expression.name.text;
+          if (
+            optParams.has(rootName) &&
+            !reassignedParams.has(rootName) &&
+            !reassignedProps.has(`${rootName}.${propName}`)
+          ) {
+            push(
+              "mutate-options-array-param",
+              "high",
+              n,
+              `\`${rootName}.${propName}.${n.expression.name.text}(...)\` mutates an array on caller-supplied \`${rootName}\`, leaking entries across repeated calls with a shared options object.`,
+              `Clone the array into a local variable (e.g. \`const local = ${rootName}.${propName} ? [...${rootName}.${propName}] : [];\`) before pushing.`,
+            );
+          }
+        }
+        ts.forEachChild(n, checkNode);
+      };
+      checkNode(fn.body);
+    };
+
+    const walkOptFns = (n) => {
+      if (ts.isFunctionLike(n)) scanMutateOptionsParam(n);
+      ts.forEachChild(n, walkOptFns);
+    };
+    walkOptFns(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 114: static-array-join-in-handler (honojs/hono #5210 a1e4ac7d)
+  // Flags calling `.join(<literal>)` inside a returned inner handler/middleware
+  // function on an unmutated outer-factory option or array binding, repeating
+  // static string joins on every request/invocation instead of pre-joining once
+  // at factory initialization.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".join(")) {
+    const ARRAY_MUTATORS = new Set([
+      "push",
+      "pop",
+      "shift",
+      "unshift",
+      "splice",
+      "sort",
+      "reverse",
+      "fill",
+    ]);
+
+    const scanStaticJoinInFactory = (outerFn) => {
+      if (!outerFn.body || !ts.isBlock(outerFn.body)) return;
+
+      // Collect outer-scope bindings (params and top-level const/let declarations in outerFn).
+      const outerBindings = new Set();
+      for (const p of outerFn.parameters || []) {
+        if (ts.isIdentifier(p.name)) outerBindings.add(p.name.text);
+        else if (ts.isObjectBindingPattern(p.name)) {
+          for (const el of p.name.elements) {
+            if (ts.isIdentifier(el.name)) outerBindings.add(el.name.text);
+          }
+        }
+      }
+      for (const stmt of outerFn.body.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const decl of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(decl.name)) outerBindings.add(decl.name.text);
+            else if (ts.isObjectBindingPattern(decl.name)) {
+              for (const el of decl.name.elements) {
+                if (ts.isIdentifier(el.name)) outerBindings.add(el.name.text);
+              }
+            }
+          }
+        }
+      }
+      if (outerBindings.size === 0) return;
+
+      // Find directly returned inner functions (middleware/request/event handlers).
+      const returnedHandlers = [];
+      for (const stmt of outerFn.body.statements) {
+        if (ts.isReturnStatement(stmt) && stmt.expression && ts.isFunctionLike(stmt.expression)) {
+          returnedHandlers.push(stmt.expression);
+        }
+      }
+      if (returnedHandlers.length === 0) return;
+
+      // Track any mutated or reassigned outer bindings/props anywhere in outerFn.
+      const mutatedTargets = new Set();
+      const collectMutations = (n) => {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          ARRAY_MUTATORS.has(n.expression.name.text)
+        ) {
+          mutatedTargets.add(n.expression.expression.getText(sf));
+        }
+        if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+          mutatedTargets.add(n.left.getText(sf));
+        }
+        ts.forEachChild(n, collectMutations);
+      };
+      collectMutations(outerFn.body);
+
+      for (const handler of returnedHandlers) {
+        // Collect inner-scope bindings so we never flag inner-local variables.
+        const innerBindings = new Set();
+        for (const p of handler.parameters || []) {
+          if (ts.isIdentifier(p.name)) innerBindings.add(p.name.text);
+        }
+        const collectInnerLocals = (n) => {
+          if (n !== handler && ts.isFunctionLike(n)) return;
+          if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+            innerBindings.add(n.name.text);
+          }
+          ts.forEachChild(n, collectInnerLocals);
+        };
+        if (handler.body) collectInnerLocals(handler.body);
+
+        const scanHandler = (n) => {
+          if (n !== handler && ts.isFunctionLike(n)) return;
+          if (
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            n.expression.name.text === "join" &&
+            (n.arguments.length === 0 ||
+              (n.arguments.length === 1 && ts.isStringLiteral(n.arguments[0])))
+          ) {
+            const recv = n.expression.expression;
+            let rootId = null;
+            if (ts.isIdentifier(recv)) {
+              rootId = recv.text;
+            } else if (
+              ts.isPropertyAccessExpression(recv) &&
+              ts.isIdentifier(recv.expression) &&
+              /^(?:options|opts|config|cfg|settings)$/i.test(recv.expression.text)
+            ) {
+              rootId = recv.expression.text;
+            }
+            const recvText = recv.getText(sf);
+            if (
+              rootId &&
+              outerBindings.has(rootId) &&
+              !innerBindings.has(rootId) &&
+              !mutatedTargets.has(rootId) &&
+              !mutatedTargets.has(recvText)
+            ) {
+              push(
+                "static-array-join-in-handler",
+                "medium",
+                n,
+                `\`${recvText}.join(...)\` re-joins a static outer-scope array on every invocation of the returned handler.`,
+                `Pre-compute \`const joined = ${recvText}.join(...)\` once in the outer factory before returning the handler.`,
+              );
+            }
+          }
+          ts.forEachChild(n, scanHandler);
+        };
+        if (handler.body) scanHandler(handler.body);
+      }
+    };
+
+    const walkFactories = (n) => {
+      if (ts.isFunctionLike(n)) scanStaticJoinInFactory(n);
+      ts.forEachChild(n, walkFactories);
+    };
+    walkFactories(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 115: single-char-regex-test (honojs/hono #5121 62edfe2c)
+  // Flags `/x/.test(str)` (or `/\x/.test(str)`) where the regex has no flags
+  // and matches strictly one literal character (not a metacharacter or class).
+  // `str.includes(ch)` / `str.indexOf(ch) !== -1` avoids RegExp engine overhead.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".test(")) {
+    const REGEX_META_CHARS = new Set([
+      ".",
+      "^",
+      "$",
+      "*",
+      "+",
+      "?",
+      "(",
+      ")",
+      "[",
+      "]",
+      "{",
+      "}",
+      "|",
+      "\\",
+    ]);
+    const REGEX_CLASS_ESCAPES = new Set([
+      "d",
+      "D",
+      "w",
+      "W",
+      "s",
+      "S",
+      "b",
+      "B",
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+      "9",
+      "c",
+      "x",
+      "u",
+      "p",
+      "P",
+      "k",
+    ]);
+
+    const isSingleLiteralCharRegex = (rawText) => {
+      // Must be `/pattern/` with no flags.
+      if (!rawText.startsWith("/") || !rawText.endsWith("/")) return false;
+      const body = rawText.slice(1, -1);
+      if (body.length === 1) {
+        return !REGEX_META_CHARS.has(body[0]);
+      }
+      if (body.length === 2 && body[0] === "\\") {
+        return !REGEX_CLASS_ESCAPES.has(body[1]);
+      }
+      return false;
+    };
+
+    const scanSingleCharRegexTest = (n) => {
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "test" &&
+        n.arguments.length === 1 &&
+        ts.isRegularExpressionLiteral(n.expression.expression)
+      ) {
+        const raw = n.expression.expression.getText(sf);
+        if (isSingleLiteralCharRegex(raw)) {
+          push(
+            "single-char-regex-test",
+            "low",
+            n,
+            `\`${raw}.test(...)\` invokes the RegExp engine to search for a single literal character.`,
+            `Use \`str.includes(...)\` or \`str.indexOf(...) !== -1\` instead of a single-character regex test.`,
+          );
+        }
+      }
+      ts.forEachChild(n, scanSingleCharRegexTest);
+    };
+    scanSingleCharRegexTest(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 116: request-reuse-in-loop (honojs/hono #2186 cceee36c)
+  // Flags reusing an outer-scope `Request` instance across loop iterations via
+  // `new Request(url, outerReq)` / `fetch(url, outerReq)` / `*.request(url, outerReq)`
+  // or calling `outerReq.clone()` inside a loop, which attaches O(N) abort
+  // listeners / stream tees and triggers MaxListenersExceededWarning + leaks.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Request(") || sourceText.includes(".clone(")) {
+    const isLoopNode = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const requestVars = new Map(); // varName -> declaring block/scope node
+    const collectRequestVars = (n) => {
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        ts.isNewExpression(n.initializer) &&
+        ts.isIdentifier(n.initializer.expression) &&
+        n.initializer.expression.text === "Request"
+      ) {
+        requestVars.set(n.name.text, n.parent?.parent?.parent || sf);
+      }
+      ts.forEachChild(n, collectRequestVars);
+    };
+    collectRequestVars(sf);
+
+    if (requestVars.size > 0) {
+      const scanReqReuse = (n, activeLoops) => {
+        const nextLoops = isLoopNode(n) ? [...activeLoops, n] : activeLoops;
+        if (nextLoops.length > 0) {
+          // Case A: `new Request(url, outerReq)` or `fetch(url, outerReq)` or `app.request(url, outerReq)`
+          if (
+            (ts.isNewExpression(n) &&
+              ts.isIdentifier(n.expression) &&
+              n.expression.text === "Request" &&
+              n.arguments &&
+              n.arguments.length >= 2) ||
+            (ts.isCallExpression(n) &&
+              ((ts.isIdentifier(n.expression) && n.expression.text === "fetch") ||
+                (ts.isPropertyAccessExpression(n.expression) &&
+                  n.expression.name.text === "request")) &&
+              n.arguments.length >= 2)
+          ) {
+            const initArg = n.arguments[1];
+            if (ts.isIdentifier(initArg) && requestVars.has(initArg.text)) {
+              const declScope = requestVars.get(initArg.text);
+              // Ensure `initArg` was declared outside the innermost loop.
+              const declaredInsideLoop = nextLoops.some((lp) => {
+                let cur = declScope;
+                while (cur) {
+                  if (cur === lp) return true;
+                  cur = cur.parent;
+                }
+                return false;
+              });
+              if (!declaredInsideLoop) {
+                push(
+                  "request-reuse-in-loop",
+                  "high",
+                  n,
+                  `Reusing outer \`Request\` instance \`${initArg.text}\` inside a loop attaches a new AbortSignal listener on every iteration and triggers memory leak warnings.`,
+                  `Extract a plain \`RequestInit\` object (\`{ method: ${initArg.text}.method, headers: ${initArg.text}.headers }\`) once before the loop and pass that instead.`,
+                );
+              }
+            }
+          }
+          // Case B: `outerReq.clone()` inside a loop
+          if (
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            n.expression.name.text === "clone" &&
+            n.arguments.length === 0 &&
+            ts.isIdentifier(n.expression.expression) &&
+            requestVars.has(n.expression.expression.text)
+          ) {
+            const reqName = n.expression.expression.text;
+            const declScope = requestVars.get(reqName);
+            const declaredInsideLoop = nextLoops.some((lp) => {
+              let cur = declScope;
+              while (cur) {
+                if (cur === lp) return true;
+                cur = cur.parent;
+              }
+              return false;
+            });
+            if (!declaredInsideLoop) {
+              push(
+                "request-reuse-in-loop",
+                "high",
+                n,
+                `Calling \`${reqName}.clone()\` inside a loop tees the underlying body stream and attaches O(N) abort listeners on every iteration.`,
+                `Extract a reusable \`RequestInit\` object (and buffered body if needed) once before the loop instead of cloning the same \`Request\` per iteration.`,
+              );
+            }
+          }
+        }
+        ts.forEachChild(n, (c) => scanReqReuse(c, nextLoops));
+      };
+      scanReqReuse(sf, []);
+    }
+  }
+
   return findings;
 }
 
