@@ -112,6 +112,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor ThreadSleepInAsync = new(
+        id: "PLAB013",
+        title: "Avoid Thread.Sleep inside async methods",
+        messageFormat: "Thread.Sleep() inside an async method blocks a thread-pool worker; use await Task.Delay()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor CultureInfoAllocation = new(
+        id: "PLAB014",
+        title: "Avoid allocating new CultureInfo instead of CultureInfo.GetCultureInfo",
+        messageFormat: "new CultureInfo() allocates a mutable culture per call; use cached CultureInfo.GetCultureInfo()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ActivatorCreateInstanceInLoop = new(
+        id: "PLAB015",
+        title: "Avoid Activator.CreateInstance inside a loop",
+        messageFormat: "Activator.CreateInstance() inside a loop repeats reflection constructor lookup; cache a compiled factory delegate",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StringBuilderInLoop = new(
+        id: "PLAB016",
+        title: "Avoid allocating new StringBuilder inside a loop",
+        messageFormat: "Allocating new StringBuilder() inside a loop allocates a fresh char[] buffer per iteration; hoist and call Clear()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StringJoinMaterialized = new(
+        id: "PLAB017",
+        title: "Avoid unnecessary ToArray/ToList inside string.Join",
+        messageFormat: "string.Join already accepts IEnumerable<T>; remove the redundant .{0}() allocation",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor OrderByThenFirst = new(
+        id: "PLAB018",
+        title: "Avoid OrderBy().First() full sort to find minimum or maximum",
+        messageFormat: ".{0}().{1}() sorts the entire sequence in O(N log N); use MinBy/MaxBy in O(N)",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -124,7 +172,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         StaticRegexInLoop,
         SyncFileIoInAsync,
         ServiceProviderInLoop,
-        DateTimeNowInLoop);
+        DateTimeNowInLoop,
+        ThreadSleepInAsync,
+        CultureInfoAllocation,
+        ActivatorCreateInstanceInLoop,
+        StringBuilderInLoop,
+        StringJoinMaterialized,
+        OrderByThenFirst);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -150,7 +204,10 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 IServiceProvider: c.GetTypeByMetadataName("System.IServiceProvider"),
                 DateTime: c.GetTypeByMetadataName("System.DateTime"),
                 DateTimeOffset: c.GetTypeByMetadataName("System.DateTimeOffset"),
-                Enumerable: c.GetTypeByMetadataName("System.Linq.Enumerable"));
+                Enumerable: c.GetTypeByMetadataName("System.Linq.Enumerable"),
+                Thread: c.GetTypeByMetadataName("System.Threading.Thread"),
+                CultureInfo: c.GetTypeByMetadataName("System.Globalization.CultureInfo"),
+                Activator: c.GetTypeByMetadataName("System.Activator"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
@@ -175,7 +232,10 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? IServiceProvider,
         INamedTypeSymbol? DateTime,
         INamedTypeSymbol? DateTimeOffset,
-        INamedTypeSymbol? Enumerable)
+        INamedTypeSymbol? Enumerable,
+        INamedTypeSymbol? Thread,
+        INamedTypeSymbol? CultureInfo,
+        INamedTypeSymbol? Activator)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -193,6 +253,9 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? DateTime { get; } = DateTime;
         public INamedTypeSymbol? DateTimeOffset { get; } = DateTimeOffset;
         public INamedTypeSymbol? Enumerable { get; } = Enumerable;
+        public INamedTypeSymbol? Thread { get; } = Thread;
+        public INamedTypeSymbol? CultureInfo { get; } = CultureInfo;
+        public INamedTypeSymbol? Activator { get; } = Activator;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -280,6 +343,33 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             {
                 ctx.ReportDiagnostic(Diagnostic.Create(MemoryStreamInLoop, creation.Syntax.GetLocation()));
             }
+            return;
+        }
+
+        // PLAB014: new CultureInfo(name) in loop or passed directly to formatter/parser
+        if (SymbolEqualityComparer.Default.Equals(type, s.CultureInfo)
+            && creation.Arguments.Length is 1 or 2
+            && creation.Arguments[0].Value.Type?.SpecialType == SpecialType.System_String)
+        {
+            var secondArgFalse = creation.Arguments.Length == 1
+                || (creation.Arguments[1].Value.ConstantValue is { HasValue: true, Value: false });
+            var parent = creation.Parent;
+            while (parent is IConversionOperation) parent = parent.Parent;
+            var passedToCall = parent is IArgumentOperation { Parent: IInvocationOperation { TargetMethod.Name: "ToString" or "Format" or "Parse" or "TryParse" or "Compare" } };
+            if (secondArgFalse && (IsInsideLoop(creation) || passedToCall))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(CultureInfoAllocation, creation.Syntax.GetLocation()));
+            }
+            return;
+        }
+
+        // PLAB016: new StringBuilder() inside a loop
+        if (SymbolEqualityComparer.Default.Equals(type, s.StringBuilder)
+            && IsInsideLoop(creation)
+            && creation.Parent is not IReturnOperation
+            && creation.Parent is not IArgumentOperation)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StringBuilderInLoop, creation.Syntax.GetLocation()));
         }
     }
 
@@ -401,6 +491,57 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             if (isSp)
             {
                 ctx.ReportDiagnostic(Diagnostic.Create(ServiceProviderInLoop, inv.Syntax.GetLocation(), method.Name));
+                return;
+            }
+        }
+
+        // PLAB013: Thread.Sleep(...) inside an async method
+        if (method.IsStatic
+            && method.Name == "Sleep"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.Thread)
+            && ctx.ContainingSymbol is IMethodSymbol { IsAsync: true })
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ThreadSleepInAsync, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB015: Activator.CreateInstance(...) inside a loop
+        if (method.IsStatic
+            && method.Name == "CreateInstance"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.Activator)
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ActivatorCreateInstanceInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB017: string.Join(sep, seq.ToArray()/ToList())
+        if (method.IsStatic
+            && method.Name == "Join"
+            && containingType.SpecialType == SpecialType.System_String
+            && inv.Arguments.Length == 2)
+        {
+            var valuesArg = UnwrapConversion(inv.Arguments[1].Value);
+            if (valuesArg is IInvocationOperation matInv
+                && SymbolEqualityComparer.Default.Equals(matInv.TargetMethod.ContainingType, s.Enumerable)
+                && matInv.TargetMethod.Name is "ToArray" or "ToList")
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(StringJoinMaterialized, inv.Syntax.GetLocation(), matInv.TargetMethod.Name));
+                return;
+            }
+        }
+
+        // PLAB018: seq.OrderBy(...).First() / .FirstOrDefault() / .OrderByDescending(...).First()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "First" or "FirstOrDefault"
+            && inv.Arguments.Length == 1)
+        {
+            var src = UnwrapConversion(inv.Arguments[0].Value);
+            if (src is IInvocationOperation orderInv
+                && SymbolEqualityComparer.Default.Equals(orderInv.TargetMethod.ContainingType, s.Enumerable)
+                && orderInv.TargetMethod.Name is "OrderBy" or "OrderByDescending")
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(OrderByThenFirst, inv.Syntax.GetLocation(), orderInv.TargetMethod.Name, method.Name));
             }
         }
     }

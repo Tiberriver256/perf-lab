@@ -69,26 +69,30 @@ public static class RoslynSyntaxAnalyzer
 
         var suppressions = SuppressionMap.Parse(sourceText);
         var hasWpfUsing = sourceText.AsSpan().Contains("System.Windows.Media".AsSpan(), StringComparison.Ordinal);
+        var hasDapperUsing = sourceText.AsSpan().Contains("using Dapper".AsSpan(), StringComparison.Ordinal);
         var tree = CSharpSyntaxTree.ParseText(sourceText, ParseOptions, path: relPath);
         var root = tree.GetCompilationUnitRoot();
-        var walker = new UnifiedPerfSyntaxWalker(relPath, suppressions, hasWpfUsing);
+        var walker = new UnifiedPerfSyntaxWalker(relPath, suppressions, hasWpfUsing, hasDapperUsing);
         walker.Visit(root);
         return walker.Findings;
     }
 }
 
 /// <summary>
-/// Single-pass Roslyn syntax walker hosting all 57 C# AST rules across clean partial files:
+/// Single-pass Roslyn syntax walker hosting all C# AST rules across clean partial files:
 /// - Core (15 rules) in RoslynSyntaxAnalyzer.cs
 /// - Deep (19 rules) in RoslynDeepRulesAnalyzer.cs
 /// - Ecosystem (15 rules) in RoslynEcosystemRulesAnalyzer.cs
 /// - UI/WPF/MAUI/Blazor (8 rules) in RoslynUiAndBlazorRulesAnalyzer.cs
+/// - Waves 2-3 .NET Core / Graphics / Infra (8 rules) in RoslynPerfPatternsAnalyzer.cs
+/// - Wave 4 Enterprise .NET Core / Data / Concurrency (8 rules) in RoslynEnterpriseRulesAnalyzer.cs
 /// </summary>
-internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, SuppressionMap suppressions, bool fileHasWpfUsing) : CSharpSyntaxWalker
+internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, SuppressionMap suppressions, bool fileHasWpfUsing, bool fileHasDapperUsing) : CSharpSyntaxWalker
 {
     public List<Finding> Findings { get; } = new();
 
     private bool FileHasWpfUsing => fileHasWpfUsing;
+    private bool FileHasDapperUsing => fileHasDapperUsing;
     private readonly Stack<string> _typeStack = new();
     private readonly Stack<TypeContext> _typeCtxStack = new();
     private readonly Stack<MethodContext> _methodStack = new();
@@ -338,6 +342,18 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
                 {
                     ctx.HasWhenAny = true;
                 }
+                else if (mName == "WhenAll"
+                    && ma.Parent is InvocationExpressionSyntax whenAllInv
+                    && whenAllInv.Ancestors().Take(3).Any(a => a is AwaitExpressionSyntax))
+                {
+                    foreach (var arg in whenAllInv.ArgumentList.Arguments)
+                    {
+                        foreach (var id in arg.Expression.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>())
+                        {
+                            ctx.CheckedCompletedTasks.Add(id.Identifier.Text);
+                        }
+                    }
+                }
                 else if (mName is "IsCompleted" or "IsCompletedSuccessfully" or "Status")
                 {
                     ctx.CheckedCompletedTasks.Add(ma.Expression.ToString());
@@ -363,6 +379,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             CheckEcosystemValueTaskMultipleAwait(body, ctx);
             CheckUiEventArgsBeforeNullConditional(body);
             CheckPerfPatternsMethodBody(body, ctx);
+            CheckEnterpriseMethodBody(body, ctx);
             Visit(body);
         }
         else if (exprBody != null)
@@ -869,6 +886,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
                 CheckDeepObjectCreation(node, simpleType);
                 CheckUiObjectCreation(node, simpleType);
                 CheckPerfPatternsObjectCreation(node, simpleType);
+                CheckEnterpriseObjectCreation(node, simpleType);
             }
         }
 
@@ -1025,6 +1043,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             }
 
             CheckEcosystemMemberAccess(node, memberName);
+            CheckEnterpriseMemberAccess(node, memberName);
         }
 
         base.VisitMemberAccessExpression(node);
@@ -1062,6 +1081,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(string relPath, Suppressio
             CheckUiInvocation(node, ma, methodName);
             // Waves 2 & 3 .NET Core / Infra Rules
             CheckPerfPatternsInvocation(node, ma, methodName);
+            // Wave 4 Enterprise .NET Core / Data / Concurrency Rules
+            CheckEnterpriseInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

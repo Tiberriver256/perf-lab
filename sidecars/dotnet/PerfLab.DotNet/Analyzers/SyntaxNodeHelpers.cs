@@ -13,6 +13,15 @@ internal static class SyntaxNodeHelpers
     public static int LineOf(SyntaxNode node) =>
         node.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
 
+    public static ExpressionSyntax UnwrapParens(ExpressionSyntax expr)
+    {
+        while (expr is ParenthesizedExpressionSyntax paren)
+        {
+            expr = paren.Expression;
+        }
+        return expr;
+    }
+
     public static bool TryGetSimpleIdentifier(ExpressionSyntax? expr, out string name)
     {
         if (expr is IdentifierNameSyntax id)

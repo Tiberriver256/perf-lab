@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 76 .NET sidecar performance rules (65 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 84 .NET sidecar performance rules (73 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -92,6 +92,16 @@ public static class RuleCatalog
         new("cs-culture-string-compare-in-loop", "dotnet-roslyn", "strings", "medium", "Culture-sensitive string.StartsWith/EndsWith/IndexOf without StringComparison.Ordinal in a loop"),
         new("cs-semaphore-wait-without-finally-release", "dotnet-roslyn", "concurrency", "high", "SemaphoreSlim Wait/WaitAsync released outside a finally block leaks permits on exception"),
         new("cs-linq-redundant-transform-before-terminal", "dotnet-roslyn", "linq", "medium", "Redundant .Distinct().Any() or .Reverse().First() materialization"),
+
+        // Wave 4 Enterprise .NET Core, Dapper, EF Core & Serialization rules (8)
+        new("cs-dapper-query-then-single", "dotnet-roslyn", "data", "high", "Dapper Query/Read followed by First/Single allocates full List<T>"),
+        new("cs-new-cultureinfo-allocation", "dotnet-roslyn", "strings", "medium", "Allocating new CultureInfo() instead of cached CultureInfo.GetCultureInfo()"),
+        new("cs-thread-sleep-in-async", "dotnet-roslyn", "async", "critical", "Blocking Thread.Sleep() inside an async method stalls thread-pool worker"),
+        new("cs-regex-compiled-in-method", "dotnet-roslyn", "regex", "high", "new Regex(..., RegexOptions.Compiled) per call emits and JITs IL repeatedly"),
+        new("cs-json-document-without-dispose", "dotnet-roslyn", "disposables", "high", "JsonDocument.Parse() without using/Dispose leaks ArrayPool<byte> buffers"),
+        new("cs-httpclient-readasstring-then-deserialize", "dotnet-roslyn", "serialization", "high", "ReadAsStringAsync() solely for JSON deserialization allocates intermediate UTF-16 string"),
+        new("cs-activator-createinstance-in-loop", "dotnet-roslyn", "reflection", "high", "Activator.CreateInstance() inside a loop repeats reflection constructor lookup"),
+        new("cs-ef-tolist-before-count-or-any", "dotnet-roslyn", "efcore", "critical", "Materializing .ToListAsync() solely for .Count/.Any()/.First() transfers all rows"),
 
         // ECMA-335 IL bytecode rules (9)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),

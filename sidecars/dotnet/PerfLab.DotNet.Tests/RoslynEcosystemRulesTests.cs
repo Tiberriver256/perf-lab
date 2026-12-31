@@ -179,11 +179,11 @@ public class RoslynEcosystemRulesTests
                 var raw = await File.ReadAllTextAsync("config.json");
                 var svc = serviceProvider.GetRequiredService<IMyService>();
                 var all = await _dbContext.Items.ToListAsync();
-                foreach (var id in ids) {
+                foreach (var item in all) {
                     svc.Touch(raw);
+                    _ = item;
                 }
                 await _dbContext.SaveChangesAsync();
-                _ = all.Count;
             }
         }
         """;
@@ -297,9 +297,9 @@ public class RoslynEcosystemRulesTests
                 foreach (var batch in allIds.Chunk(100)) {
                     _loader ??= serviceProvider.GetService(typeof(object));
                     var rows = await dbContext.Items.Where(e => batch.Contains(e)).ToListAsync();
+                    foreach (var r in rows) { _ = r; }
                     await dbContext.SaveChangesAsync();
                     dbContext.ChangeTracker.Clear();
-                    _ = rows.Count;
                 }
             }
         }

@@ -30,7 +30,7 @@ namespace PerfLab.DotNet
 
         if (showHelp)
         {
-            Console.WriteLine("""
+            Console.WriteLine($"""
             Usage: perf-lab-dotnet [scan] [options]
 
             Zero-bloat .NET performance sidecar for @tiberriver256/perf-lab.
@@ -50,7 +50,7 @@ namespace PerfLab.DotNet
               --tests-only             Scan only test/benchmark files
               --verbose                Emit diagnostic warnings to stderr
               --list                   List available .NET analyzers
-              --list-rules             List all 60 registered .NET rules as JSON
+              --list-rules             List all {RuleCatalog.All.Count} registered .NET rules as JSON
               --version                Print sidecar version
             """);
             return 0;

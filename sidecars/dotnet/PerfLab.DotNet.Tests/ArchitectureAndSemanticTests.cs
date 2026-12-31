@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(76, RuleCatalog.All.Count);
-        Assert.Equal(76, RuleCatalog.ById.Count);
-        Assert.Equal(65, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(84, RuleCatalog.All.Count);
+        Assert.Equal(84, RuleCatalog.ById.Count);
+        Assert.Equal(73, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
         Assert.Equal(9, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(76, roundTrip!.Count);
+        Assert.Equal(84, roundTrip!.Count);
     }
 
     [Fact]
@@ -233,6 +233,76 @@ public class ArchitectureAndSemanticTests
                     _ = Pattern.IsMatch(item);
                 }
                 return hits + (empty ? 1 : 0) + tcs.Task.Id + SharedOpts.MaxDepth + parts.Length + txt.Length + now.Second + (svc != null ? 1 : 0);
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave4Rules_PLAB013_Through_PLAB018()
+    {
+        var bad = """
+        using System;
+        using System.Globalization;
+        using System.Linq;
+        using System.Text;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        public class Wave4SemanticBad
+        {
+            public async Task<string> RunAsync(string[] items, Type[] types)
+            {
+                await Task.Yield();
+                Thread.Sleep(10);
+                var price = 42m.ToString("C", new CultureInfo("en-US"));
+                var first = items.OrderBy(x => x.Length).FirstOrDefault();
+                var joined = string.Join(",", items.Select(x => x).ToArray());
+                foreach (var t in types)
+                {
+                    var obj = Activator.CreateInstance(t);
+                    var sb = new StringBuilder();
+                    sb.Append(obj?.ToString());
+                }
+                return price + first + joined;
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB013", ids);
+        Assert.Contains("PLAB014", ids);
+        Assert.Contains("PLAB015", ids);
+        Assert.Contains("PLAB016", ids);
+        Assert.Contains("PLAB017", ids);
+        Assert.Contains("PLAB018", ids);
+
+        var good = """
+        using System;
+        using System.Globalization;
+        using System.Linq;
+        using System.Text;
+        using System.Threading.Tasks;
+
+        public class Wave4SemanticGood
+        {
+            public async Task<string> RunAsync(string[] items)
+            {
+                await Task.Delay(10);
+                var price = 42m.ToString("C", CultureInfo.GetCultureInfo("en-US"));
+                var first = items.MinBy(x => x.Length);
+                var joined = string.Join(",", items.Select(x => x));
+                var sb = new StringBuilder();
+                foreach (var item in items)
+                {
+                    sb.Clear();
+                    sb.Append(item);
+                }
+                return price + first + joined + sb.ToString();
             }
         }
         """;
