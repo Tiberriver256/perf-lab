@@ -213,12 +213,55 @@ public static class IlBytecodeAnalyzer
                     var instructions = DecodeIl(ilBytes);
                     if (instructions.Count == 0) continue;
 
+                    var isAsyncStateMachineMoveNext = methodName == "MoveNext"
+                        && typeName.Contains(">d__", StringComparison.Ordinal)
+                        && TypeImplementsInterface(mdReader, typeDef, "System.Runtime.CompilerServices.IAsyncStateMachine");
+
                     var loopOffsets = FindNaturalLoopOffsets(instructions);
-                    if (loopOffsets.Count == 0) continue;
+                    if (loopOffsets.Count == 0 && !isAsyncStateMachineMoveNext) continue;
 
                     var throwOffsets = FindColdThrowOffsets(instructions, mdReader);
                     var seqPoints = LoadSequencePoints(pdbReader, methodHandle);
                     var reported = new HashSet<string>(StringComparer.Ordinal);
+
+                    if (isAsyncStateMachineMoveNext)
+                    {
+                        for (var idx = 0; idx < instructions.Count; idx++)
+                        {
+                            var ins = instructions[idx];
+                            if (throwOffsets.Contains(ins.Offset)) continue;
+                            if (ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) continue;
+
+                            var (declType, callName) = ResolveMemberName(mdReader, ins.MetadataToken);
+                            var isBlockingTaskCall = declType != null
+                                && (declType == "System.Threading.Tasks.Task" || declType.StartsWith("System.Threading.Tasks.Task`1", StringComparison.Ordinal))
+                                && callName is "Wait" or "get_Result";
+                            var isThreadSleep = declType == "System.Threading.Thread" && callName == "Sleep";
+
+                            if (isBlockingTaskCall || isThreadSleep)
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-sync-wait-in-async-state-machine";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "critical",
+                                    Score: 95,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: $"IL `call {declType}::{callName}` inside an `async` state machine (`IAsyncStateMachine.MoveNext`) blocks a thread-pool worker and risks deadlocks.",
+                                    Fix: isThreadSleep
+                                        ? "Replace `Thread.Sleep(...)` with `await Task.Delay(...)`."
+                                        : "Replace blocking `.Wait()` / `.Result` with `await`."
+                                ));
+                            }
+                        }
+                    }
+
+                    if (loopOffsets.Count == 0) continue;
 
                     for (var idx = 0; idx < instructions.Count; idx++)
                     {
@@ -363,6 +406,29 @@ public static class IlBytecodeAnalyzer
                                     Fix: "Hoist outside the loop and reuse via `Clear()` / `SetLength(0)` / `TryReset()`, or pool with `RecyclableMemoryStream`."
                                 ));
                             }
+                            else if (ctorDecl != null
+                                && (ctorDecl.StartsWith("System.Collections.Generic.List`1", StringComparison.Ordinal)
+                                    || ctorDecl.StartsWith("System.Collections.Generic.Dictionary`2", StringComparison.Ordinal)
+                                    || ctorDecl.StartsWith("System.Collections.Generic.HashSet`1", StringComparison.Ordinal))
+                                && idx + 1 < instructions.Count
+                                && GetStoreLocalIndex(instructions[idx + 1]) >= 0)
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-collection-newobj-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "medium",
+                                    Score: 76,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: $"IL `newobj {ctorDecl}::.ctor` inside a loop allocates a new collection local on every iteration.",
+                                    Fix: "Hoist the collection outside the loop and call `.Clear()` per iteration if it does not escape the loop."
+                                ));
+                            }
                         }
                         else if (ins.OpCode == OpCodes.Newarr)
                         {
@@ -443,6 +509,24 @@ public static class IlBytecodeAnalyzer
                                     Fix: "Use `StringBuilder.Append($\"...\")` (`AppendInterpolatedStringHandler`), `ISpanFormattable.TryFormat`, or hoist formatting outside the loop."
                                 ));
                             }
+                            else if (declType == "System.String" && callName == "Split")
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-string-split-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 82,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `callvirt System.String::Split` inside a loop allocates a `string[]` and substring objects on every iteration.",
+                                    Fix: "Use `MemoryExtensions.Split(ReadOnlySpan<char>, ...)` (.NET 8+) or manual `IndexOf`/`AsSpan` slicing."
+                                ));
+                            }
                             else if ((callName == "Start"
                                 && declType != null
                                 && (declType.StartsWith("System.Runtime.CompilerServices.AsyncTaskMethodBuilder", StringComparison.Ordinal)
@@ -494,6 +578,17 @@ public static class IlBytecodeAnalyzer
         }
 
         return findings;
+    }
+
+    private static bool TypeImplementsInterface(MetadataReader mdReader, TypeDefinition typeDef, string expectedFullName)
+    {
+        foreach (var ifaceHandle in typeDef.GetInterfaceImplementations())
+        {
+            var iface = mdReader.GetInterfaceImplementation(ifaceHandle);
+            var name = ResolveTypeName(mdReader, MetadataTokens.GetToken(iface.Interface));
+            if (name == expectedFullName) return true;
+        }
+        return false;
     }
 
     private static bool MethodCallsAsyncBuilderStart(PEReader peReader, MetadataReader mdReader, int metadataToken)

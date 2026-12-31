@@ -260,4 +260,72 @@ public sealed class IlAndSymbolicTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void IlAnalyzer_Wave14_Detects_StringSplit_CollectionNewobj_And_SyncWaitInAsyncStateMachine()
+    {
+        var src = """
+        using System;
+        using System.Collections.Generic;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        public sealed class IlWave14 {
+            public int SplitLoop(string[] lines) {
+                int count = 0;
+                for (int i = 0; i < lines.Length; i++) {
+                    var parts = lines[i].Split(',');
+                    count += parts.Length;
+                }
+                return count;
+            }
+
+            public int CollectionAllocLoop(int n) {
+                int sum = 0;
+                for (int i = 0; i < n; i++) {
+                    var scratch = new List<int>();
+                    scratch.Add(i);
+                    sum += scratch.Count;
+                }
+                return sum;
+            }
+
+            public async Task<int> BlockingAsyncMethod(Task<int> other) {
+                await Task.Yield();
+                Thread.Sleep(1);
+                return other.Result;
+            }
+
+            public async Task<int> CleanAsyncMethod(Task<int> other) {
+                await Task.Yield();
+                return await other;
+            }
+        }
+        """;
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"perflab-il-w14-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var csPath = Path.Combine(tempDir, "IlWave14.cs");
+            File.WriteAllText(csPath, src);
+            var (_, _, peBytes, pdbBytes) = DotNetSymbolicProfiler.CompileAndProfileSource(src, csPath, maxTargets: 0);
+            Assert.NotNull(peBytes);
+            Assert.NotNull(pdbBytes);
+
+            var dllPath = Path.Combine(tempDir, "IlWave14.dll");
+            File.WriteAllBytes(dllPath, peBytes!);
+            File.WriteAllBytes(Path.ChangeExtension(dllPath, ".pdb"), pdbBytes!);
+
+            var findings = IlBytecodeAnalyzer.AnalyzeAssembly(dllPath, tempDir);
+            Assert.Contains(findings, f => f.Rule == "il-string-split-in-loop" && f.Fn.Contains("SplitLoop"));
+            Assert.Contains(findings, f => f.Rule == "il-collection-newobj-in-loop" && f.Fn.Contains("CollectionAllocLoop"));
+            Assert.Contains(findings, f => f.Rule == "il-sync-wait-in-async-state-machine" && f.Fn.Contains("BlockingAsyncMethod"));
+            Assert.DoesNotContain(findings, f => f.Rule == "il-sync-wait-in-async-state-machine" && f.Fn.Contains("CleanAsyncMethod"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

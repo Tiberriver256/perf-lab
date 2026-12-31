@@ -95,7 +95,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker
             foreach (var arg in node.ArgumentList.Arguments)
             {
                 if (arg.Expression is InterpolatedStringExpressionSyntax interp
-                    && interp.Contents.OfType<InterpolationSyntax>().Any())
+                    && HasInterpolationSyntax(interp))
                 {
                     Add(
                         rule: "cs-logger-interpolated-string",
@@ -462,5 +462,14 @@ internal sealed partial class UnifiedPerfSyntaxWalker
 
         var text = expr.ToString();
         return text.Contains("guid", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasInterpolationSyntax(InterpolatedStringExpressionSyntax interp)
+    {
+        foreach (var content in interp.Contents)
+        {
+            if (content is InterpolationSyntax) return true;
+        }
+        return false;
     }
 }

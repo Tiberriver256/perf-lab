@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 128 .NET sidecar performance rules (113 Roslyn AST, 13 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 139 .NET sidecar performance rules (121 Roslyn AST, 16 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -153,7 +153,17 @@ public static class RuleCatalog
         new("cs-stopwatch-alloc-in-loop", "dotnet-roslyn", "allocations", "medium", "Stopwatch.StartNew() / new Stopwatch() inside a loop allocates per iteration"),
         new("cs-enumerable-repeat-materialize", "dotnet-roslyn", "allocations", "medium", "Enumerable.Repeat().ToArray()/ToList() allocates iterator instead of new T[n] + Array.Fill"),
 
-        // ECMA-335 IL bytecode rules (13)
+        // Wave 14 Runtime, Span/Memory, LINQ & Kernel Sync-Primitive rules (8 -> 121 Roslyn AST)
+        new("cs-task-fromresult-in-loop", "dotnet-roslyn", "async", "medium", "Task.FromResult(constant) inside a loop allocates a fresh Task<T> per iteration"),
+        new("cs-span-toarray-for-encoding-or-convert", "dotnet-roslyn", "allocations", "high", "Span/Memory.ToArray() passed to Encoding.GetString or Convert.ToBase64/ToHex allocates unnecessarily"),
+        new("cs-dictionary-uninitialized-capacity-before-loop", "dotnet-roslyn", "allocations", "medium", "new Dictionary<K,V>() without initial capacity before unconditional loop triggers rehashes"),
+        new("cs-convert-tobase64-memorystream-toarray", "dotnet-roslyn", "streams", "high", "Convert.ToBase64String/ToHexString(memoryStream.ToArray()) copies full buffer unnecessarily"),
+        new("cs-linq-orderby-then-count-or-any", "dotnet-roslyn", "linq", "high", "OrderBy().Any()/Count()/ToHashSet() pays O(N log N) sort cost before discarding order"),
+        new("cs-recursive-skip-materialize", "dotnet-roslyn", "linq", "high", "Materializing .Skip().ToList()/ToArray() in a loop or recursive method causes O(N^2) tail copies"),
+        new("cs-linq-first-predicate-in-loop", "dotnet-roslyn", "collections", "high", "LINQ First/FirstOrDefault/Single(predicate) inside a loop causes O(N*M) linear scans"),
+        new("cs-sync-primitive-without-dispose", "dotnet-roslyn", "disposables", "high", "Timer/PeriodicTimer/SemaphoreSlim/ManualResetEventSlim/ReaderWriterLockSlim without using/Dispose leaks handles"),
+
+        // ECMA-335 IL bytecode rules (16)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
         new("il-boxed-enumerator-in-loop", "dotnet-il", "il-allocations", "high", "IL box of a value-type Enumerator inside a natural loop"),
         new("il-enum-hasflag-boxing", "dotnet-il", "il-allocations", "high", "IL box before Enum.HasFlag inside a natural loop"),
@@ -167,6 +177,9 @@ public static class RuleCatalog
         new("il-stream-or-buffer-newobj-in-loop", "dotnet-il", "il-allocations", "high", "IL newobj MemoryStream/StringBuilder/CancellationTokenSource inside a natural loop"),
         new("il-async-state-machine-in-loop", "dotnet-il", "il-async", "high", "IL AsyncTaskMethodBuilder::Start inside a natural loop"),
         new("il-reflection-call-in-loop", "dotnet-il", "il-reflection", "high", "IL reflection Activator/MethodBase/Type lookup inside a natural loop"),
+        new("il-string-split-in-loop", "dotnet-il", "il-strings", "high", "IL callvirt String::Split inside a natural loop allocates string[] per iteration"),
+        new("il-collection-newobj-in-loop", "dotnet-il", "il-allocations", "medium", "IL newobj List/Dictionary/HashSet inside a natural loop allocates collection per iteration"),
+        new("il-sync-wait-in-async-state-machine", "dotnet-il", "il-async", "critical", "IL blocking Task::Wait/get_Result or Thread::Sleep inside an IAsyncStateMachine.MoveNext"),
 
         // Compiled reflection + GC allocation scaling rules (2)
         new("dotnet-symbolic-superlinear-cpu", "dotnet-symbolic", "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),

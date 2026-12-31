@@ -400,6 +400,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor OrderByThenOrderIndependent = new(
+        id: "PLAB049",
+        title: "Avoid OrderBy before order-independent Any, Count, or ToHashSet",
+        messageFormat: "Calling {0} before {1} pays O(N log N) sorting cost and discards the ordering",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ConvertMemoryStreamToArray = new(
+        id: "PLAB050",
+        title: "Avoid Convert.ToBase64String/ToHexString on MemoryStream.ToArray()",
+        messageFormat: "Convert.{0}(memoryStream.ToArray()) copies the entire buffer into a throwaway byte[]; use TryGetBuffer() instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor LinqFirstPredicateInLoop = new(
+        id: "PLAB051",
+        title: "Avoid O(N*M) LINQ First/FirstOrDefault/Single(predicate) inside a loop",
+        messageFormat: "Calling Enumerable.{0}(predicate) inside a loop performs an O(N*M) linear scan; pre-index into a Dictionary or Lookup",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TaskFromResultConstantInLoop = new(
+        id: "PLAB052",
+        title: "Avoid Task.FromResult(constant) inside a loop",
+        messageFormat: "Calling Task.FromResult with a constant inside a loop allocates a Task<T> per iteration; cache a static Task<T> or return ValueTask<T>",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SpanToArrayBeforeConvertOrEncoding = new(
+        id: "PLAB053",
+        title: "Avoid Span.ToArray() before Span-aware Convert or Encoding APIs",
+        messageFormat: "Calling ToArray() on a Span before {0} allocates a throwaway array; pass the ReadOnlySpan directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TrimBeforeNullOrEmpty = new(
+        id: "PLAB054",
+        title: "Use string.IsNullOrWhiteSpace instead of string.IsNullOrEmpty(s.Trim())",
+        messageFormat: "Calling string.IsNullOrEmpty(s.Trim()) allocates a trimmed string solely to test whitespace; use string.IsNullOrWhiteSpace(s)",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -448,7 +496,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         StopwatchAllocInLoop,
         StringSplitInlineArrayAlloc,
         DoubleCollectionMaterialize,
-        EnumerableRepeatMaterialize);
+        EnumerableRepeatMaterialize,
+        OrderByThenOrderIndependent,
+        ConvertMemoryStreamToArray,
+        LinqFirstPredicateInLoop,
+        TaskFromResultConstantInLoop,
+        SpanToArrayBeforeConvertOrEncoding,
+        TrimBeforeNullOrEmpty);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -492,7 +546,10 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 ArrayType: c.GetTypeByMetadataName("System.Array"),
                 TimeSpan: c.GetTypeByMetadataName("System.TimeSpan"),
                 GuidType: c.GetTypeByMetadataName("System.Guid"),
-                StopwatchType: c.GetTypeByMetadataName("System.Diagnostics.Stopwatch"));
+                StopwatchType: c.GetTypeByMetadataName("System.Diagnostics.Stopwatch"),
+                ConvertType: c.GetTypeByMetadataName("System.Convert"),
+                SpanGeneric: c.GetTypeByMetadataName("System.Span`1"),
+                ReadOnlySpanGeneric: c.GetTypeByMetadataName("System.ReadOnlySpan`1"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
@@ -537,7 +594,10 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? ArrayType,
         INamedTypeSymbol? TimeSpan,
         INamedTypeSymbol? GuidType,
-        INamedTypeSymbol? StopwatchType)
+        INamedTypeSymbol? StopwatchType,
+        INamedTypeSymbol? ConvertType,
+        INamedTypeSymbol? SpanGeneric,
+        INamedTypeSymbol? ReadOnlySpanGeneric)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -573,6 +633,9 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? TimeSpan { get; } = TimeSpan;
         public INamedTypeSymbol? GuidType { get; } = GuidType;
         public INamedTypeSymbol? StopwatchType { get; } = StopwatchType;
+        public INamedTypeSymbol? ConvertType { get; } = ConvertType;
+        public INamedTypeSymbol? SpanGeneric { get; } = SpanGeneric;
+        public INamedTypeSymbol? ReadOnlySpanGeneric { get; } = ReadOnlySpanGeneric;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -1241,6 +1304,79 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && repInv.TargetMethod.Name == "Repeat")
         {
             ctx.ReportDiagnostic(Diagnostic.Create(EnumerableRepeatMaterialize, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB049: seq.OrderBy(...).Any() / .Count() / .LongCount() / .ToHashSet()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "Any" or "Count" or "LongCount" or "ToHashSet"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation uselessSortInv
+            && SymbolEqualityComparer.Default.Equals(uselessSortInv.TargetMethod.ContainingType, s.Enumerable)
+            && uselessSortInv.TargetMethod.Name is "OrderBy" or "OrderByDescending" or "Order" or "OrderDescending")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(OrderByThenOrderIndependent, inv.Syntax.GetLocation(), uselessSortInv.TargetMethod.Name, method.Name));
+            return;
+        }
+
+        // PLAB050 & PLAB053: Convert.ToBase64String/ToHexString(ms.ToArray() or span.ToArray()) and Encoding.GetString(span.ToArray())
+        if (((method.IsStatic
+                && method.Name is "ToBase64String" or "ToHexString"
+                && SymbolEqualityComparer.Default.Equals(containingType, s.ConvertType))
+            || (method.Name == "GetString" && DerivesFrom(containingType, s.Encoding)))
+            && inv.Arguments.Length >= 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation toArrArgInv
+            && toArrArgInv.TargetMethod.Name == "ToArray"
+            && toArrArgInv.Arguments.Length == 0
+            && toArrArgInv.Instance?.Type is INamedTypeSymbol toArrInstType)
+        {
+            if (method.Name is "ToBase64String" or "ToHexString" && DerivesFrom(toArrInstType, s.MemoryStream))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(ConvertMemoryStreamToArray, inv.Syntax.GetLocation(), method.Name));
+                return;
+            }
+
+            if (SymbolEqualityComparer.Default.Equals(toArrInstType.OriginalDefinition, s.SpanGeneric)
+                || SymbolEqualityComparer.Default.Equals(toArrInstType.OriginalDefinition, s.ReadOnlySpanGeneric))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(SpanToArrayBeforeConvertOrEncoding, inv.Syntax.GetLocation(), method.Name));
+                return;
+            }
+        }
+
+        // PLAB051: Enumerable.First/FirstOrDefault/Single/SingleOrDefault(predicate) inside a loop
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "First" or "FirstOrDefault" or "Single" or "SingleOrDefault"
+            && inv.Arguments.Length == 2
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(LinqFirstPredicateInLoop, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB052: Task.FromResult(constant) inside a loop
+        if (method.IsStatic
+            && method.Name == "FromResult"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.TaskType)
+            && inv.Arguments.Length == 1
+            && inv.Arguments[0].Value.ConstantValue.HasValue
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(TaskFromResultConstantInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB054: string.IsNullOrEmpty(s.Trim())
+        if (method.IsStatic
+            && method.Name == "IsNullOrEmpty"
+            && containingType.SpecialType == SpecialType.System_String
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation trimInv
+            && trimInv.TargetMethod.ContainingType.SpecialType == SpecialType.System_String
+            && trimInv.TargetMethod.Name is "Trim" or "TrimStart" or "TrimEnd"
+            && trimInv.Arguments.Length == 0)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(TrimBeforeNullOrEmpty, inv.Syntax.GetLocation()));
         }
     }
 

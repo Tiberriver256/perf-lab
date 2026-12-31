@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(128, RuleCatalog.All.Count);
-        Assert.Equal(128, RuleCatalog.ById.Count);
-        Assert.Equal(113, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
-        Assert.Equal(13, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
+        Assert.Equal(139, RuleCatalog.All.Count);
+        Assert.Equal(139, RuleCatalog.ById.Count);
+        Assert.Equal(121, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(16, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(128, roundTrip!.Count);
+        Assert.Equal(139, roundTrip!.Count);
     }
 
     [Fact]
@@ -662,6 +662,79 @@ public class ArchitectureAndSemanticTests
                     ms += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                 }
                 return id + parts.Length + single.Length + filled.Length + ms;
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave14_PLAB049_Through_PLAB054()
+    {
+        var bad = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Text;
+        using System.Threading.Tasks;
+
+        public class Wave14SemanticBad
+        {
+            public string Run(List<int> xs, List<string> rows, ReadOnlySpan<byte> span, string s)
+            {
+                var c = xs.OrderBy(x => x).Count();
+                using var ms = new MemoryStream();
+                var b64 = Convert.ToBase64String(ms.ToArray());
+                var decoded = Encoding.UTF8.GetString(span.ToArray());
+                var empty = string.IsNullOrEmpty(s.Trim());
+                int found = 0;
+                for (int i = 0; i < xs.Count; i++)
+                {
+                    var t = Task.FromResult(true);
+                    if (rows.FirstOrDefault(r => r.Length == xs[i]) != null && t.IsCompleted) found++;
+                }
+                return $"{c}:{b64}:{decoded}:{empty}:{found}";
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB049", ids);
+        Assert.Contains("PLAB050", ids);
+        Assert.Contains("PLAB051", ids);
+        Assert.Contains("PLAB052", ids);
+        Assert.Contains("PLAB053", ids);
+        Assert.Contains("PLAB054", ids);
+
+        var good = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Text;
+        using System.Threading.Tasks;
+
+        public class Wave14SemanticGood
+        {
+            private static readonly Task<bool> TrueTask = Task.FromResult(true);
+
+            public string Run(List<int> xs, Dictionary<int, string> byLen, ReadOnlySpan<byte> span, string s)
+            {
+                var c = xs.Count;
+                using var ms = new MemoryStream();
+                var b64 = ms.TryGetBuffer(out var seg) ? Convert.ToBase64String(seg.AsSpan()) : string.Empty;
+                var decoded = Encoding.UTF8.GetString(span);
+                var empty = string.IsNullOrWhiteSpace(s);
+                int found = 0;
+                for (int i = 0; i < xs.Count; i++)
+                {
+                    if (byLen.ContainsKey(xs[i]) && TrueTask.IsCompleted) found++;
+                }
+                return $"{c}:{b64}:{decoded}:{empty}:{found}";
             }
         }
         """;
