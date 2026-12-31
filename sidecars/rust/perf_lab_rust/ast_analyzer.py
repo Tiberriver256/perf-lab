@@ -102,6 +102,9 @@ EVICTION_TOKENS = (
     ".pop_front(",
     ".drain(",
     ".swap_remove(",
+    "mem::take(",
+    "mem::replace(",
+    "mem::swap(",
     "MAX_",
     "CAP",
 )
@@ -139,6 +142,12 @@ def _is_cold_node(node: Node, src: bytes) -> bool:
     if nt == "return_expression":
         txt = _node_text(node, src)
         return "Err(" in txt or "None" in txt
+    if nt == "if_expression":
+        cond = node.child_by_field_name("condition")
+        if cond is not None:
+            ctxt = _node_text(cond, src)
+            if "let Err(" in ctxt or ".is_err()" in ctxt:
+                return True
     if nt in {"call_expression", "macro_invocation"}:
         head = node.child_by_field_name("function") or node.child_by_field_name("macro")
         if head is not None:
@@ -178,6 +187,11 @@ def _ident_escapes_loop(ident: str, loop_body: Node, decl_node: Node, src: bytes
             if p is None:
                 return
             pt = p.type
+            if pt == "block":
+                named = [c for c in p.children if c.is_named]
+                if named and named[-1].id == n.id:
+                    escaped = True
+                    return
             if pt == "field_expression" and p.child_by_field_name("value") == n:
                 return
             if pt == "reference_expression":
@@ -424,15 +438,21 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
         if (b"PollType::Wait" in braw or b"Maintain::Wait" in braw or b"self.wait(queue.submit" in braw) and any(
             k in fn_name.lower() for k in ("pass", "render", "frame", "step", "draw", "tile")
         ):
-            emit(
-                "rust-t3-gpu-poll-wait-in-pass",
-                "critical",
-                95,
-                fn_node,
-                fn_name,
-                f"Synchronous GPU wait/poll drain inside `{fn_name}` stalls CPU-GPU command pipelining",
-                "Batch multiple passes/samples before polling or use ring-buffered staging frames instead of draining per pass.",
+            is_pipelined_batch = (
+                b"submission_index: Some(" in braw
+                and b".replace(" in braw
+                and (b"is_multiple_of(" in braw or b" % " in braw)
             )
+            if not is_pipelined_batch:
+                emit(
+                    "rust-t3-gpu-poll-wait-in-pass",
+                    "critical",
+                    95,
+                    fn_node,
+                    fn_name,
+                    f"Synchronous GPU wait/poll drain inside `{fn_name}` stalls CPU-GPU command pipelining",
+                    "Batch multiple passes/samples before polling or use ring-buffered staging frames instead of draining per pass.",
+                )
 
         # Tier-4: Full aggregate clone solely for `*self == cloned` diff check
         if b".clone()" in braw and (b"*self == " in braw or b"self.clone()" in braw):
@@ -849,15 +869,27 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                         btxt = _node_text(cons, source)
                         m_cap = CACHE_CLEAR_CAP_RE.search(ctxt)
                         if m_cap and f"{m_cap.group(1)}.clear()" in btxt:
-                            emit(
-                                "rust-t4-cache-wipe-clear-on-cap",
-                                "critical",
-                                95,
-                                node,
-                                cur_fn,
-                                f"Full cache wipe `{m_cap.group(1)}.clear()` when `.len()` hits cap triggers thrashing storm",
-                                "Evict only the least-recently-used entry (LRU/clock eviction) instead of clearing the entire cache.",
+                            coll_name = m_cap.group(1)
+                            tail_name = coll_name.split(".")[-1].lower()
+                            is_dedup_set = (
+                                tail_name in {"seen", "visited", "repeated", "logged", "warned", "emitted"}
+                                or (
+                                    ("HashSet" in full_text or "BTreeSet" in full_text)
+                                    and "HashMap" not in full_text
+                                    and "BTreeMap" not in full_text
+                                    and any(k in cur_fn.lower() for k in ("repeat", "warn", "log", "dedup", "once"))
+                                )
                             )
+                            if not is_dedup_set:
+                                emit(
+                                    "rust-t4-cache-wipe-clear-on-cap",
+                                    "critical",
+                                    95,
+                                    node,
+                                    cur_fn,
+                                    f"Full cache wipe `{coll_name}.clear()` when `.len()` hits cap triggers thrashing storm",
+                                    "Evict only the least-recently-used entry (LRU/clock eviction) instead of clearing the entire cache.",
+                                )
 
             if nt == "call_expression":
                 raw = source[node.start_byte : node.end_byte]
@@ -990,7 +1022,7 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                             ftxt = _node_text(fn_part, source)
                             atxt = _node_text(args_part, source)
                             if (
-                                (ftxt.endswith(".entry") or ftxt.endswith(".insert"))
+                                ftxt.endswith(".entry")
                                 and (".clone()" in atxt or ".to_vec()" in atxt)
                                 and "Arc::clone" not in atxt
                                 and "Rc::clone" not in atxt
@@ -1005,15 +1037,25 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                                             78,
                                             node,
                                             cur_fn,
-                                            f"Unconditional key allocation `{first_arg}` passed to `{ftxt.split('.')[-1]}()` inside loop",
-                                            "Check membership with a borrowed slice/str (`contains`/`get_mut`) first and allocate only on miss, or use `raw_entry`.",
+                                            f"Unconditional key allocation `{first_arg}` passed to `entry()` inside loop",
+                                            "Check membership with a borrowed slice/str (`contains_key`/`get_mut`) first and allocate only on miss, or use `raw_entry`.",
                                         )
                             if "&format!(" in atxt:
+                                fmt_node = node
+                                stack_f = list(args_part.children)
+                                while stack_f:
+                                    fn_ch = stack_f.pop()
+                                    if fn_ch.type == "macro_invocation":
+                                        mn = fn_ch.child_by_field_name("macro")
+                                        if mn is not None and source[mn.start_byte : mn.end_byte] == b"format":
+                                            fmt_node = fn_ch
+                                            break
+                                    stack_f.extend(fn_ch.children)
                                 emit(
                                     "rust-loop-format-alloc",
                                     "high",
                                     89,
-                                    node,
+                                    fmt_node,
                                     cur_fn,
                                     f"`&format!(...)` allocates a temporary `String` inside loop (depth {loop_depth}) before passing `&str`",
                                     "Write into a reused scratch `String` buffer (`.clear()` + `write!`) or cache an `Arc<str>` key.",

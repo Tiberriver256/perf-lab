@@ -17,7 +17,19 @@ IGNORED_DIRS = {
     "__pycache__",
 }
 
-TEST_DIR_NAMES = {"tests", "benches", "examples", "fixtures", "testdata"}
+TEST_DIR_NAMES = {"tests", "benches", "bench", "benchmarks", "examples", "fixtures", "testdata", "e2e"}
+
+
+def _is_non_prod_dir(dirname: str) -> bool:
+    if dirname in TEST_DIR_NAMES:
+        return True
+    low = dirname.lower()
+    return (
+        low.endswith("-bench")
+        or low.endswith("_bench")
+        or low.endswith("-test-utils")
+        or low.endswith("_test_utils")
+    )
 
 
 @dataclass
@@ -88,7 +100,7 @@ class PathFilters:
     @staticmethod
     def is_test_path(rel_path: str) -> bool:
         parts = Path(rel_path).parts
-        if any(p in TEST_DIR_NAMES for p in parts[:-1]):
+        if any(_is_non_prod_dir(p) for p in parts[:-1]):
             return True
         name = parts[-1] if parts else ""
         return name.endswith("_test.rs") or name.endswith("_tests.rs") or name == "tests.rs"
@@ -130,7 +142,7 @@ class PathFilters:
                 dirnames[:] = [
                     d
                     for d in sorted(dirnames)
-                    if d not in IGNORED_DIRS and (include_tests or tests_only or d not in TEST_DIR_NAMES)
+                    if d not in IGNORED_DIRS and (include_tests or tests_only or not _is_non_prod_dir(d))
                 ]
                 for fname in sorted(filenames):
                     if not fname.endswith(".rs"):

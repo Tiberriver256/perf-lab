@@ -122,13 +122,17 @@ def analyze_r2_rules(
             and b"vec![" in braw
         ):
             allocs: list[str] = []
-            for st in body.children:
-                if st.type != "let_declaration":
+            stack = [body]
+            while stack:
+                cur_n = stack.pop()
+                if cur_n.type == "let_declaration":
+                    stxt = _nt(cur_n, source)
+                    m = VEC_ZERO_BLOCK_RE.search(stxt)
+                    if m and not ident_escapes_loop(m.group(1), body, cur_n, source):
+                        allocs.append(m.group(1))
                     continue
-                stxt = _nt(st, source)
-                m = VEC_ZERO_BLOCK_RE.search(stxt)
-                if m and not ident_escapes_loop(m.group(1), body, st, source):
-                    allocs.append(m.group(1))
+                if cur_n.type not in {"closure_expression", "function_item"}:
+                    stack.extend(cur_n.children)
             if len(allocs) >= 2:
                 emit(
                     "rust-r2-per-block-vec-alloc-in-dsp",

@@ -643,6 +643,170 @@ class TestEscalationRustRules(unittest.TestCase):
         self.assertIn("rust-z3-unconditional-call-before-filter", rules)
         self.assertIn("rust-r5-retain-in-bfs-worklist", rules)
 
+    def test_zero_fp_regressions_from_fframes_audit(self) -> None:
+        # 1) Static Mutex drained via std::mem::take -> NOT unbounded leak
+        drained_static = """
+        static MISSING_MEDIA: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn record(s: String) { MISSING_MEDIA.lock().unwrap().push(s); }
+        fn take_all() -> Vec<String> { std::mem::take(&mut *MISSING_MEDIA.lock().unwrap()) }
+        """
+        self.assertNotIn("rust-t5-unbounded-static-mutex-collection", self._rules(drained_static))
+
+        # 2) Log dedup HashSet cleared at cap -> NOT compute-cache thrashing storm
+        log_dedup = """
+        fn repeated(key: u64) -> bool {
+            let mut seen = SEEN.lock().unwrap();
+            if seen.len() >= 4096 {
+                seen.clear();
+            }
+            !seen.insert(key)
+        }
+        """
+        self.assertNotIn("rust-t4-cache-wipe-clear-on-cap", self._rules(log_dedup))
+
+        # 3) Double-buffered pipelined GPU batch retirement -> NOT per-pass stall
+        pipelined_gpu = """
+        fn render_tile(&self, samples: u32) {
+            let mut previous = None;
+            for completed in 1..=samples {
+                let index = self.submit();
+                if completed.is_multiple_of(8) {
+                    if let Some(earlier) = previous.replace(index) {
+                        let _ = self.device.poll(wgpu::PollType::Wait {
+                            submission_index: Some(earlier),
+                            timeout: None,
+                        });
+                    }
+                }
+            }
+        }
+        """
+        self.assertNotIn("rust-t3-gpu-poll-wait-in-pass", self._rules(pipelined_gpu))
+
+        # 4) Outer closure allocates returning Vec and runs par_chunks_mut().for_each() inside -> NOT alloc-in-par-for-each
+        returning_par = """
+        fn render_linear(&self, width: usize, height: usize) -> Vec<f32> {
+            read_buffer(&self.device, |data| {
+                let mut pixels = vec![0.0; width * height];
+                pixels.par_chunks_mut(width).for_each(|dst| {
+                    dst[0] = 1.0;
+                });
+                pixels
+            })
+        }
+        """
+        self.assertNotIn("rust-r1-alloc-in-par-for-each", self._rules(returning_par))
+
+        # 5) Cold `if let Err(...)` branch with format! + `.insert(k.clone(), v)` on unique keys -> NOT FPs
+        cold_and_insert = """
+        fn resolve(items: &[String], map: &mut HashMap<String, usize>) {
+            for (i, name) in items.iter().enumerate() {
+                map.insert(name.clone(), i);
+                if let Err(err) = parse(name) {
+                    for alt in items {
+                        record(format!("err {err}: {alt}"));
+                    }
+                }
+            }
+        }
+        """
+        rules = self._rules(cold_and_insert)
+        self.assertNotIn("rust-loop-key-clone-before-probe", rules)
+        self.assertNotIn("rust-loop-format-alloc", rules)
+
+        # 6) Constant 2-element array loop, constructor setup, and outer dispatch loop -> NOT powf10 FP
+        cold_powf = """
+        fn db_to_gain(db: f32) -> f32 { 10f32.powf(db / 20.0) }
+        fn new_rescaled(tracks: &[f32]) -> Vec<f32> {
+            let mut out = Vec::new();
+            for &t in tracks { out.push(db_to_gain(t)); }
+            out
+        }
+        fn analyze(left: &[f32], right: &[f32]) {
+            for ch in [left, right] {
+                let g = db_to_gain(1.0);
+                for &s in ch { let _ = s * g; }
+            }
+        }
+        """
+        self.assertNotIn("rust-r1-powf-base10-in-loop", self._rules(cold_powf))
+
+        # 7) Multiline `&format!(...)` emits only once (no duplicate on call line + macro line)
+        multiline_fmt = """
+        fn validate(cues: &[Vec<u32>]) {
+            for c in cues {
+                for &w in c {
+                    check_id(
+                        &format!("{w}.id"),
+                    );
+                }
+            }
+        }
+        """
+        fmt_hits = [
+            f for f in analyze_source("src/lib.rs", multiline_fmt.encode("utf-8"))
+            if f.rule == "rust-loop-format-alloc"
+        ]
+        self.assertEqual(len(fmt_hits), 1)
+
+    def test_recall_improvements_r1_04_r2_09_r3_05(self) -> None:
+        # 2-hop powf10 inside inner sample loop (R1-04) + nested-block DSP vec! allocs (R2-09)
+        audio = """
+        fn db_to_gain(db: f32) -> f32 { 10f32.powf(db / 20.0) }
+        fn envelope(&self, n: usize) -> f32 { db_to_gain(n as f32) }
+        fn mix_raw(&self, out: &mut [f32]) {
+            for i in 0..out.len() {
+                out[i] *= self.envelope(i);
+            }
+        }
+        impl Mixer {
+            fn render(&mut self, len: usize, out: &mut [f32]) {
+                if let Some(lim) = self.limiter.as_mut() {
+                    let mut raw_l = vec![0.; len];
+                    let mut raw_r = vec![0.; len];
+                    lim.process(&raw_l, &raw_r, out);
+                }
+            }
+        }
+        """
+        rules = self._rules(audio)
+        self.assertIn("rust-r1-powf-base10-in-loop", rules)
+        self.assertIn("rust-r2-per-block-vec-alloc-in-dsp", rules)
+
+        # Dotted field + cast divisor in Z3 wrap-mod (R3-05)
+        env_sample = """
+        fn sample(&self, u: f32) -> (i64, i64) {
+            let x0 = (u as i64).rem_euclid(self.width as i64);
+            let x1 = (x0 + 1) % self.width as i64;
+            (x0, x1)
+        }
+        """
+        self.assertIn("rust-z3-redundant-wrap-mod-after-euclid", self._rules(env_sample))
+
+        # R3-05 exact shape: rem_euclid(self.width as i64) as usize followed by (xi + 1) % self.width
+        env_sample_mixed_cast = """
+        fn sample(&self, x0: f32) -> (usize, usize) {
+            let xi = (x0 as i64).rem_euclid(self.width as i64) as usize;
+            let xi1 = (xi + 1) % self.width;
+            (xi, xi1)
+        }
+        """
+        self.assertIn("rust-z3-redundant-wrap-mod-after-euclid", self._rules(env_sample_mixed_cast))
+
+        # R1-08 exact shape: numeric range sample loop calling db_to_gain before inner per-channel loop
+        compressor_process = """
+        fn db_to_gain(db: f64) -> f64 { 10f64.powf(db / 20.0) }
+        fn process(channels: &mut [Vec<f32>], makeup: f64) {
+            for i in 0..channels[0].len() {
+                let gain = db_to_gain(makeup - i as f64);
+                for ch in channels.iter_mut() {
+                    ch[i] = (ch[i] as f64 * gain) as f32;
+                }
+            }
+        }
+        """
+        self.assertIn("rust-r1-powf-base10-in-loop", self._rules(compressor_process))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -119,7 +119,7 @@ def _prove_fir_interior_in_bounds_z3() -> bool:
 
 
 REM_EUCLID_BIND_RE = re.compile(
-    r"\blet\s+([a-zA-Z_]\w*)\s*=\s*[^;\n]+\.rem_euclid\s*\(\s*([a-zA-Z_]\w*)\s*\)"
+    r"\blet\s+([a-zA-Z_]\w*)\s*=\s*[^;\n]+\.rem_euclid\s*\(\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)(?:\s+as\s+(?:i32|i64|isize|u32|u64|usize))?\s*\)"
 )
 
 
@@ -326,7 +326,7 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
                         for m_eu in REM_EUCLID_BIND_RE.finditer(ftxt):
                             x_var, w_var = m_eu.group(1), m_eu.group(2)
                             if re.search(
-                                rf"\(\s*{re.escape(x_var)}\s*\+\s*1\s*\)\s*%\s*{re.escape(w_var)}\b",
+                                rf"\(\s*{re.escape(x_var)}\s*\+\s*1\s*\)\s*%\s*{re.escape(w_var)}\b(?:\s+as\s+(?:i32|i64|isize|u32|u64|usize))?",
                                 ftxt,
                             ):
                                 if _prove_wrap_plus_one_mod_z3():

@@ -43,7 +43,7 @@ FLAT_MAP_BYTES_COLLECT_RE = re.compile(
 )
 POWF_BASE10_RE = re.compile(r"\b10(?:\.0)?(?:_?f32|_?f64)?\.powf\s*\(")
 MAP_PROBE_RE = re.compile(
-    r"\b((?:self\.)?[a-zA-Z_]\w*)\.(contains_key|get|get_mut|remove|insert)\s*\(\s*(&?\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*[,)]"
+    r"\b((?:self\.)?[a-zA-Z_]\w*)\s*\.\s*(contains_key|get|get_mut|remove|insert)\s*\(\s*(&?\s*[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\s*[,)]"
 )
 HASHMAP_VEC_DECL_RE = re.compile(
     r"\blet\s+mut\s+([a-zA-Z_]\w*)\s*:\s*(?:[a-zA-Z0-9_:]+::)?(?:HashMap|AHashMap|FxHashMap|BTreeMap)\s*<[^,>]+,\s*Vec\s*<\s*(?:usize|u32|i32)\s*>\s*>"
@@ -53,6 +53,40 @@ DIRECT_CALL_NAME_RE = re.compile(r"\b([a-z_][a-z0-9_]{2,})\s*\(")
 
 def _nt(node: Node, src: bytes) -> str:
     return src[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _is_small_const_array_loop(loop_node: Node, src: bytes) -> bool:
+    if loop_node.type != "for_expression":
+        return False
+    val = loop_node.child_by_field_name("value")
+    if val is None:
+        return False
+    vtxt = _nt(val, src).strip()
+    return vtxt.startswith("[") and vtxt.endswith("]")
+
+
+def _is_numeric_range_loop(loop_node: Node) -> bool:
+    if loop_node.type != "for_expression":
+        return False
+    val = loop_node.child_by_field_name("value")
+    return val is not None and val.type == "range_expression"
+
+
+def _has_inner_loop(body: Node, loop_nodes: set[str], src: bytes) -> bool:
+    braw = src[body.start_byte : body.end_byte]
+    if b"for " not in braw and b"while " not in braw and b".for_each(" not in braw:
+        return False
+    stack = list(body.children)
+    while stack:
+        n = stack.pop()
+        if n.type in loop_nodes:
+            return True
+        if n.type == "call_expression":
+            fn = n.child_by_field_name("function")
+            if fn is not None and _nt(fn, src).endswith(".for_each"):
+                return True
+        stack.extend(n.children)
+    return False
 
 
 def analyze_r1_rules(
@@ -88,7 +122,7 @@ def analyze_r1_rules(
         )
 
     # Pre-index same-file non-test functions so we can detect helpers allocating non-escaping Vecs
-    # or running base-10 powf when called directly from Rayon `.for_each` / hot loops.
+    # or running base-10 powf when called directly (or 2-hop transitively) from hot loops.
     fn_nodes: dict[str, tuple[Node, Node]] = {}
     fn_vec_allocs: dict[str, list[str]] = {}
     fn_has_powf10: set[str] = set()
@@ -106,7 +140,6 @@ def analyze_r1_rules(
                 fn_nodes[fname] = (n, bd)
                 braw = source[bd.start_byte : bd.end_byte]
                 if b"vec![" in braw or b"Vec::with_capacity" in braw:
-                    btxt = braw.decode("utf-8", errors="replace")
                     non_esc: list[str] = []
                     for st in bd.children:
                         if st.type != "let_declaration":
@@ -126,6 +159,20 @@ def analyze_r1_rules(
             index_fns(ch)
 
     index_fns(root)
+
+    # 2-hop transitive propagation for `fn_has_powf10` (e.g. `mix_raw` -> `envelope` -> `db_to_gain`)
+    if fn_has_powf10:
+        direct_powf = set(fn_has_powf10)
+        for fname, (_, bd) in fn_nodes.items():
+            if fname in fn_has_powf10 or fname == "new" or fname.startswith("new_"):
+                continue
+            btxt = _nt(bd, source)
+            if _has_inner_loop(bd, loop_nodes, source):
+                continue
+            for cm in DIRECT_CALL_NAME_RE.finditer(btxt):
+                if cm.group(1) in direct_powf:
+                    fn_has_powf10.add(fname)
+                    break
 
     def check_function(fn_node: Node, body: Node, fn_name: str) -> None:
         braw = source[body.start_byte : body.end_byte]
@@ -232,31 +279,38 @@ def analyze_r1_rules(
                             "Write `&val.to_ne_bytes()` directly into `&mut dst[offset..offset + N]` (or reuse a stack array) with zero heap allocations.",
                         )
 
-                # 4) Base-10 `10.0.powf(...)` inside hot loop (direct or via same-file helper)
-                if b".powf(" in braw and POWF_BASE10_RE.search(btxt):
-                    emit(
-                        "rust-r1-powf-base10-in-loop",
-                        "high",
-                        88,
-                        node,
-                        cur_fn,
-                        f"Base-10 `10.powf(...)` transcendental evaluated inside loop (depth {next_depth})",
-                        "Replace `10.0.powf(x / c)` with `(x * (LN_10 / c)).exp()` (~2x faster) and guard constant/zero plateau inputs.",
-                    )
-                elif fn_has_powf10:
-                    for cm in DIRECT_CALL_NAME_RE.finditer(btxt):
-                        callee = cm.group(1)
-                        if callee in fn_has_powf10 and callee != cur_fn:
-                            emit(
-                                "rust-r1-powf-base10-in-loop",
-                                "high",
-                                88,
-                                node,
-                                cur_fn,
-                                f"Loop calls `{callee}(...)` which evaluates base-10 `10.powf(...)` on every iteration (depth {next_depth})",
-                                f"Replace `10.powf(x / c)` in `{callee}` with `(x * (LN_10 / c)).exp()` and fast-path zero/constant input plateaus.",
-                            )
-                            break
+                # 4) Base-10 `10.0.powf(...)` inside hot loop (skip constructors, small const arrays `[a, b]`, and outer dispatch loops)
+                is_ctor_or_setup = cur_fn == "new" or cur_fn.startswith("new_") or cur_fn.startswith("build_")
+                is_outer_dispatch = _has_inner_loop(bd, loop_nodes, source) and not _is_numeric_range_loop(node)
+                if (
+                    not is_ctor_or_setup
+                    and not _is_small_const_array_loop(node, source)
+                    and not is_outer_dispatch
+                ):
+                    if b".powf(" in braw and POWF_BASE10_RE.search(btxt):
+                        emit(
+                            "rust-r1-powf-base10-in-loop",
+                            "high",
+                            88,
+                            node,
+                            cur_fn,
+                            f"Base-10 `10.powf(...)` transcendental evaluated inside loop (depth {next_depth})",
+                            "Replace `10.0.powf(x / c)` with `(x * (LN_10 / c)).exp()` (~2x faster) and guard constant/zero plateau inputs.",
+                        )
+                    elif fn_has_powf10:
+                        for cm in DIRECT_CALL_NAME_RE.finditer(btxt):
+                            callee = cm.group(1)
+                            if callee in fn_has_powf10 and callee != cur_fn:
+                                emit(
+                                    "rust-r1-powf-base10-in-loop",
+                                    "high",
+                                    88,
+                                    node,
+                                    cur_fn,
+                                    f"Loop calls `{callee}(...)` which evaluates base-10 `10.powf(...)` on every iteration (depth {next_depth})",
+                                    f"Replace `10.powf(x / c)` in `{callee}` with `(x * (LN_10 / c)).exp()` and fast-path zero/constant input plateaus.",
+                                )
+                                break
 
             for ch in node.children:
                 walk(ch, cur_fn, next_depth, in_cold)
@@ -266,11 +320,16 @@ def analyze_r1_rules(
 
         # 5) Rayon `.par_iter*().for_each(|...| ...)` with per-item non-escaping `vec![...]` / `Vec::with_capacity`
         if not next_cold and nt == "call_expression":
-            raw = source[node.start_byte : node.end_byte]
-            if b"par_" in raw and b".for_each(" in raw and b"for_each_init" not in raw:
-                txt = raw.decode("utf-8", errors="replace")
-                if PAR_FOR_EACH_RE.search(txt):
-                    # Inspect closure body inside `.for_each(...)`
+            fn_part = node.child_by_field_name("function")
+            if fn_part is not None and fn_part.type == "field_expression":
+                field_node = fn_part.child_by_field_name("field")
+                recv_node = fn_part.child_by_field_name("value")
+                if (
+                    field_node is not None
+                    and recv_node is not None
+                    and source[field_node.start_byte : field_node.end_byte] == b"for_each"
+                    and b"par_" in source[recv_node.start_byte : recv_node.end_byte]
+                ):
                     args = node.child_by_field_name("arguments")
                     closure = None
                     if args is not None:
