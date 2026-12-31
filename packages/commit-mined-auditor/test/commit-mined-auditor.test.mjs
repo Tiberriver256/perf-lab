@@ -6954,3 +6954,152 @@ export function loadLegacyRevisionsGood(db: any, cursor: number) {
     },
   );
 });
+
+test("Unscoped Wave 2 rules (305-314): escalating systemic cliffs", () => {
+  withTempRepo(
+    {
+      "w2-bad.ts": `
+export function searchNotes(db: any, q: string) {
+  return db.prepare("SELECT id, snippet(notes_fts, 1, '<b>', '</b>', '...', 24) FROM notes_fts WHERE notes_fts MATCH ? ORDER BY bm25(notes_fts) LIMIT 20").all(q);
+}
+
+export function getPngDimensions(base64Data: string) {
+  const buf = Buffer.from(base64Data, "base64");
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+}
+
+export async function pullTar(reader: any) {
+  let buf = Buffer.alloc(0);
+  while (true) {
+    const next = await reader.read();
+    if (next.done) break;
+    buf = Buffer.concat([buf, next.value]);
+  }
+  return buf;
+}
+
+export function pruneSeenProofs(seenProofs: Map<string, number>, now: number) {
+  for (const [k, expiresAt] of seenProofs) {
+    if (expiresAt <= now) {
+      seenProofs.delete(k);
+    }
+  }
+}
+
+export async function warmUpFrames(contents: any, deadline: number) {
+  while (Date.now() < deadline) {
+    await contents.capturePage();
+    await new Promise((r) => setTimeout(r, 16));
+  }
+}
+
+export function scheduleDrain(queue: string[], handle: (s: string) => void) {
+  setImmediate(() => {
+    const line = queue.shift();
+    if (line) handle(line);
+  });
+}
+
+export function computeWordDiff(Diff: any, a: string, b: string) {
+  return Diff.diffWords(a, b);
+}
+
+export async function loadPlugins(entries: any[], options: any) {
+  const results = [];
+  for (const entry of entries) {
+    results.push(await options.fetchScript(entry));
+  }
+  return results;
+}
+
+export function sequenceChapters(groups: any[][], collectGraphReach: any) {
+  for (const g of groups) {
+    for (const node of g) {
+      collectGraphReach(node);
+    }
+  }
+}
+
+export class IdbStore {
+  db: any;
+  async mintId() {
+    const tx = this.db.transaction("meta", "readwrite");
+    return tx.objectStore("meta").get("seq");
+  }
+}
+`,
+      "w2-good.ts": `
+export function searchNotesGood(db: any, q: string) {
+  return db.prepare("WITH hits AS (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ? ORDER BY bm25(notes_fts) LIMIT 20) SELECT n.id, snippet(notes_fts, 1, '<b>', '</b>', '...', 24) FROM hits JOIN notes_fts n ON n.rowid = hits.rowid").all(q);
+}
+
+export function getPngDimensionsGood(base64Data: string) {
+  const buf = Buffer.from(base64Data.slice(0, 64), "base64");
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+}
+
+export async function pullTarGood(reader: any) {
+  const chunks: Uint8Array[] = [];
+  while (true) {
+    const next = await reader.read();
+    if (next.done) break;
+    chunks.push(next.value);
+  }
+  return Buffer.concat(chunks);
+}
+
+export function pruneSeenProofsGood(seenProofs: Map<string, number>, now: number) {
+  for (const [k, expiresAt] of seenProofs) {
+    if (expiresAt <= now) {
+      seenProofs.delete(k);
+    } else {
+      break;
+    }
+  }
+}
+
+export function computeWordDiffGood(Diff: any, a: string, b: string) {
+  if (a.length + b.length > 2000) return [];
+  return Diff.diffWords(a, b);
+}
+
+export async function loadPluginsGood(entries: any[], options: any) {
+  return Promise.all(entries.map((entry) => options.fetchScript(entry)));
+}
+
+export class IdbStoreGood {
+  nextSeq = 0;
+  mintId() {
+    return ++this.nextSeq;
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("w2-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("w2-good."));
+      for (const expected of [
+        "sqlite-fts5-snippet-before-limit",
+        "base64-full-decode-for-small-header",
+        "stream-buffer-concat-in-pull-loop",
+        "ttl-map-full-sweep-missing-break",
+        "discarded-capture-page-in-tight-poll",
+        "setimmediate-shift-one-per-tick",
+        "unbounded-diff-words-no-length-cap",
+        "serial-await-script-fetch-loop",
+        "nested-unconstrained-graph-reach-bfs",
+        "idb-readwrite-tx-per-mint-id",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed w2-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

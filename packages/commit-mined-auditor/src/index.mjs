@@ -22005,6 +22005,369 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanComputeDiscardSchema(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 305: sqlite-fts5-snippet-before-limit (Unscoped W2 Pi #1:
+  // apps/roam/plugins/search/database.ts:95-141, 142x speedup)
+  // Flags SQLite FTS5 `SELECT ... snippet(...) ... MATCH ... ORDER BY ... LIMIT`
+  // evaluated in the same query instead of deferring `snippet()` to an outer
+  // SELECT over a LIMIT-ed CTE/subquery.
+  // -------------------------------------------------------------------------
+  if (/\bsnippet\s*\(/i.test(sourceText) && /\bMATCH\b/i.test(sourceText)) {
+    const scanFts5Snippet = (node) => {
+      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        const sql = node.text;
+        if (
+          /\bSELECT\b[\s\S]*?\bsnippet\s*\(/i.test(sql) &&
+          /\bMATCH\b/i.test(sql) &&
+          /\bORDER\s+BY\b[\s\S]*?\bLIMIT\b/i.test(sql) &&
+          !/\bWITH\b[\s\S]*?\bLIMIT\b[\s\S]*?\)\s*SELECT\b[\s\S]*?\bsnippet\s*\(/i.test(sql) &&
+          !/\bFROM\s*\(\s*SELECT\b[\s\S]*?\bLIMIT\b/i.test(sql)
+        ) {
+          push(
+            "sqlite-fts5-snippet-before-limit",
+            "high",
+            node,
+            "SQLite FTS5 `snippet()` is evaluated in the same SELECT as `MATCH ... ORDER BY ... LIMIT`, forcing SQLite to reconstruct and highlight every matching row before sorting and truncating.",
+            "Wrap the `MATCH ... ORDER BY ... LIMIT ?` in a CTE or subquery returning only `rowid`, then join and call `snippet()` only on the top-K rows.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanFts5Snippet);
+    };
+    scanFts5Snippet(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 306: base64-full-decode-for-small-header (Unscoped W2 Pi #4:
+  // packages/tui/src/terminal-image.ts:606-700, 1,489x faster)
+  // Flags `Buffer.from(base64Data, "base64")` in image header/dimension
+  // readers that never slice the base64 prefix first.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Buffer.from(") && /["']base64["']/.test(sourceText)) {
+    const scanBase64Header = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isFunctionExpression(node)) &&
+        node.body
+      ) {
+        const name =
+          ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)
+            ? (node.name?.getText(sf) ?? "")
+            : ts.isVariableDeclaration(node.parent)
+              ? node.parent.name.getText(sf)
+              : "";
+        if (/(?:dimension|header|magic|mime|size)/i.test(name)) {
+          const bodyText = node.body.getText(sf);
+          if (
+            /\bBuffer\.from\s*\(\s*[A-Za-z_$][\w$]*\s*,\s*["']base64["']\s*\)/.test(bodyText) &&
+            /\breadUInt(?:16|32)(?:BE|LE)\s*\(/.test(bodyText) &&
+            !/\.slice\s*\(\s*0\s*,/.test(bodyText) &&
+            !/\.subarray\s*\(\s*0\s*,/.test(bodyText)
+          ) {
+            push(
+              "base64-full-decode-for-small-header",
+              "high",
+              node,
+              "`Buffer.from(base64, 'base64')` decodes the entire multi-MB image payload just to read a few header bytes with `readUInt*`.",
+              "Slice the first ~64–128 base64 characters (multiple of 4) before calling `Buffer.from(..., 'base64')` for fixed-offset header parsing.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanBase64Header);
+    };
+    scanBase64Header(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 307: stream-buffer-concat-in-pull-loop (Unscoped W2 BB #4:
+  // packages/server-archive/src/tar-format.ts:71-100, O(N^2) byte copying)
+  // Flags `buf = Buffer.concat([buf, chunk])` inside a `while`/`for` loop.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Buffer.concat(")) {
+    const scanStreamBufConcat = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node) ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node);
+      if (
+        nextInLoop &&
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isCallExpression(node.right) &&
+        ts.isPropertyAccessExpression(node.right.expression) &&
+        node.right.expression.expression.getText(sf) === "Buffer" &&
+        node.right.expression.name.text === "concat" &&
+        node.right.arguments.length >= 1 &&
+        ts.isArrayLiteralExpression(node.right.arguments[0]) &&
+        node.right.arguments[0].elements.length >= 2
+      ) {
+        const lhs = node.left.getText(sf);
+        const firstElem = node.right.arguments[0].elements[0].getText(sf);
+        if (lhs === firstElem) {
+          push(
+            "stream-buffer-concat-in-pull-loop",
+            "high",
+            node,
+            "`" +
+              lhs +
+              " = Buffer.concat([" +
+              lhs +
+              ", chunk])` inside a loop reallocates and copies all accumulated bytes on every chunk (O(N^2) memory bandwidth).",
+            "Push chunks into a `Uint8Array[]` / `Buffer[]` array (tracking total length and head offset) and call `Buffer.concat(chunks)` once when needed.",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanStreamBufConcat(c, nextInLoop));
+    };
+    scanStreamBufConcat(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 308: ttl-map-full-sweep-missing-break (Unscoped W2 BB #2:
+  // apps/server/src/services/access/access-service.ts:291-298)
+  // Flags `for (const [k, exp] of map) { if (exp <= now) map.delete(k); }`
+  // without `else break`, causing O(N) full-Map scans on every hot request.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".delete(") && /\bfor\s*\(\s*const\s*\[/.test(sourceText)) {
+    const scanTtlMapSweep = (node) => {
+      if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
+        const decl = node.initializer.declarations[0];
+        if (decl && ts.isArrayBindingPattern(decl.name) && decl.name.elements.length === 2) {
+          const valElem = decl.name.elements[1];
+          const valName =
+            ts.isBindingElement(valElem) && ts.isIdentifier(valElem.name) ? valElem.name.text : "";
+          if (/^(?:exp|expires|expiresAt|expiresAtMs|expiry|deadline|until)$/i.test(valName)) {
+            const bodyText = node.statement.getText(sf);
+            if (
+              bodyText.includes(".delete(") &&
+              new RegExp(`\\b${valName}\\s*<=`).test(bodyText) &&
+              !/\bbreak\b/.test(bodyText)
+            ) {
+              push(
+                "ttl-map-full-sweep-missing-break",
+                "high",
+                node,
+                "TTL Map prune loop checks every entry (`" +
+                  valName +
+                  " <= ...`) without an `else break`, turning O(expired) insertion-order eviction into an O(N) full-Map scan on every request.",
+                "Add `else break` for fixed-TTL insertion-ordered Maps (or maintain a min-heap / bounded sweep cap + max Map size).",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanTtlMapSweep);
+    };
+    scanTtlMapSweep(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 309: discarded-capture-page-in-tight-poll (Unscoped W2 BB #9:
+  // apps/desktop/src/desktop-browser-capture.ts:36-62, 4.8 GB GPU readback)
+  // Flags `await contents.capturePage()` with discarded return value inside
+  // a polling loop.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".capturePage(")) {
+    const scanDiscardedCapturePage = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isWhileStatement(node) || ts.isDoStatement(node) || ts.isForStatement(node);
+      if (nextInLoop && ts.isExpressionStatement(node)) {
+        const expr = ts.isAwaitExpression(node.expression)
+          ? node.expression.expression
+          : node.expression;
+        if (
+          ts.isCallExpression(expr) &&
+          ts.isPropertyAccessExpression(expr.expression) &&
+          expr.expression.name.text === "capturePage"
+        ) {
+          push(
+            "discarded-capture-page-in-tight-poll",
+            "high",
+            node,
+            "`capturePage()` is called inside a loop with its bitmap result discarded, forcing expensive GPU->CPU full-frame RGBA readbacks on every iteration.",
+            "Replace polling `capturePage()` warm-up loops with event-driven frame/paint readiness (`requestAnimationFrame` or DevTools `Page.captureScreenshot`).",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanDiscardedCapturePage(c, nextInLoop));
+    };
+    scanDiscardedCapturePage(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 310: setimmediate-shift-one-per-tick (Unscoped W2 BB #8:
+  // plugins/provider-pi/src/bridge/rpc-child.ts:307-327, 200M shifts)
+  // Flags `setImmediate(() => { const item = queue.shift(); ... })` draining
+  // one item per tick with O(N) `Array.shift()`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("setImmediate(") && sourceText.includes(".shift(")) {
+    const scanSetImmediateShift = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "setImmediate" &&
+        node.arguments.length >= 1
+      ) {
+        const arg = node.arguments[0];
+        if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) {
+          const text = arg.getText(sf);
+          if (/\.\s*shift\s*\(\s*\)/.test(text) && !/\bwhile\s*\(/.test(text)) {
+            push(
+              "setimmediate-shift-one-per-tick",
+              "high",
+              node,
+              "`setImmediate` drains a queue using `Array.shift()` one item per tick, causing O(N^2) element shifts and starving throughput during bursts.",
+              "Use a head-index cursor (`const item = queue[head++]`) or ring buffer and drain a bounded batch per tick.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanSetImmediateShift);
+    };
+    scanSetImmediateShift(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 311: unbounded-diff-words-no-length-cap (Unscoped W2 Pi #5:
+  // packages/coding-agent/src/modes/interactive/components/diff.ts:36)
+  // Flags `Diff.diffWords(...)` / `diffWords(...)` / `diffChars(...)` in a
+  // function with no `.length` size cap, risking multi-second Myers stalls.
+  // -------------------------------------------------------------------------
+  if (/\b(?:diffWords|diffChars)\s*\(/.test(sourceText)) {
+    const scanUnboundedDiffWords = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isFunctionExpression(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\b(?:diffWords|diffChars)\s*\(/.test(bodyText) &&
+          !/\.length\s*(?:>|>=|<|<=)/.test(bodyText)
+        ) {
+          push(
+            "unbounded-diff-words-no-length-cap",
+            "high",
+            node,
+            "`diffWords()`/`diffChars()` runs without an input length cap; minified lines or large edits trigger O(D*N) Myers diff stalls (100ms–2s+).",
+            "Guard intra-line `diffWords`/`diffChars` with a character length cap (e.g., `if (oldStr.length + newStr.length > 2000) return fallback`).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnboundedDiffWords);
+    };
+    scanUnboundedDiffWords(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 312: serial-await-script-fetch-loop (Unscoped W2 Pi #8:
+  // packages/chord/src/surfaces/client.ts:374-386, 44-plugin waterfall)
+  // Flags `for (...) { ... await fetchScript/loadScript/loadPlugin(...) }`
+  // fetching scripts sequentially instead of in parallel.
+  // -------------------------------------------------------------------------
+  if (/\b(?:fetchScript|loadScript|loadPlugin|fetchPlugin|fetchModule)\s*\(/.test(sourceText)) {
+    const scanSerialScriptFetch = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node);
+      if (nextInLoop && ts.isAwaitExpression(node) && ts.isCallExpression(node.expression)) {
+        const callee = node.expression.expression.getText(sf);
+        if (/(?:^|\.)(?:fetchScript|loadScript|loadPlugin|fetchPlugin|fetchModule)$/.test(callee)) {
+          push(
+            "serial-await-script-fetch-loop",
+            "high",
+            node,
+            "`await " +
+              callee +
+              "(...)` inside a loop serializes plugin/script network fetches into a sequential waterfall.",
+            "Prefetch all script payloads in parallel with `Promise.all(entries.map(...))`, then evaluate/register them in deterministic order.",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanSerialScriptFetch(c, nextInLoop));
+    };
+    scanSerialScriptFetch(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 313: nested-unconstrained-graph-reach-bfs (Unscoped W2 Kinloom #6:
+  // packages/server/src/plugins/bookPublishing/ngsqSequencer.ts:1572-1676)
+  // Flags calling a graph-reachability traversal (`collectGraphReach`,
+  // `findReachable`, `bfsReach`, `traverseGraph`) inside nested loops.
+  // -------------------------------------------------------------------------
+  if (/\b(?:collectGraphReach|findReachable|bfsReach|traverseGraph)\s*\(/.test(sourceText)) {
+    const scanNestedGraphReach = (node, loopDepth) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        (ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          (node.expression.name.text === "forEach" ||
+            node.expression.name.text === "map" ||
+            node.expression.name.text === "filter"));
+      const nextDepth = loopDepth + (isLoop ? 1 : 0);
+      if (
+        nextDepth >= 2 &&
+        ts.isCallExpression(node) &&
+        /(?:^|\.)(?:collectGraphReach|findReachable|bfsReach|traverseGraph)$/.test(
+          node.expression.getText(sf),
+        )
+      ) {
+        push(
+          "nested-unconstrained-graph-reach-bfs",
+          "high",
+          node,
+          "Graph reachability traversal `" +
+            node.expression.getText(sf) +
+            "(...)` is invoked inside nested loops (O(N^3) blowup on dense graphs).",
+          "Precompute connected components or cache reachability per root node once before the outer loop.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanNestedGraphReach(c, nextDepth));
+    };
+    scanNestedGraphReach(sf, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 314: idb-readwrite-tx-per-mint-id (Unscoped W2 Pi #10:
+  // packages/durable/src/storage/indexeddb.ts:470-515)
+  // Flags `mintId` / `nextId` / `allocateId` opening an IndexedDB `readwrite`
+  // transaction on every single ID allocation.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes('"readwrite"') || sourceText.includes("'readwrite'")) {
+    const scanIdbMintId = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) &&
+        node.name &&
+        node.body &&
+        /^(?:mintId|nextId|allocateId|generateId)$/i.test(node.name.getText(sf))
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (/\.transaction\s*\([\s\S]*?["']readwrite["']/.test(bodyText)) {
+          push(
+            "idb-readwrite-tx-per-mint-id",
+            "high",
+            node,
+            "`" +
+              node.name.getText(sf) +
+              "()` opens an IndexedDB `readwrite` transaction per single ID, incurring a full disk fsync on every allocation.",
+            "Reserve a contiguous range of IDs (e.g., 1,000) in a single `readwrite` transaction and serve individual IDs synchronously from memory.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanIdbMintId);
+    };
+    scanIdbMintId(sf);
+  }
+
   return findings;
 }
 
