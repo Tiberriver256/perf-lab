@@ -147,7 +147,6 @@ function awaitWithSettleCap(promise, capMs = 1500) {
       () => reject(new Error("SYM_UNSETTLED_PROMISE: target awaits external event")),
       capMs,
     );
-    if (typeof timer.unref === "function") timer.unref();
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -176,7 +175,7 @@ export function measureParametricScaling({
     for (let r = 0; r < reps; r++) {
       try {
         const res = invoke(instFn, templateInput);
-        if (res && typeof res.then === "function") await res;
+        if (res && typeof res.then === "function") await awaitWithSettleCap(res);
       } catch (err) {
         const msg = safeErrorMessage(err);
         if (msg.includes("SYM_LOOP_LIMIT") || msg.includes("SYM_UNSETTLED_PROMISE")) {

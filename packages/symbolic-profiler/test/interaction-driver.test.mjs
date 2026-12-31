@@ -22,21 +22,26 @@ import {
 
 test("profileStatefulSequence: O(1) bounded LRU-like cache has linear alpha_seq (~1.0) and no leak findings", async () => {
   const MAX_SIZE = 24;
+  const stepFn = (state, step) => {
+    if (state.cache.size >= MAX_SIZE) {
+      const oldest = state.cache.keys().next().value;
+      state.cache.delete(oldest);
+    }
+    state.cache.set(step.key, step.val);
+    // Do fixed O(1) CPU work so timings are well above timer resolution
+    let acc = 0;
+    for (let i = 0; i < 2000; i++) acc += (i ^ step.val) & 7;
+    state.hits += acc & 1;
+  };
+  const warmState = { cache: new Map(), hits: 0 };
+  for (let w = 0; w < 60; w++) {
+    stepFn(warmState, { key: `w-${w}`, val: w * 2 });
+  }
   const res = await profileStatefulSequence({
     createState: () => ({ cache: new Map(), hits: 0 }),
     steps: (k) => ({ key: `k-${k}`, val: k * 2 }),
     largeK: 160,
-    fn: (state, step) => {
-      if (state.cache.size >= MAX_SIZE) {
-        const oldest = state.cache.keys().next().value;
-        state.cache.delete(oldest);
-      }
-      state.cache.set(step.key, step.val);
-      // Do fixed O(1) CPU work so timings are well above timer resolution
-      let acc = 0;
-      for (let i = 0; i < 600; i++) acc += (i ^ step.val) & 7;
-      state.hits += acc & 1;
-    },
+    fn: stepFn,
   });
 
   assert.equal(res.completedSteps, 160);

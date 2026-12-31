@@ -474,7 +474,6 @@ export async function concolicSearchAsync(
           }),
         capMs,
       );
-      if (typeof timer.unref === "function") timer.unref();
     });
     return Promise.race([Promise.resolve(runTrace(input)), timeoutPromise]).finally(() =>
       clearTimeout(timer),
