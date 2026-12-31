@@ -320,6 +320,56 @@ export function discoverExportedFunctions(file, sourceText) {
   const seenNames = new Set();
   const localFunctions = new Map();
   const localClasses = new Map();
+  const prototypeMethods = new Map();
+  const cjsExports = [];
+
+  function recordProtoMethod(ctorName, methodName, node, isAsync) {
+    if (!ctorName || !methodName || methodName === "constructor" || methodName.startsWith("_")) {
+      return;
+    }
+    let list = prototypeMethods.get(ctorName);
+    if (!list) {
+      list = [];
+      prototypeMethods.set(ctorName, list);
+    }
+    list.push({ methodName, node, isAsync });
+  }
+
+  function addCjsTarget(exportName, expr) {
+    const unwrapped = unwrapInitializer(expr);
+    if (!unwrapped) return;
+    if (ts.isIdentifier(unwrapped)) {
+      const localClass = localClasses.get(unwrapped.text);
+      if (localClass) {
+        for (const m of collectPublicClassMethods(localClass, exportName, sf)) {
+          addExport(m.exportName, m.node, m.isAsync);
+        }
+        return;
+      }
+      const protoList = prototypeMethods.get(unwrapped.text);
+      if (protoList && protoList.length > 0) {
+        for (const m of protoList) {
+          addExport(`${exportName}.${m.methodName}`, m.node, m.isAsync, m.methodName);
+        }
+        return;
+      }
+      const localFn = localFunctions.get(unwrapped.text);
+      if (localFn) {
+        addExport(exportName, localFn.node, localFn.isAsync, unwrapped.text);
+      }
+      return;
+    }
+    if (ts.isArrowFunction(unwrapped) || ts.isFunctionExpression(unwrapped)) {
+      const isAsync = hasModifier(unwrapped, ts.SyntaxKind.AsyncKeyword);
+      addExport(exportName, unwrapped, isAsync, unwrapped.name?.text ?? exportName);
+      return;
+    }
+    if (ts.isClassExpression(unwrapped)) {
+      for (const m of collectPublicClassMethods(unwrapped, exportName, sf)) {
+        addExport(m.exportName, m.node, m.isAsync);
+      }
+    }
+  }
 
   function addExport(name, node, isAsync, localName = name) {
     if (!name || seenNames.has(name)) return;
@@ -435,90 +485,105 @@ export function discoverExportedFunctions(file, sourceText) {
       continue;
     }
 
-    // CommonJS exports: `module.exports = ...`, `module.exports.foo = ...`, `exports.foo = ...`
+    // CommonJS exports: `module.exports = ...`, `module.exports.foo = ...`, `exports.foo = ...`,
+    // and prototype methods `Ctor.prototype.method = ...`
     if (
       ts.isExpressionStatement(stmt) &&
       ts.isBinaryExpression(stmt.expression) &&
       stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
     ) {
       const lhs = stmt.expression.left;
-      const rhs = unwrapInitializer(stmt.expression.right);
-      if (!rhs) continue;
-
-      const exportValueAs = (exportedName, valNode) => {
-        if (!valNode) return;
-        if (ts.isIdentifier(valNode)) {
-          const local = localFunctions.get(valNode.text);
-          if (local) {
-            addExport(exportedName, local.node, local.isAsync, valNode.text);
-            return;
-          }
-          const localClass = localClasses.get(valNode.text);
-          if (localClass) {
-            for (const m of collectPublicClassMethods(localClass, exportedName, sf)) {
-              addExport(m.exportName, m.node, m.isAsync);
-            }
-          }
-          return;
-        }
-        if (ts.isArrowFunction(valNode) || ts.isFunctionExpression(valNode)) {
-          const isAsync = hasModifier(valNode, ts.SyntaxKind.AsyncKeyword);
-          addExport(exportedName, valNode, isAsync, valNode.name?.text ?? exportedName);
-          return;
-        }
-        if (ts.isClassExpression(valNode)) {
-          for (const m of collectPublicClassMethods(valNode, exportedName, sf)) {
-            addExport(m.exportName, m.node, m.isAsync);
-          }
-        }
-      };
-
-      const isModuleExports =
+      const rhs = stmt.expression.right;
+      // Ctor.prototype.method = function(...) {}
+      if (
         ts.isPropertyAccessExpression(lhs) &&
-        ts.isIdentifier(lhs.expression) &&
-        lhs.expression.text === "module" &&
-        lhs.name.text === "exports";
-
-      if (isModuleExports) {
-        if (ts.isObjectLiteralExpression(rhs)) {
-          for (const prop of rhs.properties) {
-            if (ts.isShorthandPropertyAssignment(prop)) {
-              exportValueAs(prop.name.text, prop.name);
-            } else if (ts.isPropertyAssignment(prop)) {
-              const key = ts.isIdentifier(prop.name)
-                ? prop.name.text
-                : ts.isStringLiteral(prop.name)
-                  ? prop.name.text
-                  : null;
-              if (key) exportValueAs(key, unwrapInitializer(prop.initializer));
-            } else if (ts.isMethodDeclaration(prop) && prop.body) {
-              const key = ts.isIdentifier(prop.name)
-                ? prop.name.text
-                : ts.isStringLiteral(prop.name)
-                  ? prop.name.text
-                  : null;
-              if (key) {
-                addExport(key, prop, hasModifier(prop, ts.SyntaxKind.AsyncKeyword));
-              }
-            }
+        ts.isPropertyAccessExpression(lhs.expression) &&
+        ts.isIdentifier(lhs.expression.expression) &&
+        lhs.expression.name.text === "prototype"
+      ) {
+        const ctorName = lhs.expression.expression.text;
+        const methodName = lhs.name.text;
+        const init = unwrapInitializer(rhs);
+        if (init && (ts.isFunctionExpression(init) || ts.isArrowFunction(init))) {
+          recordProtoMethod(
+            ctorName,
+            methodName,
+            init,
+            hasModifier(init, ts.SyntaxKind.AsyncKeyword),
+          );
+        } else if (init && ts.isIdentifier(init)) {
+          const localFn = localFunctions.get(init.text);
+          if (localFn) {
+            recordProtoMethod(ctorName, methodName, localFn.node, localFn.isAsync);
           }
-        } else {
-          exportValueAs("default", rhs);
         }
         continue;
       }
-
-      const isNamedCjsExport =
+      // module.exports = ...
+      if (
         ts.isPropertyAccessExpression(lhs) &&
-        ((ts.isIdentifier(lhs.expression) && lhs.expression.text === "exports") ||
-          (ts.isPropertyAccessExpression(lhs.expression) &&
-            ts.isIdentifier(lhs.expression.expression) &&
-            lhs.expression.expression.text === "module" &&
-            lhs.expression.name.text === "exports"));
-
-      if (isNamedCjsExport) {
-        exportValueAs(lhs.name.text, rhs);
+        ts.isIdentifier(lhs.expression) &&
+        lhs.expression.text === "module" &&
+        lhs.name.text === "exports"
+      ) {
+        cjsExports.push({ kind: "root", rhs });
+        continue;
       }
+      // module.exports.foo = ...
+      if (
+        ts.isPropertyAccessExpression(lhs) &&
+        ts.isPropertyAccessExpression(lhs.expression) &&
+        ts.isIdentifier(lhs.expression.expression) &&
+        lhs.expression.expression.text === "module" &&
+        lhs.expression.name.text === "exports"
+      ) {
+        cjsExports.push({ kind: "named", name: lhs.name.text, rhs });
+        continue;
+      }
+      // exports.foo = ...
+      if (
+        ts.isPropertyAccessExpression(lhs) &&
+        ts.isIdentifier(lhs.expression) &&
+        lhs.expression.text === "exports"
+      ) {
+        cjsExports.push({ kind: "named", name: lhs.name.text, rhs });
+        continue;
+      }
+    }
+  }
+
+  // Resolve deferred CommonJS exports after collecting all hoisted functions, classes, and prototype methods.
+  for (const entry of cjsExports) {
+    if (entry.kind === "root") {
+      const rhs = unwrapInitializer(entry.rhs);
+      if (!rhs) continue;
+      if (ts.isObjectLiteralExpression(rhs)) {
+        for (const prop of rhs.properties) {
+          if (ts.isShorthandPropertyAssignment(prop)) {
+            addCjsTarget(prop.name.text, prop.name);
+          } else if (ts.isPropertyAssignment(prop)) {
+            const propName = ts.isIdentifier(prop.name)
+              ? prop.name.text
+              : ts.isStringLiteral(prop.name)
+                ? prop.name.text
+                : null;
+            if (propName) addCjsTarget(propName, prop.initializer);
+          } else if (ts.isMethodDeclaration(prop) && prop.body) {
+            const propName = ts.isIdentifier(prop.name)
+              ? prop.name.text
+              : ts.isStringLiteral(prop.name)
+                ? prop.name.text
+                : null;
+            if (propName) {
+              addExport(propName, prop, hasModifier(prop, ts.SyntaxKind.AsyncKeyword));
+            }
+          }
+        }
+      } else {
+        addCjsTarget("default", rhs);
+      }
+    } else if (entry.kind === "named") {
+      addCjsTarget(entry.name, entry.rhs);
     }
   }
 

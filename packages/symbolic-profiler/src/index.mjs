@@ -974,17 +974,25 @@ async function prepareAndSearchTarget({
         })
       : null);
 
+  const resolveExportBinding = (modExports, name) => {
+    if (modExports == null) return undefined;
+    if (name === "default") {
+      if (typeof modExports === "function") {
+        return typeof modExports.default === "function" ? modExports.default : modExports;
+      }
+      return modExports.default;
+    }
+    return modExports[name];
+  };
+
   let instFn;
   let rawFn;
   if (exportName.includes(".")) {
     const dotIdx = exportName.indexOf(".");
     const className = exportName.slice(0, dotIdx);
     const methodName = exportName.slice(dotIdx + 1);
-    const InstClass =
-      className === "default" && typeof inst.exports === "function"
-        ? inst.exports
-        : inst.exports?.[className];
-    const RawClass = className === "default" && typeof raw === "function" ? raw : raw?.[className];
+    const InstClass = resolveExportBinding(inst.exports, className);
+    const RawClass = resolveExportBinding(raw, className);
     if (typeof InstClass !== "function" || typeof RawClass !== "function") {
       throw new Error(`Exported class "${className}" not found in ${resolvedFilename}`);
     }
@@ -1148,11 +1156,8 @@ async function prepareAndSearchTarget({
       rawFn = rawInstance[methodName].bind(rawInstance);
     }
   } else {
-    instFn =
-      exportName === "default" && typeof inst.exports === "function"
-        ? inst.exports
-        : inst.exports?.[exportName];
-    rawFn = exportName === "default" && typeof raw === "function" ? raw : raw?.[exportName];
+    instFn = resolveExportBinding(inst.exports, exportName);
+    rawFn = resolveExportBinding(raw, exportName);
   }
   if (typeof instFn !== "function" || typeof rawFn !== "function") {
     throw new Error(`Export "${exportName}" not found or not a function in ${resolvedFilename}`);

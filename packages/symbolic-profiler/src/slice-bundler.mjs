@@ -825,6 +825,31 @@ export function hasLocalOrWorkspaceImports(sourceText, filename = "target.ts") {
       }
     }
   }
+
+  if (sourceText.includes("require(")) {
+    let foundRequire = false;
+    const visit = (node) => {
+      if (foundRequire) return;
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "require" &&
+        node.arguments.length >= 1 &&
+        (ts.isStringLiteral(node.arguments[0]) ||
+          ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
+      ) {
+        const spec = node.arguments[0].text;
+        if (spec && !NODE_BUILTINS.has(spec) && !spec.startsWith("node:")) {
+          foundRequire = true;
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    if (foundRequire) return true;
+  }
+
   return false;
 }
 

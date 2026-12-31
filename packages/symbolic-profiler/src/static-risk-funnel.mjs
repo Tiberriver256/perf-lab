@@ -354,6 +354,20 @@ function indexFileFunctionNodes(sourceText, filePath) {
       const lhs = stmt.expression.left;
       let rhs = stmt.expression.right;
       while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
+      if (
+        ts.isPropertyAccessExpression(lhs) &&
+        ts.isPropertyAccessExpression(lhs.expression) &&
+        ts.isIdentifier(lhs.expression.expression) &&
+        lhs.expression.name.text === "prototype"
+      ) {
+        const ctorName = lhs.expression.expression.text;
+        const mName = lhs.name.text;
+        if (ts.isFunctionExpression(rhs) || ts.isArrowFunction(rhs)) {
+          nodesByName.set(`${ctorName}.${mName}`, rhs);
+          nodesByName.set(`default.${mName}`, rhs);
+        }
+        continue;
+      }
       const isModuleExports =
         ts.isPropertyAccessExpression(lhs) &&
         ts.isIdentifier(lhs.expression) &&
@@ -375,7 +389,7 @@ function indexFileFunctionNodes(sourceText, filePath) {
             nodesByName.set(name, nodesByName.get(val.text));
           }
           const prefix = `${val.text}.`;
-          for (const [k, v] of nodesByName.entries()) {
+          for (const [k, v] of Array.from(nodesByName.entries())) {
             if (k.startsWith(prefix)) {
               nodesByName.set(`${name}.${k.slice(prefix.length)}`, v);
             }
