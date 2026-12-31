@@ -28,9 +28,9 @@ import { detectRepoRoot, scanDirectory } from "../../symbolic-profiler/src/index
 import { analyzeTanstackQueries } from "../../tanstack-query-auditor/src/index.mjs";
 import { analyzeUiMountAndMotion } from "../../ui-mount-and-motion/src/index.mjs";
 import { analyzeV8Bytecode } from "../../v8-bytecode-scanner/src/index.mjs";
+import { runCargoSidecarScan } from "./cargo-bridge.mjs";
 import { detectLanguageEcosystems, runDotnetSidecarScan } from "./dotnet-bridge.mjs";
 import { runPythonSidecarScan } from "./python-bridge.mjs";
-import { runCargoSidecarScan } from "./cargo-bridge.mjs";
 import { ANALYZER_REGISTRY } from "./registry.mjs";
 
 export { ANALYZER_REGISTRY };
@@ -299,7 +299,16 @@ export function detectRepoProfile(rootDir) {
 
   const { hasDotnet, hasPython, hasCargo, hasJsTs } = detectLanguageEcosystems(absRoot);
 
-  return { include, hasReact, hasTanstackQuery, hasDotnet, hasPython, hasCargo, hasJsTs, detectedEntry };
+  return {
+    include,
+    hasReact,
+    hasTanstackQuery,
+    hasDotnet,
+    hasPython,
+    hasCargo,
+    hasJsTs,
+    detectedEntry,
+  };
 }
 
 function normalizeSeverity(sev, score) {

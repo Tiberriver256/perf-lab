@@ -55,7 +55,7 @@ test("unified perf-lab scan maps native perf-lab-cargo JSON into cargo-build, ca
   const binDir = makeTempDir("perflab-cargo-bin-");
   try {
     fs.mkdirSync(path.join(repoDir, ".github/workflows"), { recursive: true });
-    fs.writeFileSync(path.join(repoDir, "Cargo.toml"), '[workspace]\nmembers = []\n');
+    fs.writeFileSync(path.join(repoDir, "Cargo.toml"), "[workspace]\nmembers = []\n");
     fs.writeFileSync(path.join(repoDir, ".github/workflows/ci.yml"), "name: CI\n");
 
     const mockBin = path.join(binDir, "mock-cargo-sidecar.mjs");
