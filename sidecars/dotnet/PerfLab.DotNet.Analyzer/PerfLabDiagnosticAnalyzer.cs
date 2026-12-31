@@ -1,0 +1,457 @@
+using System;
+using System.Collections.Immutable;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Operations;
+
+namespace PerfLab.DotNet.Analyzer;
+
+/// <summary>
+/// Full semantic Roslyn DiagnosticAnalyzer using CompilationStartAction + IOperation.
+/// Resolves exact INamedTypeSymbols so rules work seamlessly through `var`, type aliases,
+/// helper return types, custom subclasses, and extension methods, with full IDE + .editorconfig + #pragma support.
+/// </summary>
+[DiagnosticAnalyzer(LanguageNames.CSharp)]
+public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
+{
+    public const string Category = "Performance";
+
+    public static readonly DiagnosticDescriptor ConcurrentDictCount = new(
+        id: "PLAB001",
+        title: "Avoid ConcurrentDictionary.Count for emptiness checks",
+        messageFormat: "Using ConcurrentDictionary.Count to test emptiness acquires all bucket locks; use .IsEmpty instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TcsSyncContinuations = new(
+        id: "PLAB002",
+        title: "Pass RunContinuationsAsynchronously to TaskCompletionSource",
+        messageFormat: "new TaskCompletionSource() without TaskCreationOptions.RunContinuationsAsynchronously runs continuations synchronously on the SetResult thread",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor JsonSerializerOptionsPerCall = new(
+        id: "PLAB003",
+        title: "Avoid instantiating JsonSerializerOptions per call",
+        messageFormat: "Instantiating new JsonSerializerOptions() per call bypasses System.Text.Json's metadata cache; reuse a static readonly instance",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StringBuilderIntermediateAlloc = new(
+        id: "PLAB004",
+        title: "Avoid intermediate string allocation in StringBuilder.Append",
+        messageFormat: "StringBuilder.{0} receives an intermediate allocated string ({1}); chain Append calls or use an interpolated string handler",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SplitToArray = new(
+        id: "PLAB005",
+        title: "Avoid redundant .ToArray() after string.Split()",
+        messageFormat: "string.Split() already returns string[]; remove the redundant .ToArray() copy",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor LinearListContainsInLoop = new(
+        id: "PLAB006",
+        title: "Avoid O(N*M) List/array Contains inside a loop",
+        messageFormat: "Calling Contains() on {0} inside a loop performs an O(N*M) linear scan; use HashSet<T> or FrozenSet<T>",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor EncodingGetBytesInLoop = new(
+        id: "PLAB007",
+        title: "Avoid Encoding.GetBytes(string) array allocation inside a loop",
+        messageFormat: "Encoding.GetBytes(string) allocates a byte[] on every loop iteration; use GetBytes(ReadOnlySpan<char>, Span<byte>)",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor MemoryStreamInLoop = new(
+        id: "PLAB008",
+        title: "Avoid allocating MemoryStream inside a loop",
+        messageFormat: "Allocating new MemoryStream() inside a loop creates a stream and resizable byte[] on every iteration; reuse via SetLength(0)",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StaticRegexInLoop = new(
+        id: "PLAB009",
+        title: "Avoid static Regex calls inside a loop",
+        messageFormat: "Static Regex.{0}() inside a loop queries the global 15-entry cache on every iteration; use [GeneratedRegex] or static readonly Regex",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SyncFileIoInAsync = new(
+        id: "PLAB010",
+        title: "Avoid synchronous File I/O inside async methods",
+        messageFormat: "Blocking File.{0}() inside an async method stalls a thread-pool worker; use File.{0}Async()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ServiceProviderInLoop = new(
+        id: "PLAB011",
+        title: "Avoid resolving services from IServiceProvider inside a loop",
+        messageFormat: "Resolving services via {0} inside a loop repeats DI container lookups on every iteration; hoist before the loop",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor DateTimeNowInLoop = new(
+        id: "PLAB012",
+        title: "Avoid DateTime.Now inside a loop",
+        messageFormat: "{0}.Now performs local timezone conversion on every loop iteration; hoist or use UtcNow / Stopwatch.GetTimestamp()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
+        ConcurrentDictCount,
+        TcsSyncContinuations,
+        JsonSerializerOptionsPerCall,
+        StringBuilderIntermediateAlloc,
+        SplitToArray,
+        LinearListContainsInLoop,
+        EncodingGetBytesInLoop,
+        MemoryStreamInLoop,
+        StaticRegexInLoop,
+        SyncFileIoInAsync,
+        ServiceProviderInLoop,
+        DateTimeNowInLoop);
+
+    public override void Initialize(AnalysisContext context)
+    {
+        context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.None);
+        context.EnableConcurrentExecution();
+
+        context.RegisterCompilationStartAction(static compilationCtx =>
+        {
+            var c = compilationCtx.Compilation;
+            var symbols = new WellKnownSymbols(
+                ConcurrentDict: c.GetTypeByMetadataName("System.Collections.Concurrent.ConcurrentDictionary`2"),
+                TcsNonGeneric: c.GetTypeByMetadataName("System.Threading.Tasks.TaskCompletionSource"),
+                TcsGeneric: c.GetTypeByMetadataName("System.Threading.Tasks.TaskCompletionSource`1"),
+                JsonSerializerOptions: c.GetTypeByMetadataName("System.Text.Json.JsonSerializerOptions"),
+                StringBuilder: c.GetTypeByMetadataName("System.Text.StringBuilder"),
+                ListGeneric: c.GetTypeByMetadataName("System.Collections.Generic.List`1"),
+                IListGeneric: c.GetTypeByMetadataName("System.Collections.Generic.IList`1"),
+                IReadOnlyListGeneric: c.GetTypeByMetadataName("System.Collections.Generic.IReadOnlyList`1"),
+                Encoding: c.GetTypeByMetadataName("System.Text.Encoding"),
+                MemoryStream: c.GetTypeByMetadataName("System.IO.MemoryStream"),
+                Regex: c.GetTypeByMetadataName("System.Text.RegularExpressions.Regex"),
+                File: c.GetTypeByMetadataName("System.IO.File"),
+                IServiceProvider: c.GetTypeByMetadataName("System.IServiceProvider"),
+                DateTime: c.GetTypeByMetadataName("System.DateTime"),
+                DateTimeOffset: c.GetTypeByMetadataName("System.DateTimeOffset"),
+                Enumerable: c.GetTypeByMetadataName("System.Linq.Enumerable"));
+
+            compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
+            compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
+            compilationCtx.RegisterOperationAction(ctx => AnalyzeInvocation(ctx, symbols), OperationKind.Invocation);
+            compilationCtx.RegisterOperationAction(ctx => AnalyzePropertyReference(ctx, symbols), OperationKind.PropertyReference);
+        });
+    }
+
+    private sealed class WellKnownSymbols(
+        INamedTypeSymbol? ConcurrentDict,
+        INamedTypeSymbol? TcsNonGeneric,
+        INamedTypeSymbol? TcsGeneric,
+        INamedTypeSymbol? JsonSerializerOptions,
+        INamedTypeSymbol? StringBuilder,
+        INamedTypeSymbol? ListGeneric,
+        INamedTypeSymbol? IListGeneric,
+        INamedTypeSymbol? IReadOnlyListGeneric,
+        INamedTypeSymbol? Encoding,
+        INamedTypeSymbol? MemoryStream,
+        INamedTypeSymbol? Regex,
+        INamedTypeSymbol? File,
+        INamedTypeSymbol? IServiceProvider,
+        INamedTypeSymbol? DateTime,
+        INamedTypeSymbol? DateTimeOffset,
+        INamedTypeSymbol? Enumerable)
+    {
+        public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
+        public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
+        public INamedTypeSymbol? TcsGeneric { get; } = TcsGeneric;
+        public INamedTypeSymbol? JsonSerializerOptions { get; } = JsonSerializerOptions;
+        public INamedTypeSymbol? StringBuilder { get; } = StringBuilder;
+        public INamedTypeSymbol? ListGeneric { get; } = ListGeneric;
+        public INamedTypeSymbol? IListGeneric { get; } = IListGeneric;
+        public INamedTypeSymbol? IReadOnlyListGeneric { get; } = IReadOnlyListGeneric;
+        public INamedTypeSymbol? Encoding { get; } = Encoding;
+        public INamedTypeSymbol? MemoryStream { get; } = MemoryStream;
+        public INamedTypeSymbol? Regex { get; } = Regex;
+        public INamedTypeSymbol? File { get; } = File;
+        public INamedTypeSymbol? IServiceProvider { get; } = IServiceProvider;
+        public INamedTypeSymbol? DateTime { get; } = DateTime;
+        public INamedTypeSymbol? DateTimeOffset { get; } = DateTimeOffset;
+        public INamedTypeSymbol? Enumerable { get; } = Enumerable;
+    }
+
+    private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
+    {
+        if (s.ConcurrentDict == null) return;
+        var bin = (IBinaryOperation)ctx.Operation;
+        var op = bin.OperatorKind;
+        if (op is not (BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals
+            or BinaryOperatorKind.GreaterThan or BinaryOperatorKind.GreaterThanOrEqual
+            or BinaryOperatorKind.LessThan or BinaryOperatorKind.LessThanOrEqual))
+        {
+            return;
+        }
+
+        if (IsConcurrentDictCountEmptiness(bin.LeftOperand, bin.RightOperand, op, s)
+            || IsConcurrentDictCountEmptiness(bin.RightOperand, bin.LeftOperand, Flip(op), s))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ConcurrentDictCount, bin.Syntax.GetLocation()));
+        }
+    }
+
+    private static bool IsConcurrentDictCountEmptiness(IOperation lhs, IOperation rhs, BinaryOperatorKind op, WellKnownSymbols s)
+    {
+        if (lhs is not IPropertyReferenceOperation prop || prop.Property.Name != "Count") return false;
+        if (prop.Instance?.Type is not INamedTypeSymbol nt
+            || !SymbolEqualityComparer.Default.Equals(nt.OriginalDefinition, s.ConcurrentDict))
+        {
+            return false;
+        }
+
+        if (!rhs.ConstantValue.HasValue || rhs.ConstantValue.Value is not int num) return false;
+        return (op is BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals or BinaryOperatorKind.GreaterThan && num == 0)
+            || (op == BinaryOperatorKind.GreaterThanOrEqual && num == 1);
+    }
+
+    private static BinaryOperatorKind Flip(BinaryOperatorKind op) => op switch
+    {
+        BinaryOperatorKind.GreaterThan => BinaryOperatorKind.LessThan,
+        BinaryOperatorKind.LessThan => BinaryOperatorKind.GreaterThan,
+        BinaryOperatorKind.GreaterThanOrEqual => BinaryOperatorKind.LessThanOrEqual,
+        BinaryOperatorKind.LessThanOrEqual => BinaryOperatorKind.GreaterThanOrEqual,
+        _ => op,
+    };
+
+    private static void AnalyzeObjectCreation(OperationAnalysisContext ctx, WellKnownSymbols s)
+    {
+        var creation = (IObjectCreationOperation)ctx.Operation;
+        if (creation.Type is not INamedTypeSymbol type) return;
+
+        // PLAB002: new TaskCompletionSource() without RunContinuationsAsynchronously
+        if (creation.Arguments.Length == 0
+            && (SymbolEqualityComparer.Default.Equals(type, s.TcsNonGeneric)
+                || SymbolEqualityComparer.Default.Equals(type.OriginalDefinition, s.TcsGeneric)))
+        {
+            if (ctx.ContainingSymbol is not IFieldSymbol { IsStatic: true })
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(TcsSyncContinuations, creation.Syntax.GetLocation()));
+            }
+            return;
+        }
+
+        // PLAB003: new JsonSerializerOptions(...) per call
+        if (SymbolEqualityComparer.Default.Equals(type, s.JsonSerializerOptions))
+        {
+            if (ctx.ContainingSymbol is IMethodSymbol { MethodKind: MethodKind.Ordinary } m
+                && !m.Name.StartsWith("Create", StringComparison.Ordinal)
+                && !m.Name.StartsWith("Configure", StringComparison.Ordinal)
+                && !m.Name.StartsWith("Build", StringComparison.Ordinal)
+                && !m.Name.StartsWith("GetOrCreate", StringComparison.Ordinal)
+                && creation.Parent is not IReturnOperation)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(JsonSerializerOptionsPerCall, creation.Syntax.GetLocation()));
+            }
+            return;
+        }
+
+        // PLAB008: new MemoryStream() inside a loop
+        if (SymbolEqualityComparer.Default.Equals(type, s.MemoryStream)
+            && IsInsideLoop(creation)
+            && creation.Parent is not IReturnOperation)
+        {
+            var wrapsExistingBuffer = creation.Arguments.Length >= 1
+                && creation.Arguments[0].Value.Type?.TypeKind == TypeKind.Array;
+            if (!wrapsExistingBuffer)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(MemoryStreamInLoop, creation.Syntax.GetLocation()));
+            }
+        }
+    }
+
+    private static void AnalyzePropertyReference(OperationAnalysisContext ctx, WellKnownSymbols s)
+    {
+        var prop = (IPropertyReferenceOperation)ctx.Operation;
+        if (prop.Property.Name != "Now" || prop.Instance != null) return;
+
+        var containing = prop.Property.ContainingType;
+        if ((SymbolEqualityComparer.Default.Equals(containing, s.DateTime)
+            || SymbolEqualityComparer.Default.Equals(containing, s.DateTimeOffset))
+            && IsInsideLoop(prop))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(DateTimeNowInLoop, prop.Syntax.GetLocation(), containing.Name));
+        }
+    }
+
+    private static void AnalyzeInvocation(OperationAnalysisContext ctx, WellKnownSymbols s)
+    {
+        var inv = (IInvocationOperation)ctx.Operation;
+        var method = inv.TargetMethod;
+        var containingType = method.ContainingType;
+
+        // PLAB004: StringBuilder.Append(a + b) or sb.Append(x.ToString(fmt))
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.StringBuilder)
+            && (method.Name == "Append" || method.Name == "AppendLine")
+            && inv.Arguments.Length == 1)
+        {
+            var argVal = UnwrapConversion(inv.Arguments[0].Value);
+            if (argVal is IBinaryOperation { OperatorKind: BinaryOperatorKind.Add } addOp
+                && addOp.Type?.SpecialType == SpecialType.System_String
+                && !addOp.ConstantValue.HasValue)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(StringBuilderIntermediateAlloc, inv.Syntax.GetLocation(), method.Name, "string +"));
+                return;
+            }
+            if (argVal is IInvocationOperation innerInv
+                && innerInv.TargetMethod.Name == "ToString"
+                && innerInv.Arguments.Length >= 1)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(StringBuilderIntermediateAlloc, inv.Syntax.GetLocation(), method.Name, "ToString(...)"));
+                return;
+            }
+        }
+
+        // PLAB005: string.Split(...).ToArray()
+        if (method.Name == "ToArray"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && inv.Arguments.Length >= 1)
+        {
+            var src = UnwrapConversion(inv.Arguments[0].Value);
+            if (src is IInvocationOperation splitInv
+                && splitInv.TargetMethod.Name == "Split"
+                && splitInv.TargetMethod.ContainingType.SpecialType == SpecialType.System_String)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(SplitToArray, inv.Syntax.GetLocation()));
+                return;
+            }
+        }
+
+        // PLAB006: List<T>.Contains / IList<T>.Contains / IReadOnlyList<T>.Contains / T[].Contains inside a loop
+        if (method.Name == "Contains" && IsInsideLoop(inv))
+        {
+            ITypeSymbol? targetCollectionType = null;
+            if (inv.Instance != null && inv.Arguments.Length == 1)
+            {
+                targetCollectionType = inv.Instance.Type;
+            }
+            else if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable) && inv.Arguments.Length == 2)
+            {
+                targetCollectionType = UnwrapConversion(inv.Arguments[0].Value).Type;
+            }
+
+            if (targetCollectionType != null && IsLinearListOrArray(targetCollectionType, s))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(LinearListContainsInLoop, inv.Syntax.GetLocation(), targetCollectionType.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat)));
+                return;
+            }
+        }
+
+        // PLAB007: Encoding.GetBytes(string) inside a loop
+        if (method.Name == "GetBytes"
+            && inv.Arguments.Length == 1
+            && inv.Arguments[0].Value.Type?.SpecialType == SpecialType.System_String
+            && DerivesFrom(containingType, s.Encoding)
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(EncodingGetBytesInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB009: Static Regex.* inside a loop
+        if (method.IsStatic
+            && SymbolEqualityComparer.Default.Equals(containingType, s.Regex)
+            && (method.Name is "IsMatch" or "Match" or "Matches" or "Replace" or "Split")
+            && inv.Arguments.Length >= 2
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StaticRegexInLoop, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB010: Blocking File.ReadAll*/WriteAll* inside an async method
+        if (method.IsStatic
+            && SymbolEqualityComparer.Default.Equals(containingType, s.File)
+            && (method.Name is "ReadAllText" or "ReadAllBytes" or "ReadAllLines" or "WriteAllText" or "WriteAllBytes" or "WriteAllLines" or "AppendAllText")
+            && ctx.ContainingSymbol is IMethodSymbol { IsAsync: true })
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(SyncFileIoInAsync, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB011: IServiceProvider.GetService / GetRequiredService inside a loop
+        if (method.Name is "GetService" or "GetRequiredService" or "GetServices"
+            && IsInsideLoop(inv))
+        {
+            var isSp = SymbolEqualityComparer.Default.Equals(containingType, s.IServiceProvider)
+                || (inv.Arguments.Length >= 1 && ImplementsOrEquals(UnwrapConversion(inv.Arguments[0].Value).Type, s.IServiceProvider));
+            if (isSp)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(ServiceProviderInLoop, inv.Syntax.GetLocation(), method.Name));
+            }
+        }
+    }
+
+    private static IOperation UnwrapConversion(IOperation op)
+    {
+        while (op is IConversionOperation conv) op = conv.Operand;
+        return op;
+    }
+
+    private static bool IsInsideLoop(IOperation op)
+    {
+        for (var cur = op.Parent; cur != null; cur = cur.Parent)
+        {
+            if (cur is ILoopOperation) return true;
+            if (cur is IAnonymousFunctionOperation or ILocalFunctionOperation) return false;
+        }
+        return false;
+    }
+
+    private static bool IsLinearListOrArray(ITypeSymbol type, WellKnownSymbols s)
+    {
+        if (type.TypeKind == TypeKind.Array) return true;
+        if (type is INamedTypeSymbol nt)
+        {
+            var orig = nt.OriginalDefinition;
+            return SymbolEqualityComparer.Default.Equals(orig, s.ListGeneric)
+                || SymbolEqualityComparer.Default.Equals(orig, s.IListGeneric)
+                || SymbolEqualityComparer.Default.Equals(orig, s.IReadOnlyListGeneric);
+        }
+        return false;
+    }
+
+    private static bool DerivesFrom(INamedTypeSymbol? type, INamedTypeSymbol? baseType)
+    {
+        if (type == null || baseType == null) return false;
+        for (var cur = type; cur != null; cur = cur.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(cur, baseType)) return true;
+        }
+        return false;
+    }
+
+    private static bool ImplementsOrEquals(ITypeSymbol? type, INamedTypeSymbol? iface)
+    {
+        if (type == null || iface == null) return false;
+        if (SymbolEqualityComparer.Default.Equals(type, iface)) return true;
+        foreach (var i in type.AllInterfaces)
+        {
+            if (SymbolEqualityComparer.Default.Equals(i, iface)) return true;
+        }
+        return false;
+    }
+}

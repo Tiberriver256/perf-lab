@@ -9,15 +9,17 @@ namespace PerfLab.DotNet.IlAnalyzers;
 
 /// <summary>
 /// Zero-execution ECMA-335 IL bytecode analyzer using System.Reflection.Metadata + PEReader.
-/// Detects hidden allocations and boxing inside IL loops (box, DisplayClass closures,
-/// params newarr, LINQ enumerators) and resolves exact C# source lines via Portable PDBs.
+/// Uses flat O(1) OpCode[256] lookup tables, basic-block CFG + iterative dominator natural-loop
+/// detection, nested TypeReference/TypeSpecification decoding, and Portable PDB line mapping.
 /// </summary>
 public static class IlBytecodeAnalyzer
 {
     public const string ToolId = "dotnet-il";
 
-    private static readonly Dictionary<byte, OpCode> SingleByteOpCodes = new();
-    private static readonly Dictionary<byte, OpCode> MultiByteOpCodes = new();
+    private static readonly OpCode[] SingleByteOpCodes = new OpCode[256];
+    private static readonly bool[] HasSingleByteOpCode = new bool[256];
+    private static readonly OpCode[] MultiByteOpCodes = new OpCode[256];
+    private static readonly bool[] HasMultiByteOpCode = new bool[256];
 
     static IlBytecodeAnalyzer()
     {
@@ -28,10 +30,13 @@ public static class IlBytecodeAnalyzer
             if (val < 0x100)
             {
                 SingleByteOpCodes[(byte)val] = op;
+                HasSingleByteOpCode[(byte)val] = true;
             }
             else if ((val & 0xFF00) == 0xFE00)
             {
-                MultiByteOpCodes[(byte)(val & 0xFF)] = op;
+                var lo = (byte)(val & 0xFF);
+                MultiByteOpCodes[lo] = op;
+                HasMultiByteOpCode[lo] = true;
             }
         }
     }
@@ -41,7 +46,8 @@ public static class IlBytecodeAnalyzer
         int NextOffset,
         OpCode OpCode,
         int MetadataToken,
-        int BranchTarget
+        int BranchTarget,
+        int[]? SwitchTargets = null
     );
 
     public static (List<Finding> Findings, int AssembliesScanned) AnalyzeDirectory(
@@ -69,9 +75,9 @@ public static class IlBytecodeAnalyzer
                     bag.Add(f);
                 }
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
             {
-                // Skip native/corrupt/non-managed DLLs safely.
+                // Skip native/unreadable DLLs cleanly.
             }
         });
 
@@ -80,18 +86,18 @@ public static class IlBytecodeAnalyzer
         {
             var cmp = b.Score.CompareTo(a.Score);
             if (cmp != 0) return cmp;
-            cmp = string.Compare(a.File, b.File, StringComparison.Ordinal);
+            cmp = string.CompareOrdinal(a.File, b.File);
             return cmp != 0 ? cmp : a.Line.CompareTo(b.Line);
         });
+
         return (list, scanned);
     }
 
     private static List<string> DiscoverBuiltAssemblies(string absRoot, bool includeTests, bool testsOnly)
     {
         var found = new List<string>();
-        var seenAssemblyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // Look under bin/ or artifacts/bin/ for project-built DLLs (skipping NuGet/system runtime DLLs).
         var stack = new Stack<string>();
         stack.Push(absRoot);
 
@@ -103,10 +109,7 @@ public static class IlBytecodeAnalyzer
                 foreach (var sub in Directory.EnumerateDirectories(dir))
                 {
                     var name = Path.GetFileName(sub);
-                    if (name is ".git" or "node_modules" or "obj" or "ref" or "refint" or "runtimes" or "TestResults")
-                    {
-                        continue;
-                    }
+                    if (name is ".git" or "node_modules" or "obj" or "packages" or ".vs") continue;
                     stack.Push(sub);
                 }
 
@@ -116,30 +119,32 @@ public static class IlBytecodeAnalyzer
                 foreach (var dll in Directory.EnumerateFiles(dir, "*.dll"))
                 {
                     var fileName = Path.GetFileName(dll);
-                    // Only inspect assemblies that have a matching .pdb next to them — this cleanly
-                    // filters out third-party NuGet dependencies and gives exact C# line numbers!
-                    var pdb = Path.ChangeExtension(dll, ".pdb");
-                    if (!File.Exists(pdb)) continue;
+                    if (fileName.StartsWith("System.", StringComparison.OrdinalIgnoreCase)
+                        || fileName.StartsWith("Microsoft.", StringComparison.OrdinalIgnoreCase)
+                        || fileName.StartsWith("xunit.", StringComparison.OrdinalIgnoreCase)
+                        || fileName.StartsWith("NuGet.", StringComparison.OrdinalIgnoreCase)
+                        || fileName.StartsWith("Newtonsoft.", StringComparison.OrdinalIgnoreCase)
+                        || fileName.StartsWith("testhost", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
 
-                    var relDll = Path.GetRelativePath(absRoot, dll).Replace('\\', '/');
-                    var isTest = PathFilters.IsTestOrBenchmarkFile(relDll)
-                        || fileName.EndsWith(".Tests.dll", StringComparison.OrdinalIgnoreCase)
-                        || fileName.EndsWith(".Test.dll", StringComparison.OrdinalIgnoreCase)
-                        || fileName.EndsWith(".Benchmarks.dll", StringComparison.OrdinalIgnoreCase);
+                    if (!File.Exists(Path.ChangeExtension(dll, ".pdb"))) continue;
 
+                    var rel = Path.GetRelativePath(absRoot, dll);
+                    var isTest = PathFilters.IsTestOrBenchmarkFile(rel);
                     if (testsOnly && !isTest) continue;
                     if (!includeTests && !testsOnly && isTest) continue;
 
-                    // Deduplicate multi-TFM / Debug+Release outputs by preferring Release over Debug
-                    if (seenAssemblyNames.Add(fileName))
+                    if (seenNames.Add(fileName))
                     {
                         found.Add(dll);
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // ignore unreadable dirs
+                // Ignore unreadable directories.
             }
         }
 
@@ -155,7 +160,6 @@ public static class IlBytecodeAnalyzer
 
         var mdReader = peReader.GetMetadataReader();
 
-        // Try loading adjacent Portable PDB for exact C# file + line mapping
         MetadataReaderProvider? pdbProvider = null;
         MetadataReader? pdbReader = null;
         var pdbPath = Path.ChangeExtension(dllPath, ".pdb");
@@ -168,7 +172,7 @@ public static class IlBytecodeAnalyzer
                 pdbReader = pdbProvider.GetMetadataReader();
             }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
         {
             pdbProvider?.Dispose();
             pdbProvider = null;
@@ -183,11 +187,9 @@ public static class IlBytecodeAnalyzer
             {
                 var typeDef = mdReader.GetTypeDefinition(typeHandle);
                 var typeName = mdReader.GetString(typeDef.Name);
-                var typeNs = mdReader.GetString(typeDef.Namespace);
-                var fullType = string.IsNullOrEmpty(typeNs) ? typeName : $"{typeNs}.{typeName}";
-
-                // Skip compiler-generated top-level static closure holders (we inspect the caller method)
                 if (typeName.StartsWith("<Module>", StringComparison.Ordinal)) continue;
+
+                var fullType = FormatTypeDef(mdReader, typeHandle);
 
                 foreach (var methodHandle in typeDef.GetMethods())
                 {
@@ -200,7 +202,7 @@ public static class IlBytecodeAnalyzer
                     {
                         body = peReader.GetMethodBody(methodDef.RelativeVirtualAddress);
                     }
-                    catch
+                    catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException)
                     {
                         continue;
                     }
@@ -211,19 +213,17 @@ public static class IlBytecodeAnalyzer
                     var instructions = DecodeIl(ilBytes);
                     if (instructions.Count == 0) continue;
 
-                    var loops = FindLoops(instructions);
-                    if (loops.Count == 0) continue;
+                    var loopOffsets = FindNaturalLoopOffsets(instructions);
+                    if (loopOffsets.Count == 0) continue;
 
                     var throwOffsets = FindColdThrowOffsets(instructions, mdReader);
                     var seqPoints = LoadSequencePoints(pdbReader, methodHandle);
-
-                    // Deduplicate per rule per method+line
                     var reported = new HashSet<string>(StringComparer.Ordinal);
 
                     for (var idx = 0; idx < instructions.Count; idx++)
                     {
                         var ins = instructions[idx];
-                        if (!IsInAnyLoop(ins.Offset, loops)) continue;
+                        if (!loopOffsets.Contains(ins.Offset)) continue;
                         if (throwOffsets.Contains(ins.Offset)) continue;
 
                         if (ins.OpCode == OpCodes.Box)
@@ -232,7 +232,6 @@ public static class IlBytecodeAnalyzer
                             if (string.IsNullOrEmpty(boxedType)) continue;
                             if (boxedType.StartsWith("System.Nullable", StringComparison.Ordinal)) continue;
 
-                            // Round 6: box immediately followed by Enum::HasFlag
                             var isEnumHasFlag = false;
                             for (var ahead = idx + 1; ahead < Math.Min(instructions.Count, idx + 5); ahead++)
                             {
@@ -282,7 +281,7 @@ public static class IlBytecodeAnalyzer
                             if (ctorDecl != null && ctorDecl.Contains("DisplayClass", StringComparison.Ordinal))
                             {
                                 var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
-                                var rule = "il-closure-alloc-in-loop";
+                                const string rule = "il-closure-alloc-in-loop";
                                 if (!reported.Add($"{rule}:{line}")) continue;
 
                                 findings.Add(new Finding(
@@ -304,8 +303,7 @@ public static class IlBytecodeAnalyzer
                                     || ctorDecl.StartsWith("System.Predicate`", StringComparison.Ordinal)
                                     || ctorDecl.StartsWith("System.Comparison`", StringComparison.Ordinal)))
                             {
-                                // Skip static-cached compiler delegates (`stsfld <>c::<>9__...`) and DisplayClass closures (owned by il-closure-alloc-in-loop)
-                                var isStaticCached = idx + 1 < instructions.Count && instructions[idx + 1].OpCode == OpCodes.Stsfld
+                                var isStaticCached = (idx + 1 < instructions.Count && instructions[idx + 1].OpCode == OpCodes.Stsfld)
                                     || (idx + 2 < instructions.Count && instructions[idx + 2].OpCode == OpCodes.Stsfld);
                                 var isClosureMethod = idx > 0
                                     && (instructions[idx - 1].OpCode == OpCodes.Ldftn || instructions[idx - 1].OpCode == OpCodes.Ldvirtftn)
@@ -313,7 +311,7 @@ public static class IlBytecodeAnalyzer
                                 if (!isStaticCached && !isClosureMethod)
                                 {
                                     var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
-                                    var rule = "il-delegate-alloc-in-loop";
+                                    const string rule = "il-delegate-alloc-in-loop";
                                     if (!reported.Add($"{rule}:{line}")) continue;
 
                                     findings.Add(new Finding(
@@ -333,12 +331,10 @@ public static class IlBytecodeAnalyzer
                         else if (ins.OpCode == OpCodes.Newarr)
                         {
                             var elemType = ResolveTypeName(mdReader, ins.MetadataToken);
-                            // Check if this looks like a `params` array or temp buffer (next few instructions store elements and pass to call/callvirt)
-                            var isShortLived = LooksLikeParamsOrTempArray(instructions, idx);
-                            if (!isShortLived) continue;
+                            if (!LooksLikeParamsOrTempArray(instructions, idx)) continue;
 
                             var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
-                            var rule = "il-params-array-in-loop";
+                            const string rule = "il-params-array-in-loop";
                             if (!reported.Add($"{rule}:{line}")) continue;
 
                             findings.Add(new Finding(
@@ -360,7 +356,7 @@ public static class IlBytecodeAnalyzer
                                 && callName is "ToList" or "ToArray" or "OrderBy" or "OrderByDescending" or "GroupBy" or "Count")
                             {
                                 var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
-                                var rule = "il-linq-in-loop";
+                                const string rule = "il-linq-in-loop";
                                 if (!reported.Add($"{rule}:{line}")) continue;
 
                                 findings.Add(new Finding(
@@ -378,7 +374,7 @@ public static class IlBytecodeAnalyzer
                             else if (declType == "System.String" && callName == "Concat" && IsAccumulatingStringConcat(instructions, idx))
                             {
                                 var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
-                                var rule = "il-string-concat-in-loop";
+                                const string rule = "il-string-concat-in-loop";
                                 if (!reported.Add($"{rule}:{line}")) continue;
 
                                 findings.Add(new Finding(
@@ -396,7 +392,7 @@ public static class IlBytecodeAnalyzer
                             else if (declType == "System.String" && callName == "Format")
                             {
                                 var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
-                                var rule = "il-string-format-in-loop";
+                                const string rule = "il-string-format-in-loop";
                                 if (!reported.Add($"{rule}:{line}")) continue;
 
                                 findings.Add(new Finding(
@@ -485,15 +481,18 @@ public static class IlBytecodeAnalyzer
             {
                 if (pos >= il.Length) break;
                 var b2 = il[pos++];
-                if (!MultiByteOpCodes.TryGetValue(b2, out op)) break;
+                if (!HasMultiByteOpCode[b2]) break;
+                op = MultiByteOpCodes[b2];
             }
             else
             {
-                if (!SingleByteOpCodes.TryGetValue(b, out op)) break;
+                if (!HasSingleByteOpCode[b]) break;
+                op = SingleByteOpCodes[b];
             }
 
             var token = 0;
             var branchTarget = -1;
+            int[]? switchTargets = null;
 
             switch (op.OperandType)
             {
@@ -547,43 +546,214 @@ public static class IlBytecodeAnalyzer
                     var count = BitConverter.ToInt32(il, pos);
                     pos += 4;
                     if (count < 0 || pos + count * 4 > il.Length) return result;
-                    pos += count * 4;
+                    var baseNext = pos + count * 4;
+                    switchTargets = new int[count];
+                    for (var k = 0; k < count; k++)
+                    {
+                        switchTargets[k] = baseNext + BitConverter.ToInt32(il, pos + k * 4);
+                    }
+                    pos = baseNext;
                     break;
             }
 
             if (pos > il.Length) break;
-            result.Add(new IlInstruction(offset, pos, op, token, branchTarget));
+            result.Add(new IlInstruction(offset, pos, op, token, branchTarget, switchTargets));
         }
 
         return result;
     }
 
-    private static List<(int Start, int End)> FindLoops(List<IlInstruction> instructions)
+    /// <summary>
+    /// Computes exact instruction offsets belonging to natural loops via basic-block CFG construction
+    /// and iterative dominator fixpoint analysis (back-edge u -> h where h dominates u).
+    /// Avoids false loops from non-dominating backward gotos while accurately handling multi-exit loops.
+    /// </summary>
+    public static HashSet<int> FindNaturalLoopOffsets(List<IlInstruction> instructions)
     {
-        var loops = new List<(int Start, int End)>();
+        var loopOffsets = new HashSet<int>();
+        if (instructions.Count == 0) return loopOffsets;
+
+        // Fast bail-out: if there are no branches/switches at all, no loops can exist
+        var hasAnyBackOrSwitch = false;
         foreach (var ins in instructions)
         {
-            if (ins.BranchTarget >= 0 && ins.BranchTarget < ins.Offset)
+            if ((ins.BranchTarget >= 0 && ins.BranchTarget <= ins.Offset) || ins.SwitchTargets != null)
             {
-                loops.Add((ins.BranchTarget, ins.Offset));
+                hasAnyBackOrSwitch = true;
+                break;
             }
         }
-        return loops;
-    }
+        if (!hasAnyBackOrSwitch) return loopOffsets;
 
-    private static bool IsInAnyLoop(int offset, List<(int Start, int End)> loops)
-    {
-        foreach (var (start, end) in loops)
+        // Map IL offset -> instruction index
+        var offsetToIdx = new Dictionary<int, int>(instructions.Count);
+        for (var i = 0; i < instructions.Count; i++) offsetToIdx[instructions[i].Offset] = i;
+
+        // Identify basic-block leaders (instruction indices)
+        var leaderSet = new HashSet<int> { 0 };
+        for (var i = 0; i < instructions.Count; i++)
         {
-            if (offset >= start && offset <= end) return true;
+            var ins = instructions[i];
+            var fc = ins.OpCode.FlowControl;
+            var isTerminator = fc is FlowControl.Branch or FlowControl.Cond_Branch or FlowControl.Return or FlowControl.Throw;
+            if (ins.BranchTarget >= 0 && offsetToIdx.TryGetValue(ins.BranchTarget, out var targetIdx))
+            {
+                leaderSet.Add(targetIdx);
+            }
+            if (ins.SwitchTargets != null)
+            {
+                foreach (var st in ins.SwitchTargets)
+                {
+                    if (offsetToIdx.TryGetValue(st, out var sIdx)) leaderSet.Add(sIdx);
+                }
+            }
+            if (isTerminator && i + 1 < instructions.Count)
+            {
+                leaderSet.Add(i + 1);
+            }
         }
-        return false;
+
+        var leaders = leaderSet.OrderBy(x => x).ToArray();
+        var blockCount = leaders.Length;
+        var instrToBlock = new int[instructions.Count];
+        var blockEnd = new int[blockCount];
+        for (var b = 0; b < blockCount; b++)
+        {
+            var start = leaders[b];
+            var end = b + 1 < blockCount ? leaders[b + 1] - 1 : instructions.Count - 1;
+            blockEnd[b] = end;
+            for (var i = start; i <= end; i++) instrToBlock[i] = b;
+        }
+
+        var succs = new List<int>[blockCount];
+        var preds = new List<int>[blockCount];
+        for (var b = 0; b < blockCount; b++)
+        {
+            succs[b] = new List<int>(2);
+            preds[b] = new List<int>(2);
+        }
+
+        void AddEdge(int from, int to)
+        {
+            if (!succs[from].Contains(to)) succs[from].Add(to);
+            if (!preds[to].Contains(from)) preds[to].Add(from);
+        }
+
+        for (var b = 0; b < blockCount; b++)
+        {
+            var last = instructions[blockEnd[b]];
+            var fc = last.OpCode.FlowControl;
+
+            if (last.BranchTarget >= 0 && offsetToIdx.TryGetValue(last.BranchTarget, out var targetIdx))
+            {
+                AddEdge(b, instrToBlock[targetIdx]);
+            }
+            if (last.SwitchTargets != null)
+            {
+                foreach (var st in last.SwitchTargets)
+                {
+                    if (offsetToIdx.TryGetValue(st, out var sIdx)) AddEdge(b, instrToBlock[sIdx]);
+                }
+            }
+            if (fc is not (FlowControl.Branch or FlowControl.Return or FlowControl.Throw) && b + 1 < blockCount)
+            {
+                AddEdge(b, b + 1);
+            }
+        }
+
+        // Compute reachable blocks from entry block 0
+        var reachable = new bool[blockCount];
+        var bfs = new Queue<int>();
+        reachable[0] = true;
+        bfs.Enqueue(0);
+        while (bfs.Count > 0)
+        {
+            var cur = bfs.Dequeue();
+            foreach (var nxt in succs[cur])
+            {
+                if (!reachable[nxt])
+                {
+                    reachable[nxt] = true;
+                    bfs.Enqueue(nxt);
+                }
+            }
+        }
+
+        // Iterative dominator sets: dom[0] = {0}; dom[b] = {b} U intersect(dom[p] for reachable p in preds[b])
+        var allReachable = new HashSet<int>();
+        for (var b = 0; b < blockCount; b++)
+        {
+            if (reachable[b]) allReachable.Add(b);
+        }
+
+        var dom = new HashSet<int>[blockCount];
+        dom[0] = new HashSet<int> { 0 };
+        for (var b = 1; b < blockCount; b++)
+        {
+            dom[b] = reachable[b] ? new HashSet<int>(allReachable) : new HashSet<int>();
+        }
+
+        var changed = true;
+        var guard = 0;
+        while (changed && guard++ < blockCount * 4 + 16)
+        {
+            changed = false;
+            for (var b = 1; b < blockCount; b++)
+            {
+                if (!reachable[b]) continue;
+                HashSet<int>? inter = null;
+                foreach (var p in preds[b])
+                {
+                    if (!reachable[p]) continue;
+                    if (inter == null) inter = new HashSet<int>(dom[p]);
+                    else inter.IntersectWith(dom[p]);
+                }
+                inter ??= new HashSet<int>();
+                inter.Add(b);
+                if (!inter.SetEquals(dom[b]))
+                {
+                    dom[b] = inter;
+                    changed = true;
+                }
+            }
+        }
+
+        // For every back-edge u -> h where h dominates u, walk predecessors backward to collect natural loop blocks
+        var loopBlocks = new HashSet<int>();
+        var workStack = new Stack<int>();
+        for (var u = 0; u < blockCount; u++)
+        {
+            if (!reachable[u]) continue;
+            foreach (var h in succs[u])
+            {
+                if (!dom[u].Contains(h)) continue;
+                var natLoop = new HashSet<int> { h };
+                if (natLoop.Add(u)) workStack.Push(u);
+                while (workStack.Count > 0)
+                {
+                    var cur = workStack.Pop();
+                    foreach (var p in preds[cur])
+                    {
+                        if (reachable[p] && natLoop.Add(p)) workStack.Push(p);
+                    }
+                }
+                loopBlocks.UnionWith(natLoop);
+            }
+        }
+
+        foreach (var b in loopBlocks)
+        {
+            for (var i = leaders[b]; i <= blockEnd[b]; i++)
+            {
+                loopOffsets.Add(instructions[i].Offset);
+            }
+        }
+
+        return loopOffsets;
     }
 
     private static HashSet<int> FindColdThrowOffsets(List<IlInstruction> instructions, MetadataReader md)
     {
-        // Walk backwards up to 12 instructions before any `throw` opcode (stopping at branches/labels)
-        // so boxing used purely to format an exception message is never flagged.
         var cold = new HashSet<int>();
         for (var i = 0; i < instructions.Count; i++)
         {
@@ -597,7 +767,6 @@ public static class IlBytecodeAnalyzer
             }
         }
 
-        // Also ignore boxing right before a call to String.Format / Exception constructors
         for (var i = 0; i < instructions.Count; i++)
         {
             if (instructions[i].OpCode == OpCodes.Newobj)
@@ -620,9 +789,6 @@ public static class IlBytecodeAnalyzer
 
     private static bool LooksLikeParamsOrTempArray(List<IlInstruction> instructions, int newarrIdx)
     {
-        // Look ahead up to 64 instructions (4 IL ops per element = up to ~15 params elements):
-        // if stored into a field or returned, it escapes the loop;
-        // if followed by stelem.* + call/callvirt, it's a params/temp array allocated per iteration.
         var sawStelem = false;
         var limit = Math.Min(instructions.Count, newarrIdx + 64);
         for (var i = newarrIdx + 1; i < limit; i++)
@@ -641,26 +807,25 @@ public static class IlBytecodeAnalyzer
         return false;
     }
 
-    private static List<(int Offset, string File, int Line)> LoadSequencePoints(
-        MetadataReader? pdbReader,
-        MethodDefinitionHandle methodHandle)
+    private static List<(int Offset, string File, int Line)> LoadSequencePoints(MetadataReader? pdbReader, MethodDefinitionHandle methodHandle)
     {
         var points = new List<(int, string, int)>();
         if (pdbReader == null) return points;
+
         try
         {
             var debugInfo = pdbReader.GetMethodDebugInformation(methodHandle);
             foreach (var sp in debugInfo.GetSequencePoints())
             {
-                if (sp.IsHidden || sp.Document.IsNil) continue;
+                if (sp.IsHidden) continue;
                 var doc = pdbReader.GetDocument(sp.Document);
                 var docName = pdbReader.GetString(doc.Name);
                 points.Add((sp.Offset, docName, sp.StartLine));
             }
         }
-        catch
+        catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException)
         {
-            // ignore malformed PDB entries
+            // Ignore malformed PDB entries cleanly.
         }
         return points;
     }
@@ -676,14 +841,8 @@ public static class IlBytecodeAnalyzer
         var best = seqPoints[0];
         foreach (var sp in seqPoints)
         {
-            if (sp.Offset <= ilOffset)
-            {
-                best = sp;
-            }
-            else
-            {
-                break;
-            }
+            if (sp.Offset <= ilOffset) best = sp;
+            else break;
         }
 
         var file = best.File;
@@ -698,9 +857,9 @@ public static class IlBytecodeAnalyzer
                 }
             }
         }
-        catch
+        catch (ArgumentException)
         {
-            // keep original path
+            // Keep original path on invalid path characters.
         }
 
         return (file.Replace('\\', '/'), Math.Max(1, best.Line));
@@ -708,7 +867,7 @@ public static class IlBytecodeAnalyzer
 
     private static string ResolveTypeName(MetadataReader md, int token)
     {
-        if (token == 0) return "";
+        if (token == 0) return string.Empty;
         try
         {
             var handle = MetadataTokens.EntityHandle(token);
@@ -717,12 +876,12 @@ public static class IlBytecodeAnalyzer
                 HandleKind.TypeDefinition => FormatTypeDef(md, (TypeDefinitionHandle)handle),
                 HandleKind.TypeReference => FormatTypeRef(md, (TypeReferenceHandle)handle),
                 HandleKind.TypeSpecification => FormatTypeSpec(md, (TypeSpecificationHandle)handle),
-                _ => "",
+                _ => string.Empty,
             };
         }
-        catch
+        catch (Exception ex) when (ex is BadImageFormatException or ArgumentException)
         {
-            return "";
+            return string.Empty;
         }
     }
 
@@ -735,7 +894,6 @@ public static class IlBytecodeAnalyzer
             var code = reader.ReadSignatureTypeCode();
             if (code == SignatureTypeCode.GenericTypeInstance)
             {
-                // Skip Class (0x12) or ValueType (0x11) marker
                 _ = reader.ReadByte();
                 var genericHandle = reader.ReadTypeHandle();
                 return genericHandle.Kind switch
@@ -750,9 +908,9 @@ public static class IlBytecodeAnalyzer
                 return "Array";
             }
         }
-        catch
+        catch (BadImageFormatException)
         {
-            // fall back to placeholder on malformed signature
+            // Fall back to placeholder on malformed signature.
         }
         return "GenericType";
     }
@@ -760,16 +918,25 @@ public static class IlBytecodeAnalyzer
     private static string FormatTypeDef(MetadataReader md, TypeDefinitionHandle h)
     {
         var td = md.GetTypeDefinition(h);
-        var ns = md.GetString(td.Namespace);
         var name = md.GetString(td.Name);
+        var declaring = td.GetDeclaringType();
+        if (!declaring.IsNil)
+        {
+            return $"{FormatTypeDef(md, declaring)}+{name}";
+        }
+        var ns = md.GetString(td.Namespace);
         return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
     }
 
     private static string FormatTypeRef(MetadataReader md, TypeReferenceHandle h)
     {
         var tr = md.GetTypeReference(h);
-        var ns = md.GetString(tr.Namespace);
         var name = md.GetString(tr.Name);
+        if (tr.ResolutionScope.Kind == HandleKind.TypeReference)
+        {
+            return $"{FormatTypeRef(md, (TypeReferenceHandle)tr.ResolutionScope)}+{name}";
+        }
+        var ns = md.GetString(tr.Namespace);
         return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
     }
 
@@ -808,9 +975,9 @@ public static class IlBytecodeAnalyzer
                 return (decl, md.GetString(mr.Name));
             }
         }
-        catch
+        catch (Exception ex) when (ex is BadImageFormatException or ArgumentException)
         {
-            // ignore
+            // Ignore malformed tokens.
         }
         return (null, null);
     }

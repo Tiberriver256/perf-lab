@@ -11,11 +11,12 @@ public sealed class ScanOptions
     public List<string> Assemblies { get; set; } = new();
     public bool RunRoslyn { get; set; } = true;
     public bool RunIl { get; set; } = true;
-    public bool RunSymbolic { get; set; } = false;
-    public bool IncludeTests { get; set; } = false;
-    public bool TestsOnly { get; set; } = false;
+    public bool RunSymbolic { get; set; }
+    public bool IncludeTests { get; set; }
+    public bool TestsOnly { get; set; }
     public int SymbolicMaxTargets { get; set; } = 50;
-    public int SymbolicTimeoutMs { get; set; } = 5000;
+    public int SymbolicTimeoutMs { get; set; } = 15000;
+    public bool Verbose { get; set; }
 }
 
 public sealed record Finding(
@@ -65,84 +66,89 @@ public sealed record ScanReport(
 
 public static class PathFilters
 {
-    private static readonly string[] IgnoredDirNames =
-    [
-        ".git",
-        ".vs",
-        ".vscode",
-        ".idea",
-        "bin",
-        "obj",
-        "node_modules",
-        "packages",
-        "artifacts",
-        "TestResults",
-        ".artifacts",
-    ];
+    private static readonly System.Collections.Frozen.FrozenSet<string> IgnoredDirNames =
+        System.Collections.Frozen.FrozenSet.ToFrozenSet(
+        [
+            ".git",
+            ".vs",
+            ".vscode",
+            ".idea",
+            "bin",
+            "obj",
+            "node_modules",
+            "packages",
+            "artifacts",
+            "TestResults",
+            ".artifacts",
+        ],
+        StringComparer.OrdinalIgnoreCase);
 
-    public static bool IsIgnoredDirectory(string dirName)
-    {
-        foreach (var ignored in IgnoredDirNames)
-        {
-            if (dirName.Equals(ignored, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+    public static bool IsIgnoredDirectory(string dirName) => IgnoredDirNames.Contains(dirName);
 
     public static bool IsGeneratedFile(string relPath)
     {
-        return relPath.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
-            || relPath.EndsWith(".g.i.cs", StringComparison.OrdinalIgnoreCase)
-            || relPath.EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase)
-            || relPath.EndsWith(".generated.cs", StringComparison.OrdinalIgnoreCase)
-            || relPath.EndsWith("AssemblyInfo.cs", StringComparison.OrdinalIgnoreCase);
+        var span = relPath.AsSpan();
+        return span.EndsWith(".g.cs".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || span.EndsWith(".g.i.cs".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || span.EndsWith(".Designer.cs".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || span.EndsWith(".generated.cs".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || span.EndsWith("AssemblyInfo.cs".AsSpan(), StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool IsTestOrBenchmarkFile(string relPath)
     {
-        var normalized = relPath.Replace('\\', '/');
-        var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        foreach (var seg in segments)
+        var span = relPath.AsSpan();
+        ReadOnlySpan<char> lastSeg = span;
+        var pos = 0;
+
+        while (pos < span.Length)
         {
-            if (seg.Equals("test", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("tests", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("testing", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("testassets", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("fuzzing", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("stress", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("tools", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("codegenerator", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("benchmark", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("benchmarks", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("benchmarkapps", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("microbenchmarks", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("perf", StringComparison.OrdinalIgnoreCase)
-                || seg.Equals("samples", StringComparison.OrdinalIgnoreCase)
-                || seg.StartsWith("IntegrationTesting", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".Tests", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".Test", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".Testing", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".IntegrationTesting", StringComparison.OrdinalIgnoreCase)
-                || seg.Contains(".IntegrationTesting.", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".UnitTests", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".FunctionalTests", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".IntegrationTests", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".Microbenchmarks", StringComparison.OrdinalIgnoreCase)
-                || seg.EndsWith(".Benchmarks", StringComparison.OrdinalIgnoreCase))
+            while (pos < span.Length && (span[pos] == '/' || span[pos] == '\\')) pos++;
+            if (pos >= span.Length) break;
+
+            var start = pos;
+            while (pos < span.Length && span[pos] != '/' && span[pos] != '\\') pos++;
+            var seg = span[start..pos];
+            lastSeg = seg;
+
+            if (IsTestDirectorySegment(seg))
             {
                 return true;
             }
         }
 
-        var fileName = segments.Length > 0 ? segments[^1] : normalized;
-        return fileName.EndsWith("Tests.cs", StringComparison.OrdinalIgnoreCase)
-            || fileName.EndsWith("Test.cs", StringComparison.OrdinalIgnoreCase)
-            || fileName.EndsWith("Benchmark.cs", StringComparison.OrdinalIgnoreCase)
-            || fileName.EndsWith("Benchmarks.cs", StringComparison.OrdinalIgnoreCase);
+        return lastSeg.EndsWith("Tests.cs".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || lastSeg.EndsWith("Test.cs".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || lastSeg.EndsWith("Benchmark.cs".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || lastSeg.EndsWith("Benchmarks.cs".AsSpan(), StringComparison.OrdinalIgnoreCase);
     }
+
+    private static bool IsTestDirectorySegment(ReadOnlySpan<char> seg) =>
+        seg.Equals("test".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("tests".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("testing".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("testassets".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("fuzzing".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("stress".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("tools".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("codegenerator".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("benchmark".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("benchmarks".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("benchmarkapps".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("microbenchmarks".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("perf".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("samples".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.StartsWith("IntegrationTesting".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".Tests".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".Test".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".Testing".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".IntegrationTesting".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Contains(".IntegrationTesting.".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".UnitTests".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".FunctionalTests".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".IntegrationTests".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".Microbenchmarks".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.EndsWith(".Benchmarks".AsSpan(), StringComparison.OrdinalIgnoreCase);
 
     public static List<string> EnumerateCSharpFiles(string rootDir, List<string> include, bool includeTests, bool testsOnly)
     {
@@ -184,7 +190,7 @@ public static class PathFilters
 
                 foreach (var file in Directory.EnumerateFiles(current, "*.cs"))
                 {
-                    var relPath = Path.GetRelativePath(absRoot, file).Replace('\\', '/');
+                    var relPath = Path.GetRelativePath(absRoot, file);
                     if (IsGeneratedFile(relPath)) continue;
 
                     var isTest = IsTestOrBenchmarkFile(relPath);
@@ -194,7 +200,7 @@ public static class PathFilters
                     results.Add(file);
                 }
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Skip unreadable directories safely.
             }

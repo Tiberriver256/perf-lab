@@ -1,6 +1,8 @@
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 
@@ -8,8 +10,9 @@ namespace PerfLab.DotNet.Symbolic;
 
 /// <summary>
 /// Compiled reflection + scaling/allocation profiler for .NET assemblies and standalone C# sources.
-/// Synthesizes scaled inputs (N = 16, 64, 256), warms up the JIT, and fits log-log scaling exponents
-/// for BOTH wall-clock CPU (alpha_cpu) AND exact per-thread managed allocations
+/// Runs external target assemblies inside a short-lived isolated child worker process with a hard
+/// wall-clock timeout so target `.cctor` bugs, infinite loops, or native crashes cannot destabilize the CLI.
+/// Fits log-log scaling exponents for BOTH wall-clock CPU (alpha_cpu) AND exact per-thread managed allocations
 /// via GC.GetAllocatedBytesForCurrentThread() (alpha_alloc).
 /// </summary>
 public static class DotNetSymbolicProfiler
@@ -17,6 +20,8 @@ public static class DotNetSymbolicProfiler
     public const string ToolId = "dotnet-symbolic";
 
     private static readonly int[] ScaleSizes = [16, 64, 256];
+
+    private static readonly Lazy<ImmutableArray<MetadataReference>> CachedTpaReferences = new(BuildTrustedPlatformReferences);
 
     private sealed class CollectibleLoadContext(string baseDir) : AssemblyLoadContext(isCollectible: true)
     {
@@ -31,7 +36,71 @@ public static class DotNetSymbolicProfiler
         }
     }
 
+    /// <summary>
+    /// Profiles a compiled assembly inside an isolated child worker process with a hard timeout.
+    /// Falls back safely to an empty result if the worker crashes or times out.
+    /// </summary>
     public static (List<Finding> Findings, List<SymbolicTargetReport> Targets) ProfileAssembly(
+        string dllPath,
+        string rootDir,
+        int maxTargets = 50,
+        int timeoutMs = 15000)
+    {
+        if (!File.Exists(dllPath)) return (new List<Finding>(), new List<SymbolicTargetReport>());
+
+        var selfDll = typeof(DotNetSymbolicProfiler).Assembly.Location;
+        if (string.IsNullOrEmpty(selfDll) || !File.Exists(selfDll))
+        {
+            return ProfileAssemblyInProcess(dllPath, rootDir, maxTargets);
+        }
+
+        try
+        {
+            var psi = new ProcessStartInfo("dotnet")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            psi.ArgumentList.Add(selfDll);
+            psi.ArgumentList.Add("--symbolic-worker");
+            psi.ArgumentList.Add(Path.GetFullPath(dllPath));
+            psi.ArgumentList.Add(Path.GetFullPath(rootDir));
+            psi.ArgumentList.Add(maxTargets.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+            using var proc = Process.Start(psi);
+            if (proc == null) return (new List<Finding>(), new List<SymbolicTargetReport>());
+
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                return (new List<Finding>(), new List<SymbolicTargetReport>());
+            }
+
+            var stdout = stdoutTask.GetAwaiter().GetResult().Trim();
+            _ = stderrTask.GetAwaiter().GetResult();
+
+            if (proc.ExitCode != 0 || string.IsNullOrEmpty(stdout))
+            {
+                return (new List<Finding>(), new List<SymbolicTargetReport>());
+            }
+
+            var parsed = JsonSerializer.Deserialize(stdout, PerfLabJsonContext.Default.SymbolicWorkerResult);
+            return parsed != null
+                ? (parsed.Findings, parsed.Targets)
+                : (new List<Finding>(), new List<SymbolicTargetReport>());
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException or System.ComponentModel.Win32Exception)
+        {
+            return (new List<Finding>(), new List<SymbolicTargetReport>());
+        }
+    }
+
+    public static (List<Finding> Findings, List<SymbolicTargetReport> Targets) ProfileAssemblyInProcess(
         string dllPath,
         string rootDir,
         int maxTargets = 50)
@@ -49,7 +118,7 @@ public static class DotNetSymbolicProfiler
             var asm = alc.LoadFromAssemblyPath(absDll);
             ProfileLoadedAssembly(asm, relDll, findings, targets, maxTargets);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or BadImageFormatException or FileLoadException or ReflectionTypeLoadException)
         {
             // Assembly may require runtime hosts or native deps not present in standalone load.
         }
@@ -78,11 +147,10 @@ public static class DotNetSymbolicProfiler
             path: relPath,
             encoding: System.Text.Encoding.UTF8);
 
-        var refs = GetTrustedPlatformReferences();
         var compilation = CSharpCompilation.Create(
             assemblyName: $"PerfLabDynamic_{Guid.NewGuid():N}",
             syntaxTrees: [tree],
-            references: refs,
+            references: CachedTpaReferences.Value,
             options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Release));
 
         using var peStream = new MemoryStream();
@@ -111,9 +179,9 @@ public static class DotNetSymbolicProfiler
         return (findings, targets, peBytes, pdbBytes);
     }
 
-    private static List<MetadataReference> GetTrustedPlatformReferences()
+    private static ImmutableArray<MetadataReference> BuildTrustedPlatformReferences()
     {
-        var refs = new List<MetadataReference>();
+        var builder = ImmutableArray.CreateBuilder<MetadataReference>();
         var tpa = AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string;
         if (!string.IsNullOrEmpty(tpa))
         {
@@ -121,11 +189,11 @@ public static class DotNetSymbolicProfiler
             {
                 if (File.Exists(p))
                 {
-                    refs.Add(MetadataReference.CreateFromFile(p));
+                    builder.Add(MetadataReference.CreateFromFile(p));
                 }
             }
         }
-        return refs;
+        return builder.ToImmutable();
     }
 
     private static void ProfileLoadedAssembly(

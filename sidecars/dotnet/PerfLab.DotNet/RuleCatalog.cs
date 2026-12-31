@@ -1,0 +1,94 @@
+using System.Collections.Frozen;
+using System.Text.Json.Serialization;
+
+namespace PerfLab.DotNet;
+
+public sealed record RuleDescriptor(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("tool")] string Tool,
+    [property: JsonPropertyName("category")] string Category,
+    [property: JsonPropertyName("defaultSeverity")] string DefaultSeverity,
+    [property: JsonPropertyName("title")] string Title
+);
+
+/// <summary>
+/// Central registry of all 60 .NET sidecar performance rules (49 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
+/// </summary>
+public static class RuleCatalog
+{
+    public static IReadOnlyList<RuleDescriptor> All { get; } =
+    [
+        // Core Roslyn AST rules (15)
+        new("cs-get-custom-attributes-any", "dotnet-roslyn", "reflection", "high", "GetCustomAttributes().Any() over-instantiates attributes"),
+        new("cs-string-concat-in-loop", "dotnet-roslyn", "allocations", "high", "String concatenation (+=) across loop iterations causes O(N^2) copies"),
+        new("cs-to-array-for-iteration", "dotnet-roslyn", "allocations", "medium", "Unnecessary .ToArray()/.ToList() copy solely for foreach iteration"),
+        new("cs-regex-new-in-loop", "dotnet-roslyn", "regex", "high", "Instantiating new Regex() inside a loop"),
+        new("cs-arraypool-rent-without-return", "dotnet-roslyn", "pooling", "high", "ArrayPool/MemoryPool Rent() without matching Return()"),
+        new("cs-linq-count-gt-zero", "dotnet-roslyn", "linq", "medium", "Using LINQ .Count() > 0 instead of .Any() or .Count property"),
+        new("cs-tolower-compare", "dotnet-roslyn", "strings", "medium", "Case-insensitive comparison via .ToLower()/.ToUpper()"),
+        new("cs-sync-over-async", "dotnet-roslyn", "async", "critical", "Blocking .Result/.Wait() inside an async method"),
+        new("cs-concurrent-dict-closure-alloc", "dotnet-roslyn", "concurrency", "medium", "2-arg ConcurrentDictionary.GetOrAdd with capturing lambda"),
+        new("cs-materialize-before-filter", "dotnet-roslyn", "linq", "high", "Materializing .ToList()/.ToArray() before .Where()/.Take()"),
+        new("cs-linq-sort-in-loop", "dotnet-roslyn", "linq", "high", "LINQ .OrderBy()/.GroupBy() inside a loop"),
+        new("cs-linq-any-contains-linear", "dotnet-roslyn", "collections", "high", "Nested .Any(x => list.Contains(x)) O(N*M) scan"),
+        new("cs-new-httpclient-in-method", "dotnet-roslyn", "networking", "high", "Per-call new HttpClient() causes socket exhaustion"),
+        new("cs-new-buffer-in-loop", "dotnet-roslyn", "allocations", "high", "Allocating new byte[]/char[] buffer inside a loop"),
+        new("cs-reflection-in-loop", "dotnet-roslyn", "reflection", "high", "Reflection metadata lookup inside a loop"),
+
+        // Deep Roslyn AST rules (19)
+        new("cs-concurrent-dict-count-emptiness", "dotnet-roslyn", "concurrency", "high", "ConcurrentDictionary.Count emptiness check acquires all bucket locks"),
+        new("cs-concurrent-dict-addorupdate-closure", "dotnet-roslyn", "concurrency", "medium", "3-arg ConcurrentDictionary.AddOrUpdate with capturing lambdas"),
+        new("cs-dict-containskey-then-index", "dotnet-roslyn", "collections", "medium", "Dictionary.ContainsKey(k) followed by dict[k] double hash lookup"),
+        new("cs-tcs-sync-continuations", "dotnet-roslyn", "async", "high", "TaskCompletionSource missing TaskCreationOptions.RunContinuationsAsynchronously"),
+        new("cs-split-to-array", "dotnet-roslyn", "strings", "high", "Redundant .Split(...).ToArray() copying an existing string[]"),
+        new("cs-substring-before-compare", "dotnet-roslyn", "strings", "medium", "Allocating .Substring(...) before comparison instead of AsSpan()"),
+        new("cs-trim-before-empty-check", "dotnet-roslyn", "strings", "medium", "Allocating .Trim() just to test emptiness instead of IsNullOrWhiteSpace"),
+        new("cs-stringbuilder-append-concat", "dotnet-roslyn", "strings", "medium", "StringBuilder.Append(a + b) allocates an intermediate string"),
+        new("cs-new-empty-array", "dotnet-roslyn", "allocations", "medium", "new T[0] allocates a zero-length array instead of Array.Empty<T>()"),
+        new("cs-linq-where-then-terminal", "dotnet-roslyn", "linq", "medium", ".Where(pred).FirstOrDefault()/.Any() allocates WhereEnumerableIterator"),
+        new("cs-stringbuilder-append-format-call", "dotnet-roslyn", "strings", "medium", "StringBuilder.Append(string.Format(...)) allocates intermediate string"),
+        new("cs-list-contains-in-loop", "dotnet-roslyn", "collections", "high", "List/array .Contains() inside a loop causes O(N*M) linear scan"),
+        new("cs-async-passthrough-state-machine", "dotnet-roslyn", "async", "medium", "Single-await async passthrough method emits unnecessary state machine"),
+        new("cs-memorystream-in-loop", "dotnet-roslyn", "streams", "high", "Allocating new MemoryStream() inside a loop"),
+        new("cs-cts-without-dispose", "dotnet-roslyn", "disposables", "high", "Linked/timeout CancellationTokenSource not disposed via using/Dispose"),
+        new("cs-string-split-in-loop", "dotnet-roslyn", "strings", "high", "Calling string.Split(...) inside a loop allocates string[] per iteration"),
+        new("cs-json-serializer-options-new", "dotnet-roslyn", "serialization", "high", "Per-call new JsonSerializerOptions() bypasses STJ metadata cache"),
+        new("cs-regex-static-in-loop", "dotnet-roslyn", "regex", "high", "Static Regex.* call inside a loop thrashes global 15-entry Regex cache"),
+        new("cs-enum-getvalues-or-name-in-loop", "dotnet-roslyn", "reflection", "high", "Enum.GetValues/GetNames/GetName inside a loop"),
+
+        // Ecosystem Roslyn AST rules (15)
+        new("cs-stringbuilder-append-tostring-in-loop", "dotnet-roslyn", "strings", "medium", "StringBuilder.Append(x.ToString(fmt)) allocates intermediate formatted string"),
+        new("cs-parse-substring-or-span-tostring", "dotnet-roslyn", "strings", "medium", "Primitive.Parse(s.Substring/span.ToString) allocates throwaway string"),
+        new("cs-encoding-getbytes-in-loop", "dotnet-roslyn", "strings", "high", "Encoding.*.GetBytes(string) inside a loop allocates byte[] per iteration"),
+        new("cs-string-concat-with-substring", "dotnet-roslyn", "strings", "medium", "string.Concat with .Substring() instead of .AsSpan()"),
+        new("cs-ctr-register-without-dispose", "dotnet-roslyn", "disposables", "high", "Discarded CancellationToken.Register() leaks callback closure"),
+        new("cs-valuetask-multiple-await", "dotnet-roslyn", "async", "critical", "Awaiting the same ValueTask more than once without .Preserve()"),
+        new("cs-lock-over-sync-wait", "dotnet-roslyn", "concurrency", "critical", "Blocking .Result/.Wait()/.GetAwaiter().GetResult() while holding a lock"),
+        new("cs-linq-select-toarray-on-split", "dotnet-roslyn", "strings", "medium", ".Split(...).Select(...).ToArray() allocates iterator + duplicate array"),
+        new("cs-ef-savechanges-in-loop", "dotnet-roslyn", "efcore", "critical", "Unbatched SaveChanges/SaveChangesAsync inside a loop (N+1 writes)"),
+        new("cs-ef-query-in-loop", "dotnet-roslyn", "efcore", "critical", "Unbatched EF Core async query inside a loop (N+1 round-trips)"),
+        new("cs-sync-file-io-in-async", "dotnet-roslyn", "io", "medium", "Blocking File.ReadAll*/WriteAll* inside an async method"),
+        new("cs-service-provider-resolve-in-loop", "dotnet-roslyn", "di", "high", "IServiceProvider.GetService/GetRequiredService inside a loop"),
+        new("cs-await-task-run-in-loop", "dotnet-roslyn", "async", "high", "await Task.Run(...) inside a loop serializes thread-pool hops"),
+        new("cs-linq-alloc-in-ui-hot-path", "dotnet-roslyn", "ui", "high", "Uncached LINQ materialization/sorting inside UI render/layout hot paths"),
+        new("cs-datetime-now-in-loop", "dotnet-roslyn", "time", "medium", "DateTime.Now/DateTimeOffset.Now timezone lookup inside a loop"),
+
+        // ECMA-335 IL bytecode rules (9)
+        new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
+        new("il-boxed-enumerator-in-loop", "dotnet-il", "il-allocations", "high", "IL box of a value-type Enumerator inside a natural loop"),
+        new("il-enum-hasflag-boxing", "dotnet-il", "il-allocations", "high", "IL box before Enum.HasFlag inside a natural loop"),
+        new("il-closure-alloc-in-loop", "dotnet-il", "il-allocations", "high", "IL newobj DisplayClass closure allocation inside a natural loop"),
+        new("il-delegate-alloc-in-loop", "dotnet-il", "il-allocations", "high", "IL newobj delegate allocation inside a natural loop"),
+        new("il-params-array-in-loop", "dotnet-il", "il-allocations", "medium", "IL temporary/params newarr allocation inside a natural loop"),
+        new("il-linq-in-loop", "dotnet-il", "il-linq", "high", "IL Enumerable materialization/sort call inside a natural loop"),
+        new("il-string-concat-in-loop", "dotnet-il", "il-strings", "high", "Self-accumulating IL String::Concat inside a natural loop"),
+        new("il-string-format-in-loop", "dotnet-il", "il-strings", "high", "IL String::Format allocation inside a natural loop"),
+
+        // Compiled reflection + GC allocation scaling rules (2)
+        new("dotnet-symbolic-superlinear-cpu", "dotnet-symbolic", "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),
+        new("dotnet-symbolic-superlinear-alloc", "dotnet-symbolic", "scaling", "critical", "Measured managed heap allocation scaling exponent alpha_alloc >= 1.75 (superlinear)"),
+    ];
+
+    public static FrozenDictionary<string, RuleDescriptor> ById { get; } =
+        All.ToFrozenDictionary(r => r.Id, StringComparer.Ordinal);
+}

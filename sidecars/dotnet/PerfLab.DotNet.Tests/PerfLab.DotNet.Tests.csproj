@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\PerfLab.DotNet\PerfLab.DotNet.csproj" />
+    <ProjectReference Include="..\PerfLab.DotNet.Analyzer\PerfLab.DotNet.Analyzer.csproj" />
   </ItemGroup>
 
 </Project>

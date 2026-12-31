@@ -9,7 +9,11 @@
     <LangVersion>12</LangVersion>
     <AssemblyName>perf-lab-dotnet</AssemblyName>
     <RootNamespace>PerfLab.DotNet</RootNamespace>
-    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <NoWarn>$(NoWarn);CA1848;CA1303;CA2007</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>

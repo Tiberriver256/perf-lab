@@ -1,0 +1,262 @@
+using System.Collections.Immutable;
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
+using PerfLab.DotNet.Analyzer;
+using PerfLab.DotNet.Analyzers;
+using PerfLab.DotNet.IlAnalyzers;
+using PerfLab.DotNet.Symbolic;
+using Xunit;
+
+namespace PerfLab.DotNet.Tests;
+
+public class ArchitectureAndSemanticTests
+{
+    [Fact]
+    public void RuleCatalog_ContainsAll60UniqueRules_AndSerializesViaSourceGenContext()
+    {
+        Assert.Equal(60, RuleCatalog.All.Count);
+        Assert.Equal(60, RuleCatalog.ById.Count);
+        Assert.Equal(49, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(9, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
+        Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
+
+        var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
+        var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
+        Assert.NotNull(roundTrip);
+        Assert.Equal(60, roundTrip!.Count);
+    }
+
+    [Fact]
+    public void SuppressionMap_RespectsInlineIgnore_DisableNextLine_AndPragmaDisableRestore()
+    {
+        var code = """
+        using System;
+        using System.Text;
+        using System.Threading.Tasks;
+
+        public class SuppressedSample {
+            public string Run(string[] parts) {
+                var sb = new StringBuilder();
+                // perf-lab-disable-next-line cs-stringbuilder-append-concat
+                sb.Append(parts[0] + "!");
+                var a = new int[0]; // perf-lab-ignore cs-new-empty-array
+
+        #pragma warning disable cs-tcs-sync-continuations
+                var tcs1 = new TaskCompletionSource<int>();
+        #pragma warning restore cs-tcs-sync-continuations
+
+                // Unsuppressed finding must still fire!
+                var tcs2 = new TaskCompletionSource<int>();
+                return sb.ToString() + a.Length + tcs1.Task.Id + tcs2.Task.Id;
+            }
+        }
+        """;
+
+        var hits = RoslynSyntaxAnalyzer.AnalyzeSource(code, "SuppressedSample.cs");
+        Assert.DoesNotContain(hits, h => h.Rule == "cs-stringbuilder-append-concat");
+        Assert.DoesNotContain(hits, h => h.Rule == "cs-new-empty-array");
+        var tcsHits = hits.Where(h => h.Rule == "cs-tcs-sync-continuations").ToList();
+        Assert.Single(tcsHits);
+        Assert.Equal(17, tcsHits[0].Line);
+    }
+
+    [Fact]
+    public void CliApplication_ParseArgs_ParsesAllFlagsCorrectly()
+    {
+        var opts = CliApplication.ParseArgs(
+            ["scan", "/repo/path", "--include", "src,lib", "--only", "dotnet-roslyn,dotnet-il", "--skip", "dotnet-symbolic", "--assembly", "a.dll", "--symbolic-max", "25", "--symbolic-timeout", "8000", "--verbose", "--list-rules"],
+            out var showVersion,
+            out var showList,
+            out var showRules,
+            out var showHelp);
+
+        Assert.False(showVersion);
+        Assert.False(showList);
+        Assert.True(showRules);
+        Assert.False(showHelp);
+        Assert.Equal("/repo/path", opts.RootDir);
+        Assert.Equal(["src", "lib"], opts.Include);
+        Assert.Contains("dotnet-roslyn", opts.Only);
+        Assert.Contains("dotnet-il", opts.Only);
+        Assert.Contains("dotnet-symbolic", opts.Skip);
+        Assert.Equal(["a.dll"], opts.Assemblies);
+        Assert.Equal(25, opts.SymbolicMaxTargets);
+        Assert.Equal(8000, opts.SymbolicTimeoutMs);
+        Assert.True(opts.Verbose);
+    }
+
+    [Fact]
+    public void RoslynSyntaxAnalyzer_HandlesMalformedCSharpWithoutThrowing()
+    {
+        var broken = "public class Broken { void M( { if (true) var x = ; }";
+        var hits = RoslynSyntaxAnalyzer.AnalyzeSource(broken, "Broken.cs");
+        Assert.NotNull(hits);
+    }
+
+    [Fact]
+    public void DotNetSymbolicProfiler_IsolatedChildWorker_ProfilesCompiledAssemblySafely()
+    {
+        var src = """
+        public static class IsolatedTarget {
+            public static string QuadraticConcat(int n) {
+                string s = "";
+                for (int i = 0; i < n; i++) s += "x";
+                return s;
+            }
+        }
+        """;
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"perflab-worker-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var csPath = Path.Combine(tempDir, "IsolatedTarget.cs");
+            File.WriteAllText(csPath, src);
+            var (_, _, peBytes, pdbBytes) = DotNetSymbolicProfiler.CompileAndProfileSource(src, csPath, maxTargets: 0);
+            Assert.NotNull(peBytes);
+
+            var dllPath = Path.Combine(tempDir, "IsolatedTarget.dll");
+            File.WriteAllBytes(dllPath, peBytes!);
+            if (pdbBytes != null) File.WriteAllBytes(Path.ChangeExtension(dllPath, ".pdb"), pdbBytes);
+
+            // Runs in a real isolated child `dotnet perf-lab-dotnet.dll --symbolic-worker` process!
+            var (findings, targets) = DotNetSymbolicProfiler.ProfileAssembly(dllPath, tempDir, maxTargets: 10, timeoutMs: 15000);
+            Assert.NotEmpty(targets);
+            Assert.Contains(findings, f => f.Rule == "dotnet-symbolic-superlinear-alloc" && f.Fn.Contains("QuadraticConcat"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_DetectsThroughVarAndTypeAliases_WithZeroFalsePositives()
+    {
+        var bad = """
+        using System;
+        using System.Collections.Concurrent;
+        using System.Collections.Generic;
+        using System.Globalization;
+        using System.IO;
+        using System.Linq;
+        using System.Text;
+        using System.Text.Json;
+        using System.Text.RegularExpressions;
+        using System.Threading.Tasks;
+        using MyCache = System.Collections.Concurrent.ConcurrentDictionary<string, int>;
+        using MyList = System.Collections.Generic.List<string>;
+
+        public class SemanticBad {
+            private static MyCache GetCache() => new();
+            private static MyList GetList() => new();
+            private static StringBuilder GetOut() => new();
+
+            public async Task<int> RunAsync(string[] items, IServiceProvider provider) {
+                // Hidden behind `var` + type alias + helper return type (syntax-only cannot see these!)
+                var c = GetCache();
+                var empty = c.Count == 0;
+                var tcs = new TaskCompletionSource<int>();
+                var opts = new JsonSerializerOptions();
+                var output = GetOut();
+                output.Append(items[0] + ":");
+                output.Append(items.Length.ToString("D", CultureInfo.InvariantCulture));
+                var parts = items[0].Split(',').ToArray();
+                var txt = File.ReadAllText("a.txt");
+
+                var hiddenList = GetList();
+                int hits = 0;
+                foreach (var item in items) {
+                    if (hiddenList.Contains(item)) hits++;
+                    var bytes = Encoding.UTF8.GetBytes(item);
+                    using var ms = new MemoryStream();
+                    _ = Regex.IsMatch(item, "^a+$");
+                    _ = provider.GetService(typeof(string));
+                    hits += bytes.Length + (int)ms.Length + DateTime.Now.Second;
+                }
+                return hits + (empty ? 1 : 0) + tcs.Task.Id + opts.MaxDepth + parts.Length + txt.Length;
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet(StringComparer.Ordinal);
+        Assert.Contains("PLAB001", ids);
+        Assert.Contains("PLAB002", ids);
+        Assert.Contains("PLAB003", ids);
+        Assert.Contains("PLAB004", ids);
+        Assert.Contains("PLAB005", ids);
+        Assert.Contains("PLAB006", ids);
+        Assert.Contains("PLAB007", ids);
+        Assert.Contains("PLAB008", ids);
+        Assert.Contains("PLAB009", ids);
+        Assert.Contains("PLAB010", ids);
+        Assert.Contains("PLAB011", ids);
+        Assert.Contains("PLAB012", ids);
+
+        var good = """
+        using System;
+        using System.Collections.Concurrent;
+        using System.Collections.Generic;
+        using System.Globalization;
+        using System.IO;
+        using System.Text;
+        using System.Text.Json;
+        using System.Text.RegularExpressions;
+        using System.Threading.Tasks;
+
+        public class SemanticGood {
+            private static readonly JsonSerializerOptions SharedOpts = new();
+            private static readonly Regex Pattern = new("^a+$", RegexOptions.Compiled);
+
+            public async Task<int> RunAsync(string[] items, HashSet<string> set, IServiceProvider provider) {
+                var c = new ConcurrentDictionary<string, int>();
+                var empty = c.IsEmpty;
+                var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var output = new StringBuilder();
+                output.Append(items[0]).Append(':');
+                output.Append(CultureInfo.InvariantCulture, $"{items.Length:D}");
+                var parts = items[0].Split(',');
+                var txt = await File.ReadAllTextAsync("a.txt");
+                var svc = provider.GetService(typeof(string));
+                using var ms = new MemoryStream();
+                Span<byte> buf = stackalloc byte[128];
+                var now = DateTime.UtcNow;
+
+                int hits = 0;
+                foreach (var item in items) {
+                    if (set.Contains(item)) hits++;
+                    hits += Encoding.UTF8.GetBytes(item, buf);
+                    ms.SetLength(0);
+                    _ = Pattern.IsMatch(item);
+                }
+                return hits + (empty ? 1 : 0) + tcs.Task.Id + SharedOpts.MaxDepth + parts.Length + txt.Length + now.Second + (svc != null ? 1 : 0);
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    private static async Task<ImmutableArray<Diagnostic>> RunSemanticAnalyzerAsync(string source)
+    {
+        var tree = CSharpSyntaxTree.ParseText(source, CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview));
+        var tpa = (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Where(File.Exists)
+            .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))
+            .ToArray();
+
+        var compilation = CSharpCompilation.Create(
+            "SemanticTest",
+            [tree],
+            tpa,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+        var withAnalyzers = compilation.WithAnalyzers([new PerfLabDiagnosticAnalyzer()]);
+        return await withAnalyzers.GetAnalyzerDiagnosticsAsync();
+    }
+}
