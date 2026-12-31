@@ -9,16 +9,16 @@
 The .NET stack lives under [`sidecars/dotnet/`](../sidecars/dotnet) and consists of three projects in [`PerfLab.DotNet.slnx`](../sidecars/dotnet/PerfLab.DotNet.slnx):
 
 1. **`PerfLab.DotNet`** — Standalone CLI sidecar invoked on demand by [`packages/cli/src/dotnet-bridge.mjs`](../packages/cli/src/dotnet-bridge.mjs) when `.sln`, `.slnx`, `.csproj`, `.cs`, or `Directory.Build.props` markers are detected. Streams JSON findings into the unified `perf-lab` text, Markdown, JSON, and SARIF reports.
-2. **`PerfLab.DotNet.Analyzer`** — First-class **Roslyn `DiagnosticAnalyzer`** (`PLAB001`–`PLAB078`, 78 semantic rules) for live IDE squiggles in Visual Studio, Rider, VS Code, and `dotnet build` enforcement.
+2. **`PerfLab.DotNet.Analyzer`** — First-class **Roslyn `DiagnosticAnalyzer`** (`PLAB001`–`PLAB084`, 84 semantic rules) for live IDE squiggles in Visual Studio, Rider, VS Code, and `dotnet build` enforcement.
 3. **`PerfLab.DotNet.Tests`** — Comprehensive xUnit test suite covering every Roslyn AST rule, IL bytecode rule, symbolic scaling profiler, and semantic IDE analyzer.
 
 ```mermaid
 flowchart LR
     CLI["perf-lab CLI<br/>(dotnet-bridge.mjs)"] -->|auto-detects .sln / .csproj / .cs| SIDECAR["PerfLab.DotNet Sidecar"]
-    SIDECAR --> ROS["dotnet-roslyn<br/>153 zero-build AST rules<br/>(parallel CSharpSyntaxTree)"]
-    SIDECAR --> IL["dotnet-il<br/>16 zero-exec ECMA-335 IL rules<br/>(PEReader + Portable PDB)"]
+    SIDECAR --> ROS["dotnet-roslyn<br/>161 zero-build AST rules<br/>(parallel CSharpSyntaxTree)"]
+    SIDECAR --> IL["dotnet-il<br/>20 zero-exec ECMA-335 IL rules<br/>(PEReader + Portable PDB)"]
     SIDECAR --> SYM["dotnet-symbolic<br/>2 CPU α & GC α_alloc rules<br/>(GC.GetAllocatedBytesForCurrentThread)"]
-    IDE["Visual Studio / Rider / dotnet build"] --> ANA["PerfLab.DotNet.Analyzer<br/>78 semantic IDE rules<br/>(PLAB001–PLAB078)"]
+    IDE["Visual Studio / Rider / dotnet build"] --> ANA["PerfLab.DotNet.Analyzer<br/>84 semantic IDE rules<br/>(PLAB001–PLAB084)"]
 ```
 
 ---
@@ -56,11 +56,11 @@ PERF_LAB_DOTNET_BIN=/path/to/perf-lab-dotnet perf-lab /path/to/dotnet-repo --onl
 
 ---
 
-## Complete .NET Rule Catalog (171 CLI Rules)
+## Complete .NET Rule Catalog (183 CLI Rules)
 
-All 171 rules are registered centrally in [`sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs`](../sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs) and have been cross-vetted across **157+ .NET repositories**.
+All 183 rules are registered centrally in [`sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs`](../sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs) and have been cross-vetted across **170+ .NET repositories**.
 
-### 1. `dotnet-roslyn` — 153 Zero-Build Roslyn AST Rules
+### 1. `dotnet-roslyn` — 161 Zero-Build Roslyn AST Rules
 
 Runs `CSharpSyntaxTree.ParseText` in parallel across CPU cores with **zero `dotnet build` or NuGet restore required**.
 
@@ -265,9 +265,20 @@ Runs `CSharpSyntaxTree.ParseText` in parallel across CPU cores with **zero `dotn
 - `cs-linq-take-one-then-first` — `.Take(1).FirstOrDefault()` / `.First()` allocates a needless `TakeIterator` wrapper
 - `cs-memorystream-toarray-length` — `ms.ToArray().Length` copies the entire byte buffer just to read `ms.Length`
 
+#### Dictionary `TryAdd`, HttpClient Streaming, Stream Flushes & Legacy Collections (8 rules)
+
+- `cs-dictionary-containskey-then-add` — `if (!dict.ContainsKey(k)) dict.Add(k, v)` performs two hash lookups instead of single-lookup `dict.TryAdd(k, v)`
+- `cs-httpclient-getasync-without-completionoption` — `HttpClient.GetAsync`/`SendAsync` without `HttpCompletionOption.ResponseHeadersRead` double-buffers the HTTP body before `ReadAsStreamAsync()`
+- `cs-non-generic-collection-alloc` — Legacy non-generic `new ArrayList()` / `new Hashtable()` boxes value types instead of generic `List<T>` / `Dictionary<TKey, TValue>`
+- `cs-stream-flush-in-loop` — Unconditional `Stream`/`StreamWriter.Flush()`/`FlushAsync()` on every loop iteration defeats internal buffering
+- `cs-linq-select-then-select` — Inline chained `.Select(f).Select(g)` allocates two nested `SelectEnumerableIterator` state machines
+- `cs-task-factory-startnew-async` — `Task.Factory.StartNew(async () => ...)` without `.Unwrap()` returns nested `Task<Task>` and allocates redundant wrappers
+- `cs-file-readalltext-then-split-lines` — `File.ReadAllText(path).Split('\n')` allocates the full file string plus a `string[]` instead of lazy `File.ReadLines(path)`
+- `cs-string-substring-then-startswith` — `s.Substring(...).StartsWith`/`EndsWith`/`Contains` allocates a throwaway string instead of `s.AsSpan(...)`
+
 ---
 
-### 2. `dotnet-il` — 16 Zero-Execution ECMA-335 IL Bytecode Rules
+### 2. `dotnet-il` — 20 Zero-Execution ECMA-335 IL Bytecode Rules
 
 Reads compiled `.dll` assemblies directly with `System.Reflection.Metadata` + `PEReader` (and maps findings back to C# `file:line` via Portable PDBs) **without executing target code**:
 
@@ -287,6 +298,10 @@ Reads compiled `.dll` assemblies directly with `System.Reflection.Metadata` + `P
 - `il-string-split-in-loop` — `callvirt System.String::Split` inside a natural loop allocates `string[]` per iteration
 - `il-collection-newobj-in-loop` — `newobj List<T>`/`Dictionary<K,V>`/`HashSet<T>` inside a natural loop allocates per iteration
 - `il-sync-wait-in-async-state-machine` (**critical**) — Blocking `Task::Wait`/`get_Result` or `Thread::Sleep` inside a compiled `IAsyncStateMachine.MoveNext()`
+- `il-xmlserializer-newobj-leak` (**critical**) — `newobj XmlSerializer::.ctor` with non-cached constructor signature emits and leaks a dynamic assembly per call
+- `il-cultureinfo-newobj-in-loop` — `newobj CultureInfo::.ctor` inside a natural loop allocates and resolves culture tables per iteration
+- `il-stopwatch-startnew-in-loop` — `call Stopwatch::StartNew` inside a natural loop allocates a `Stopwatch` object per iteration
+- `il-string-replace-string-in-loop` — `callvirt String::Replace(string, ...)` inside a natural loop allocates intermediate strings per iteration
 
 ---
 
@@ -301,7 +316,7 @@ Opt-in via `--dotnet-symbolic`. Invokes pure/testable public methods across scal
 
 ## Roslyn IDE Analyzer (`PerfLab.DotNet.Analyzer`)
 
-[`sidecars/dotnet/PerfLab.DotNet.Analyzer`](../sidecars/dotnet/PerfLab.DotNet.Analyzer) ships **78 semantic Roslyn diagnostics (`PLAB001`–`PLAB078`)** that surface live warnings directly in Visual Studio, Rider, VS Code, and `dotnet build`.
+[`sidecars/dotnet/PerfLab.DotNet.Analyzer`](../sidecars/dotnet/PerfLab.DotNet.Analyzer) ships **84 semantic Roslyn diagnostics (`PLAB001`–`PLAB084`)** that surface live warnings directly in Visual Studio, Rider, VS Code, and `dotnet build`.
 
 To attach it to a local `.csproj` during development:
 

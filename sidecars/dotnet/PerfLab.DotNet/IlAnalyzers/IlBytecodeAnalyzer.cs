@@ -218,11 +218,44 @@ public static class IlBytecodeAnalyzer
                         && TypeImplementsInterface(mdReader, typeDef, "System.Runtime.CompilerServices.IAsyncStateMachine");
 
                     var loopOffsets = FindNaturalLoopOffsets(instructions);
-                    if (loopOffsets.Count == 0 && !isAsyncStateMachineMoveNext) continue;
+                    var hasXmlSerializerCtor = methodName != ".cctor" && ContainsXmlSerializerNewobj(mdReader, instructions);
+                    if (loopOffsets.Count == 0 && !isAsyncStateMachineMoveNext && !hasXmlSerializerCtor) continue;
 
                     var throwOffsets = FindColdThrowOffsets(instructions, mdReader);
                     var seqPoints = LoadSequencePoints(pdbReader, methodHandle);
                     var reported = new HashSet<string>(StringComparer.Ordinal);
+
+                    if (hasXmlSerializerCtor)
+                    {
+                        for (var idx = 0; idx < instructions.Count; idx++)
+                        {
+                            var ins = instructions[idx];
+                            if (ins.OpCode != OpCodes.Newobj || throwOffsets.Contains(ins.Offset)) continue;
+                            var ctorDecl = ResolveMemberDeclaringType(mdReader, ins.MetadataToken);
+                            if (ctorDecl != "System.Xml.Serialization.XmlSerializer") continue;
+                            if (!IsLeakingXmlSerializerCtor(mdReader, ins.MetadataToken)) continue;
+
+                            var storesToStaticField = (idx + 1 < instructions.Count && instructions[idx + 1].OpCode == OpCodes.Stsfld)
+                                || (idx + 2 < instructions.Count && instructions[idx + 2].OpCode == OpCodes.Stsfld);
+                            if (storesToStaticField) continue;
+
+                            var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                            const string rule = "il-xmlserializer-newobj-leak";
+                            if (!reported.Add($"{rule}:{line}")) continue;
+
+                            findings.Add(new Finding(
+                                Tool: ToolId,
+                                Rule: rule,
+                                Severity: "critical",
+                                Score: 96,
+                                File: file,
+                                Line: line,
+                                Fn: $"{fullType}.{methodName}",
+                                Message: "IL `newobj System.Xml.Serialization.XmlSerializer::.ctor` invokes a non-cached constructor overload that emits and leaks a dynamic assembly on every call.",
+                                Fix: "Cache the `XmlSerializer` in a `static readonly` field or `ConcurrentDictionary`, or use the cached `(Type)` / `(Type, string)` constructor overloads."
+                            ));
+                        }
+                    }
 
                     if (isAsyncStateMachineMoveNext)
                     {
@@ -429,6 +462,24 @@ public static class IlBytecodeAnalyzer
                                     Fix: "Hoist the collection outside the loop and call `.Clear()` per iteration if it does not escape the loop."
                                 ));
                             }
+                            else if (ctorDecl == "System.Globalization.CultureInfo")
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-cultureinfo-newobj-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "medium",
+                                    Score: 78,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `newobj System.Globalization.CultureInfo::.ctor` inside a loop allocates and resolves culture tables on every iteration.",
+                                    Fix: "Use cached `CultureInfo.GetCultureInfo(...)` or hoist to a `static readonly CultureInfo` field."
+                                ));
+                            }
                         }
                         else if (ins.OpCode == OpCodes.Newarr)
                         {
@@ -527,6 +578,42 @@ public static class IlBytecodeAnalyzer
                                     Fix: "Use `MemoryExtensions.Split(ReadOnlySpan<char>, ...)` (.NET 8+) or manual `IndexOf`/`AsSpan` slicing."
                                 ));
                             }
+                            else if (declType == "System.String" && callName == "Replace" && IsStringOverloadReplace(mdReader, ins.MetadataToken))
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-string-replace-string-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "medium",
+                                    Score: 76,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `callvirt System.String::Replace(string, ...)` inside a loop allocates intermediate replacement strings on every iteration.",
+                                    Fix: "Use `StringBuilder.Replace` outside the loop, single-char `Replace(char, char)` when applicable, or span-based rewriting."
+                                ));
+                            }
+                            else if (declType == "System.Diagnostics.Stopwatch" && callName == "StartNew")
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-stopwatch-startnew-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "medium",
+                                    Score: 76,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `call System.Diagnostics.Stopwatch::StartNew` inside a loop allocates a `Stopwatch` heap object on every iteration.",
+                                    Fix: "Use allocation-free `long start = Stopwatch.GetTimestamp()` with `Stopwatch.GetElapsedTime(start)` (.NET 7+)."
+                                ));
+                            }
                             else if ((callName == "Start"
                                 && declType != null
                                 && (declType.StartsWith("System.Runtime.CompilerServices.AsyncTaskMethodBuilder", StringComparison.Ordinal)
@@ -578,6 +665,102 @@ public static class IlBytecodeAnalyzer
         }
 
         return findings;
+    }
+
+    private static bool ContainsXmlSerializerNewobj(MetadataReader mdReader, List<IlInstruction> instructions)
+    {
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            if (instructions[i].OpCode == OpCodes.Newobj
+                && ResolveMemberDeclaringType(mdReader, instructions[i].MetadataToken) == "System.Xml.Serialization.XmlSerializer")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsLeakingXmlSerializerCtor(MetadataReader mdReader, int token)
+    {
+        try
+        {
+            var handle = MetadataTokens.EntityHandle(token);
+            if (handle.Kind != HandleKind.MemberReference) return false;
+            var mr = mdReader.GetMemberReference((MemberReferenceHandle)handle);
+            var sig = mdReader.GetBlobReader(mr.Signature);
+            var header = sig.ReadSignatureHeader();
+            if (header.IsGeneric) _ = sig.ReadCompressedInteger();
+            var paramCount = sig.ReadCompressedInteger();
+            if (paramCount <= 1) return false; // XmlSerializer(Type) is cached
+            if (paramCount >= 3) return true;  // 3+ args are never cached
+
+            // Skip return type (Void) and first parameter (Type)
+            SkipSignatureType(ref sig);
+            SkipSignatureType(ref sig);
+            var secondParamCode = sig.ReadSignatureTypeCode();
+            // XmlSerializer(Type, string defaultNamespace) is cached; all other 2-arg overloads leak
+            return secondParamCode != SignatureTypeCode.String;
+        }
+        catch (BadImageFormatException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsStringOverloadReplace(MetadataReader mdReader, int token)
+    {
+        try
+        {
+            var handle = MetadataTokens.EntityHandle(token);
+            if (handle.Kind != HandleKind.MemberReference) return false;
+            var mr = mdReader.GetMemberReference((MemberReferenceHandle)handle);
+            var sig = mdReader.GetBlobReader(mr.Signature);
+            var header = sig.ReadSignatureHeader();
+            if (header.IsGeneric) _ = sig.ReadCompressedInteger();
+            var paramCount = sig.ReadCompressedInteger();
+            if (paramCount < 2) return false;
+
+            // Skip return type (String)
+            SkipSignatureType(ref sig);
+            var firstParamCode = sig.ReadSignatureTypeCode();
+            return firstParamCode == SignatureTypeCode.String;
+        }
+        catch (BadImageFormatException)
+        {
+            return false;
+        }
+    }
+
+    private static void SkipSignatureType(ref BlobReader sig)
+    {
+        var code = sig.ReadSignatureTypeCode();
+        switch (code)
+        {
+            case SignatureTypeCode.TypeHandle:
+                _ = sig.ReadTypeHandle();
+                break;
+            case SignatureTypeCode.SZArray:
+            case SignatureTypeCode.ByReference:
+            case SignatureTypeCode.Pointer:
+            case SignatureTypeCode.Pinned:
+                SkipSignatureType(ref sig);
+                break;
+            case SignatureTypeCode.GenericTypeInstance:
+                _ = sig.ReadByte();
+                _ = sig.ReadTypeHandle();
+                var argCount = sig.ReadCompressedInteger();
+                for (var i = 0; i < argCount; i++) SkipSignatureType(ref sig);
+                break;
+            case SignatureTypeCode.GenericTypeParameter:
+            case SignatureTypeCode.GenericMethodParameter:
+                _ = sig.ReadCompressedInteger();
+                break;
+            case SignatureTypeCode.RequiredModifier:
+            case SignatureTypeCode.OptionalModifier:
+                _ = sig.ReadTypeHandle();
+                SkipSignatureType(ref sig);
+                break;
+        }
     }
 
     private static bool TypeImplementsInterface(MetadataReader mdReader, TypeDefinition typeDef, string expectedFullName)

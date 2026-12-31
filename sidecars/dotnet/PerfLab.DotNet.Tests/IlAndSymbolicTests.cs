@@ -328,4 +328,76 @@ public sealed class IlAndSymbolicTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void IlAnalyzer_Wave19_Detects_XmlSerializer_CultureInfo_Stopwatch_And_StringReplace()
+    {
+        var src = """
+        using System;
+        using System.Diagnostics;
+        using System.Globalization;
+        using System.Xml.Serialization;
+
+        public sealed class IlWave19 {
+            private static readonly XmlSerializer CachedSerializer = new(typeof(string), new XmlRootAttribute("R"));
+
+            public XmlSerializer LeakingXml() {
+                return new XmlSerializer(typeof(string), new XmlRootAttribute("Root"));
+            }
+
+            public XmlSerializer CachedXml() {
+                return new XmlSerializer(typeof(string), "urn:default");
+            }
+
+            public long LoopsBad(string[] items) {
+                long total = 0;
+                for (int i = 0; i < items.Length; i++) {
+                    var sw = Stopwatch.StartNew();
+                    var ci = new CultureInfo("en-US");
+                    var s = items[i].Replace("foo", "bar");
+                    total += sw.ElapsedTicks + ci.LCID + s.Length;
+                }
+                return total;
+            }
+
+            public long LoopsClean(string[] items) {
+                long total = 0;
+                for (int i = 0; i < items.Length; i++) {
+                    var s = items[i].Replace('-', '_');
+                    total += s.Length;
+                }
+                return total + CachedSerializer.GetHashCode();
+            }
+        }
+        """;
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"perflab-il-w19-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var csPath = Path.Combine(tempDir, "IlWave19.cs");
+            File.WriteAllText(csPath, src);
+            var (_, _, peBytes, pdbBytes) = DotNetSymbolicProfiler.CompileAndProfileSource(src, csPath, maxTargets: 0);
+            Assert.NotNull(peBytes);
+            Assert.NotNull(pdbBytes);
+
+            var dllPath = Path.Combine(tempDir, "IlWave19.dll");
+            File.WriteAllBytes(dllPath, peBytes!);
+            File.WriteAllBytes(Path.ChangeExtension(dllPath, ".pdb"), pdbBytes!);
+
+            var findings = IlBytecodeAnalyzer.AnalyzeAssembly(dllPath, tempDir);
+            Assert.Contains(findings, f => f.Rule == "il-xmlserializer-newobj-leak" && f.Fn.Contains("LeakingXml"));
+            Assert.DoesNotContain(findings, f => f.Rule == "il-xmlserializer-newobj-leak" && f.Fn.Contains("CachedXml"));
+            Assert.DoesNotContain(findings, f => f.Rule == "il-xmlserializer-newobj-leak" && f.Fn.Contains(".cctor"));
+            Assert.Contains(findings, f => f.Rule == "il-cultureinfo-newobj-in-loop" && f.Fn.Contains("LoopsBad"));
+            Assert.Contains(findings, f => f.Rule == "il-stopwatch-startnew-in-loop" && f.Fn.Contains("LoopsBad"));
+            Assert.Contains(findings, f => f.Rule == "il-string-replace-string-in-loop" && f.Fn.Contains("LoopsBad"));
+            Assert.DoesNotContain(findings, f => f.Rule == "il-string-replace-string-in-loop" && f.Fn.Contains("LoopsClean"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }
+

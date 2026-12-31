@@ -203,7 +203,17 @@ public static class RuleCatalog
         new("cs-linq-take-one-then-first", "dotnet-roslyn", "linq", "medium", ".Take(1).First()/FirstOrDefault()/Any() allocates a redundant Take iterator"),
         new("cs-memorystream-toarray-length", "dotnet-roslyn", "streams", "high", "memoryStream.ToArray().Length copies the entire stream buffer solely to read Length"),
 
-        // ECMA-335 IL bytecode rules (16)
+        // Wave 19 Dictionary TryAdd, HttpClient Streaming, Non-Generic Collections, LINQ Chains & Substring Span rules (8 -> 161 Roslyn AST, 183 total)
+        new("cs-dictionary-containskey-then-add", "dotnet-roslyn", "collections", "medium", "if (!dict.ContainsKey(k)) dict.Add(k, v) performs two hash lookups instead of dict.TryAdd(k, v)"),
+        new("cs-httpclient-getasync-without-completionoption", "dotnet-roslyn", "networking", "high", "HttpClient.GetAsync/SendAsync without ResponseHeadersRead double-buffers body before ReadAsStreamAsync"),
+        new("cs-non-generic-collection-alloc", "dotnet-roslyn", "allocations", "medium", "Legacy non-generic ArrayList/Hashtable boxes value types instead of List<T>/Dictionary<K,V>"),
+        new("cs-stream-flush-in-loop", "dotnet-roslyn", "streams", "high", "Unconditional Stream/StreamWriter Flush()/FlushAsync() inside a loop defeats buffering per iteration"),
+        new("cs-linq-select-then-select", "dotnet-roslyn", "linq", "medium", "Inline chained .Select(f).Select(g) allocates two SelectEnumerableIterator state machines"),
+        new("cs-task-factory-startnew-async", "dotnet-roslyn", "async", "high", "Task.Factory.StartNew(async () => ...) without .Unwrap() returns nested Task<Task>"),
+        new("cs-file-readalltext-then-split-lines", "dotnet-roslyn", "streams", "high", "File.ReadAllText(path).Split('\\n') buffers full file + string[] instead of lazy File.ReadLines"),
+        new("cs-string-substring-then-startswith", "dotnet-roslyn", "strings", "medium", "str.Substring(...).StartsWith/EndsWith/Contains allocates a throwaway substring instead of AsSpan()"),
+
+        // ECMA-335 IL bytecode rules (20)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
         new("il-boxed-enumerator-in-loop", "dotnet-il", "il-allocations", "high", "IL box of a value-type Enumerator inside a natural loop"),
         new("il-enum-hasflag-boxing", "dotnet-il", "il-allocations", "high", "IL box before Enum.HasFlag inside a natural loop"),
@@ -220,6 +230,10 @@ public static class RuleCatalog
         new("il-string-split-in-loop", "dotnet-il", "il-strings", "high", "IL callvirt String::Split inside a natural loop allocates string[] per iteration"),
         new("il-collection-newobj-in-loop", "dotnet-il", "il-allocations", "medium", "IL newobj List/Dictionary/HashSet inside a natural loop allocates collection per iteration"),
         new("il-sync-wait-in-async-state-machine", "dotnet-il", "il-async", "critical", "IL blocking Task::Wait/get_Result or Thread::Sleep inside an IAsyncStateMachine.MoveNext"),
+        new("il-xmlserializer-newobj-leak", "dotnet-il", "il-serialization", "critical", "IL newobj XmlSerializer::.ctor with non-cached overload emits and leaks a dynamic assembly per call"),
+        new("il-cultureinfo-newobj-in-loop", "dotnet-il", "il-strings", "medium", "IL newobj CultureInfo::.ctor inside a natural loop allocates and resolves culture tables per iteration"),
+        new("il-stopwatch-startnew-in-loop", "dotnet-il", "il-allocations", "medium", "IL call Stopwatch::StartNew inside a natural loop allocates a Stopwatch per iteration"),
+        new("il-string-replace-string-in-loop", "dotnet-il", "il-strings", "medium", "IL callvirt String::Replace(string, ...) inside a natural loop allocates intermediate strings per iteration"),
 
         // Compiled reflection + GC allocation scaling rules (2)
         new("dotnet-symbolic-superlinear-cpu", "dotnet-symbolic", "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),

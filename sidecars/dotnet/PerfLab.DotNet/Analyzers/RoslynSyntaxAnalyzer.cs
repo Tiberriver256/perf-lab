@@ -848,6 +848,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
     {
         CheckDeepIfStatement(node);
         CheckSystemsIfStatement(node);
+        CheckCollectionsAndProtocolIfStatement(node);
         base.VisitIfStatement(node);
     }
 
@@ -956,6 +957,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
                 CheckLoggingAndResourceObjectCreation(node, simpleType);
                 CheckModernDotNetObjectCreation(node, simpleType);
                 CheckStreamingObjectCreation(node, simpleType);
+                CheckCollectionsAndProtocolObjectCreation(node, simpleType);
             }
         }
 
@@ -1173,6 +1175,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckQuadraticCollectionAndRegexInvocation(node, ma, methodName);
             // Wave 18 MVVM Command Caching, Directory Enumeration, StringBuilder Span & SIMD Replace Rules (161–168)
             CheckMvvmAndIoInvocation(node, ma, methodName);
+            // Wave 19 Dictionary TryAdd, HttpClient Streaming, Non-Generic Collections, LINQ Chains & Substring Span Rules (169–176)
+            CheckCollectionsAndProtocolInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

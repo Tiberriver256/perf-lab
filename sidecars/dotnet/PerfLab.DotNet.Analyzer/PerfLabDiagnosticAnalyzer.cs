@@ -640,6 +640,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor DictionaryContainsKeyThenAdd = new(
+        id: "PLAB079",
+        title: "Use Dictionary.TryAdd instead of ContainsKey followed by Add",
+        messageFormat: "Checking ContainsKey before Add performs two hash lookups; use Dictionary.TryAdd instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor NonGenericCollectionAlloc = new(
+        id: "PLAB080",
+        title: "Avoid legacy non-generic ArrayList and Hashtable",
+        messageFormat: "Instantiating non-generic {0} boxes value types; use generic List<T> or Dictionary<TKey, TValue>",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ChainedSelectInline = new(
+        id: "PLAB081",
+        title: "Combine inline chained Enumerable.Select() calls",
+        messageFormat: "Chaining Select().Select() allocates two projection iterators; fuse both projections into a single Select()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TaskFactoryStartNewAsync = new(
+        id: "PLAB082",
+        title: "Use Task.Run instead of Task.Factory.StartNew with an async delegate",
+        messageFormat: "Task.Factory.StartNew with an async delegate returns nested Task<Task> without Unwrap(); use Task.Run instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor FileReadAllTextSplitLines = new(
+        id: "PLAB083",
+        title: "Use File.ReadLines instead of File.ReadAllText().Split() on newlines",
+        messageFormat: "File.ReadAllText().Split() allocates the entire file string plus a line array; stream lazily with File.ReadLines()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor SubstringBeforeStartsWithOrContains = new(
+        id: "PLAB084",
+        title: "Use ReadOnlySpan<char> instead of string.Substring() before StartsWith, EndsWith, or Contains",
+        messageFormat: "Calling string.Substring() before {0}() allocates a throwaway string; slice with AsSpan() instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -718,7 +766,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         IndexOfEqualsZero,
         ReplaceSingleCharStringInLoop,
         MaterializeBeforeContains,
-        MemoryStreamToArrayLength);
+        MemoryStreamToArrayLength,
+        DictionaryContainsKeyThenAdd,
+        NonGenericCollectionAlloc,
+        ChainedSelectInline,
+        TaskFactoryStartNewAsync,
+        FileReadAllTextSplitLines,
+        SubstringBeforeStartsWithOrContains);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -767,7 +821,10 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 SpanGeneric: c.GetTypeByMetadataName("System.Span`1"),
                 ReadOnlySpanGeneric: c.GetTypeByMetadataName("System.ReadOnlySpan`1"),
                 XmlSerializerType: c.GetTypeByMetadataName("System.Xml.Serialization.XmlSerializer"),
-                DirectoryType: c.GetTypeByMetadataName("System.IO.Directory"));
+                DirectoryType: c.GetTypeByMetadataName("System.IO.Directory"),
+                ArrayListType: c.GetTypeByMetadataName("System.Collections.ArrayList"),
+                HashtableType: c.GetTypeByMetadataName("System.Collections.Hashtable"),
+                TaskFactoryType: c.GetTypeByMetadataName("System.Threading.Tasks.TaskFactory"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
@@ -817,7 +874,10 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? SpanGeneric,
         INamedTypeSymbol? ReadOnlySpanGeneric,
         INamedTypeSymbol? XmlSerializerType,
-        INamedTypeSymbol? DirectoryType)
+        INamedTypeSymbol? DirectoryType,
+        INamedTypeSymbol? ArrayListType,
+        INamedTypeSymbol? HashtableType,
+        INamedTypeSymbol? TaskFactoryType)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -858,6 +918,9 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? ReadOnlySpanGeneric { get; } = ReadOnlySpanGeneric;
         public INamedTypeSymbol? XmlSerializerType { get; } = XmlSerializerType;
         public INamedTypeSymbol? DirectoryType { get; } = DirectoryType;
+        public INamedTypeSymbol? ArrayListType { get; } = ArrayListType;
+        public INamedTypeSymbol? HashtableType { get; } = HashtableType;
+        public INamedTypeSymbol? TaskFactoryType { get; } = TaskFactoryType;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -1014,6 +1077,14 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             {
                 ctx.ReportDiagnostic(Diagnostic.Create(XmlSerializerAssemblyLeak, creation.Syntax.GetLocation()));
             }
+            return;
+        }
+
+        // PLAB080: Legacy non-generic ArrayList / Hashtable instantiation
+        if (SymbolEqualityComparer.Default.Equals(type, s.ArrayListType)
+            || SymbolEqualityComparer.Default.Equals(type, s.HashtableType))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(NonGenericCollectionAlloc, creation.Syntax.GetLocation(), type.Name));
         }
     }
 
@@ -1924,6 +1995,64 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && inv.Parent is IPropertyReferenceOperation { Property.Name: "Length" } msLenProp)
         {
             ctx.ReportDiagnostic(Diagnostic.Create(MemoryStreamToArrayLength, msLenProp.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB081: Inline chained Enumerable.Select().Select()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "Select"
+            && inv.Arguments.Length == 2
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation innerSelectInv
+            && SymbolEqualityComparer.Default.Equals(innerSelectInv.TargetMethod.ContainingType, s.Enumerable)
+            && innerSelectInv.TargetMethod.Name == "Select"
+            && innerSelectInv.Arguments.Length == 2)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ChainedSelectInline, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB082: Task.Factory.StartNew(async () => ...) without .Unwrap()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.TaskFactoryType)
+            && method.Name == "StartNew"
+            && inv.Arguments.Length >= 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IDelegateCreationOperation { Target: IAnonymousFunctionOperation { Symbol.IsAsync: true } })
+        {
+            var isUnwrapped = inv.Parent is IArgumentOperation { Parent: IInvocationOperation { TargetMethod.Name: "Unwrap" } };
+            if (!isUnwrapped)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(TaskFactoryStartNewAsync, inv.Syntax.GetLocation()));
+            }
+            return;
+        }
+
+        // PLAB083: File.ReadAllText(path).Split('\n' / "\r\n" / Environment.NewLine)
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name == "Split"
+            && inv.Instance != null
+            && UnwrapConversion(inv.Instance) is IInvocationOperation readAllTextInv
+            && SymbolEqualityComparer.Default.Equals(readAllTextInv.TargetMethod.ContainingType, s.File)
+            && readAllTextInv.TargetMethod.Name == "ReadAllText"
+            && inv.Arguments.Length >= 1)
+        {
+            var firstArgSyntax = inv.Arguments[0].Value.Syntax.ToString();
+            if (firstArgSyntax.IndexOf("\\n", StringComparison.Ordinal) >= 0
+                || firstArgSyntax.IndexOf("\\r", StringComparison.Ordinal) >= 0
+                || firstArgSyntax.IndexOf("NewLine", StringComparison.Ordinal) >= 0)
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(FileReadAllTextSplitLines, inv.Syntax.GetLocation()));
+                return;
+            }
+        }
+
+        // PLAB084: str.Substring(...).StartsWith/EndsWith/Contains(...)
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name is "StartsWith" or "EndsWith" or "Contains"
+            && inv.Instance != null
+            && UnwrapConversion(inv.Instance) is IInvocationOperation subStrInv
+            && subStrInv.TargetMethod.ContainingType?.SpecialType == SpecialType.System_String
+            && subStrInv.TargetMethod.Name == "Substring")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(SubstringBeforeStartsWithOrContains, inv.Syntax.GetLocation(), method.Name));
         }
     }
 
@@ -2010,12 +2139,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         if (instType == null) return;
 
         var firstInv = GetFirstInvocationInBranch(condOp.WhenTrue);
-        if (firstInv == null || firstInv.Instance == null || firstInv.Arguments.Length != 1) return;
+        if (firstInv == null || firstInv.Instance == null) return;
         if (firstInv.Instance.Syntax.ToString() != condInv.Instance.Syntax.ToString()) return;
-        if (firstInv.Arguments[0].Value.Syntax.ToString() != condInv.Arguments[0].Value.Syntax.ToString()) return;
+        if (firstInv.Arguments.Length < 1 || firstInv.Arguments[0].Value.Syntax.ToString() != condInv.Arguments[0].Value.Syntax.ToString()) return;
 
         // PLAB021: HashSet<T> Contains before Add/Remove
-        if (condInv.TargetMethod.Name == "Contains"
+        if (firstInv.Arguments.Length == 1
+            && condInv.TargetMethod.Name == "Contains"
             && SymbolEqualityComparer.Default.Equals(instType.OriginalDefinition, s.HashSetGeneric))
         {
             var expected = isNegated ? "Add" : "Remove";
@@ -2028,11 +2158,28 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
 
         // PLAB022: Dictionary<K,V> ContainsKey before Remove
         if (!isNegated
+            && firstInv.Arguments.Length == 1
             && condInv.TargetMethod.Name == "ContainsKey"
             && SymbolEqualityComparer.Default.Equals(instType.OriginalDefinition, s.DictGeneric)
             && firstInv.TargetMethod.Name == "Remove")
         {
             ctx.ReportDiagnostic(Diagnostic.Create(DictionaryContainsKeyThenRemove, condOp.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB079: if (!dict.ContainsKey(k)) dict.Add(k, v) -> dict.TryAdd(k, v)
+        if (isNegated
+            && condOp.WhenFalse == null
+            && firstInv.Arguments.Length == 2
+            && condInv.TargetMethod.Name == "ContainsKey"
+            && SymbolEqualityComparer.Default.Equals(instType.OriginalDefinition, s.DictGeneric)
+            && firstInv.TargetMethod.Name == "Add")
+        {
+            var valOp = UnwrapConversion(firstInv.Arguments[1].Value);
+            if (valOp is not (IObjectCreationOperation or IInvocationOperation or IAwaitOperation))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(DictionaryContainsKeyThenAdd, condOp.Syntax.GetLocation()));
+            }
         }
     }
 

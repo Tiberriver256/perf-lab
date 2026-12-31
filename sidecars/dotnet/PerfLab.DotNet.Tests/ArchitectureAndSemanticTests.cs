@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(171, RuleCatalog.All.Count);
-        Assert.Equal(171, RuleCatalog.ById.Count);
-        Assert.Equal(153, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
-        Assert.Equal(16, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
+        Assert.Equal(183, RuleCatalog.All.Count);
+        Assert.Equal(183, RuleCatalog.ById.Count);
+        Assert.Equal(161, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(20, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(171, roundTrip!.Count);
+        Assert.Equal(183, roundTrip!.Count);
     }
 
     [Fact]
@@ -1022,6 +1022,71 @@ public class ArchitectureAndSemanticTests
                 var has = xs.Where(x => x > 0).Contains(5);
                 var bytes = (int)ms.Length;
                 return $"{sb}:{starts}:{acc}:{has}:{bytes}";
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave19_PLAB079_Through_PLAB084()
+    {
+        var bad = """
+        using System;
+        using System.Collections;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Threading.Tasks;
+
+        public class Wave19SemanticBad
+        {
+            public string Run(Dictionary<string, int> map, IEnumerable<int> xs, string path, string text)
+            {
+                if (!map.ContainsKey("k"))
+                {
+                    map.Add("k", 1);
+                }
+                var arr = new ArrayList();
+                var projected = xs.Select(x => x + 1).Select(x => x * 2);
+                var task = Task.Factory.StartNew(async () => await Task.Yield());
+                var lines = File.ReadAllText(path).Split('\n');
+                var has = text.Substring(1).StartsWith("ab", StringComparison.Ordinal);
+                return $"{arr.Count}:{projected.Count()}:{task.Id}:{lines.Length}:{has}";
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB079", ids);
+        Assert.Contains("PLAB080", ids);
+        Assert.Contains("PLAB081", ids);
+        Assert.Contains("PLAB082", ids);
+        Assert.Contains("PLAB083", ids);
+        Assert.Contains("PLAB084", ids);
+
+        var good = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Threading.Tasks;
+
+        public class Wave19SemanticGood
+        {
+            public async Task<string> RunAsync(Dictionary<string, int> map, IEnumerable<int> xs, string path, string text)
+            {
+                map.TryAdd("k", 1);
+                var list = new List<int>();
+                var projected = xs.Select(x => (x + 1) * 2);
+                await Task.Run(async () => await Task.Yield());
+                await Task.Factory.StartNew(async () => await Task.Yield()).Unwrap();
+                var first = File.ReadLines(path).FirstOrDefault();
+                var has = text.AsSpan(1).StartsWith("ab", StringComparison.Ordinal);
+                return $"{list.Count}:{projected.Count()}:{first}:{has}";
             }
         }
         """;
