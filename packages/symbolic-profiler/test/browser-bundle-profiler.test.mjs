@@ -32,9 +32,14 @@ function createSyntheticRouteFixture() {
         allRecords: readonly RouteRecord[],
       ): number {
         let count = 0;
+        const targetCat = record.category.toLowerCase();
         for (let i = 0; i < allRecords.length; i++) {
           const other = allRecords[i];
-          if (other.id !== record.id && other.category === record.category) {
+          if (
+            other.id !== record.id &&
+            other.category.toLowerCase() === targetCat &&
+            Math.abs(other.score - record.score) <= 100
+          ) {
             count++;
           }
         }

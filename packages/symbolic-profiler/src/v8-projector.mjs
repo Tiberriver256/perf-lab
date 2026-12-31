@@ -21,7 +21,8 @@ function isNonTargetFrame(node) {
     url.endsWith("/shape-synthesizer.mjs") ||
     url.endsWith("\\shape-synthesizer.mjs") ||
     url.endsWith("/io-boundary.mjs") ||
-    url.endsWith("\\io-boundary.mjs")
+    url.endsWith("\\io-boundary.mjs") ||
+    /(?:^|[/\\])node_modules[/\\]react-dom[/\\]/.test(url)
   ) {
     return true;
   }
