@@ -21201,6 +21201,459 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSingleSlotThrash(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 285: v8-delete-on-cloned-object-dict-mode (Round 10 BB #1, Pi #3/#4/#7:
+  // thread-timeline-delta.ts:269, apply-immutable-trusted.ts:44, coerce.ts:143)
+  // Flags `delete copy[k]` or `Reflect.deleteProperty(copy, k)` on a freshly
+  // shallow-cloned `{ ...src }` object, immediately transitioning it to V8 slow
+  // dictionary mode (`%HasFastProperties: false`).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("...") &&
+    (sourceText.includes("delete ") || sourceText.includes("Reflect.deleteProperty("))
+  ) {
+    const scanCloneDelete = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const clonedVars = new Set();
+        const findClones = (n) => {
+          if (
+            ts.isVariableDeclaration(n) &&
+            ts.isIdentifier(n.name) &&
+            n.initializer &&
+            ts.isObjectLiteralExpression(n.initializer) &&
+            n.initializer.properties.some((p) => ts.isSpreadAssignment(p))
+          ) {
+            clonedVars.add(n.name.text);
+          }
+          if (
+            ts.isBinaryExpression(n) &&
+            (n.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+              n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken) &&
+            ts.isIdentifier(n.left) &&
+            ts.isObjectLiteralExpression(n.right) &&
+            n.right.properties.some((p) => ts.isSpreadAssignment(p))
+          ) {
+            clonedVars.add(n.left.text);
+          }
+          ts.forEachChild(n, findClones);
+        };
+        findClones(node.body);
+        if (clonedVars.size > 0) {
+          const findDeletes = (n) => {
+            if (
+              ts.isDeleteExpression(n) &&
+              (ts.isElementAccessExpression(n.expression) ||
+                ts.isPropertyAccessExpression(n.expression)) &&
+              ts.isIdentifier(n.expression.expression) &&
+              clonedVars.has(n.expression.expression.text)
+            ) {
+              push(
+                "v8-delete-on-cloned-object-dict-mode",
+                "high",
+                n,
+                `Running \`delete\` on freshly cloned object \`${n.expression.expression.text}\` transitions it permanently to V8 slow dictionary mode (\`NameDictionary\`).`,
+                "Omit the excluded key while constructing the new object (or assign `undefined` / use a `Map`) so the object keeps V8 fast properties.",
+              );
+            } else if (
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.expression.getText(sf) === "Reflect" &&
+              n.expression.name.text === "deleteProperty" &&
+              n.arguments.length >= 2 &&
+              ts.isIdentifier(n.arguments[0]) &&
+              clonedVars.has(n.arguments[0].text)
+            ) {
+              push(
+                "v8-delete-on-cloned-object-dict-mode",
+                "high",
+                n,
+                `Calling \`Reflect.deleteProperty\` on freshly cloned object \`${n.arguments[0].text}\` transitions it permanently to V8 slow dictionary mode.`,
+                "Omit the excluded key while copying the object (or use a `Map`) so downstream readers stay in V8 fast-property mode.",
+              );
+            }
+            ts.forEachChild(n, findDeletes);
+          };
+          findDeletes(node.body);
+        }
+      }
+      ts.forEachChild(node, scanCloneDelete);
+    };
+    scanCloneDelete(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 286: v8-array-length-grow-holey-elements (Round 10 Pi #3:
+  // packages/chord/src/delta/apply-immutable-trusted.ts:109)
+  // Flags `arr.length = oldLength + delta` (growing `.length`), which permanently
+  // transitions the array from V8 `PACKED_ELEMENTS` to `HOLEY_ELEMENTS`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".length =")) {
+    const scanLengthGrow = (node) => {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        node.left.name.text === "length" &&
+        ts.isBinaryExpression(node.right) &&
+        node.right.operatorToken.kind === ts.SyntaxKind.PlusToken
+      ) {
+        push(
+          "v8-array-length-grow-holey-elements",
+          "high",
+          node,
+          "Growing an array via `arr.length = oldLength + delta` permanently transitions it to V8 `HOLEY_ELEMENTS` (one-way lattice transition even after filling all slots).",
+          "Push elements or construct a packed array of the new size with `Array.from` / loop `push()` to preserve `PACKED_ELEMENTS`.",
+        );
+      }
+      ts.forEachChild(node, scanLengthGrow);
+    };
+    scanLengthGrow(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 287: v8-define-property-plain-data-in-loop (Round 10 BB #1, Pi #1/#3:
+  // thread-timeline-delta.ts:277, packages/chord/src/json.ts:84)
+  // Flags `Object.defineProperty(obj, key, { configurable: true, enumerable: true,
+  // value, writable: true })` without a `__proto__` guard, bypassing V8 StoreIC
+  // into slow C++ `DefineOwnPropertyIgnoreAttributes`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Object.defineProperty(")) {
+    const scanPlainDefineProp = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.expression.getText(sf) === "Object" &&
+        node.expression.name.text === "defineProperty" &&
+        node.arguments.length >= 3 &&
+        ts.isObjectLiteralExpression(node.arguments[2])
+      ) {
+        const descText = node.arguments[2].getText(sf);
+        const parentText =
+          node.parent?.parent?.parent?.getText(sf) ?? node.parent?.parent?.getText(sf) ?? "";
+        if (
+          /\bconfigurable\s*:\s*true\b/.test(descText) &&
+          /\benumerable\s*:\s*true\b/.test(descText) &&
+          /\bwritable\s*:\s*true\b/.test(descText) &&
+          /\bvalue\b/.test(descText) &&
+          !/\b(?:get|set)\b/.test(descText) &&
+          !parentText.includes("__proto__")
+        ) {
+          push(
+            "v8-define-property-plain-data-in-loop",
+            "medium",
+            node,
+            "`Object.defineProperty` with an all-true plain data descriptor allocates a descriptor object and bypasses V8's fast `StoreIC` path.",
+            "Guard `key === '__proto__'` once and use direct property assignment (`target[key] = value`) for normal keys.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanPlainDefineProp);
+    };
+    scanPlainDefineProp(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 288: v8-regexp-clone-from-source-breaks-cache (Round 10 Kinloom #1:
+  // ogContentResolvers.ts:544, seoRoutes.ts:159, cookbookExporter.ts:196, etc.)
+  // Flags `new RegExp(existing.source, flags)` without WeakMap memoization,
+  // recompiling large regexes per call and breaking WeakMap<RegExp, ...> prefilters.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new RegExp(") && sourceText.includes(".source")) {
+    const scanRegExpSourceClone = (node, hasWeakMap) => {
+      const nextHasWeakMap =
+        hasWeakMap ||
+        ((ts.isFunctionDeclaration(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isMethodDeclaration(node)) &&
+          node.getText(sf).includes("WeakMap"));
+      if (
+        !nextHasWeakMap &&
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "RegExp" &&
+        node.arguments &&
+        node.arguments.length >= 1 &&
+        ts.isPropertyAccessExpression(node.arguments[0]) &&
+        node.arguments[0].name.text === "source"
+      ) {
+        push(
+          "v8-regexp-clone-from-source-breaks-cache",
+          "high",
+          node,
+          `\`new RegExp(${node.arguments[0].getText(sf)}, ...)\` recompiles the regex from scratch on every call and breaks \`WeakMap<RegExp, ...>\` identity-keyed prefilters.`,
+          "Memoize derived flag variants in a `WeakMap<RegExp, RegExp>` (or construct the needed flags once when compiling the base pattern).",
+        );
+      }
+      ts.forEachChild(node, (child) => scanRegExpSourceClone(child, nextHasWeakMap));
+    };
+    scanRegExpSourceClone(sf, sourceText.includes("new WeakMap"));
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 289: v8-unconditional-intl-segmenter-spread (Round 10 Pi #9:
+  // packages/tui/src/components/editor.ts:127)
+  // Flags `[...segmenter.segment(str)]` or `Array.from(segmenter.segment(str))`
+  // without an ASCII fast-path guard (15-17x slower on printable ASCII strings).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".segment(")) {
+    const scanSegmenterSpread = (node, hasAsciiGuard) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      const nextGuard = isFn
+        ? /0x80|\b128\b|isAscii|isPrintableAscii|\\x7e|\\x7f|charCodeAt/i.test(node.getText(sf))
+        : hasAsciiGuard;
+      if (!nextGuard) {
+        const isSpreadSegment =
+          ts.isArrayLiteralExpression(node) &&
+          node.elements.length === 1 &&
+          ts.isSpreadElement(node.elements[0]) &&
+          /\.segment\s*\(/.test(node.elements[0].expression.getText(sf));
+        const isArrayFromSegment =
+          ts.isCallExpression(node) &&
+          node.expression.getText(sf) === "Array.from" &&
+          node.arguments.length >= 1 &&
+          /\.segment\s*\(/.test(node.arguments[0].getText(sf));
+        if (isSpreadSegment || isArrayFromSegment) {
+          push(
+            "v8-unconditional-intl-segmenter-spread",
+            "high",
+            node,
+            "Unconditionally materializing `Intl.Segmenter.segment(str)` into an array allocates a `SegmentData` object per character and is 15–17x slower on printable ASCII.",
+            "Add an ASCII fast path (`charCodeAt(i) < 0x80`) before invoking `Intl.Segmenter`.",
+          );
+        }
+      }
+      ts.forEachChild(node, (child) => scanSegmenterSpread(child, nextGuard));
+    };
+    scanSegmenterSpread(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 290: v8-megamorphic-in-chain-entries-fallback (Round 10 Pi #4:
+  // packages/chord/src/store/evaluate.ts:22-49)
+  // Flags functions with >= 4 sequential `"prop" in node` checks that fall through
+  // to `Object.entries(node)[0]` / `Object.keys(node)[0]`, causing megamorphic ICs
+  // and 2 array allocations per leaf evaluation.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(" in ") &&
+    (sourceText.includes("Object.entries(") || sourceText.includes("Object.keys("))
+  ) {
+    const scanMegamorphicInChain = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const bodyText = node.body.getText(sf);
+        const inMatches = bodyText.match(/["'][\w$]+["']\s+in\s+([A-Za-z_$][\w$]*)/g);
+        if (
+          inMatches &&
+          inMatches.length >= 4 &&
+          /Object\.(?:entries|keys)\s*\([^)]+\)\s*\[\s*0\s*\]/.test(bodyText)
+        ) {
+          push(
+            "v8-megamorphic-in-chain-entries-fallback",
+            "high",
+            node,
+            `Dispatching an untagged union via ${inMatches.length} \`"prop" in node\` checks plus \`Object.entries(node)[0]\` saturates V8 inline caches (megamorphic) and allocates transient arrays on every leaf.`,
+            "Use a discriminated union with a single `switch (node.kind)` tag so V8 compiles monomorphic/tagged dispatch with zero allocations.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanMegamorphicInChain);
+    };
+    scanMegamorphicInChain(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 291: v8-holey-new-array-sparse-read (Round 10 Kinloom #4:
+  // packages/core/src/compile/personEventAggregation.ts:133-136)
+  // Flags `const arr = new Array(n)` (without `.fill(...)`) that is indexed
+  // sparsely inside a `for..of` loop without dense `0..n-1` initialization,
+  // hitting V8 `HOLEY_ELEMENTS` `TheHole` prototype checks on every empty slot.
+  // -------------------------------------------------------------------------
+  if (/\bnew\s+Array\s*[<(]/.test(sourceText)) {
+    const scanHoleyNewArray = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const bodyText = node.body.getText(sf);
+        const holeyDecls = [];
+        const findDecls = (n) => {
+          if (
+            ts.isVariableDeclaration(n) &&
+            ts.isIdentifier(n.name) &&
+            n.initializer &&
+            ts.isNewExpression(n.initializer) &&
+            ts.isIdentifier(n.initializer.expression) &&
+            n.initializer.expression.text === "Array" &&
+            n.initializer.arguments &&
+            n.initializer.arguments.length === 1 &&
+            !ts.isNumericLiteral(n.initializer.arguments[0])
+          ) {
+            holeyDecls.push({ node: n, name: n.name.text });
+          }
+          ts.forEachChild(n, findDecls);
+        };
+        findDecls(node.body);
+        for (const { node: declNode, name } of holeyDecls) {
+          const denseInitRe = new RegExp(
+            `for\\s*\\(\\s*let\\s+(\\w+)\\s*=\\s*0[^{]*\\{[\\s\\S]*?\\b${name}\\[\\1\\]\\s*=`,
+          );
+          const forOfUseRe = new RegExp(`for\\s*\\([^)]*\\bof\\b[^{]*\\{[\\s\\S]*?\\b${name}\\[`);
+          if (forOfUseRe.test(bodyText) && !denseInitRe.test(bodyText)) {
+            push(
+              "v8-holey-new-array-sparse-read",
+              "medium",
+              declNode,
+              `\`new Array(n)\` without \`.fill(undefined)\` / \`.fill(null)\` creates a V8 \`HOLEY_ELEMENTS\` array; sparse reads hit \`TheHole\` sentinel and trigger prototype-chain checks.`,
+              "Initialize with `new Array(n).fill(undefined)` (or `.fill(null)`) so V8 keeps `PACKED_ELEMENTS`.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanHoleyNewArray);
+    };
+    scanHoleyNewArray(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 292: algo-deep-equal-inside-nested-dp-loop (Round 10 Pi #5:
+  // packages/chord/src/delta/diff.ts:93-120)
+  // Flags calling a recursive deep-equality helper (`equalJson`, `deepEqual`,
+  // `sameJsonValue`, `isDeepStrictEqual`) inside a doubly-nested `for` loop,
+  // producing O(N * M * K) comparison cliffs.
+  // -------------------------------------------------------------------------
+  if (/(?:equalJson|deepEqual|sameJsonValue|isDeepStrictEqual)\s*\(/.test(sourceText)) {
+    const scanDeepEqualNested = (node, loopDepth) => {
+      const isLoop =
+        ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+      const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+      if (
+        loopDepth >= 2 &&
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        /^(?:equalJson|deepEqual|sameJsonValue|isDeepStrictEqual)$/.test(node.expression.text)
+      ) {
+        push(
+          "algo-deep-equal-inside-nested-dp-loop",
+          "high",
+          node,
+          `Calling recursive deep equality \`${node.expression.text}()\` inside a nested loop causes O(N * M * K) traversal and key-array allocation cliffs.`,
+          "Pre-hash or fingerprint each element once in O((N + M) * K) and compare O(1) hashes inside the nested loop.",
+        );
+      }
+      ts.forEachChild(node, (child) => scanDeepEqualNested(child, nextDepth));
+    };
+    scanDeepEqualNested(sf, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 293: untrusted-dynamic-regexp-in-line-loop (Round 10 BB #10:
+  // plugins/bb-harness/src/script-outputs.ts:306-335)
+  // Flags compiling `new RegExp(opts.grep, ...)` directly from dynamic options
+  // without escaping/RE2 and running `.test()` in a loop over lines (O(2^L) ReDoS).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new RegExp(") && sourceText.includes(".test(")) {
+    const scanDynamicRegexLoop = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const bodyText = node.body.getText(sf);
+        const regexVars = [];
+        const findRe = (n) => {
+          if (
+            ts.isNewExpression(n) &&
+            ts.isIdentifier(n.expression) &&
+            n.expression.text === "RegExp" &&
+            n.arguments &&
+            n.arguments.length >= 1 &&
+            ts.isPropertyAccessExpression(n.arguments[0]) &&
+            /^(?:grep|pattern|regex|regexp)$/i.test(n.arguments[0].name.text)
+          ) {
+            const parent = n.parent;
+            let varName = null;
+            if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
+              varName = parent.name.text;
+            } else if (
+              ts.isBinaryExpression(parent) &&
+              parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isIdentifier(parent.left)
+            ) {
+              varName = parent.left.text;
+            }
+            if (varName) regexVars.push({ node: n, name: varName });
+          }
+          ts.forEachChild(n, findRe);
+        };
+        findRe(node.body);
+        for (const { node: reNode, name } of regexVars) {
+          if (new RegExp(`for\\s*\\([\\s\\S]*?\\b${name}\\.test\\s*\\(`).test(bodyText)) {
+            push(
+              "untrusted-dynamic-regexp-in-line-loop",
+              "high",
+              reNode,
+              "Compiling an unvalidated dynamic `grep`/`pattern` string into `new RegExp(...)` and running `.test()` in a loop exposes the event loop to O(2^L) catastrophic backtracking (ReDoS).",
+              "Use a linear-time regex engine (`re2`), escape literal patterns, or validate/isolate regex execution with a hard timeout.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanDynamicRegexLoop);
+    };
+    scanDynamicRegexLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 294: algo-insertion-splice-in-loop (Round 10 Pi #10:
+  // apps/roam/src/things/world-view.ts:580, BB #9: keyed-store.ts:366)
+  // Flags `arr.splice(idx, 0, item)` insertion inside a loop, causing O(k * n)
+  // array element shifts instead of a single O(n + k) linear merge pass.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".splice(")) {
+    const scanInsertSpliceInLoop = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+      if (
+        inLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "splice" &&
+        node.arguments.length >= 3 &&
+        ts.isNumericLiteral(node.arguments[1]) &&
+        node.arguments[1].text === "0"
+      ) {
+        push(
+          "algo-insertion-splice-in-loop",
+          "high",
+          node,
+          "Inserting into an array with `.splice(idx, 0, item)` inside a loop shifts O(N) elements per insertion, degrading to O(k * N) / O(N^2).",
+          "Build the merged array in a single O(N + k) linear pass instead of mutating via `.splice(idx, 0, ...)` inside a loop.",
+        );
+      }
+      ts.forEachChild(node, (child) => scanInsertSpliceInLoop(child, nextInLoop));
+    };
+    scanInsertSpliceInLoop(sf, false);
+  }
+
   return findings;
 }
 

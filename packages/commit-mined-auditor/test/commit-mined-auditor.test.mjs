@@ -6666,3 +6666,163 @@ export function findMatchingSessionsGood(db: any, match: string) {
     },
   );
 });
+
+test("Round 10 rules (285-294): V8 deopts, megamorphic hot loops, GC storms, and algorithmic cliffs", () => {
+  withTempRepo(
+    {
+      "r10-bad.ts": `
+export function removeKey(node: Record<string, unknown>, key: string) {
+  const copy = { ...node };
+  delete copy[key];
+  return copy;
+}
+
+export function growArray(target: unknown[], delta: number) {
+  const oldLength = target.length;
+  target.length = oldLength + delta;
+  return target;
+}
+
+export function definePlain(copy: Record<string, unknown>, key: string, value: unknown) {
+  Object.defineProperty(copy, key, {
+    configurable: true,
+    enumerable: true,
+    value,
+    writable: true,
+  });
+}
+
+export function scrubWithClone(rawPattern: RegExp, text: string) {
+  const ci = new RegExp(rawPattern.source, "giu");
+  return text.replace(ci, "[redacted]");
+}
+
+export function wrapLine(graphemeSegmenter: Intl.Segmenter, line: string) {
+  const segments = [...graphemeSegmenter.segment(line)];
+  return segments.length;
+}
+
+export function evalWhere(node: any) {
+  if ("and" in node) return 1;
+  if ("or" in node) return 2;
+  if ("not" in node) return 3;
+  if ("isNull" in node) return 4;
+  const [op] = Object.entries(node)[0];
+  return op;
+}
+
+export function aggregatePlaces(numPeople: number, events: Array<{ pIdx: number; place: string }>) {
+  const firstPlace = new Array<string | undefined>(numPeople);
+  for (const ev of events) {
+    if (!firstPlace[ev.pIdx]) firstPlace[ev.pIdx] = ev.place;
+  }
+  return firstPlace;
+}
+
+export function lcsDiff(a: unknown[], b: unknown[], equalJson: (x: unknown, y: unknown) => boolean) {
+  let hits = 0;
+  for (let i = 0; i < a.length; i++) {
+    for (let j = 0; j < b.length; j++) {
+      if (equalJson(a[i], b[j])) hits++;
+    }
+  }
+  return hits;
+}
+
+export function grepLines(options: { grep: string }, lines: string[]) {
+  const matcher = new RegExp(options.grep, "u");
+  const matches: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (matcher.test(lines[i])) matches.push(lines[i]);
+  }
+  return matches;
+}
+
+export function mergeInserts(rows: string[], inserts: Array<{ at: number; val: string }>) {
+  for (const ins of inserts) {
+    rows.splice(ins.at, 0, ins.val);
+  }
+  return rows;
+}
+`,
+      "r10-good.ts": `
+export function removeKeyGood(node: Record<string, unknown>, omitKey: string) {
+  const copy: Record<string, unknown> = {};
+  for (const k of Object.keys(node)) {
+    if (k !== omitKey) copy[k] = node[k];
+  }
+  return copy;
+}
+
+export function shrinkArrayGood(target: unknown[], n: number) {
+  target.length = target.length - n;
+  return target;
+}
+
+export function defineSafeGood(copy: Record<string, unknown>, key: string, value: unknown) {
+  if (key === "__proto__") {
+    Object.defineProperty(copy, key, { configurable: true, enumerable: true, value, writable: true });
+    return;
+  }
+  copy[key] = value;
+}
+
+const derivedCache = new WeakMap<RegExp, RegExp>();
+export function scrubWithMemoGood(rawPattern: RegExp, text: string) {
+  let ci = derivedCache.get(rawPattern);
+  if (!ci) {
+    ci = new RegExp(rawPattern.source, "giu");
+    derivedCache.set(rawPattern, ci);
+  }
+  return text.replace(ci, "[redacted]");
+}
+
+export function wrapLineGood(graphemeSegmenter: Intl.Segmenter, line: string) {
+  let ascii = true;
+  for (let i = 0; i < line.length; i++) {
+    if (line.charCodeAt(i) >= 0x80) {
+      ascii = false;
+      break;
+    }
+  }
+  if (ascii) return line.length;
+  return [...graphemeSegmenter.segment(line)].length;
+}
+
+export function aggregatePlacesGood(numPeople: number, events: Array<{ pIdx: number; place: string }>) {
+  const firstPlace = new Array<string | undefined>(numPeople).fill(undefined);
+  for (const ev of events) {
+    if (!firstPlace[ev.pIdx]) firstPlace[ev.pIdx] = ev.place;
+  }
+  return firstPlace;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r10-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r10-good."));
+      for (const expected of [
+        "v8-delete-on-cloned-object-dict-mode",
+        "v8-array-length-grow-holey-elements",
+        "v8-define-property-plain-data-in-loop",
+        "v8-regexp-clone-from-source-breaks-cache",
+        "v8-unconditional-intl-segmenter-spread",
+        "v8-megamorphic-in-chain-entries-fallback",
+        "v8-holey-new-array-sparse-read",
+        "algo-deep-equal-inside-nested-dp-loop",
+        "untrusted-dynamic-regexp-in-line-loop",
+        "algo-insertion-splice-in-loop",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r10-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
