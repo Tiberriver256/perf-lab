@@ -440,6 +440,111 @@ class TestEscalationRustRules(unittest.TestCase):
         """
         self.assertNotIn("rust-r3-serialize-path-to-svg-per-draw", self._rules(good_export))
 
+    def test_r4_array_concat_try_into(self) -> None:
+        bad = """
+        fn new(n: Mat3) -> [f32; 12] {
+            [n.x_axis, n.y_axis, n.z_axis]
+                .map(|c| c.extend(0.0).to_array())
+                .concat()
+                .try_into()
+                .unwrap_or([0.0; 12])
+        }
+        """
+        self.assertIn("rust-r4-array-concat-try-into", self._rules(bad))
+
+        good = """
+        fn new(n: Mat3) -> [f32; 12] {
+            [n.x_axis.x, n.x_axis.y, n.x_axis.z, 0.0,
+             n.y_axis.x, n.y_axis.y, n.y_axis.z, 0.0,
+             n.z_axis.x, n.z_axis.y, n.z_axis.z, 0.0]
+        }
+        """
+        self.assertNotIn("rust-r4-array-concat-try-into", self._rules(good))
+
+    def test_r4_flat_map_size_hint_loss_z3_and_extend_to_bits(self) -> None:
+        bad_readback = """
+        fn read_back(mapped: &[u8], padded: usize, row: usize) -> Vec<u8> {
+            mapped
+                .chunks(padded)
+                .flat_map(|line| &line[..row])
+                .copied()
+                .collect()
+        }
+        """
+        self.assertIn("rust-z3-flat-map-size-hint-loss", self._rules(bad_readback))
+
+        good_readback = """
+        fn read_back(mapped: &[u8], padded: usize, row: usize, height: usize) -> Vec<u8> {
+            let mut rgba = Vec::with_capacity(row * height);
+            for line in mapped.chunks_exact(padded) {
+                rgba.extend_from_slice(&line[..row]);
+            }
+            rgba
+        }
+        """
+        self.assertNotIn("rust-z3-flat-map-size-hint-loss", self._rules(good_readback))
+
+        bad_atlas = """
+        fn append(rgb: &[Vec3], words: &mut Vec<u32>) {
+            words.extend(rgb.iter().flat_map(|c| c.to_array().map(f32::to_bits)));
+        }
+        """
+        self.assertIn("rust-r4-vec-extend-flat-map-to-bits", self._rules(bad_atlas))
+
+        good_atlas = """
+        fn append(rgb: &[Vec3], words: &mut Vec<u32>) {
+            words.extend_from_slice(bytemuck::cast_slice(rgb));
+        }
+        """
+        self.assertNotIn("rust-r4-vec-extend-flat-map-to-bits", self._rules(good_atlas))
+
+    def test_r4_bruteforce_rational_and_root_bounds_and_decode_vec(self) -> None:
+        bad_rat = """
+        fn source_period(duration: f32) -> Option<Ratio<u32>> {
+            for rates in [1..=120, 121..=999] {
+                for r in rates {
+                    return Some(Ratio::new(1, r));
+                }
+            }
+            None
+        }
+        """
+        self.assertIn("rust-r4-bruteforce-rational-denom-scan", self._rules(bad_rat))
+
+        bad_bounds = """
+        impl Model {
+            pub fn bounds(&self) -> Aabb {
+                self.scene
+                    .nodes()
+                    .filter(|(_, node)| node.parent().is_none())
+                    .fold(Aabb::EMPTY, |aabb, (id, _)| aabb.union(self.scene.bounds(id)))
+            }
+        }
+        """
+        self.assertIn("rust-r4-loop-calling-full-graph-traversal", self._rules(bad_bounds))
+
+        bad_decode = """
+        fn decode_all(&mut self) -> Vec<Vec<f32>> {
+            let mut samples = vec![Vec::new(); self.out_channels];
+            while av_read_frame(self.fmt, self.pkt) >= 0 {
+                self.decode_packet(&mut samples);
+            }
+            samples
+        }
+        """
+        self.assertIn("rust-r4-unreserved-stream-vec-in-decode-loop", self._rules(bad_decode))
+
+        good_decode = """
+        fn decode_all(&mut self, est: usize) -> Vec<Vec<f32>> {
+            let mut samples = (0..self.out_channels).map(|_| Vec::with_capacity(est)).collect::<Vec<_>>();
+            while av_read_frame(self.fmt, self.pkt) >= 0 {
+                self.decode_packet(&mut samples);
+            }
+            samples
+        }
+        """
+        self.assertNotIn("rust-r4-unreserved-stream-vec-in-decode-loop", self._rules(good_decode))
+
 
 if __name__ == "__main__":
     unittest.main()

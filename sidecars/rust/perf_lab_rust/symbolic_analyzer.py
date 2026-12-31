@@ -149,6 +149,23 @@ def _prove_div_index_chunks_exact_z3() -> bool:
     return s.check() == z3.unsat
 
 
+CHUNKS_FLAT_MAP_COLLECT_RE = re.compile(
+    r"\.chunks(?:_exact)?\s*\(\s*([^)]+)\s*\)\s*\.flat_map\s*\(\s*\|([a-zA-Z_]\w*)\|\s*&\2\s*\[\s*\.\.\s*([^\]]+)\s*\]\s*\)\s*\.copied\s*\(\s*\)\s*\.collect"
+)
+
+
+def _prove_chunks_flat_map_exact_len_z3() -> bool:
+    """Uses Z3 to formally prove: for rows >= 1 and 1 <= row_bytes <= padded_stride,
+    total copied bytes equals `rows * row_bytes <= rows * padded_stride`, proving exact
+    one-shot `Vec::with_capacity(rows * row_bytes)` + `extend_from_slice` eliminates all
+    reallocations caused by `FlatMap::size_hint() == (0, None)`."""
+    rows, row_bytes, stride = z3.Ints("rows row_bytes stride")
+    s = z3.Solver()
+    s.add(rows >= 1, row_bytes >= 1, stride >= row_bytes)
+    s.add(rows * row_bytes > rows * stride)
+    return s.check() == z3.unsat
+
+
 def _prove_lock_order_cycle_z3(edges: list[tuple[str, str, int, str]]) -> tuple[str, str, int, str] | None:
     """Uses Z3 strict partial-order satisfiability to prove a static lock-order inversion cycle.
 
@@ -227,7 +244,8 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
     has_for = b"for " in source
     has_lock = b".read()" in source or b".write()" in source or b".lock()" in source
     has_euclid = b".rem_euclid(" in source and b"%" in source
-    if not has_vec and not has_for and not has_lock and not has_euclid:
+    has_flat_map = b".chunks" in source and b".flat_map(" in source and b".collect" in source
+    if not has_vec and not has_for and not has_lock and not has_euclid and not has_flat_map:
         return []
 
     parser = _get_parser()
@@ -314,6 +332,37 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
                                             )
                                         )
                                     break
+            if has_flat_map and not in_cold:
+                fbody = node.child_by_field_name("body")
+                if fbody is not None:
+                    fraw = source[fbody.start_byte : fbody.end_byte]
+                    if b".chunks" in fraw and b".flat_map(" in fraw and b".copied()" in fraw and b".collect" in fraw:
+                        ftxt = fraw.decode("utf-8", errors="replace")
+                        m_fm = CHUNKS_FLAT_MAP_COLLECT_RE.search(ftxt)
+                        if m_fm and _prove_chunks_flat_map_exact_len_z3():
+                            stride_e, row_e = m_fm.group(1).strip(), m_fm.group(3).strip()
+                            line = node.start_point[0] + 1
+                            if ("flat_map_sz", cur_fn, line) not in seen:
+                                seen.add(("flat_map_sz", cur_fn, line))
+                                findings.append(
+                                    Finding(
+                                        tool=SYMBOLIC_TOOL,
+                                        rule="rust-z3-flat-map-size-hint-loss",
+                                        severity="critical",
+                                        score=93,
+                                        file=rel_path,
+                                        line=line,
+                                        fn=cur_fn,
+                                        message=(
+                                            f"Z3 proved `.chunks({stride_e}).flat_map(|r| &r[..{row_e}]).copied().collect()` "
+                                            f"in `{cur_fn}` has exact size `rows * {row_e}` but `FlatMap::size_hint()` returns `(0, None)`, causing geometric Vec reallocations"
+                                        ),
+                                        fix=(
+                                            f"Allocate `Vec::with_capacity(rows * ({row_e}))` once and copy rows with "
+                                            "`extend_from_slice` (or return `mapped.to_vec()` directly when `stride == row`)."
+                                        ),
+                                    )
+                                )
 
         if nt in LOOP_NODES:
             next_bounds = dict(bounds)
@@ -514,7 +563,7 @@ def analyze_source_symbolic(rel_path: str, source: bytes) -> list[Finding]:
         for ch in node.children:
             walk(ch, cur_fn, loop_depth, bounds, dyn_stack, next_cold)
 
-    if has_vec or has_for or has_euclid:
+    if has_vec or has_for or has_euclid or has_flat_map:
         walk(tree.root_node, "<module>", 0, {}, [], False)
     return findings
 

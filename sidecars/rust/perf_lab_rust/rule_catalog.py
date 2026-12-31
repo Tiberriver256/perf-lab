@@ -485,7 +485,57 @@ ALL_RULES: list[RuleMeta] = [
         tier=2,
         description="Z3-proven equivalence of bucket[i / stride] inside enumerated slice loop to zero-division slice.chunks_exact(stride)",
     ),
+    # --- Escalation Round 4: Array concat Vec, flat_map size_hint loss (Z3), POD to_bits extend, rational scan, per-root graph traversal, decode Vec ---
+    RuleMeta(
+        id="rust-r4-array-concat-try-into",
+        tool=AST_TOOL,
+        severity="critical",
+        score=94,
+        tier=1,
+        description="Fixed-size array flattened via .concat().try_into() allocates a temporary heap Vec on every call/instance",
+    ),
+    RuleMeta(
+        id="rust-r4-vec-extend-flat-map-to-bits",
+        tool=AST_TOOL,
+        severity="high",
+        score=91,
+        tier=1,
+        description="Vec::extend(slice.iter().flat_map(...to_bits)) packs POD data element-by-element without size_hint instead of bytemuck::cast_slice",
+    ),
+    RuleMeta(
+        id="rust-r4-bruteforce-rational-denom-scan",
+        tool=AST_TOOL,
+        severity="critical",
+        score=93,
+        tier=2,
+        description="Brute-force linear scan across hundreds of denominators calling Ratio::new instead of O(log D) continued-fraction approximation",
+    ),
+    RuleMeta(
+        id="rust-r4-loop-calling-full-graph-traversal",
+        tool=AST_TOOL,
+        severity="critical",
+        score=95,
+        tier=2,
+        description="Root-node .fold(...) calling scene.bounds(id) repeats whole-graph world-matrix/visibility traversal per root",
+    ),
+    RuleMeta(
+        id="rust-r4-unreserved-stream-vec-in-decode-loop",
+        tool=AST_TOOL,
+        severity="high",
+        score=90,
+        tier=1,
+        description="Unreserved vec![Vec::new(); channels] grown geometrically inside FFmpeg/media streaming decode loop without duration pre-allocation",
+    ),
+    RuleMeta(
+        id="rust-z3-flat-map-size-hint-loss",
+        tool=SYMBOLIC_TOOL,
+        severity="critical",
+        score=93,
+        tier=1,
+        description="Z3-proven exact output byte size for .chunks(stride).flat_map(|row| &row[..row_len]).copied().collect() destroyed by FlatMap size_hint=(0, None)",
+    ),
 ]
+
 
 
 
