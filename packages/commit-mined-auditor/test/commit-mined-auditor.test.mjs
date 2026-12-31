@@ -5414,3 +5414,159 @@ export function filterMediaGood(media: Array<{ ids: string[] }>, personId: strin
     },
   );
 });
+
+test("Rules 205-214: Round 2 manual hunt rules (busy-wait spin, unbounded poll, fetch under guard, keyed-lock loop, try-await blocks, batch downgrade, serial SQL chunk, unbounded Promise.all, lock network I/O, read-after-write) with 0 FPs", () => {
+  withTempRepo(
+    {
+      "r2-bad.ts": `
+export function spinWait(delayMs: number) {
+  const start = Date.now();
+  while (Date.now() - start < delayMs) {
+    // busy wait
+  }
+}
+
+export async function pollForever(list: () => Promise<any[]>, sleep: (ms: number) => Promise<void>) {
+  while (true) {
+    const items = await list();
+    if (items.length === 0) return;
+    await sleep(100);
+  }
+}
+
+export async function pollDevice(session: { polling: boolean }) {
+  session.polling = true;
+  try {
+    return await fetch("https://example.com/token", { method: "POST", body: "{}" });
+  } finally {
+    session.polling = false;
+  }
+}
+
+export async function loadAllPlugins(ids: string[], withLifecycleLock: any, loadOne: any) {
+  for (const id of ids) {
+    await withLifecycleLock(id, async () => {
+      await loadOne(id);
+    });
+  }
+}
+
+export async function scheduledBackfills(a: any, b: any, c: any) {
+  try { await a(); } catch {}
+  try { await b(); } catch {}
+  try { await c(); } catch {}
+}
+
+export function runTools(calls: any[], runSequential: any, runParallel: any) {
+  if (calls.some((c) => c.mode === "sequential")) {
+    return runSequential(calls);
+  }
+  return runParallel(calls);
+}
+
+export async function readChunks(db: any, emails: string[]) {
+  const out: any[] = [];
+  for (let offset = 0; offset < emails.length; offset += 80) {
+    const slice = emails.slice(offset, offset + 80);
+    const rows = await db.query("SELECT email FROM subs WHERE email IN (?)", slice);
+    out.push(...rows);
+  }
+  return out;
+}
+
+export async function loadStories(entries: Array<{ slug: string }>) {
+  return Promise.all(
+    entries.map(async (e) => {
+      const res = await fetch("/stories/" + e.slug);
+      return res.json();
+    }),
+  );
+}
+
+export async function refreshUnderLock(storage: any, oauth: any) {
+  return storage.withLockAsync(async () => {
+    return await oauth.refresh();
+  });
+}
+
+export async function syncWrites(writes: Array<{ path: string; content: string }>, writeFile: any, readFile: any) {
+  const out = [];
+  for (const w of writes) {
+    await writeFile(w.path, w.content);
+    const refreshed = await readFile(w.path);
+    out.push(refreshed);
+  }
+  return out;
+}
+`,
+      "r2-good.ts": `
+export async function pollWithDeadline(list: () => Promise<any[]>, sleep: (ms: number) => Promise<void>) {
+  const deadline = Date.now() + 10000;
+  while (true) {
+    if (Date.now() > deadline) throw new Error("timeout");
+    const items = await list();
+    if (items.length === 0) return;
+    await sleep(100);
+  }
+}
+
+export async function pollDeviceWithTimeout(session: { polling: boolean }) {
+  session.polling = true;
+  try {
+    return await fetch("https://example.com/token", {
+      method: "POST",
+      body: "{}",
+      signal: AbortSignal.timeout(5000),
+    });
+  } finally {
+    session.polling = false;
+  }
+}
+
+export async function scheduledParallel(a: any, b: any, c: any) {
+  await Promise.allSettled([a(), b(), c()]);
+}
+
+export async function loadStoriesChunked(entries: Array<{ slug: string }>) {
+  const out = [];
+  for (let i = 0; i < entries.length; i += 4) {
+    const batch = await Promise.all(
+      entries.slice(i, i + 4).map(async (e) => {
+        const res = await fetch("/stories/" + e.slug, { signal: AbortSignal.timeout(5000) });
+        return res.json();
+      }),
+    );
+    for (const item of batch) out.push(item);
+  }
+  return out;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r2-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r2-good."));
+      for (const expected of [
+        "sync-busy-wait-spin-loop",
+        "unbounded-async-poll-without-deadline",
+        "unbounded-fetch-under-inflight-guard",
+        "serial-loop-independent-keyed-lock",
+        "sequential-try-await-blocks",
+        "all-or-nothing-sequential-downgrade",
+        "serial-sql-in-chunk-loop",
+        "unbounded-promise-all-fetch-or-mutation",
+        "global-promise-mutex-holds-network-io",
+        "redundant-read-after-write-in-loop",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r2-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

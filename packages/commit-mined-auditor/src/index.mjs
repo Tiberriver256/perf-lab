@@ -17953,6 +17953,404 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanEphemeralSet(sf, false);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 205: sync-busy-wait-spin-loop (Round 2 Pi #1: auth-storage.ts:89, settings-manager.ts:217)
+  // Flags `while (Date.now() - start < ms) {}` / `performance.now()` empty busy-wait
+  // spin loops that burn 100% CPU and freeze the Node/browser event loop.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("while") &&
+    (sourceText.includes("Date.now()") || sourceText.includes("performance.now()"))
+  ) {
+    const scanBusyWait = (node) => {
+      if (ts.isWhileStatement(node)) {
+        const condText = node.expression.getText(sf);
+        if (/(?:Date|performance)\.now\s*\(\s*\)\s*-\s*[A-Za-z_$][\w$]*\s*<=?/.test(condText)) {
+          const isEmptyBody =
+            ts.isEmptyStatement(node.statement) ||
+            (ts.isBlock(node.statement) && node.statement.statements.length === 0);
+          if (isEmptyBody) {
+            push(
+              "sync-busy-wait-spin-loop",
+              "high",
+              node,
+              `Synchronous busy-wait spin loop \`while (${condText}) {}\` burns 100% CPU and freezes the entire event loop.`,
+              "Convert the caller to `async` and yield with `await new Promise(r => setTimeout(r, delayMs))` (or `Atomics.wait` in a worker).",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanBusyWait);
+    };
+    scanBusyWait(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 206: unbounded-async-poll-without-deadline (Round 2 Pi #10: llama/client.ts:260,317,361)
+  // Flags `while (true)` / `for (;;)` loops in `async` functions that await both
+  // a network/RPC poll and a fixed `sleep(...)` / `setTimeout` with no deadline or
+  // retry counter, causing permanent hangs when an optional AbortSignal is omitted.
+  // -------------------------------------------------------------------------
+  if (
+    /\b(?:while\s*\(\s*true\s*\)|for\s*\(\s*;\s*;\s*\))/.test(sourceText) &&
+    /\bawait\b/.test(sourceText)
+  ) {
+    const scanUnboundedPoll = (node, inAsync) => {
+      const nextAsync =
+        inAsync ||
+        ((ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isMethodDeclaration(node)) &&
+          Boolean(node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)));
+      if (
+        inAsync &&
+        ((ts.isWhileStatement(node) && node.expression.kind === ts.SyntaxKind.TrueKeyword) ||
+          (ts.isForStatement(node) && !node.condition))
+      ) {
+        const bodyText = node.statement.getText(sf);
+        const hasSleep = /\bawait\s+(?:sleep|delay)\s*\(\s*\d+/.test(bodyText);
+        const hasOtherAwait = (bodyText.match(/\bawait\b/g) ?? []).length >= 2;
+        const hasDeadlineOrCap =
+          /\b(?:deadline|timeout|maxAttempts|maxRetries|attempt\s*>=?|retries\s*>=?|Date\.now|performance\.now|AbortSignal\.timeout)\b/i.test(
+            bodyText,
+          );
+        if (hasSleep && hasOtherAwait && !hasDeadlineOrCap) {
+          push(
+            "unbounded-async-poll-without-deadline",
+            "high",
+            node,
+            "Unbounded `while (true)` async polling loop awaits fixed-delay `sleep(...)` with no deadline, max-attempt cap, or backoff, hanging forever if the target stalls.",
+            "Enforce an explicit deadline (`Date.now() > deadline` or `AbortSignal.timeout(...)`) and exponential backoff.",
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanUnboundedPoll(c, nextAsync));
+    };
+    scanUnboundedPoll(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 207: unbounded-fetch-under-inflight-guard (Round 2 BB #10: codex-device-login.ts:253)
+  // Flags `fetch(url, { ... })` / `this.fetch(url, { ... })` with an object literal
+  // lacking `signal` inside a `try { ... } finally { flag = false }` in-flight guard.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("fetch(") && sourceText.includes("finally")) {
+    const scanFetchUnderGuard = (node) => {
+      if (ts.isTryStatement(node) && node.finallyBlock) {
+        const finallyText = node.finallyBlock.getText(sf);
+        if (/=\s*false\b/.test(finallyText)) {
+          const checkTry = (sub) => {
+            if (ts.isFunctionLike(sub)) return;
+            if (
+              ts.isCallExpression(sub) &&
+              ((ts.isIdentifier(sub.expression) && sub.expression.text === "fetch") ||
+                (ts.isPropertyAccessExpression(sub.expression) &&
+                  sub.expression.name.text === "fetch"))
+            ) {
+              const init = sub.arguments[1];
+              if (
+                init &&
+                ts.isObjectLiteralExpression(init) &&
+                !init.properties.some(
+                  (p) =>
+                    ts.isSpreadAssignment(p) ||
+                    ((ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
+                      ts.isIdentifier(p.name) &&
+                      p.name.text === "signal"),
+                )
+              ) {
+                push(
+                  "unbounded-fetch-under-inflight-guard",
+                  "high",
+                  sub,
+                  "`fetch(...)` inside a `try/finally` in-flight mutex guard omits `signal` / `AbortSignal.timeout(...)`, allowing a stalled socket to hold the guard for minutes.",
+                  "Pass `signal: AbortSignal.timeout(timeoutMs)` (or combine with caller `AbortSignal.any`) so stalled requests release the in-flight guard promptly.",
+                );
+              }
+            }
+            ts.forEachChild(sub, checkTry);
+          };
+          checkTry(node.tryBlock);
+        }
+      }
+      ts.forEachChild(node, scanFetchUnderGuard);
+    };
+    scanFetchUnderGuard(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 208: serial-loop-independent-keyed-lock (Round 2 BB #5: plugin-runtime.ts:2952)
+  // Flags `for (const id of ids) { ... await with*Lock(id, ...) ... }` where each
+  // iteration acquires an independent per-item lock yet runs strictly serially.
+  // -------------------------------------------------------------------------
+  if (/\bwith[A-Za-z]*Lock\s*\(/.test(sourceText)) {
+    const scanKeyedLockLoop = (node) => {
+      if (ts.isForOfStatement(node)) {
+        let loopVar = null;
+        if (
+          ts.isVariableDeclarationList(node.initializer) &&
+          node.initializer.declarations.length === 1 &&
+          ts.isIdentifier(node.initializer.declarations[0].name)
+        ) {
+          loopVar = node.initializer.declarations[0].name.text;
+        }
+        if (loopVar) {
+          const bodyText = node.statement.getText(sf);
+          const esc = loopVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (
+            new RegExp(
+              `\\bawait\\s+(?:[\\w$.]+\\.)?with[A-Za-z]*Lock\\s*\\(\\s*${esc}(?:\\.[\\w$]+)?\\s*,`,
+            ).test(bodyText)
+          ) {
+            push(
+              "serial-loop-independent-keyed-lock",
+              "high",
+              node,
+              `Loop acquires independent per-item locks keyed by \`${loopVar}\` yet awaits every iteration strictly serially.`,
+              "Run independent keyed-lock items with bounded concurrency (e.g. `mapWithConcurrency(items, 4, ...)`) instead of serializing them.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanKeyedLockLoop);
+    };
+    scanKeyedLockLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 209: sequential-try-await-blocks (Round 2 Kinloom #7: worker/src/index.ts:1069)
+  // Flags >=3 consecutive `try { await fn(...); } catch {}` statements in the same
+  // block where each is an independent fire-and-forget async task.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("try") && sourceText.includes("await")) {
+    const isSingleAwaitTry = (stmt) => {
+      if (!ts.isTryStatement(stmt) || stmt.tryBlock.statements.length !== 1) return false;
+      const inner = stmt.tryBlock.statements[0];
+      return ts.isExpressionStatement(inner) && ts.isAwaitExpression(inner.expression);
+    };
+    const scanSeqTryAwait = (node) => {
+      if (ts.isBlock(node) && node.statements.length >= 3) {
+        let runStart = -1;
+        let runLen = 0;
+        for (let i = 0; i < node.statements.length; i++) {
+          if (isSingleAwaitTry(node.statements[i])) {
+            if (runStart === -1) runStart = i;
+            runLen++;
+          } else {
+            if (runLen >= 3) {
+              push(
+                "sequential-try-await-blocks",
+                "high",
+                node.statements[runStart],
+                `${runLen} consecutive independent \`try { await ... } catch {}\` blocks serialize unrelated async tasks one-by-one.`,
+                "Overlap independent maintenance/backfill tasks with `await Promise.allSettled([...])`.",
+              );
+            }
+            runStart = -1;
+            runLen = 0;
+          }
+        }
+        if (runLen >= 3) {
+          push(
+            "sequential-try-await-blocks",
+            "high",
+            node.statements[runStart],
+            `${runLen} consecutive independent \`try { await ... } catch {}\` blocks serialize unrelated async tasks one-by-one.`,
+            "Overlap independent maintenance/backfill tasks with `await Promise.allSettled([...])`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSeqTryAwait);
+    };
+    scanSeqTryAwait(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 210: all-or-nothing-sequential-downgrade (Round 2 Pi #6: agent-loop.ts:532)
+  // Flags `if (... some(...) ...) return *Sequential(...); return *Parallel(...);`
+  // where a single sequential item downgrades the entire batch to serial execution.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Sequential") && sourceText.includes("Parallel")) {
+    const scanBatchDowngrade = (node) => {
+      if (ts.isBlock(node)) {
+        for (let i = 0; i < node.statements.length - 1; i++) {
+          const s1 = node.statements[i];
+          const s2 = node.statements[i + 1];
+          if (ts.isIfStatement(s1) && ts.isReturnStatement(s2)) {
+            const thenText = s1.thenStatement.getText(sf);
+            const nextText = s2.getText(sf);
+            if (/\b\w*Sequential\s*\(/.test(thenText) && /\b\w*Parallel\s*\(/.test(nextText)) {
+              push(
+                "all-or-nothing-sequential-downgrade",
+                "high",
+                s1,
+                "All-or-nothing batch downgrade forces every parallel-safe item in the turn to execute serially whenever any single item requires sequential mode.",
+                "Partition the batch into contiguous parallelizable runs separated by sequential barriers so parallel-safe items still run concurrently.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanBatchDowngrade);
+    };
+    scanBatchDowngrade(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 211: serial-sql-in-chunk-loop (Round 2 Kinloom #9: weeklyDigest/store.ts:721)
+  // Flags `for (let offset = 0; offset < arr.length; offset += CHUNK)` loops that
+  // serially await read-only `SELECT ... IN (...)` queries per chunk.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".slice(") &&
+    /\bSELECT\b/i.test(sourceText) &&
+    sourceText.includes("await")
+  ) {
+    const scanSerialSqlChunk = (node) => {
+      if (ts.isForStatement(node) && node.incrementor && /\+=/.test(node.incrementor.getText(sf))) {
+        const bodyText = node.statement.getText(sf);
+        if (
+          /\.slice\s*\(/.test(bodyText) &&
+          /\bawait\b/.test(bodyText) &&
+          /\bSELECT\b[\s\S]*\bIN\s*\(/i.test(bodyText)
+        ) {
+          push(
+            "serial-sql-in-chunk-loop",
+            "medium",
+            node,
+            "Chunked `SELECT ... WHERE col IN (...)` loop awaits each chunk sequentially, multiplying DB round-trip latency.",
+            "Execute read-only `IN (...)` chunks concurrently via `db.batch(...)` or bounded `Promise.all`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSerialSqlChunk);
+    };
+    scanSerialSqlChunk(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 212: unbounded-promise-all-fetch-or-mutation (Round 2 Kinloom #2, #3, #8)
+  // Flags `Promise.all(dynamicArr.map(async (...) => ...))` when the callback
+  // awaits `fetch(...)` or mutating write APIs without a concurrency bound.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Promise.all(") && sourceText.includes(".map(")) {
+    const MUTATION_OR_FETCH_RE =
+      /\bawait\s+(?:[\w$.]+\.)?(?:fetch|mark\w+|clear\w+|delete\w+|remove\w+|update\w+|create\w+|upload\w+|write\w+|post\w*|put\w*|patch\w*)\s*\(/;
+    const scanUnboundedPromiseAll = (node, inChunkLoop) => {
+      const isChunkLoop =
+        inChunkLoop ||
+        (ts.isForStatement(node) &&
+          Boolean(node.incrementor && /\+=/.test(node.incrementor.getText(sf))));
+      if (
+        !isChunkLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "Promise" &&
+        node.expression.name.text === "all" &&
+        node.arguments.length === 1
+      ) {
+        const arg = node.arguments[0];
+        if (
+          ts.isCallExpression(arg) &&
+          ts.isPropertyAccessExpression(arg.expression) &&
+          arg.expression.name.text === "map" &&
+          arg.arguments.length >= 1 &&
+          (ts.isArrowFunction(arg.arguments[0]) || ts.isFunctionExpression(arg.arguments[0]))
+        ) {
+          const recv = arg.expression.expression;
+          // Skip small literal arrays or bounded .slice(...)
+          if (!ts.isArrayLiteralExpression(recv) && !/\.slice\s*\(/.test(recv.getText(sf))) {
+            const cbText = arg.arguments[0].getText(sf);
+            if (
+              MUTATION_OR_FETCH_RE.test(cbText) &&
+              !/\b(?:limit|semaphore|pLimit|concurrency)\b/i.test(cbText)
+            ) {
+              push(
+                "unbounded-promise-all-fetch-or-mutation",
+                "high",
+                node,
+                "Unbounded `Promise.all(items.map(async ...))` launches every fetch/mutation simultaneously with no concurrency cap, saturating sockets, DB write locks, and memory.",
+                "Use a bounded concurrency pool (e.g. concurrency 4–6) or chunk the array into bounded slices.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, (c) => scanUnboundedPromiseAll(c, isChunkLoop));
+    };
+    scanUnboundedPromiseAll(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 213: global-promise-mutex-holds-network-io (Round 2 BB #1, Pi #1)
+  // Flags `withLockAsync(...)` or singleton promise-chain mutex callbacks that
+  // directly await network/OAuth/subprocess calls (`fetch`, `*.refresh`, `spawn`).
+  // -------------------------------------------------------------------------
+  if (/\b(?:withLockAsync|withEvaluationLock|runExclusive)\s*\(/.test(sourceText)) {
+    const scanLockNetworkIo = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        node.arguments.length >= 1 &&
+        ((ts.isIdentifier(node.expression) &&
+          /^(?:withLockAsync|withEvaluationLock|runExclusive)$/.test(node.expression.text)) ||
+          (ts.isPropertyAccessExpression(node.expression) &&
+            /^(?:withLockAsync|runExclusive)$/.test(node.expression.name.text)))
+      ) {
+        const cb = node.arguments.find((a) => ts.isArrowFunction(a) || ts.isFunctionExpression(a));
+        if (cb) {
+          const cbText = cb.getText(sf);
+          if (
+            /\bawait\s+(?:[\w$.]+\.)?(?:fetch|refresh|spawn|execFile|compact\w*)\s*\(/.test(cbText)
+          ) {
+            push(
+              "global-promise-mutex-holds-network-io",
+              "high",
+              node,
+              "Lock/mutex critical section awaits slow network/subprocess/RPC I/O, head-of-line blocking all unrelated callers behind the lock.",
+              "Perform network/RPC I/O outside the lock (or shard the lock by resource/provider key) and hold the lock only for the brief state commit.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanLockNetworkIo);
+    };
+    scanLockNetworkIo(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 214: redundant-read-after-write-in-loop (Round 2 BB #7: docs/server.ts:1344)
+  // Flags loops that await `writeFile(...)` and then immediately await `readFile(...)`
+  // in the same loop body, doubling remote/disk I/O round-trips.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("writeFile") &&
+    sourceText.includes("readFile") &&
+    sourceText.includes("await")
+  ) {
+    const scanReadAfterWriteLoop = (node) => {
+      if (ts.isForOfStatement(node) || ts.isForStatement(node)) {
+        const bodyText = node.statement.getText(sf);
+        const writeIdx = bodyText.search(/\bawait\s+(?:[\w$.]+\.)?writeFile\s*\(/);
+        if (writeIdx !== -1) {
+          const afterWrite = bodyText.slice(writeIdx + 10);
+          if (/\bawait\s+(?:[\w$.]+\.)?readFile\s*\(/.test(afterWrite)) {
+            push(
+              "redundant-read-after-write-in-loop",
+              "medium",
+              node,
+              "Loop awaits `writeFile(...)` and immediately awaits `readFile(...)` on the written file, doubling remote/disk I/O round-trips.",
+              "Compute hashes/metadata directly from the written content buffer instead of re-reading the file back from disk/RPC.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanReadAfterWriteLoop);
+    };
+    scanReadAfterWriteLoop(sf);
+  }
+
   return findings;
 }
 
