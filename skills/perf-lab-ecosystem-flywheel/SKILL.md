@@ -79,8 +79,11 @@ When hunting a large codebase for net-new bugs:
      issues (N+1 queries, reactive fanout, drag/scroll jank, OOM/memory leaks,
      startup waterfalls).
 3. Route all candidates to an **independent verifier** who reads the exact source
-   lines, drops false positives and micro-nits, consolidates duplicates, and ranks
-   the **Top 20**.
+   lines, drops false positives and micro-nits, checks **expected production
+   cardinality (`N`)** (dropping small-`N` internal/compiler/config loops where
+   `N < 50` unless backed by a measured bottleneck), verifies **interleaved DOM
+   writes** for layout-read loops (dropping read-only `getBoundingClientRect`
+   loops), consolidates duplicates, and ranks the **Top 10–20**.
 
 ### Stage 4: Distill into Zero-FP Static Rules (`Precision`)
 
@@ -96,11 +99,14 @@ When hunting a large codebase for net-new bugs:
 ### Stage 5: Causal UX Gate & Ship
 
 1. Before filing issues or notifying repo owners, filter findings through the
-   **causal UX gate**:
+   **causal UX & maintainer-worthiness gate**:
    - **Keep:** Visible frame drops/jank, multi-second waits/waterfalls, input/paste
-     freezes, OOM/unbounded memory leaks, idle battery/disk wakeups.
+     freezes, OOM/unbounded memory or listener leaks, idle battery/disk wakeups,
+     or surgical high-signal fixes a maintainer of that repo would accept without
+     pushback.
    - **Cut:** Sub-millisecond internal overhead, cold admin/debug-only paths,
-     bounded small-`N` operations.
+     bounded small-`N` operations (e.g. per-component compiler passes with
+     `N ~ 2–15`), and read-only layout-read loops without interleaved DOM writes.
 2. Verify `perf-lab` quality gates and ship to `main` (Conventional Commits trigger
    automated `semantic-release` → npm OIDC + GitHub Release tarball):
    ```bash
@@ -112,5 +118,5 @@ When hunting a large codebase for net-new bugs:
 ## Target Corpus
 
 Read [references/target-ecosystems.md](references/target-ecosystems.md) for the
-curated list of **15 giant TypeScript repositories** spanning 15 distinct
+curated list of **28 giant TypeScript/JavaScript repositories** spanning distinct
 architectural archetypes, along with what each repo stress-tests in `perf-lab`.

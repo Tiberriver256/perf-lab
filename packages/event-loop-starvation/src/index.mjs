@@ -145,9 +145,12 @@ export function analyzeStarvationSpans(options) {
               weight: w,
             });
           } else if (prop === "getBoundingClientRect" || prop === "getComputedStyle") {
-            const hasDomWrite = /\.(setAttribute|style\.)/.test(bodyText);
-            if (nextDepth >= 1 || hasDomWrite) {
-              const w = nextDepth >= 1 ? 45 * nextDepth : 45;
+            const hasDomWrite =
+              /\.(setAttribute|removeAttribute|classList\.(?:add|remove|toggle)|style\.(?!opacity\b|transform\b|backgroundColor\b|color\b|visibility\b|pointerEvents\b|cursor\b|zIndex\b))/.test(
+                bodyText,
+              );
+            if (nextDepth >= 1 && hasDomWrite) {
+              const w = 80 * nextDepth;
               score += w;
               sinks.push({
                 sink: `${prop}(layout-thrash)`,
