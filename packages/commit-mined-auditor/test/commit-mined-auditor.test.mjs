@@ -7830,3 +7830,321 @@ export function listSourceFilesGood(readdirSync: any, dir: string) {
     },
   );
 });
+
+test("Kinloom Recall Backfill Batch 1 (Rules 365-376): Worker/D1/R2/HTTP patterns", () => {
+  withTempRepo(
+    {
+      "kb1-bad.ts": `
+export async function readJsonBody(request: Request) {
+  const text = await request.text();
+  return JSON.parse(text);
+}
+
+export function normalizeAsset(response: Response, headOnly: boolean) {
+  return new Response(headOnly ? null : response.body, { status: response.status });
+}
+
+export async function importHmacKey(secret: string) {
+  return crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+}
+
+export const obsPlugin = {
+  async onResponse(event: any) {
+    await hydrateSettings(event.ports?.pluginSettingsStore);
+  },
+};
+
+export const runtime = {
+  cachedSettings: {},
+  async resolveRuntimeSettings(ports: any) {
+    if (!ports.pluginSettingsStore) return runtime.cachedSettings;
+    const stored = await ports.pluginSettingsStore.getSettings("recipes");
+    return stored ?? runtime.cachedSettings;
+  },
+};
+
+export async function compressEntry(uncompressed: Uint8Array, writer: any) {
+  const copy = new Uint8Array(uncompressed.byteLength);
+  copy.set(uncompressed);
+  await writer.write(copy);
+}
+
+export async function validateEntries(entries: any[], decompressWithWebStream: any) {
+  const out = [];
+  for (const entry of entries) {
+    out.push(await decompressWithWebStream(entry.rawData));
+  }
+  return out;
+}
+
+export function rasterize(Resvg: any, svg: string, fonts: Uint8Array[]) {
+  const resvg = new Resvg(svg, { font: { fontBuffers: [...fonts] } });
+  return resvg.render().asPng();
+}
+
+export async function resolveCap(mcpPlugin: any, ports: any) {
+  const status = await mcpPlugin.getStatus();
+  const stored = await ports.pluginSettingsStore.getSettings("mcp");
+  return { status, stored };
+}
+
+export async function probeVignettes(batches: string[][], mediaStore: any) {
+  return Promise.all(batches.map((keys) => Promise.all(keys.map((k) => mediaStore.get(k)))));
+}
+
+export function makeCloner(build: () => any) {
+  let template: any;
+  return () => {
+    if (template === undefined) template = build();
+    return structuredClone(template);
+  };
+}
+
+export async function refreshCache(repo: any, cache: any) {
+  const snapshot = await repo.loadActiveSnapshot();
+  return cache.rebuildAndStore(snapshot);
+}
+`,
+      "kb1-good.ts": `
+export async function readJsonBodyGood(request: Request, maxBytes: number) {
+  const len = Number(request.headers.get("content-length") ?? "0");
+  if (len > maxBytes) throw new Error("too large");
+  const text = await request.text();
+  return JSON.parse(text);
+}
+
+export async function normalizeAssetGood(response: Response, headOnly: boolean) {
+  if (headOnly) {
+    await response.body?.cancel();
+    return new Response(null, { status: response.status });
+  }
+  return new Response(response.body, { status: response.status });
+}
+
+const keyEncoder = new TextEncoder();
+const keyCache = new Map<string, Promise<CryptoKey>>();
+export function importHmacKeyGood(secret: string) {
+  let p = keyCache.get(secret);
+  if (!p) {
+    p = crypto.subtle.importKey("raw", keyEncoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+    keyCache.set(secret, p);
+  }
+  return p;
+}
+
+export function rasterizeGood(Resvg: any, svg: string, fonts: Uint8Array[]) {
+  const needsFonts = svg.includes("<text") || svg.includes("<tspan");
+  const resvg = new Resvg(svg, needsFonts ? { font: { fontBuffers: [...fonts] } } : {});
+  return resvg.render().asPng();
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("kb1-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("kb1-good."));
+      for (const expected of [
+        "http-unbounded-request-body-read",
+        "uncancelled-response-body-on-head-branch",
+        "uncached-webcrypto-import-key",
+        "await-db-or-settings-in-on-response",
+        "dead-cache-field-bypassed-by-store-read",
+        "redundant-uint8array-copy-before-stream-write",
+        "serial-decompress-in-entry-loop",
+        "unconditional-font-buffers-in-svg-rasterizer",
+        "sequential-duplicate-settings-store-read",
+        "nested-promise-all-exceeds-worker-conns",
+        "per-call-structured-clone-of-template",
+        "full-snapshot-load-in-write-or-export",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed kb1-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
+
+test("Kinloom Recall Backfill Batches 2-3 (Rules 377-394): UI, layout, cache, and bundle patterns", () => {
+  withTempRepo(
+    {
+      "kb2-bad.tsx": `
+import { useCallback, useEffect, useMemo, useState } from "react";
+
+export function Modal({ zoom }: { zoom: number }) {
+  const [, setPan] = useState({ x: 0, y: 0 });
+  const handlePointerMove = useCallback((e: any) => {
+    setPan({ x: e.clientX * zoom, y: e.clientY * zoom });
+  }, [zoom]);
+  return <div onPointerMove={handlePointerMove} />;
+}
+
+export function Popover({ reposition }: { reposition: () => void }) {
+  useEffect(() => {
+    const handleScroll = () => { reposition(); };
+    window.addEventListener("scroll", handleScroll, { capture: true, passive: true });
+    return () => window.removeEventListener("scroll", handleScroll, true);
+  }, [reposition]);
+  return null;
+}
+
+export function Perspective({ bundle }: { bundle: any }) {
+  const sorted = useMemo(() => bundle.people.toSorted((a: any, b: any) => a.full_name.localeCompare(b.full_name)), [bundle]);
+  return <div>{sorted.length}</div>;
+}
+
+export function Wedge({ ids, onHover }: { ids: string[]; onHover: (s: Set<string>) => void }) {
+  return <g onMouseEnter={() => onHover(new Set(ids))} />;
+}
+
+const DEFAULT_IDB_READ_TIMEOUT_MS = 150;
+export function getIdbTimeout() { return DEFAULT_IDB_READ_TIMEOUT_MS; }
+
+export function Resources({ ensureReadings }: { ensureReadings: () => void }) {
+  useEffect(() => { ensureReadings(); }, [ensureReadings]);
+  return null;
+}
+
+export function buildBundleIndexes(bundle: any) {
+  const a = new Map();
+  const b = new Map();
+  const c = new Map();
+  return { a, b, c, bundle };
+}
+
+export async function loadStatus(client: any) {
+  const [prebuiltResult, memberResult] = await Promise.allSettled([
+    client.getPrebuiltManifest(),
+    client.getMemberStatus(),
+  ]);
+  if (prebuiltResult.status === "fulfilled" && prebuiltResult.value) {
+    return prebuiltResult.value;
+  }
+  return memberResult;
+}
+
+export function Radar({ events, computeCoPresenceForEvent }: any) {
+  const map = useMemo(() => {
+    const m = new Map();
+    for (const ev of events) m.set(ev.id, computeCoPresenceForEvent(ev));
+    return m;
+  }, [events, computeCoPresenceForEvent]);
+  return <div>{map.size}</div>;
+}
+`,
+      "recipesPlugin.tsx": `
+import { RecipeCatalogPage } from "./recipes/RecipeCatalogPage.js";
+export function createRecipesPlugin() { return { Page: RecipeCatalogPage }; }
+`,
+      "kb3-bad.ts": `
+import { createHttpAdminDataSource } from "./httpWiki/adminClient.js";
+export async function loadLazy() { return import("@kinloom/core/schemas/bundle-lazy"); }
+export const refAdmin = createHttpAdminDataSource;
+
+export function inlineCss(html: string, asset: { source: string }) {
+  return html.replace(/<link rel="stylesheet" href="x">/, () => \`<style>\${asset.source}</style>\`);
+}
+
+export function getLogs(getBuiltinModuleChangelogs: any, AdminChangelogsResponseSchema: any) {
+  return AdminChangelogsResponseSchema.parse(getBuiltinModuleChangelogs());
+}
+
+export function tryValidatePerson(v: Record<string, unknown>) {
+  if (v["extensions"] !== undefined) {
+    return false;
+  }
+  return true;
+}
+
+const repoCaches = new WeakMap<object, any>();
+export function getLiving(repository: object) {
+  return repoCaches.get(repository);
+}
+
+export async function handleOg(tryWriteOgImageCache: any, key: string, bytes: Uint8Array) {
+  await tryWriteOgImageCache(key, bytes);
+}
+
+export async function routeReq(request: Request, resolveCallerPrincipal: any, assetHandler: any) {
+  const auth = await resolveCallerPrincipal(request);
+  if (!auth) return assetHandler.fetch(request);
+  return new Response("ok");
+}
+`,
+      "serverPlugin.ts": `
+import { createBookPublishingHttpRoutes } from "./httpRoutes.js";
+export function createPlugin() { return createBookPublishingHttpRoutes; }
+`,
+      "kb2-good.tsx": `
+import { useCallback, useEffect, useMemo, useRef } from "react";
+
+export function ModalGood() {
+  const rafRef = useRef(0);
+  const handlePointerMove = useCallback(() => {
+    if (rafRef.current) return;
+    rafRef.current = requestAnimationFrame(() => { rafRef.current = 0; });
+  }, []);
+  return <div onPointerMove={handlePointerMove} />;
+}
+
+const collator = new Intl.Collator();
+export function PerspectiveGood({ bundle }: { bundle: any }) {
+  const sorted = useMemo(() => bundle.people.toSorted((a: any, b: any) => collator.compare(a.full_name, b.full_name)), [bundle]);
+  return <div>{sorted.length}</div>;
+}
+
+const DEFAULT_IDB_READ_TIMEOUT_MS = 1500;
+export function getIdbTimeoutGood() { return DEFAULT_IDB_READ_TIMEOUT_MS; }
+
+const indexCache = new WeakMap<object, any>();
+export function buildBundleIndexesGood(bundle: any) {
+  let cached = indexCache.get(bundle);
+  if (!cached) {
+    cached = { a: new Map(), b: new Map(), c: new Map() };
+    indexCache.set(bundle, cached);
+  }
+  return cached;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => !f.file.includes("kb2-good.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("kb2-good."));
+      for (const expected of [
+        "pointermove-unthrottled-setstate",
+        "unthrottled-scroll-reposition-listener",
+        "localecompare-in-tosorted-memo",
+        "svg-hover-allocates-new-set-state",
+        "short-idb-read-timeout-constant",
+        "eager-mount-effect-calling-ensure-loader",
+        "unmemoized-multi-map-index-builder",
+        "allsettled-fallback-discards-expensive-second",
+        "eager-per-event-compute-in-usememo",
+        "eager-plugin-page-or-admin-import",
+        "static-zod-schema-alongside-lazy-import",
+        "oversized-inline-css-vite-plugin",
+        "zod-parse-on-static-constant-getter",
+        "fast-validator-bailout-on-optional-field",
+        "static-compiler-route-import-in-server-plugin",
+        "weakmap-keyed-on-ephemeral-repo-without-identity",
+        "unvalidated-og-cache-write-on-get",
+        "pre-routing-auth-before-asset-handler",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed kb2-good.tsx, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

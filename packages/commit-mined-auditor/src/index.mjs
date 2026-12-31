@@ -24545,6 +24545,996 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanDiscardedDirent(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 365: http-unbounded-request-body-read (Recall backfill: kinloom W2#5,
+  // W4#2 httpPrimitives.ts/authRoutes.ts/discussionRoutes.ts, bb W4#4/W4#6)
+  // Flags `await request.text()` / `.json()` / `.formData()` / `.arrayBuffer()`
+  // inside HTTP handlers/readers with no content-length or streaming byte cap.
+  // -------------------------------------------------------------------------
+  if (/\b(?:request|req)\.(?:text|json|formData|arrayBuffer)\s*\(\s*\)/.test(sourceText)) {
+    const scanUnboundedHttpBody = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node) ||
+          ts.isFunctionExpression(node)) &&
+        node.body
+      ) {
+        const paramsText = node.parameters.map((p) => p.getText(sf)).join(", ");
+        if (!/\b(?:request|req)\s*:\s*(?:Request|HonoRequest)\b/.test(paramsText)) {
+          ts.forEachChild(node, scanUnboundedHttpBody);
+          return;
+        }
+        const bodyText = node.body.getText(sf);
+        const m = bodyText.match(
+          /\bawait\s+(?:request|req)\.(?:text|json|formData|arrayBuffer)\s*\(\s*\)/,
+        );
+        if (
+          m &&
+          !/content-length|getReader|maxBytes|maxBody|MAX_BODY|bodyLimit|boundedBytes|readBounded/i.test(
+            bodyText,
+          )
+        ) {
+          push(
+            "http-unbounded-request-body-read",
+            "high",
+            node,
+            "`" +
+              m[0] +
+              "` buffers an unbounded HTTP request body into heap without a `Content-Length` or streaming byte-cap guard (128 MiB Worker OOM DoS risk).",
+            "Reject oversized `Content-Length` early with HTTP 413 and stream `request.body.getReader()` with a hard cumulative byte cap before decoding or parsing.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanUnboundedHttpBody);
+    };
+    scanUnboundedHttpBody(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 366: uncancelled-response-body-on-head-branch (Recall backfill:
+  // kinloom W7#4 pwaRoutes.ts/seoRoutes.ts)
+  // Flags `new Response(headOnly ? null : response.body, ...)` dropping a live
+  // `ReadableStream` without calling `.body?.cancel()` on the HEAD branch.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Response(") && sourceText.includes(".body")) {
+    const scanUncancelledHeadResp = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /new\s+Response\s*\(\s*[^,)]*\?\s*null\s*:\s*[A-Za-z_$][\w$.]*\.body\b/.test(bodyText) &&
+          !/\.body\??\.cancel\s*\(/.test(bodyText)
+        ) {
+          push(
+            "uncancelled-response-body-on-head-branch",
+            "high",
+            node,
+            "`new Response(headOnly ? null : response.body, ...)` drops `response.body` without calling `response.body?.cancel()`, leaking Cloudflare Workers' 6-connection I/O pool on HEAD requests.",
+            "Call `await response.body?.cancel()` when `headOnly` is true before returning `new Response(null, ...)`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUncancelledHeadResp);
+    };
+    scanUncancelledHeadResp(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 367: uncached-webcrypto-import-key (Recall backfill: kinloom W5#1b
+  // packages/server/src/crypto.ts:102-107)
+  // Flags `crypto.subtle.importKey(...)` inside a helper function with no
+  // `Map`/`WeakMap` cache in the file.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("crypto.subtle.importKey(") &&
+    !sourceText.includes("new Map") &&
+    !sourceText.includes("new WeakMap")
+  ) {
+    const scanUncachedImportKey = (node) => {
+      if (ts.isCallExpression(node) && node.expression.getText(sf) === "crypto.subtle.importKey") {
+        push(
+          "uncached-webcrypto-import-key",
+          "medium",
+          node,
+          "`crypto.subtle.importKey(...)` re-imports the cryptographic key on every request/call with no module-level `CryptoKey` cache.",
+          "Cache the imported `CryptoKey` promise in a bounded module-level `Map<string, Promise<CryptoKey>>` keyed by secret/material.",
+        );
+      }
+      ts.forEachChild(node, scanUncachedImportKey);
+    };
+    scanUncachedImportKey(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 368: await-db-or-settings-in-on-response (Recall backfill: kinloom
+  // W3#5 pageVisitStats.ts & W6#2 workersObservability.ts)
+  // Flags `async onResponse(...)` hooks that `await` DB/settings reads or
+  // writes on the critical response path instead of using `waitUntil` / cache.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("onResponse(") && sourceText.includes("await")) {
+    const scanOnResponseDb = (node) => {
+      if (
+        (ts.isMethodDeclaration(node) || ts.isPropertyAssignment(node)) &&
+        node.name?.getText(sf) === "onResponse"
+      ) {
+        const text = node.getText(sf);
+        if (
+          /\bawait\s+(?:hydrateSettings|store\.|this\.store\.|ports\.pluginSettingsStore|incrementVisit|recordCacheEvent|db\.)/.test(
+            text,
+          )
+        ) {
+          push(
+            "await-db-or-settings-in-on-response",
+            "high",
+            node,
+            "`onResponse` synchronously awaits a database/settings I/O call on the critical path of every HTTP response (including static assets and 304s).",
+            "Serve cached isolate state immediately and dispatch background refreshes or analytics writes via `event.waitUntil(...)`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanOnResponseDb);
+    };
+    scanOnResponseDb(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 369: dead-cache-field-bypassed-by-store-read (Recall backfill:
+  // kinloom W7#8 recipes/runtimeContext.ts:141-156)
+  // Flags a method that falls back to `cachedSettings` only when the store is
+  // absent, bypassing `cachedSettings` with an unconditional `getSettings()`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("cachedSettings") && sourceText.includes(".getSettings(")) {
+    const scanDeadSettingsCache = (node) => {
+      if ((ts.isMethodDeclaration(node) || ts.isFunctionDeclaration(node)) && node.body) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /if\s*\(\s*![^)]*pluginSettingsStore\s*\)\s*\{?\s*return\s+[^;]*cachedSettings/.test(
+            bodyText,
+          ) &&
+          /await\s+[^;]*pluginSettingsStore\.getSettings\s*\(/.test(bodyText) &&
+          !/ttl|expires|fetchedAt|cachedAt/i.test(bodyText)
+        ) {
+          push(
+            "dead-cache-field-bypassed-by-store-read",
+            "high",
+            node,
+            "Method maintains `cachedSettings` but unconditionally awaits `pluginSettingsStore.getSettings(...)` on every request whenever the store exists.",
+            "Consult `cachedSettings` with a short TTL (e.g., 10–60 s) invalidated on settings update before hitting the backing DB store.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanDeadSettingsCache);
+    };
+    scanDeadSettingsCache(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 370: redundant-uint8array-copy-before-stream-write (Recall backfill:
+  // kinloom W5#5 epubFromIr.ts:632-638)
+  // Flags `const copy = new Uint8Array(x.byteLength); copy.set(x);` directly
+  // before `writer.write(copy)`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".set(") && sourceText.includes(".write(")) {
+    const scanCopyBeforeStreamWrite = (node) => {
+      if (ts.isBlock(node)) {
+        const text = node.getText(sf);
+        const m = text.match(
+          /const\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Uint8Array\s*\(\s*([A-Za-z_$][\w$]*)\.byteLength\s*\)\s*;\s*\1\.set\s*\(\s*\2\s*\)/,
+        );
+        if (m && new RegExp(`\\.write\\s*\\(\\s*${m[1]}\\s*\\)`).test(text)) {
+          push(
+            "redundant-uint8array-copy-before-stream-write",
+            "medium",
+            node,
+            "Allocating a duplicate `Uint8Array` and calling `.set(" +
+              m[2] +
+              ")` right before `writer.write(...)` doubles peak memory per chunk/entry.",
+            "Pass `" + m[2] + "` directly to `writer.write(...)` without copying.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanCopyBeforeStreamWrite);
+    };
+    scanCopyBeforeStreamWrite(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 371: serial-decompress-in-entry-loop (Recall backfill: kinloom W5#5
+  // epubFromIr.ts:3640-3665)
+  // Flags `for (const entry of ...entries) { ... await decompress*(...) }`.
+  // -------------------------------------------------------------------------
+  if (/\bawait\s+decompress\w*\s*\(/.test(sourceText)) {
+    const scanSerialDecompress = (node, inLoop) => {
+      const nextInLoop = inLoop || ts.isForOfStatement(node) || ts.isForStatement(node);
+      if (
+        nextInLoop &&
+        ts.isAwaitExpression(node) &&
+        ts.isCallExpression(node.expression) &&
+        /^decompress/i.test(node.expression.expression.getText(sf))
+      ) {
+        push(
+          "serial-decompress-in-entry-loop",
+          "high",
+          node,
+          "`await " +
+            node.expression.expression.getText(sf) +
+            "(...)` inside a loop decompresses archive entries strictly serially one by one.",
+          "Decompress independent archive entries with bounded concurrency (`mapWithConcurrency`) and avoid retaining all inflated buffers simultaneously.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanSerialDecompress(c, nextInLoop));
+    };
+    scanSerialDecompress(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 372: unconditional-font-buffers-in-svg-rasterizer (Recall backfill:
+  // kinloom W5#7 resvgOgRasterizer.ts:79-91)
+  // Flags `new Resvg(svg, { ... fontBuffers: ... })` without checking if
+  // `svg` actually contains `<text` or `<tspan` nodes.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Resvg(") && sourceText.includes("fontBuffers")) {
+    const scanResvgFonts = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          bodyText.includes("new Resvg(") &&
+          bodyText.includes("fontBuffers") &&
+          !/<text|<tspan/i.test(bodyText)
+        ) {
+          push(
+            "unconditional-font-buffers-in-svg-rasterizer",
+            "medium",
+            node,
+            "`new Resvg(svg, { font: { fontBuffers } })` unconditionally copies and re-parses TrueType font tables in WASM even for pure geometric SVGs (favicons/icons) with no `<text>` nodes.",
+            "Only pass `fontBuffers` when `svg.includes('<text') || svg.includes('<tspan')`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanResvgFonts);
+    };
+    scanResvgFonts(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 373: sequential-duplicate-settings-store-read (Recall backfill:
+  // kinloom W6#4 pluginRouting.ts:265-275)
+  // Flags calling `*.getStatus(...)` and then `pluginSettingsStore.getSettings(...)`
+  // sequentially in the same function, bypassing the plugin's own cache.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".getStatus(") &&
+    sourceText.includes("pluginSettingsStore.getSettings(")
+  ) {
+    const scanDuplicateSettingsRead = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /await\s+[^;]*\.getStatus\s*\(/.test(bodyText) &&
+          /await\s+[^;]*pluginSettingsStore\.getSettings\s*\(/.test(bodyText)
+        ) {
+          push(
+            "sequential-duplicate-settings-store-read",
+            "high",
+            node,
+            "Calls `plugin.getStatus(...)` and then directly awaits `pluginSettingsStore.getSettings(...)` sequentially, bypassing the plugin's internal settings cache.",
+            "Return the needed capability/mode from `plugin.getStatus(...)` (or expose a cached getter on the plugin) to avoid a second uncached DB round-trip.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanDuplicateSettingsRead);
+    };
+    scanDuplicateSettingsRead(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 374: nested-promise-all-exceeds-worker-conns (Recall backfill:
+  // kinloom W7#5 ogImageHelpers.ts:196-201)
+  // Flags nested `Promise.all(batch.map(... => Promise.all(... => *.get(...))))`
+  // opening concurrent streams that can exceed Cloudflare Workers' 6-conn cap.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Promise.all(") && sourceText.includes(".get(")) {
+    const scanNestedPromiseAllGet = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.getText(sf) === "Promise.all" &&
+        node.arguments.length >= 1
+      ) {
+        const argText = node.arguments[0].getText(sf);
+        if (/\.map\s*\([\s\S]*Promise\.all\s*\([\s\S]*\.get\s*\(/.test(argText)) {
+          push(
+            "nested-promise-all-exceeds-worker-conns",
+            "high",
+            node,
+            "Nested `Promise.all(batch.map(... Promise.all(... .get(...))))` multiplies simultaneous open R2/fetch streams, risking Cloudflare Workers' 6-connection ceiling and wasted reads.",
+            "Probe candidates sequentially or cap total simultaneous `.get()` streams to <= 2 (cancelling unused bodies immediately).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanNestedPromiseAllGet);
+    };
+    scanNestedPromiseAllGet(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 375: per-call-structured-clone-of-template (Recall backfill:
+  // kinloom W3#8 mcpCatalog.ts:694-705)
+  // Flags lazy-initialized template caches that call `structuredClone(tpl)`
+  // on every invocation instead of returning a frozen read-only snapshot.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("structuredClone(")) {
+    const scanCloneCachedTemplate = (node) => {
+      if (
+        (ts.isArrowFunction(node) ||
+          ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node)) &&
+        node.body &&
+        ts.isBlock(node.body)
+      ) {
+        const bodyText = node.body.getText(sf);
+        const m = bodyText.match(
+          /if\s*\(\s*([A-Za-z_$][\w$]*)\s*===\s*(?:undefined|null)\s*\)\s*\{?\s*\1\s*=/,
+        );
+        if (m && new RegExp(`return\\s+structuredClone\\s*\\(\\s*${m[1]}\\s*\\)`).test(bodyText)) {
+          push(
+            "per-call-structured-clone-of-template",
+            "high",
+            node,
+            "`return structuredClone(" +
+              m[1] +
+              ")` deep-clones the entire cached object graph on every call, multiplying peak Worker RAM by 2–3x.",
+            "Freeze the cached template once (`Object.freeze` / read-only view) and share it across read-only callers in O(1) RAM and CPU.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanCloneCachedTemplate);
+    };
+    scanCloneCachedTemplate(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 376: full-snapshot-load-in-write-or-export (Recall backfill:
+  // kinloom W4#3 bundleReadService.ts & W4#4 commitPipeline.ts)
+  // Flags `loadActiveSnapshot()` materialized into an in-memory multi-file
+  // map or synchronous write-path `rebuildAndStore(snapshot)`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("loadActiveSnapshot(")) {
+    const scanFullSnapshotMaterialize = (node) => {
+      if ((ts.isMethodDeclaration(node) || ts.isFunctionDeclaration(node)) && node.body) {
+        const bodyText = node.body.getText(sf);
+        if (
+          bodyText.includes("loadActiveSnapshot(") &&
+          (bodyText.includes("rebuildAndStore(") ||
+            (bodyText.includes("serializePeopleYaml(") &&
+              bodyText.includes("serializeEventsYaml(")))
+        ) {
+          push(
+            "full-snapshot-load-in-write-or-export",
+            "high",
+            node,
+            "Synchronous full-database `loadActiveSnapshot()` followed by full-archive serialization/rebuild amplifies peak Worker RAM by 4–5x (128 MiB OOM risk) and blocks the request.",
+            "Stream exports one collection at a time via `ReadableStream`, or apply incremental revision deltas / refresh caches off-path via `waitUntil(...)`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanFullSnapshotMaterialize);
+    };
+    scanFullSnapshotMaterialize(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 377: pointermove-unthrottled-setstate (Recall backfill: kinloom
+  // W5#8 ArchivalWallPrintModal, W6#6 TimeScrubberControls, W6#7 ArchivalLightbox)
+  // Flags `onPointerMove` / `handlePointerMove` calling React `setState` or
+  // `getBoundingClientRect()` synchronously without `requestAnimationFrame`.
+  // -------------------------------------------------------------------------
+  if (/PointerMove|pointermove/.test(sourceText)) {
+    const scanPointerMoveSetState = (node) => {
+      if (
+        (ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          /^(?:handlePointerMove|onPointerMove)$/.test(node.name.text) &&
+          node.initializer) ||
+        (ts.isJsxAttribute(node) && node.name.getText(sf) === "onPointerMove" && node.initializer)
+      ) {
+        const text = node.initializer.getText(sf);
+        if (
+          (/\bset[A-Z]\w*\s*\(/.test(text) || /\b(?:applyPan|applyZoom|scrubAt)\s*\(/.test(text)) &&
+          !text.includes("requestAnimationFrame") &&
+          !text.includes("rafRef") &&
+          !text.includes("rafId")
+        ) {
+          push(
+            "pointermove-unthrottled-setstate",
+            "high",
+            node,
+            "`onPointerMove` synchronously invokes React state updates / layout reads at 60–120 Hz without `requestAnimationFrame` coalescing.",
+            "Cache layout bounds on `pointerdown`, apply live transforms via DOM ref inside a single `requestAnimationFrame`, and commit React state on `pointerup`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanPointerMoveSetState);
+    };
+    scanPointerMoveSetState(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 378: unthrottled-scroll-reposition-listener (Recall backfill: kinloom
+  // W7#7 CitationPopover, InlineEntityMention, TextSelectionPopover)
+  // Flags `window.addEventListener('scroll', fn)` where `fn` synchronously
+  // triggers `reposition()`, `measure*()`, `getBoundingClientRect()`, or
+  // `createTreeWalker()` without `requestAnimationFrame` throttling.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("addEventListener(") && /["']scroll["']/.test(sourceText)) {
+    const scanUnthrottledScrollReposition = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "addEventListener" &&
+        node.arguments.length >= 2 &&
+        /["']scroll["']/.test(node.arguments[0].getText(sf))
+      ) {
+        let cur = node.parent;
+        while (cur && !ts.isBlock(cur) && !ts.isSourceFile(cur)) cur = cur.parent;
+        const scopeText = cur ? cur.getText(sf) : "";
+        if (
+          (/\breposition\s*\(/.test(scopeText) ||
+            /\binspectSelection\s*\(/.test(scopeText) ||
+            /\bonViewportChange\b/.test(scopeText) ||
+            /\bgetBoundingClientRect\s*\(/.test(scopeText)) &&
+          !scopeText.includes("requestAnimationFrame") &&
+          !scopeText.includes("rafId")
+        ) {
+          push(
+            "unthrottled-scroll-reposition-listener",
+            "high",
+            node,
+            "Unthrottled `scroll` listener runs synchronous layout measurement / DOM repositioning on every raw scroll event (60–120+ Hz).",
+            "Coalesce scroll repositioning behind a single `requestAnimationFrame` gate and decouple selection/TreeWalker extraction from scroll events.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnthrottledScrollReposition);
+    };
+    scanUnthrottledScrollReposition(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 379: localecompare-in-tosorted-memo (Recall backfill: kinloom W5#9
+  // packages/ui/src/context/ViewerPerspectiveContext.tsx:96-105)
+  // Flags `.toSorted((a, b) => a.*.localeCompare(b.*))` inside `useMemo`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".toSorted(") && sourceText.includes(".localeCompare(")) {
+    const scanToSortedLocaleCompare = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "toSorted" &&
+        node.arguments.length >= 1 &&
+        /\.localeCompare\s*\(/.test(node.arguments[0].getText(sf))
+      ) {
+        push(
+          "localecompare-in-tosorted-memo",
+          "medium",
+          node,
+          "`.toSorted((a, b) => a.*.localeCompare(b.*))` runs uncached ICU `localeCompare` on every O(N log N) comparison (10–40x slower than hoisted `Intl.Collator`).",
+          "Use a module-level `Intl.Collator` (or fast ASCII comparator) and compute lazily only when the sorted list is actually opened.",
+        );
+      }
+      ts.forEachChild(node, scanToSortedLocaleCompare);
+    };
+    scanToSortedLocaleCompare(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 380: svg-hover-allocates-new-set-state (Recall backfill: kinloom W6#9
+  // packages/ui/src/components/tree/TreeFanChartParts.tsx:227-232)
+  // Flags `onMouseEnter={() => ...(new Set(...))}` inside JSX allocating a
+  // fresh `Set` and triggering React state re-renders on every SVG hover.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("onMouseEnter=") && sourceText.includes("new Set(")) {
+    const scanSvgHoverNewSet = (node) => {
+      if (
+        ts.isJsxAttribute(node) &&
+        node.name.getText(sf) === "onMouseEnter" &&
+        node.initializer &&
+        node.initializer.getText(sf).includes("new Set(")
+      ) {
+        push(
+          "svg-hover-allocates-new-set-state",
+          "high",
+          node,
+          "`onMouseEnter` allocates a brand-new `Set` and triggers parent state updates on every hover crossing, forcing O(N) SVG tree reconciliation.",
+          "Precompute hover sets once in the data model and use delegated hover or ref-based CSS class toggling on the affected ancestor `<g>` elements.",
+        );
+      }
+      ts.forEachChild(node, scanSvgHoverNewSet);
+    };
+    scanSvgHoverNewSet(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 381: short-idb-read-timeout-constant (Recall backfill: kinloom W3#9
+  // packages/ui/src/adapters/httpWiki/bundleIdbCache.ts:7)
+  // Flags IndexedDB read timeout constants `< 500` ms that drop cached
+  // bundles & ETags on large archives (permanent 0%-hit-rate loop).
+  // -------------------------------------------------------------------------
+  if (/IDB_READ_TIMEOUT/i.test(sourceText)) {
+    const scanShortIdbTimeout = (node) => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        /IDB_READ_TIMEOUT/i.test(node.name.text) &&
+        node.initializer &&
+        ts.isNumericLiteral(node.initializer) &&
+        Number(node.initializer.text) < 500
+      ) {
+        push(
+          "short-idb-read-timeout-constant",
+          "high",
+          node,
+          "`" +
+            node.name.text +
+            " = " +
+            node.initializer.text +
+            "` ms is too short for large IndexedDB structured-clone reads, causing a permanent 0%-hit-rate re-download loop.",
+          "Raise the IDB read timeout to >= 1500 ms, store lightweight `{ etag }` metadata separately so `If-None-Match` is never dropped, and store large bundles as raw JSON/Blob.",
+        );
+      }
+      ts.forEachChild(node, scanShortIdbTimeout);
+    };
+    scanShortIdbTimeout(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 382: eager-mount-effect-calling-ensure-loader (Recall backfill:
+  // kinloom W4#6 packages/ui/src/context/useArchiveResources.ts:305-313)
+  // Flags `useEffect(() => { ... ensureReadings(); }, ...)` eagerly invoking
+  // an on-demand `ensure*` loader unconditionally on mount.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("useEffect(") && /\bensure[A-Z]\w*\s*\(\s*\)/.test(sourceText)) {
+    const scanEagerEnsureEffect = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "useEffect" &&
+        node.arguments.length >= 1
+      ) {
+        const cbText = node.arguments[0].getText(sf);
+        const m = cbText.match(
+          /\b(ensure(?:Readings|SearchIndex|Transcripts|Catalog|MediaChecklist))\s*\(\s*\)/,
+        );
+        if (m) {
+          push(
+            "eager-mount-effect-calling-ensure-loader",
+            "high",
+            node,
+            "`useEffect` unconditionally calls lazy loader `" +
+              m[1] +
+              "()` on mount, defeating on-demand loading and triggering full-app context re-renders during initial hydration.",
+            "Remove the eager mount `useEffect` and invoke `" +
+              m[1] +
+              "()` only from the user interactions (e.g., opening Search or Reader) that need the secondary corpus.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanEagerEnsureEffect);
+    };
+    scanEagerEnsureEffect(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 383: unmemoized-multi-map-index-builder (Recall backfill: kinloom
+  // W7#10b packages/ui/src/lib/tree/treeColorOverlays.ts:154-255)
+  // Flags `buildBundleIndexes(bundle)` constructing 3+ `new Map()`s over
+  // archive collections without a `WeakMap` cache in the file.
+  // -------------------------------------------------------------------------
+  if (/function\s+build\w*Indexes\s*\(/.test(sourceText) && !sourceText.includes("new WeakMap")) {
+    const scanUnmemoizedIndexBuilder = (node) => {
+      if (
+        ts.isFunctionDeclaration(node) &&
+        node.name &&
+        /^build\w*Indexes$/.test(node.name.text) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        const mapCount = (bodyText.match(/\bnew\s+Map\b/g) ?? []).length;
+        if (mapCount >= 3) {
+          push(
+            "unmemoized-multi-map-index-builder",
+            "high",
+            node,
+            "`" +
+              node.name.text +
+              "()` builds " +
+              mapCount +
+              " full-archive `Map` indexes from scratch on every call without `WeakMap` memoization.",
+            "Memoize `" +
+              node.name.text +
+              "` in a module-level `WeakMap<ArchiveBundle, Indexes>` keyed by the immutable bundle reference.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnmemoizedIndexBuilder);
+    };
+    scanUnmemoizedIndexBuilder(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 384: allsettled-fallback-discards-expensive-second (Recall backfill:
+  // kinloom W2#2 useBookDownloadController.ts:138-159)
+  // Flags `const [a, b] = await Promise.allSettled([p1, p2])` followed by
+  // early return when `a` is fulfilled & truthy (wasting `p2`'s entire work).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Promise.allSettled(")) {
+    const scanAllSettledEarlyReturn = (node) => {
+      if (ts.isBlock(node)) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const text = stmts[i].getText(sf);
+          const m = text.match(
+            /const\s*\[\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\]\s*=\s*await\s+Promise\.allSettled\s*\(/,
+          );
+          if (m) {
+            const nextFew = stmts
+              .slice(i + 1, i + 5)
+              .map((s) => s.getText(sf))
+              .join("\n");
+            if (
+              new RegExp(
+                `if\\s*\\(\\s*${m[1]}\\.status\\s*===\\s*["']fulfilled["']\\s*&&\\s*${m[1]}\\.value\\s*\\)[\\s\\S]*?\\breturn\\b`,
+              ).test(nextFew)
+            ) {
+              push(
+                "allsettled-fallback-discards-expensive-second",
+                "high",
+                stmts[i],
+                "`Promise.allSettled([primary, fallback])` eagerly fires the expensive fallback request on every load even when `" +
+                  m[1] +
+                  "` succeeds and immediately returns, discarding `" +
+                  m[2] +
+                  "`.",
+                "Await the fast primary manifest first and only invoke the fallback endpoint when the primary is absent or misses.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanAllSettledEarlyReturn);
+    };
+    scanAllSettledEarlyReturn(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 385: eager-per-event-compute-in-usememo (Recall backfill: kinloom
+  // W7#9 usePersonPageState.ts:413-424)
+  // Flags `useMemo` looping over `personEvents` / `events` calling heavy
+  // `computeCoPresenceForEvent` before first paint for collapsed details.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("useMemo(") && sourceText.includes("computeCoPresenceForEvent(")) {
+    const scanEagerCoPresenceMemo = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "useMemo" &&
+        node.arguments.length >= 1 &&
+        node.arguments[0].getText(sf).includes("computeCoPresenceForEvent(")
+      ) {
+        push(
+          "eager-per-event-compute-in-usememo",
+          "high",
+          node,
+          "`useMemo` synchronously invokes `computeCoPresenceForEvent(...)` across all events during initial render (building full-archive interval trees before first paint).",
+          "Defer co-presence computation until the user expands the `<details>` disclosure or schedule via `requestIdleCallback` / `startTransition`.",
+        );
+      }
+      ts.forEachChild(node, scanEagerCoPresenceMemo);
+    };
+    scanEagerCoPresenceMemo(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 386: eager-plugin-page-or-admin-import (Recall backfill: kinloom W7#2
+  // recipesPlugin.tsx, storiesPlugin.tsx, openFinancePlugin.tsx, etc.)
+  // Flags UI plugin entrypoints (`*Plugin.tsx`) that statically import
+  // `*Page` or `*AdminPanel` components instead of lazy-loading them.
+  // -------------------------------------------------------------------------
+  if (/Plugin\.tsx$/i.test(relPath)) {
+    const eagerImports = [];
+    for (const st of sf.statements) {
+      if (
+        ts.isImportDeclaration(st) &&
+        !st.importClause?.isTypeOnly &&
+        st.importClause?.namedBindings &&
+        ts.isNamedImports(st.importClause.namedBindings)
+      ) {
+        for (const el of st.importClause.namedBindings.elements) {
+          if (el.isTypeOnly) continue;
+          const name = el.name.text;
+          if (/(?:Page|AdminPanel|StatsPanel)$/.test(name)) {
+            eagerImports.push({ node: st, name });
+          }
+        }
+      }
+    }
+    if (eagerImports.length > 0) {
+      push(
+        "eager-plugin-page-or-admin-import",
+        "high",
+        eagerImports[0].node,
+        "UI plugin entrypoint statically imports route/admin component(s) (" +
+          eagerImports
+            .slice(0, 3)
+            .map((e) => e.name)
+            .join(", ") +
+          "), pulling their entire chunk subtree onto the initial render-blocking boot path.",
+        "Wrap plugin route pages and admin panels in `React.lazy` / `lazyImport(() => import(...))` so they load on demand.",
+      );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 387: static-zod-schema-alongside-lazy-import (Recall backfill:
+  // kinloom W6#3 httpWikiDataSource.ts)
+  // Flags modules that dynamically import a `*-lazy` schema bundle while
+  // statically importing admin/discussion clients or `*Schema` modules.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("bundle-lazy") && sourceText.includes("import(")) {
+    for (const st of sf.statements) {
+      if (
+        ts.isImportDeclaration(st) &&
+        !st.importClause?.isTypeOnly &&
+        ts.isStringLiteral(st.moduleSpecifier) &&
+        /(?:adminClient|discussionsClient|responseParsers)/i.test(st.moduleSpecifier.text)
+      ) {
+        push(
+          "static-zod-schema-alongside-lazy-import",
+          "high",
+          st,
+          "Statically importing `" +
+            st.moduleSpecifier.text +
+            "` alongside dynamic `bundle-lazy` imports drags admin/discussion Zod schemas back onto the synchronous initial boot bundle.",
+          "Lazily load admin/discussion clients via dynamic `import()` behind method proxies so initial read-only boot stays zero-Zod.",
+        );
+        break;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 388: oversized-inline-css-vite-plugin (Recall backfill: kinloom W4#7
+  // examples/demo/vite.config.ts:95-105)
+  // Flags Vite HTML transforms that inline `<link rel="stylesheet">` assets
+  // into `<style>${asset.source}</style>` with no byte-size cap.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("<style>") && sourceText.includes("stylesheet")) {
+    const scanInlineCssTransform = (node) => {
+      if (
+        ts.isTemplateExpression(node) &&
+        node.getText(sf).includes("<style>") &&
+        node.getText(sf).includes(".source")
+      ) {
+        let cur = node.parent;
+        while (
+          cur &&
+          !ts.isFunctionDeclaration(cur) &&
+          !ts.isArrowFunction(cur) &&
+          !ts.isMethodDeclaration(cur) &&
+          !ts.isFunctionExpression(cur)
+        ) {
+          cur = cur.parent;
+        }
+        const scopeText = cur ? cur.getText(sf) : "";
+        if (!/\.length\s*(?:<=?|<|>=?|>)\s*\d+/.test(scopeText)) {
+          push(
+            "oversized-inline-css-vite-plugin",
+            "high",
+            node,
+            'Build plugin inlines `<link rel="stylesheet">` into `<style>${asset.source}</style>` without a size cap, duplicating monolithic CSS across every prerendered HTML route and defeating HTTP caching.',
+            'Only inline small critical CSS (`<= 12–16 KiB`) or keep a content-hashed external `<link rel="stylesheet">` with immutable caching.',
+          );
+        }
+      }
+      ts.forEachChild(node, scanInlineCssTransform);
+    };
+    scanInlineCssTransform(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 389: zod-parse-on-static-constant-getter (Recall backfill: kinloom
+  // W3#6 packages/server/src/services/changelogService.ts:43)
+  // Flags `Schema.parse(...)` validating statically imported compile-time
+  // builtin data on every request.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("getBuiltinModuleChangelogs") && sourceText.includes(".parse(")) {
+    const scanStaticConstantZodParse = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "parse" &&
+        node.expression.expression.getText(sf).endsWith("Schema")
+      ) {
+        push(
+          "zod-parse-on-static-constant-getter",
+          "medium",
+          node,
+          "`" +
+            node.expression.getText(sf) +
+            "(...)` runs full runtime Zod validation over statically bundled compile-time data on every request.",
+          "Validate static builtin data at build/test time and serve it directly (or from static `ASSETS`) without runtime Zod re-parsing.",
+        );
+      }
+      ts.forEachChild(node, scanStaticConstantZodParse);
+    };
+    scanStaticConstantZodParse(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 390: fast-validator-bailout-on-optional-field (Recall backfill:
+  // kinloom W7#1 packages/core/src/bundleFastValidate.ts)
+  // Flags `tryValidate*` fast-path validators that bail out (`return false`)
+  // whenever standard optional fields like `extensions`/`sources` are present.
+  // -------------------------------------------------------------------------
+  if (/tryValidate/i.test(sourceText) && sourceText.includes("return false")) {
+    const scanFastValidatorBailout = (node) => {
+      if (
+        ts.isIfStatement(node) &&
+        node.thenStatement.getText(sf).trim().includes("return false")
+      ) {
+        const cond = node.expression.getText(sf);
+        if (
+          /\[["'](?:extensions|sources|variants|weather_metrics|ancestor_ids)["']\]\s*!==\s*undefined/.test(
+            cond,
+          )
+        ) {
+          push(
+            "fast-validator-bailout-on-optional-field",
+            "high",
+            node,
+            "Fast-path validator unconditionally returns `false` when standard optional field `" +
+              cond.slice(0, 60) +
+              "` is present, permanently defeating fast validation and breaking cache hydration.",
+            "Implement lightweight structural validation for this optional field in the fast validator instead of bailing out.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanFastValidatorBailout);
+    };
+    scanFastValidatorBailout(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 391: static-compiler-route-import-in-server-plugin (Recall backfill:
+  // kinloom W4#1 packages/server/src/plugins/bookPublishing/serverPlugin.ts)
+  // Flags `serverPlugin.ts` statically importing heavy `*HttpRoutes` /
+  // `*Compile*` / `*Compiler*` modules into every Cloudflare Worker isolate.
+  // -------------------------------------------------------------------------
+  if (/serverPlugin\.ts$/i.test(relPath)) {
+    for (const st of sf.statements) {
+      if (
+        ts.isImportDeclaration(st) &&
+        !st.importClause?.isTypeOnly &&
+        ts.isStringLiteral(st.moduleSpecifier) &&
+        /(?:httpRoutes|memberCompile|irCompiler|epubFromIr|pdfEngine)/i.test(
+          st.moduleSpecifier.text,
+        )
+      ) {
+        push(
+          "static-compiler-route-import-in-server-plugin",
+          "high",
+          st,
+          "Server plugin statically imports `" +
+            st.moduleSpecifier.text +
+            "`, pulling heavy offline compiler/export modules into every Worker isolate bundle even when delegated to CI/CLI.",
+          "Split the thin runtime control-plane plugin from on-demand compiler routes or load compiler handlers lazily via dynamic `import()`.",
+        );
+        break;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 392: weakmap-keyed-on-ephemeral-repo-without-identity (Recall backfill:
+  // kinloom W3#4 packages/server/src/services/livingPrivacy.ts)
+  // Flags `WeakMap.get(repository)` when `getCacheIdentity` is not resolved.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new WeakMap") && !sourceText.includes("getCacheIdentity")) {
+    const scanWeakMapEphemeralRepo = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "get" &&
+        node.arguments.length === 1 &&
+        /^(?:repository|repo|entityStore)$/.test(node.arguments[0].getText(sf))
+      ) {
+        push(
+          "weakmap-keyed-on-ephemeral-repo-without-identity",
+          "high",
+          node,
+          "WeakMap cache is keyed directly on ephemeral `" +
+            node.arguments[0].getText(sf) +
+            "` wrapper without calling `getCacheIdentity()`, resulting in a 0% hit rate across per-request Worker wrappers.",
+          "Resolve `const cacheKey = typeof repository.getCacheIdentity === 'function' ? repository.getCacheIdentity() : repository;` before WeakMap lookup.",
+        );
+      }
+      ts.forEachChild(node, scanWeakMapEphemeralRepo);
+    };
+    scanWeakMapEphemeralRepo(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 393: unvalidated-og-cache-write-on-get (Recall backfill: kinloom W3#1
+  // packages/server/src/http/routes/ogRoutes.ts:371-373)
+  // Flags `tryWriteOgImageCache(...)` / `ogImageCache.put(...)` without
+  // checking `isFallback` (allowing unauthenticated 404/random URLs to bloat R2).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("tryWriteOgImageCache(") && !sourceText.includes("isFallback")) {
+    const scanOgCacheWrite = (node) => {
+      if (ts.isCallExpression(node) && node.expression.getText(sf) === "tryWriteOgImageCache") {
+        push(
+          "unvalidated-og-cache-write-on-get",
+          "high",
+          node,
+          "`tryWriteOgImageCache(...)` persists rendered OG images to R2 without guarding against fallback/missing entity keys, enabling unbounded R2 write/storage exhaustion from random GET URLs.",
+          "Return `isFallback` from OG resolution and skip R2 persistence for fallback/non-existent or combinatorial query keys.",
+        );
+      }
+      ts.forEachChild(node, scanOgCacheWrite);
+    };
+    scanOgCacheWrite(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 394: pre-routing-auth-before-asset-handler (Recall backfill: kinloom
+  // W5#1 packages/server/src/http/router.ts:422-480)
+  // Flags awaiting `resolveCallerPrincipal(...)` unconditionally before
+  // `assetHandler.fetch(...)` static asset passthrough in a router.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("resolveCallerPrincipal(") &&
+    sourceText.includes("assetHandler.fetch(")
+  ) {
+    const scanPreRoutingAuth = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        const authIdx = bodyText.indexOf("resolveCallerPrincipal(");
+        const assetIdx = bodyText.indexOf("assetHandler.fetch(");
+        if (authIdx >= 0 && assetIdx > authIdx) {
+          push(
+            "pre-routing-auth-before-asset-handler",
+            "high",
+            node,
+            "`await resolveCallerPrincipal(...)` executes unconditionally before `assetHandler.fetch(...)`, paying WebCrypto `importKey()` + D1 auth lookups on static assets and public routes.",
+            "Make auth resolution lazy (per-request memoized `getAuth()`) and bypass it for static assets, `/api/health`, and public read-only routes.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanPreRoutingAuth);
+    };
+    scanPreRoutingAuth(sf);
+  }
+
   return findings;
 }
 
