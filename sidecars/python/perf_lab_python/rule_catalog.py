@@ -133,7 +133,19 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-dict-fromkeys-mutable-default", AST_TOOL, "collections", "high", "dict.fromkeys(keys, []/{}/set()) shares one mutable container across all keys; use a dict comprehension"),
     RuleDescriptor("py-deepcopy-in-comprehension", AST_TOOL, "allocations", "high", "Calling copy.deepcopy() inside a comprehension recursively clones entire object graphs per element"),
     RuleDescriptor("py-loop-invariant-sorted", AST_TOOL, "algorithms", "high", "Calling sorted(outer_collection) inside a loop re-sorts the exact same collection every iteration (O(N * M log M))"),
-    # CPython Bytecode CFG Natural-Loop rules (20)
+    # Escalation Round 1 AST rules (11) — Django, SQLAlchemy, Mypy, Pandas
+    RuleDescriptor("py-any-all-nested-listcomp-bug", AST_TOOL, "allocations", "critical", "any([expr for ...] for ...) tests truthiness of non-empty inner lists (always True), defeating short-circuit fast paths"),
+    RuleDescriptor("py-set-construct-in-loop-membership", AST_TOOL, "collections", "high", "Constructing set(seq)/frozenset(seq) inside a loop membership test or .difference()/.intersection() rebuilds the set O(N*M)"),
+    RuleDescriptor("py-eager-listcomp-for-with-break", AST_TOOL, "allocations", "high", "Iterating a loop with break/return over an eager list comprehension materializes all items before early exit"),
+    RuleDescriptor("py-attr-in-dir-check", AST_TOOL, "algorithms", "high", "Membership test 'name in dir(obj)' traverses MRO and sorts all attribute names O(A log A); use hasattr or __dict__/MRO check"),
+    RuleDescriptor("py-while-tail-reslice-chunking", AST_TOOL, "collections", "high", "Re-slicing seq = seq[k:] inside a while loop copies the remaining tail O(N^2/k); use range(0, len(seq), k) or itertools.batched"),
+    RuleDescriptor("py-in-list-concat-in-loop", AST_TOOL, "collections", "high", "Membership test 'x in (a + b)' inside a loop or comprehension allocates a concatenated copy per iteration"),
+    RuleDescriptor("py-loop-invariant-filter-in-comp", AST_TOOL, "algorithms", "high", "Comprehension 'if' filter referencing no loop variables still iterates all N items when False; hoist outside"),
+    RuleDescriptor("py-set-diff-bool-in-loop", AST_TOOL, "allocations", "medium", "Using a.difference(b) or a.intersection(b) solely as a boolean test in a loop allocates a throwaway set; use issubset/isdisjoint"),
+    RuleDescriptor("py-hashlib-concat-bytes", AST_TOOL, "allocations", "high", "Concatenating byte buffers (a + b) inside hashlib.<alg>() copies the full payload; use incremental .update()"),
+    RuleDescriptor("py-truthy-listcomp-in-cond", AST_TOOL, "allocations", "high", "Using a list comprehension directly as a boolean condition materializes all matches instead of short-circuiting with any()"),
+    RuleDescriptor("py-name-dedup-restart-counter", AST_TOOL, "algorithms", "high", "Resetting collision counter n = 1/2 before a while membership probe inside an outer loop causes O(K^2) linear probing"),
+    # CPython Bytecode CFG Natural-Loop rules (22)
     RuleDescriptor("pybc-closure-or-func-alloc-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython MAKE_FUNCTION inside a natural loop allocates a function/closure object per iteration"),
     RuleDescriptor("pybc-class-def-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython LOAD_BUILD_CLASS inside a natural loop dynamically creates a class per iteration"),
     RuleDescriptor("pybc-import-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython IMPORT_NAME inside a natural loop repeats module import lookup per iteration"),
@@ -154,6 +166,8 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("pybc-set-or-dict-copy-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode BINARY_OP (|) copying a set/dict on every loop iteration (O(N^2))"),
     RuleDescriptor("pybc-bytes-concat-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode BINARY_OP (+=) accumulating bytes inside a natural loop (O(N^2))"),
     RuleDescriptor("pybc-star-unpack-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode LIST_EXTEND rebuilding outer list [*acc, ...] inside a natural loop (O(N^2))"),
+    RuleDescriptor("pybc-dir-membership-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode calling dir(obj) followed by CONTAINS_OP inside a natural loop (O(A log A))"),
+    RuleDescriptor("pybc-set-construct-in-loop-membership", BYTECODE_TOOL, "bytecode", "high", "CPython bytecode calling set()/frozenset() immediately before CONTAINS_OP inside a natural loop (O(N*M))"),
     # Symbolic CPU & tracemalloc Allocation Scaling rules (2)
     RuleDescriptor("py-symbolic-superlinear-cpu", SYMBOLIC_TOOL, "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),
     RuleDescriptor("py-symbolic-superlinear-alloc", SYMBOLIC_TOOL, "scaling", "critical", "Measured tracemalloc heap allocation scaling exponent alpha_alloc >= 1.75 (superlinear)"),

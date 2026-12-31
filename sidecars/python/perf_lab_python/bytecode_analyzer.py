@@ -549,6 +549,35 @@ def _walk_code_object(
                             fix=f"Mutate in place with `{src_var}.append(...)` or `{src_var}.extend(...)`.",
                         )
 
+        # Rules 21-22 (bytecode, Escalation Round 1): `x in dir(obj)` and `x in set(seq)` inside a natural loop
+        elif op == "CONTAINS_OP" and idx >= 2:
+            prev_call = instructions[idx - 1]
+            if prev_call.opname.startswith("CALL"):
+                # Inspect recent global builtin load feeding this CALL (1-arg call: LOAD_GLOBAL, LOAD_*, CALL)
+                for back in range(max(0, idx - 5), idx - 1):
+                    cand = instructions[back]
+                    if cand.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and cand.argval in {"dir", "set", "frozenset"}:
+                        if cand.argval == "dir":
+                            emit(
+                                rule="pybc-dir-membership-in-loop",
+                                severity="high",
+                                score=86,
+                                line=cur_line,
+                                message="CPython bytecode invokes `dir(obj)` directly before `CONTAINS_OP` inside a natural loop (O(A log A)).",
+                                fix="Use `hasattr(obj, name)` or inspect `__dict__` / MRO `__dict__` directly.",
+                            )
+                        else:
+                            ctor = str(cand.argval)
+                            emit(
+                                rule="pybc-set-construct-in-loop-membership",
+                                severity="high",
+                                score=88,
+                                line=cur_line,
+                                message=f"CPython bytecode constructs `{ctor}(...)` directly before `CONTAINS_OP` inside a natural loop (O(N * M)).",
+                                fix=f"Hoist `lookup = {ctor}(...)` before the loop for O(1) membership.",
+                            )
+                        break
+
     # Recursively inspect nested compiled code objects (functions, methods, classes)
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
