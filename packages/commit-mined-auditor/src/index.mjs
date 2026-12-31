@@ -10410,6 +10410,404 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     }
   }
 
+  // Rule 117: map-keys-linear-scan (nodejs/undici #6354 abf04ed5)
+  // Iterating `map.keys()` (or `set.keys()`/`set.values()`) in a `for..of` loop solely to check
+  // `k === target` (or `k === a || k === b`) turns an O(1) hash lookup (`map.has(target)`) into
+  // an O(N) linear scan.
+  if (sourceText.includes(".keys()") || sourceText.includes(".values()")) {
+    const isEqualityChainOn = (expr, varName) => {
+      if (!expr) return false;
+      let cur = expr;
+      while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+        return isEqualityChainOn(cur.left, varName) && isEqualityChainOn(cur.right, varName);
+      }
+      if (
+        ts.isBinaryExpression(cur) &&
+        (cur.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          cur.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken)
+      ) {
+        const leftMatch = ts.isIdentifier(cur.left) && cur.left.text === varName;
+        const rightMatch = ts.isIdentifier(cur.right) && cur.right.text === varName;
+        return leftMatch !== rightMatch;
+      }
+      return false;
+    };
+
+    const isSimpleFoundAction = (stmt) => {
+      if (!stmt) return false;
+      const stmts = ts.isBlock(stmt) ? stmt.statements : [stmt];
+      if (stmts.length === 0 || stmts.length > 2) return false;
+      if (stmts.length === 1) {
+        if (ts.isReturnStatement(stmts[0])) return true;
+        if (
+          ts.isExpressionStatement(stmts[0]) &&
+          ts.isBinaryExpression(stmts[0].expression) &&
+          stmts[0].expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(stmts[0].expression.left) &&
+          (stmts[0].expression.right.kind === ts.SyntaxKind.TrueKeyword ||
+            stmts[0].expression.right.kind === ts.SyntaxKind.FalseKeyword)
+        ) {
+          return true;
+        }
+        return false;
+      }
+      const [first, second] = stmts;
+      return (
+        ts.isExpressionStatement(first) &&
+        ts.isBinaryExpression(first.expression) &&
+        first.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(first.expression.left) &&
+        ts.isBreakStatement(second)
+      );
+    };
+
+    const scanMapKeysLinear = (node) => {
+      if (!node) return;
+      if (
+        ts.isForOfStatement(node) &&
+        ts.isVariableDeclarationList(node.initializer) &&
+        node.initializer.declarations.length === 1 &&
+        ts.isIdentifier(node.initializer.declarations[0].name) &&
+        ts.isCallExpression(node.expression) &&
+        node.expression.arguments.length === 0 &&
+        ts.isPropertyAccessExpression(node.expression.expression) &&
+        (node.expression.expression.name.text === "keys" ||
+          node.expression.expression.name.text === "values")
+      ) {
+        const recv = node.expression.expression.expression;
+        // Skip Object.keys()/Object.values() — those are plain objects, not Map/Set
+        const isObjectStatic = ts.isIdentifier(recv) && recv.text === "Object";
+        if (!isObjectStatic) {
+          const loopVar = node.initializer.declarations[0].name.text;
+          const bodyStmts = ts.isBlock(node.statement)
+            ? node.statement.statements
+            : [node.statement];
+          if (
+            bodyStmts.length === 1 &&
+            ts.isIfStatement(bodyStmts[0]) &&
+            !bodyStmts[0].elseStatement &&
+            isEqualityChainOn(bodyStmts[0].expression, loopVar) &&
+            isSimpleFoundAction(bodyStmts[0].thenStatement)
+          ) {
+            const recvText = recv.getText(sf);
+            const method = node.expression.expression.name.text;
+            push(
+              "map-keys-linear-scan",
+              "medium",
+              node,
+              `Linearly scanning \`${recvText}.${method}()\` for equality (\`${loopVar} === ...\`) turns an O(1) \`has()\` check into an O(N) traversal.`,
+              `Use \`${recvText}.has(target)\` directly instead of iterating \`${recvText}.${method}()\`.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanMapKeysLinear);
+    };
+    scanMapKeysLinear(sf);
+  }
+
+  // Rule 118: buffer-from-copy-for-text-decode (nodejs/undici #6421 685ab2a1)
+  // Calling `decoder.decode(Buffer.from(bytes))` copies an existing Uint8Array/Buffer/ArrayBuffer
+  // before decoding even though `TextDecoder.prototype.decode()` accepts any BufferSource directly.
+  if (sourceText.includes(".decode(") && sourceText.includes("Buffer.from(")) {
+    const decoderVars = new Set();
+    const collectDecoders = (node) => {
+      if (!node) return;
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        ts.isNewExpression(node.initializer) &&
+        ts.isIdentifier(node.initializer.expression) &&
+        node.initializer.expression.text === "TextDecoder"
+      ) {
+        decoderVars.add(node.name.text);
+      }
+      ts.forEachChild(node, collectDecoders);
+    };
+    collectDecoders(sf);
+
+    const isClearlyStringOrLiteralArray = (expr) => {
+      if (!expr) return true;
+      let cur = expr;
+      while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur)) cur = cur.expression;
+      if (
+        ts.isStringLiteral(cur) ||
+        ts.isNoSubstitutionTemplateLiteral(cur) ||
+        ts.isTemplateExpression(cur) ||
+        ts.isArrayLiteralExpression(cur)
+      ) {
+        return true;
+      }
+      if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+        return true;
+      }
+      if (
+        ts.isCallExpression(cur) &&
+        ((ts.isIdentifier(cur.expression) && cur.expression.text === "String") ||
+          (ts.isPropertyAccessExpression(cur.expression) &&
+            (cur.expression.name.text === "toString" || cur.expression.name.text === "join")))
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const scanDecodeCopy = (node) => {
+      if (!node) return;
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "decode" &&
+        node.arguments.length >= 1
+      ) {
+        const recv = node.expression.expression;
+        const isTextDecoder =
+          (ts.isIdentifier(recv) && (decoderVars.has(recv.text) || /decoder/i.test(recv.text))) ||
+          (ts.isNewExpression(recv) &&
+            ts.isIdentifier(recv.expression) &&
+            recv.expression.text === "TextDecoder");
+        const arg0 = node.arguments[0];
+        if (
+          isTextDecoder &&
+          ts.isCallExpression(arg0) &&
+          arg0.arguments.length === 1 &&
+          ts.isPropertyAccessExpression(arg0.expression) &&
+          ts.isIdentifier(arg0.expression.expression) &&
+          arg0.expression.expression.text === "Buffer" &&
+          arg0.expression.name.text === "from" &&
+          !isClearlyStringOrLiteralArray(arg0.arguments[0])
+        ) {
+          const innerText = arg0.arguments[0].getText(sf);
+          push(
+            "buffer-from-copy-for-text-decode",
+            "medium",
+            arg0,
+            `Wrapping \`${innerText}\` in \`Buffer.from(${innerText})\` before \`decode()\` allocates and copies the entire byte payload unnecessarily.`,
+            `Pass \`${innerText}\` directly to \`${recv.getText(sf)}.decode(${innerText})\` because \`TextDecoder.decode()\` accepts any \`Uint8Array\`, \`Buffer\`, or \`ArrayBuffer\` without copying.`,
+          );
+        }
+      }
+      ts.forEachChild(node, scanDecodeCopy);
+    };
+    scanDecodeCopy(sf);
+  }
+
+  // Rule 119: map-reduce-boolean-scan (nodejs/undici #5146 7af90e97)
+  // `arr.map(fn).reduce((a, b) => a && b, true)` or `(a, b) => a || b, false` allocates an
+  // intermediate boolean array and scans every element without short-circuiting instead of
+  // `arr.every(fn)` / `arr.some(fn)`.
+  if (sourceText.includes(".map(") && sourceText.includes(".reduce(")) {
+    const isBooleanCombineReducer = (fnNode, initNode) => {
+      if (!fnNode || !initNode) return null;
+      if (!ts.isArrowFunction(fnNode) && !ts.isFunctionExpression(fnNode)) return null;
+      if (fnNode.parameters.length < 2) return null;
+      const p0 = fnNode.parameters[0].name;
+      const p1 = fnNode.parameters[1].name;
+      if (!ts.isIdentifier(p0) || !ts.isIdentifier(p1)) return null;
+      let expr = fnNode.body;
+      if (ts.isBlock(expr)) {
+        if (expr.statements.length !== 1 || !ts.isReturnStatement(expr.statements[0])) return null;
+        expr = expr.statements[0].expression;
+      }
+      while (expr && ts.isParenthesizedExpression(expr)) expr = expr.expression;
+      if (!expr || !ts.isBinaryExpression(expr)) return null;
+      const op = expr.operatorToken.kind;
+      const isAnd =
+        op === ts.SyntaxKind.AmpersandAmpersandToken && initNode.kind === ts.SyntaxKind.TrueKeyword;
+      const isOr = op === ts.SyntaxKind.BarBarToken && initNode.kind === ts.SyntaxKind.FalseKeyword;
+      if (!isAnd && !isOr) return null;
+      const matchesOrder =
+        (ts.isIdentifier(expr.left) &&
+          expr.left.text === p0.text &&
+          ts.isIdentifier(expr.right) &&
+          expr.right.text === p1.text) ||
+        (ts.isIdentifier(expr.left) &&
+          expr.left.text === p1.text &&
+          ts.isIdentifier(expr.right) &&
+          expr.right.text === p0.text);
+      if (!matchesOrder) return null;
+      return isAnd ? "every" : "some";
+    };
+
+    const scanMapReduceBool = (node) => {
+      if (!node) return;
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "reduce" &&
+        node.arguments.length >= 2 &&
+        ts.isCallExpression(node.expression.expression) &&
+        ts.isPropertyAccessExpression(node.expression.expression.expression) &&
+        node.expression.expression.expression.name.text === "map" &&
+        node.expression.expression.arguments.length >= 1
+      ) {
+        const replacement = isBooleanCombineReducer(node.arguments[0], node.arguments[1]);
+        if (replacement) {
+          push(
+            "map-reduce-boolean-scan",
+            "medium",
+            node,
+            `\`.map(...).reduce(...)\` allocates an intermediate boolean array and visits every element without short-circuiting.`,
+            `Replace \`.map(fn).reduce(...)\` with \`.${replacement}(fn)\` to avoid the intermediate allocation and short-circuit on the first decisive element.`,
+          );
+        }
+      }
+      ts.forEachChild(node, scanMapReduceBool);
+    };
+    scanMapReduceBool(sf);
+  }
+
+  // Rule 120: unremoved-stream-drain-listener (nodejs/undici #5986 b4bb7987)
+  // Attaching an inline anonymous `'drain'` listener via `.on('drain', () => ...)` on an
+  // externally owned writable stream makes it impossible to detach with `removeListener`/`off`,
+  // leaking closures and triggering MaxListenersExceededWarning on reused streams.
+  if (
+    (sourceText.includes("'drain'") || sourceText.includes('"drain"')) &&
+    (sourceText.includes(".on(") || sourceText.includes(".addListener("))
+  ) {
+    const isFnLike = (n) =>
+      ts.isFunctionDeclaration(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isArrowFunction(n) ||
+      ts.isMethodDeclaration(n);
+
+    const scanDrainListener = (node, externalStreams, hasRemoveAllFor) => {
+      if (!node) return;
+      let curExternal = externalStreams;
+      let curRemoveAll = hasRemoveAllFor;
+      if (isFnLike(node) && node.body) {
+        curExternal = new Set(externalStreams);
+        curRemoveAll = new Set(hasRemoveAllFor);
+        for (const p of node.parameters ?? []) {
+          if (ts.isIdentifier(p.name)) curExternal.add(p.name.text);
+        }
+        const collectScope = (c) => {
+          if (!c) return;
+          if (c !== node && isFnLike(c)) return;
+          if (ts.isVariableDeclaration(c) && ts.isIdentifier(c.name) && c.initializer) {
+            const init = c.initializer;
+            if (
+              ts.isNewExpression(init) ||
+              (ts.isCallExpression(init) &&
+                ts.isPropertyAccessExpression(init.expression) &&
+                /^create[A-Z]|Writable|PassThrough|Transform/i.test(init.expression.name.text)) ||
+              ts.isElementAccessExpression(init)
+            ) {
+              curExternal.delete(c.name.text);
+            } else if (ts.isCallExpression(init)) {
+              const calleeName = ts.isIdentifier(init.expression)
+                ? init.expression.text
+                : ts.isPropertyAccessExpression(init.expression)
+                  ? init.expression.name.text
+                  : "";
+              if (/factory|getStream|getWritable/i.test(calleeName)) {
+                curExternal.add(c.name.text);
+              }
+            }
+          }
+          if (
+            ts.isCallExpression(c) &&
+            ts.isPropertyAccessExpression(c.expression) &&
+            c.expression.name.text === "removeAllListeners"
+          ) {
+            curRemoveAll.add(c.expression.expression.getText(sf));
+          }
+          ts.forEachChild(c, collectScope);
+        };
+        collectScope(node.body);
+      }
+
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "on" || node.expression.name.text === "addListener") &&
+        node.arguments.length >= 2 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text === "drain" &&
+        (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1]))
+      ) {
+        const recv = node.expression.expression;
+        if (ts.isIdentifier(recv) && curExternal.has(recv.text) && !curRemoveAll.has(recv.text)) {
+          push(
+            "unremoved-stream-drain-listener",
+            "high",
+            node,
+            `Inline anonymous \`'drain'\` listener on \`${recv.text}\` cannot be removed with \`removeListener('drain', fn)\`, leaking closures on reused writable streams.`,
+            `Bind the listener to a named variable (\`const onDrain = () => ...\`) and call \`${recv.text}.removeListener('drain', onDrain)\` when the request or write lifecycle finishes (or use \`.once('drain', ...)\`).`,
+          );
+        }
+      }
+
+      ts.forEachChild(node, (c) => scanDrainListener(c, curExternal, curRemoveAll));
+    };
+    scanDrainListener(sf, new Set(), new Set());
+  }
+
+  // Rule 121: run-in-async-scope-closure-alloc (nodejs/undici #6348 dafe8ea2)
+  // `resource.runInAsyncScope(() => obj.method(a, b))` allocates a fresh closure on every I/O
+  // chunk/callback when `AsyncResource.prototype.runInAsyncScope(fn, thisArg, ...args)` accepts
+  // the function, `thisArg`, and arguments directly with zero closure allocation.
+  if (sourceText.includes(".runInAsyncScope(")) {
+    const isSimpleReceiver = (expr) => {
+      if (!expr) return false;
+      if (expr.kind === ts.SyntaxKind.ThisKeyword || ts.isIdentifier(expr)) return true;
+      if (
+        ts.isPropertyAccessExpression(expr) &&
+        !expr.questionDotToken &&
+        (expr.expression.kind === ts.SyntaxKind.ThisKeyword || ts.isIdentifier(expr.expression))
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const scanRunInAsyncScope = (node) => {
+      if (!node) return;
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "runInAsyncScope" &&
+        node.arguments.length === 1
+      ) {
+        const cb = node.arguments[0];
+        if ((ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) && cb.parameters.length === 0) {
+          let callExpr = cb.body;
+          if (ts.isBlock(callExpr)) {
+            if (callExpr.statements.length !== 1) callExpr = null;
+            else if (ts.isReturnStatement(callExpr.statements[0])) {
+              callExpr = callExpr.statements[0].expression ?? null;
+            } else if (ts.isExpressionStatement(callExpr.statements[0])) {
+              callExpr = callExpr.statements[0].expression;
+            } else {
+              callExpr = null;
+            }
+          }
+          if (
+            callExpr &&
+            ts.isCallExpression(callExpr) &&
+            ts.isPropertyAccessExpression(callExpr.expression) &&
+            !callExpr.expression.questionDotToken &&
+            isSimpleReceiver(callExpr.expression.expression)
+          ) {
+            const recvText = callExpr.expression.expression.getText(sf);
+            const methodText = callExpr.expression.name.text;
+            push(
+              "run-in-async-scope-closure-alloc",
+              "medium",
+              node,
+              `\`runInAsyncScope(() => ${recvText}.${methodText}(...))\` allocates a new closure on every invocation instead of forwarding \`(fn, thisArg, ...args)\`.`,
+              `Pass the method, receiver, and arguments directly: \`runInAsyncScope(${recvText}.${methodText}, ${recvText}, ...args)\`.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanRunInAsyncScope);
+    };
+    scanRunInAsyncScope(sf);
+  }
+
   return findings;
 }
 

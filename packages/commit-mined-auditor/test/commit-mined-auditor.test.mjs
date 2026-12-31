@@ -3087,3 +3087,136 @@ export async function fetchAllRoutesGood(
     },
   );
 });
+
+test("detects undici-mined rules (Rules 117-121) with 0 false positives on fixed code", () => {
+  withTempRepo(
+    {
+      "src/undici-bad.ts": `
+export function cleanupOriginBad(clients: Map<string, unknown>, origin: string): boolean {
+  let hasOrigin = false;
+  for (const k of clients.keys()) {
+    if (k === origin || k === origin + "#http1-only") {
+      hasOrigin = true;
+      break;
+    }
+  }
+  return hasOrigin;
+}
+
+const decoderIgnoreBOM = new TextDecoder("utf-8", { ignoreBOM: true });
+export function decodeMultipartFieldBad(body: Uint8Array): string {
+  return decoderIgnoreBOM.decode(Buffer.from(body));
+}
+
+export function allPoolsBusyBad(clients: Array<{ needDrain: boolean }>): boolean {
+  return clients.map((pool) => pool.needDrain).reduce((a, b) => a && b, true);
+}
+
+export function anyPoolReadyBad(clients: Array<{ ready: boolean }>): boolean {
+  return clients.map((pool) => pool.ready).reduce((a, b) => a || b, false);
+}
+
+export function attachStreamBad(
+  res: { on(ev: string, fn: () => void): void },
+  controller: { resume(): void },
+) {
+  res.on("drain", () => controller.resume());
+}
+
+export class RequestHandlerBad {
+  res = { push(_chunk: Uint8Array) { return true; } };
+  runInAsyncScope(fn: (...args: unknown[]) => unknown, _thisArg?: unknown, ..._args: unknown[]) {
+    return fn();
+  }
+  onResponseData(chunk: Uint8Array) {
+    return this.runInAsyncScope(() => this.res.push(chunk));
+  }
+}
+`,
+      "src/undici-good.ts": `
+export function cleanupOriginGood(clients: Map<string, unknown>, origin: string): boolean {
+  return clients.has(origin) || clients.has(origin + "#http1-only");
+}
+
+export function scanObjectKeysGood(obj: Record<string, unknown>, target: string): boolean {
+  let found = false;
+  for (const k of Object.keys(obj)) {
+    if (k === target) {
+      found = true;
+      break;
+    }
+  }
+  return found;
+}
+
+const decoderIgnoreBOM = new TextDecoder("utf-8", { ignoreBOM: true });
+export function decodeMultipartFieldGood(body: Uint8Array): string {
+  return decoderIgnoreBOM.decode(body);
+}
+
+export function decodeBase64Good(b64: string): string {
+  return decoderIgnoreBOM.decode(Buffer.from(b64, "base64"));
+}
+
+export function allPoolsBusyGood(clients: Array<{ needDrain: boolean }>): boolean {
+  return clients.every((pool) => pool.needDrain);
+}
+
+export function anyPoolReadyGood(clients: Array<{ ready: boolean }>): boolean {
+  return clients.some((pool) => pool.ready);
+}
+
+export function attachStreamGood(
+  res: { on(ev: string, fn: () => void): void; removeListener(ev: string, fn: () => void): void },
+  controller: { resume(): void },
+) {
+  const onDrain = () => controller.resume();
+  res.on("drain", onDrain);
+  return () => res.removeListener("drain", onDrain);
+}
+
+export function attachOnceDrainGood(
+  res: { once(ev: string, fn: () => void): void },
+  controller: { resume(): void },
+) {
+  res.once("drain", () => controller.resume());
+}
+
+export function attachLocalCreatedStreamGood(
+  store: { createWriteStream(): { on(ev: string, fn: () => void): void } },
+  controller: { resume(): void },
+) {
+  const ws = store.createWriteStream();
+  ws.on("drain", () => controller.resume());
+}
+
+export class RequestHandlerGood {
+  res = { push(_chunk: Uint8Array) { return true; } };
+  runInAsyncScope(fn: (...args: unknown[]) => unknown, thisArg?: unknown, ...args: unknown[]) {
+    return fn.apply(thisArg, args);
+  }
+  onResponseData(chunk: Uint8Array) {
+    const res = this.res;
+    return this.runInAsyncScope(res.push, res, chunk);
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("undici-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("undici-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("map-keys-linear-scan"), true);
+      assert.equal(rules.has("buffer-from-copy-for-text-decode"), true);
+      assert.equal(rules.has("map-reduce-boolean-scan"), true);
+      assert.equal(rules.has("unremoved-stream-drain-listener"), true);
+      assert.equal(rules.has("run-in-async-scope-closure-alloc"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
