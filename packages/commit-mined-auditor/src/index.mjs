@@ -14611,6 +14611,437 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSplitLengthPresence(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 157: wildcard-regex-uncollapsed-star (VS Code #353915)
+  // Flags `.replace(/\*/g, ".*")`, `.replace(/\[\*\]/g, ".*")`, and
+  // `.replaceAll("*", ".*")` which turn repeated `*` wildcards into `.*.*.*`
+  // causing catastrophic exponential ReDoS backtracking.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes(".replace(") || sourceText.includes(".replaceAll(")) &&
+    sourceText.includes(".*")
+  ) {
+    const WILDCARD_REPL_TARGETS = new Set([".*", ".*?", "(.*)", "(.*?)"]);
+    const scanWildcardStar = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "replace" || node.expression.name.text === "replaceAll") &&
+        node.arguments.length === 2
+      ) {
+        const arg0 = node.arguments[0];
+        const arg1 = node.arguments[1];
+        const isDotStarTarget =
+          (ts.isStringLiteral(arg1) || ts.isNoSubstitutionTemplateLiteral(arg1)) &&
+          WILDCARD_REPL_TARGETS.has(arg1.text);
+        if (isDotStarTarget) {
+          let uncollapsed = false;
+          if (ts.isRegularExpressionLiteral(arg0)) {
+            const raw = arg0.text;
+            const lastSlash = raw.lastIndexOf("/");
+            const pattern = raw.slice(1, lastSlash);
+            const flags = raw.slice(lastSlash + 1);
+            if (
+              flags.includes("g") &&
+              (pattern === "\\*" || pattern === "[\\*]" || pattern === "[*]")
+            ) {
+              uncollapsed = true;
+            }
+          } else if (
+            node.expression.name.text === "replaceAll" &&
+            (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) &&
+            arg0.text === "*"
+          ) {
+            uncollapsed = true;
+          }
+          if (uncollapsed) {
+            push(
+              "wildcard-regex-uncollapsed-star",
+              "high",
+              node,
+              `\`${node.getText(sf)}\` replaces each \`*\` individually with \`${arg1.text}\`, turning repeated asterisks into catastrophic ReDoS backtracking (\`.*.*.*\`).`,
+              `Collapse consecutive wildcards first with \`.replace(/\\*+/g, ${JSON.stringify(arg1.text)})\` so runs of \`*\` compile to a single wildcard.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanWildcardStar);
+    };
+    scanWildcardStar(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 158: object-keys-sort-equality (VS Code #354610)
+  // Flags sorting two object key arrays in an equality/comparison predicate
+  // (`Object.keys(a).sort()` + `Object.keys(b).sort()`, or two `for..in`
+  // key arrays both `.sort()`ed) instead of O(k) key-membership lookup.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".sort(") &&
+    (sourceText.includes("Object.keys(") || sourceText.includes(" in "))
+  ) {
+    const SERIALIZER_FN_RE =
+      /(?:serializ|canon|stringify|hash|stable|format|dump|encode|normalize)/i;
+    const isObjectKeysCall = (expr) =>
+      ts.isCallExpression(expr) &&
+      ts.isPropertyAccessExpression(expr.expression) &&
+      ts.isIdentifier(expr.expression.expression) &&
+      expr.expression.expression.text === "Object" &&
+      expr.expression.name.text === "keys" &&
+      expr.arguments.length === 1;
+
+    const scanObjectKeysSortEq = (node) => {
+      if (ts.isFunctionLike(node) && node.body && ts.isBlock(node.body)) {
+        const fnName =
+          node.name && ts.isIdentifier(node.name)
+            ? node.name.text
+            : ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
+              ? node.parent.name.text
+              : "";
+        if (!SERIALIZER_FN_RE.test(fnName)) {
+          const keyVars = new Set();
+          const sortCalls = [];
+          let hasBoolReturn = false;
+
+          const inspectBody = (n) => {
+            if (n !== node && (ts.isFunctionLike(n) || ts.isClassLike(n))) return;
+            if (ts.isReturnStatement(n) && n.expression) {
+              if (
+                n.expression.kind === ts.SyntaxKind.FalseKeyword ||
+                n.expression.kind === ts.SyntaxKind.TrueKeyword
+              ) {
+                hasBoolReturn = true;
+              }
+            }
+            if (
+              ts.isVariableDeclaration(n) &&
+              ts.isIdentifier(n.name) &&
+              n.initializer &&
+              isObjectKeysCall(n.initializer)
+            ) {
+              keyVars.add(n.name.text);
+            }
+            if (ts.isForInStatement(n)) {
+              const findPush = (sub) => {
+                if (sub !== n && (ts.isFunctionLike(sub) || ts.isClassLike(sub))) return;
+                if (
+                  ts.isCallExpression(sub) &&
+                  ts.isPropertyAccessExpression(sub.expression) &&
+                  sub.expression.name.text === "push" &&
+                  ts.isIdentifier(sub.expression.expression)
+                ) {
+                  keyVars.add(sub.expression.expression.text);
+                }
+                ts.forEachChild(sub, findPush);
+              };
+              findPush(n.statement);
+            }
+            if (
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "sort" &&
+              n.arguments.length === 0
+            ) {
+              const recv = n.expression.expression;
+              if (isObjectKeysCall(recv) || (ts.isIdentifier(recv) && keyVars.has(recv.text))) {
+                sortCalls.push(n);
+              }
+            }
+            ts.forEachChild(n, inspectBody);
+          };
+          inspectBody(node.body);
+
+          if (hasBoolReturn && sortCalls.length >= 2) {
+            push(
+              "object-keys-sort-equality",
+              "medium",
+              sortCalls[0],
+              "Sorting both objects' key arrays inside an equality check does O(k log k) sorting and extra allocations on every comparison.",
+              "Compare key counts and check membership directly via `Object.prototype.hasOwnProperty.call` (or build a `Set` only if key order diverges) in O(k) time.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanObjectKeysSortEq);
+    };
+    scanObjectKeysSortEq(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 159: string-concat-scan-in-loop (VS Code #353673)
+  // Flags loops that append to a string accumulator (`acc += chunk`) and then
+  // scan the growing string with `.includes(...)` / `.endsWith(...)` /
+  // `.indexOf(...)` / `.lastIndexOf(...)` without resetting/slicing `acc`,
+  // forcing V8 ConsString flattening on every iteration (O(n^2)).
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("+=") || sourceText.includes(" + ")) &&
+    (sourceText.includes(".includes(") ||
+      sourceText.includes(".endsWith(") ||
+      sourceText.includes(".indexOf(") ||
+      sourceText.includes(".lastIndexOf("))
+  ) {
+    const FLAT_SCAN_METHODS = new Set(["includes", "endsWith", "indexOf", "lastIndexOf"]);
+    const isLoopNode159 = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const scanStringConcatLoop = (node) => {
+      if (isLoopNode159(node)) {
+        const appendedVars = new Set();
+        const resetVars = new Set();
+        const scanCalls = [];
+
+        const inspectLoop = (n) => {
+          if (n !== node && (ts.isFunctionLike(n) || ts.isClassLike(n))) return;
+          if (ts.isBinaryExpression(n)) {
+            if (n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken && ts.isIdentifier(n.left)) {
+              appendedVars.add(n.left.text);
+            } else if (
+              n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              ts.isIdentifier(n.left)
+            ) {
+              // Plain reassignment (e.g. `buf = buf.slice(idx + 1)` or `buf = ""`) resets/bounds the string.
+              const isSelfConcat =
+                ts.isBinaryExpression(n.right) &&
+                n.right.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+                ts.isIdentifier(n.right.left) &&
+                n.right.left.text === n.left.text;
+              if (isSelfConcat) {
+                appendedVars.add(n.left.text);
+              } else {
+                resetVars.add(n.left.text);
+              }
+            }
+          }
+          if (
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            FLAT_SCAN_METHODS.has(n.expression.name.text) &&
+            ts.isIdentifier(n.expression.expression) &&
+            n.arguments.length >= 1 &&
+            (ts.isStringLiteral(n.arguments[0]) ||
+              ts.isNoSubstitutionTemplateLiteral(n.arguments[0]))
+          ) {
+            scanCalls.push({
+              node: n,
+              varName: n.expression.expression.text,
+              method: n.expression.name.text,
+            });
+          }
+          ts.forEachChild(n, inspectLoop);
+        };
+        inspectLoop(node.statement);
+
+        const reported = new Set();
+        for (const sc of scanCalls) {
+          if (
+            appendedVars.has(sc.varName) &&
+            !resetVars.has(sc.varName) &&
+            !reported.has(sc.varName)
+          ) {
+            reported.add(sc.varName);
+            push(
+              "string-concat-scan-in-loop",
+              "high",
+              sc.node,
+              `Calling \`${sc.varName}.${sc.method}(...)\` inside a loop that grows \`${sc.varName}\` via \`+=\` forces V8 to flatten the ConsString on every iteration (O(n^2)).`,
+              "Inspect the newly appended chunk (or track boolean flags / last-chunk suffix incrementally) instead of rescanning the accumulated string each iteration.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanStringConcatLoop);
+    };
+    scanStringConcatLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 160: derived-observable-event-subscription (VS Code #354007 / #354222)
+  // Flags creating `observableFromEvent`, `observableSignalFromEvent`, or
+  // `addEventListener` directly inside a `derived` / `derivedOpts` /
+  // `derivedWithStore` callback, causing subscription churn or leaks on every
+  // reactive recomputation.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("derived") &&
+    (sourceText.includes("observableFromEvent") ||
+      sourceText.includes("observableSignalFromEvent") ||
+      sourceText.includes("addEventListener"))
+  ) {
+    const DERIVED_FNS = new Set([
+      "derived",
+      "derivedOpts",
+      "derivedWithStore",
+      "derivedDisposable",
+    ]);
+    const EVENT_SUB_FNS = new Set(["observableFromEvent", "observableSignalFromEvent"]);
+
+    const scanDerivedSub = (node) => {
+      if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+        const calleeName = ts.isIdentifier(node.expression)
+          ? node.expression.text
+          : ts.isPropertyAccessExpression(node.expression)
+            ? node.expression.name.text
+            : "";
+        if (DERIVED_FNS.has(calleeName)) {
+          const cb = node.arguments.find(
+            (a) => ts.isArrowFunction(a) || ts.isFunctionExpression(a),
+          );
+          if (cb && cb.body) {
+            const inspectDerivedBody = (n) => {
+              if (n !== cb && (ts.isFunctionLike(n) || ts.isClassLike(n))) return;
+              if (ts.isCallExpression(n)) {
+                const subName = ts.isIdentifier(n.expression)
+                  ? n.expression.text
+                  : ts.isPropertyAccessExpression(n.expression)
+                    ? n.expression.name.text
+                    : "";
+                if (EVENT_SUB_FNS.has(subName) || subName === "addEventListener") {
+                  push(
+                    "derived-observable-event-subscription",
+                    "high",
+                    n,
+                    `Calling \`${subName}(...)\` inside \`${calleeName}(...)\` tears down and re-subscribes (or leaks listeners) on every reactive recomputation.`,
+                    "Hoist the event-backed observable outside `derived(...)` (e.g. as a class field or module-level signal) and read it via `reader` inside `derived`.",
+                  );
+                }
+              }
+              ts.forEachChild(n, inspectDerivedBody);
+            };
+            inspectDerivedBody(cb.body);
+          }
+        }
+      }
+      ts.forEachChild(node, scanDerivedSub);
+    };
+    scanDerivedSub(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 161: unreleased-private-map-cache (VS Code #352273)
+  // Flags long-lived classes with a private `ResourceMap` or `*cache*`/`*memo*`
+  // `Map` field that `.set()`s entries in a method but never calls `.delete()`,
+  // `.clear()`, checks `.size` for eviction, or exposes the map for cleanup.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("new ") &&
+    (sourceText.includes("Map(") || sourceText.includes("Map<")) &&
+    sourceText.includes(".set(")
+  ) {
+    const CACHE_FIELD_RE = /(?:cache|memo)/i;
+    const LONG_LIVED_CLASS_RE =
+      /(?:Service|Provider|Controller|Manager|Contribution|Registry|Widget|Model|Editor|View|Store|Host|Engine|Client)$/i;
+
+    const scanUnreleasedMapCache = (node) => {
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        const className = node.name && ts.isIdentifier(node.name) ? node.name.text : "";
+        const extendsDisposable = Boolean(
+          node.heritageClauses?.some((hc) =>
+            hc.types.some((t) => /Disposable/i.test(t.expression.getText(sf))),
+          ),
+        );
+        const hasDisposeMethod = node.members.some(
+          (m) =>
+            ts.isMethodDeclaration(m) &&
+            m.name &&
+            ts.isIdentifier(m.name) &&
+            m.name.text === "dispose",
+        );
+        const isLongLivedClass =
+          extendsDisposable || hasDisposeMethod || LONG_LIVED_CLASS_RE.test(className);
+
+        const candidates = new Map();
+        for (const member of node.members) {
+          if (!ts.isPropertyDeclaration(member) || !member.initializer) continue;
+          const isStatic = Boolean(
+            member.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword),
+          );
+          if (isStatic) continue;
+          const isPrivate =
+            ts.isPrivateIdentifier(member.name) ||
+            Boolean(member.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.PrivateKeyword));
+          if (!isPrivate) continue;
+          const fieldName = member.name.getText(sf);
+          if (!ts.isNewExpression(member.initializer)) continue;
+          const ctorText = member.initializer.expression.getText(sf);
+          const isResourceMap = /(?:^|\.)ResourceMap$/.test(ctorText);
+          const isPlainMap = /(?:^|\.)Map$/.test(ctorText);
+          if (!isResourceMap && !(isPlainMap && CACHE_FIELD_RE.test(fieldName))) continue;
+          if (!isResourceMap && !isLongLivedClass) continue;
+          candidates.set(fieldName, {
+            node: member,
+            ctorText,
+            setInMethod: false,
+            hasEvictionOrEscape: false,
+          });
+        }
+
+        if (candidates.size > 0) {
+          const inspectClassMember = (member, inConstructor) => {
+            const walk = (n) => {
+              if (
+                ts.isPropertyAccessExpression(n) &&
+                n.expression.kind === ts.SyntaxKind.ThisKeyword
+              ) {
+                const fname = n.name.getText(sf);
+                const info = candidates.get(fname);
+                if (info) {
+                  const parent = n.parent;
+                  if (ts.isPropertyAccessExpression(parent) && parent.expression === n) {
+                    const prop = parent.name.text;
+                    if (prop === "set" && !inConstructor) {
+                      info.setInMethod = true;
+                    } else if (prop === "delete" || prop === "clear" || prop === "size") {
+                      info.hasEvictionOrEscape = true;
+                    }
+                  } else if (
+                    ts.isBinaryExpression(parent) &&
+                    parent.left === n &&
+                    parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+                  ) {
+                    info.hasEvictionOrEscape = true;
+                  } else if (
+                    ts.isReturnStatement(parent) ||
+                    (ts.isCallExpression(parent) && parent.arguments.includes(n))
+                  ) {
+                    info.hasEvictionOrEscape = true;
+                  }
+                }
+              }
+              ts.forEachChild(n, walk);
+            };
+            walk(member);
+          };
+
+          for (const member of node.members) {
+            if (ts.isPropertyDeclaration(member) && candidates.has(member.name.getText(sf))) {
+              continue;
+            }
+            inspectClassMember(member, ts.isConstructorDeclaration(member));
+          }
+
+          for (const [fname, info] of candidates.entries()) {
+            if (info.setInMethod && !info.hasEvictionOrEscape) {
+              push(
+                "unreleased-private-map-cache",
+                "high",
+                info.node,
+                `Private cache field \`${fname}\` (\`new ${info.ctorText}()\`) inserts entries via \`.set()\` but never calls \`.delete()\`, \`.clear()\`, or bounds \`.size\`, retaining closed resources indefinitely.`,
+                "Evict entries on resource/model close or disposal (and call `.clear()` in `dispose()`), or bound cache size / use a `WeakMap` keyed by object lifetime.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanUnreleasedMapCache);
+    };
+    scanUnreleasedMapCache(sf);
+  }
+
   return findings;
 }
 

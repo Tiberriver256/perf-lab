@@ -4287,3 +4287,168 @@ module.exports = {
     },
   );
 });
+
+test("detects VS Code notebook/scm-mined rules (Rules 157-161) with zero false positives", () => {
+  withTempRepo(
+    {
+      "src/vscode-bad.ts": `
+// Rule 157: wildcard-regex-uncollapsed-star (VS Code #353915)
+export function wildcardToRegexBad(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^$()|[\\]\\\\]/g, "\\\\$&").replace(/\\*/g, ".*");
+  return new RegExp(escaped);
+}
+
+// Rule 158: object-keys-sort-equality (VS Code #354610)
+export function objectsEqualBad(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const aKeys = Object.keys(a).sort();
+  const bKeys = Object.keys(b).sort();
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    if (aKeys[i] !== bKeys[i] || a[aKeys[i]] !== b[bKeys[i]]) return false;
+  }
+  return true;
+}
+
+// Rule 159: string-concat-scan-in-loop (VS Code #353673)
+export function appendChunksBad(chunks: string[]): { text: string; hasNewline: boolean } {
+  let text = "";
+  let hasNewline = false;
+  for (const chunk of chunks) {
+    text += chunk;
+    if (text.endsWith("\\n")) {
+      hasNewline = true;
+    }
+  }
+  return { text, hasNewline };
+}
+
+// Rule 160: derived-observable-event-subscription (VS Code #354007)
+declare function derived<T>(fn: (reader: unknown) => T): unknown;
+declare function observableFromEvent<T>(event: unknown, get: () => T): { read(r: unknown): T };
+export function makeDerivedBad(onDidChange: unknown, getVal: () => number) {
+  return derived((reader) => {
+    const obs = observableFromEvent(onDidChange, getVal);
+    return obs.read(reader);
+  });
+}
+
+// Rule 161: unreleased-private-map-cache (VS Code #352273)
+declare class ResourceMap<V> {
+  get(key: unknown): V | undefined;
+  set(key: unknown, val: V): void;
+  delete(key: unknown): boolean;
+  clear(): void;
+}
+export class CellLanguageDetectionProvider {
+  private readonly cache = new ResourceMap<string>();
+  detect(uri: unknown, lang: string): string {
+    const cached = this.cache.get(uri);
+    if (cached) return cached;
+    this.cache.set(uri, lang);
+    return lang;
+  }
+}
+`,
+      "src/vscode-good.ts": `
+// Rule 157 fixed: collapse consecutive asterisks with /\\*+/g
+export function wildcardToRegexGood(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^$()|[\\]\\\\]/g, "\\\\$&").replace(/\\*+/g, ".*");
+  return new RegExp(escaped);
+}
+
+// Rule 158 fixed: O(k) membership check without sorting, plus deterministic serializer allowed
+export function objectsEqualGood(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+export function canonicalizeObject(a: Record<string, unknown>, b: Record<string, unknown>): string {
+  const aKeys = Object.keys(a).sort();
+  const bKeys = Object.keys(b).sort();
+  return JSON.stringify([aKeys, bKeys]);
+}
+
+// Rule 159 fixed: inspect appended chunk directly, plus chunked line-splitter that slices buffer
+export function appendChunksGood(chunks: string[]): { text: string; hasNewline: boolean } {
+  let text = "";
+  let hasNewline = false;
+  for (const chunk of chunks) {
+    text += chunk;
+    if (chunk.endsWith("\\n")) {
+      hasNewline = true;
+    }
+  }
+  return { text, hasNewline };
+}
+
+export function splitLinesStreamingGood(chunks: string[]): string[] {
+  let buf = "";
+  const lines: string[] = [];
+  for (const chunk of chunks) {
+    buf += chunk;
+    if (!chunk.includes("\\n")) continue;
+    let idx = buf.indexOf("\\n");
+    while (idx !== -1) {
+      lines.push(buf.slice(0, idx));
+      buf = buf.slice(idx + 1);
+      idx = buf.indexOf("\\n");
+    }
+  }
+  return lines;
+}
+
+// Rule 160 fixed: hoist observableFromEvent outside derived
+declare function derived<T>(fn: (reader: unknown) => T): unknown;
+declare function observableFromEvent<T>(event: unknown, get: () => T): { read(r: unknown): T };
+export function makeDerivedGood(onDidChange: unknown, getVal: () => number) {
+  const obs = observableFromEvent(onDidChange, getVal);
+  return derived((reader) => obs.read(reader));
+}
+
+// Rule 161 fixed: evict on close/dispose
+declare class ResourceMap<V> {
+  get(key: unknown): V | undefined;
+  set(key: unknown, val: V): void;
+  delete(key: unknown): boolean;
+  clear(): void;
+}
+export class CellLanguageDetectionProviderGood {
+  private readonly cache = new ResourceMap<string>();
+  detect(uri: unknown, lang: string): string {
+    const cached = this.cache.get(uri);
+    if (cached) return cached;
+    this.cache.set(uri, lang);
+    return lang;
+  }
+  evict(uri: unknown): void {
+    this.cache.delete(uri);
+  }
+  dispose(): void {
+    this.cache.clear();
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("vscode-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("vscode-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("wildcard-regex-uncollapsed-star"), true);
+      assert.equal(rules.has("object-keys-sort-equality"), true);
+      assert.equal(rules.has("string-concat-scan-in-loop"), true);
+      assert.equal(rules.has("derived-observable-event-subscription"), true);
+      assert.equal(rules.has("unreleased-private-map-cache"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
