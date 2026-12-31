@@ -20430,6 +20430,412 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanUnanchoredHas(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 265: json-parse-stringify-deep-clone (Round 8 Kinloom #10: merge.ts:133,
+  // Pi #3: transcript.ts:127)
+  // Flags `JSON.parse(JSON.stringify(x))` deep-cloning, which forces full string
+  // serialization + full JSON lexing/parsing on every call.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("JSON.parse(") && sourceText.includes("JSON.stringify(")) {
+    const scanJsonRoundtripClone = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.expression.getText(sf) === "JSON" &&
+        node.expression.name.text === "parse" &&
+        node.arguments.length === 1 &&
+        ts.isCallExpression(node.arguments[0]) &&
+        ts.isPropertyAccessExpression(node.arguments[0].expression) &&
+        node.arguments[0].expression.expression.getText(sf) === "JSON" &&
+        node.arguments[0].expression.name.text === "stringify" &&
+        node.arguments[0].arguments.length === 1
+      ) {
+        push(
+          "json-parse-stringify-deep-clone",
+          "high",
+          node,
+          "`JSON.parse(JSON.stringify(...))` performs a full string serialization and re-parse just to clone an object, causing heavy CPU and GC churn.",
+          "Use `structuredClone(...)` or a lightweight recursive plain-JSON clone helper (and skip cloning immutable/read-only values altogether).",
+        );
+      }
+      ts.forEachChild(node, scanJsonRoundtripClone);
+    };
+    scanJsonRoundtripClone(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 266: locale-compare-on-object-keys (Round 8 Kinloom #10: merge.ts:148)
+  // Flags `Object.keys(x).sort((a, b) => a.localeCompare(b))` / `.toSorted(...)`,
+  // which invokes expensive ICU collation just to canonically order JSON keys.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Object.keys(") && sourceText.includes("localeCompare(")) {
+    const scanObjectKeysLocaleSort = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "sort" || node.expression.name.text === "toSorted") &&
+        node.arguments.length >= 1 &&
+        /^Object\.keys\s*\(/.test(node.expression.expression.getText(sf)) &&
+        node.arguments[0].getText(sf).includes("localeCompare(")
+      ) {
+        push(
+          "locale-compare-on-object-keys",
+          "medium",
+          node,
+          "Sorting `Object.keys(...)` with `localeCompare()` invokes expensive ICU collation on every object in canonical serialization/hashing.",
+          "Use code-unit ordering (`Object.keys(obj).sort()` or `(a, b) => (a < b ? -1 : a > b ? 1 : 0)`) for deterministic key ordering.",
+        );
+      }
+      ts.forEachChild(node, scanObjectKeysLocaleSort);
+    };
+    scanObjectKeysLocaleSort(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 267: redundant-uint8array-from-buffer-slice (Round 8 BB #5:
+  // apps/server/src/services/hosts/daemon-file-response.ts:55)
+  // Flags `Uint8Array.from(x).buffer.slice(...)` or `const v = Uint8Array.from(x); v.buffer.slice(...)`,
+  // which makes a 100% redundant full-buffer copy of an already freshly-owned ArrayBuffer.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Uint8Array.from(") && sourceText.includes(".buffer.slice(")) {
+    const freshUint8Vars = new Set();
+    const collectFreshUint8 = (n) => {
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        /^Uint8Array\.from\s*\(/.test(n.initializer.getText(sf))
+      ) {
+        freshUint8Vars.add(n.name.text);
+      }
+      ts.forEachChild(n, collectFreshUint8);
+    };
+    collectFreshUint8(sf);
+    const scanRedundantSlice = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "slice" &&
+        ts.isPropertyAccessExpression(node.expression.expression) &&
+        node.expression.expression.name.text === "buffer"
+      ) {
+        const owner = node.expression.expression.expression;
+        const isFreshInline = /^Uint8Array\.from\s*\(/.test(owner.getText(sf));
+        const isFreshVar = ts.isIdentifier(owner) && freshUint8Vars.has(owner.text);
+        if (isFreshInline || isFreshVar) {
+          push(
+            "redundant-uint8array-from-buffer-slice",
+            "high",
+            node,
+            "Calling `.buffer.slice(...)` on a `Uint8Array.from(...)` result performs a 100% redundant full-buffer copy because `Uint8Array.from()` already allocates a fresh unshared `ArrayBuffer`.",
+            "Return `view.buffer` directly (or pass the `Buffer`/`Uint8Array` directly to `new Response(...)` without copying).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanRedundantSlice);
+    };
+    scanRedundantSlice(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 268: redundant-json-value-schema-after-json-parse (Round 8 BB #6:
+  // packages/plugin-sdk/src/internal/rpc-query-host.ts:146,399)
+  // Flags validating `JSON.parse(...)` or `response.json()` output through a
+  // recursive `jsonValueSchema`, since `JSON.parse` can only return valid JSON values.
+  // -------------------------------------------------------------------------
+  if (/jsonValueSchema\.(?:safe)?[Pp]arse\s*\(/.test(sourceText)) {
+    const jsonParsedVars = new Set();
+    const collectJsonVars = (n) => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+        const initText = n.initializer.getText(sf);
+        if (/\bJSON\.parse\s*\(|\.\s*json\s*\(\s*\)/.test(initText)) {
+          jsonParsedVars.add(n.name.text);
+        }
+      }
+      ts.forEachChild(n, collectJsonVars);
+    };
+    collectJsonVars(sf);
+    const scanRedundantJsonValueSchema = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "parse" || node.expression.name.text === "safeParse") &&
+        /(?:^|\.)jsonValueSchema$/i.test(node.expression.expression.getText(sf)) &&
+        node.arguments.length >= 1
+      ) {
+        const arg = node.arguments[0];
+        const argText = arg.getText(sf);
+        if (
+          /\bJSON\.parse\s*\(/.test(argText) ||
+          (ts.isIdentifier(arg) && jsonParsedVars.has(arg.text))
+        ) {
+          push(
+            "redundant-json-value-schema-after-json-parse",
+            "high",
+            node,
+            "Running recursive `jsonValueSchema` validation on output already produced by `JSON.parse()` or `response.json()` walks the entire JSON AST redundantly.",
+            "Treat `JSON.parse()` / `response.json()` output as `JsonValue` directly (or validate only against a concrete domain schema).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanRedundantJsonValueSchema);
+    };
+    scanRedundantJsonValueSchema(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 269: structured-clone-before-empty-listener-check (Round 8 Pi #2:
+  // packages/coding-agent/src/core/extensions/runner.ts:1320)
+  // Flags `structuredClone(arg)` executed unconditionally before a listener/handler
+  // loop without first checking if zero listeners are registered.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("structuredClone(") &&
+    /(?:handlers|listeners|subscribers)/i.test(sourceText)
+  ) {
+    const scanCloneBeforeListeners = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body && ts.isBlock(node.body)) {
+        const bodyText = node.body.getText(sf);
+        const cloneIdx = bodyText.indexOf("structuredClone(");
+        const loopMatch = bodyText.match(
+          /\bfor\s*\([^)]*\bof\s+[^)]*(?:handlers|listeners|subscribers|EventHandlers)/i,
+        );
+        if (
+          cloneIdx >= 0 &&
+          loopMatch &&
+          loopMatch.index !== undefined &&
+          loopMatch.index > cloneIdx
+        ) {
+          const beforeClone = bodyText.slice(0, cloneIdx);
+          if (!/\.length\s*===\s*0|\.size\s*===\s*0|hasListeners|hasHandlers/i.test(beforeClone)) {
+            push(
+              "structured-clone-before-empty-listener-check",
+              "high",
+              node,
+              "`structuredClone(...)` deep-clones the entire payload unconditionally before checking whether any event handlers/listeners are registered.",
+              "Check whether handlers/listeners are empty first and return the original payload without cloning when zero listeners exist.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanCloneBeforeListeners);
+    };
+    scanCloneBeforeListeners(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 270: json-stringify-replacer-for-hash (Round 8 Pi #5:
+  // packages/ai/src/api/anthropic-messages.ts:328)
+  // Flags `JSON.stringify(x, (k, v) => ...)` inside a hashing/digest helper,
+  // which disables V8's fast C++ serializer and invokes a JS callback per field.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("JSON.stringify(") && /hash|digest|fingerprint/i.test(sourceText)) {
+    const scanReplacerHash = (node, inHashFn) => {
+      let nextInHash = inHashFn;
+      if (
+        (ts.isFunctionDeclaration(node) &&
+          node.name &&
+          /hash|digest|fingerprint/i.test(node.name.text)) ||
+        (ts.isMethodDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          /hash|digest|fingerprint/i.test(node.name.text)) ||
+        (ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          /hash|digest|fingerprint/i.test(node.name.text))
+      ) {
+        nextInHash = true;
+      }
+      if (
+        nextInHash &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.expression.getText(sf) === "JSON" &&
+        node.expression.name.text === "stringify" &&
+        node.arguments.length >= 2 &&
+        (ts.isArrowFunction(node.arguments[1]) || ts.isFunctionExpression(node.arguments[1]))
+      ) {
+        push(
+          "json-stringify-replacer-for-hash",
+          "high",
+          node,
+          "Passing a JS replacer function to `JSON.stringify()` inside a hashing helper disables V8's fast C++ serializer and invokes a JS callback on every property and array element.",
+          "Hash items incrementally (caching per-item digests by reference) or normalize once without a per-property JS replacer.",
+        );
+      }
+      ts.forEachChild(node, (child) => scanReplacerHash(child, nextInHash));
+    };
+    scanReplacerHash(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 271: descriptor-allocation-in-array-index-loop (Round 8 Pi #7:
+  // packages/chord/src/delta/revision-validator.ts:68)
+  // Flags `Object.getOwnPropertyDescriptor(arr, String(i))` inside a loop,
+  // allocating a decimal string and PropertyDescriptor object per array element.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("getOwnPropertyDescriptor(") && sourceText.includes("String(")) {
+    const scanDescriptorInLoop = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForStatement(node) || ts.isWhileStatement(node) || ts.isForOfStatement(node);
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "getOwnPropertyDescriptor" &&
+        node.arguments.length >= 2 &&
+        /^String\s*\(/.test(node.arguments[1].getText(sf))
+      ) {
+        push(
+          "descriptor-allocation-in-array-index-loop",
+          "high",
+          node,
+          "Calling `Object.getOwnPropertyDescriptor(arr, String(i))` inside an array loop allocates a heap string and a `PropertyDescriptor` object for every element.",
+          "Use `Object.hasOwn(arr, i)` (or direct index checks) for dense-array validation instead of allocating descriptors per element.",
+        );
+      }
+      ts.forEachChild(node, (child) => scanDescriptorInLoop(child, nextInLoop));
+    };
+    scanDescriptorInLoop(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 272: full-reserialize-in-trim-while-loop (Round 8 Kinloom #8:
+  // packages/server/src/plugins/weeklyDigest/emailTemplate.ts:806-850)
+  // Flags `while (bytes >= maxBytes)` loops that pop 1 item and re-serialize
+  // the entire HTML/JSON document on every iteration (O(N^2) serialization).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("while") &&
+    (sourceText.includes(".pop()") || sourceText.includes(".shift()"))
+  ) {
+    const scanTrimWhileLoop = (node) => {
+      if (ts.isWhileStatement(node)) {
+        const condText = node.expression.getText(sf);
+        const bodyText = node.statement.getText(sf);
+        if (
+          /(?:bytes|size|len|length)\s*>=?\s*[A-Za-z_$\d]/i.test(condText) &&
+          /\.(?:pop|shift)\s*\(\s*\)/.test(bodyText) &&
+          /\b(?:JSON\.stringify|render\w*Html|serialize\w*)\s*\(/i.test(bodyText)
+        ) {
+          push(
+            "full-reserialize-in-trim-while-loop",
+            "high",
+            node,
+            "Popping one item at a time and re-serializing the entire document inside a `while (bytes >= max)` loop causes O(N^2) serialization CPU and garbage.",
+            "Pre-measure item byte lengths incrementally or binary-search the item count in O(log N) serializations.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanTrimWhileLoop);
+    };
+    scanTrimWhileLoop(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 273: duplicate-diff-pass-same-operands (Round 8 Pi #10:
+  // packages/durable/src/tools/edit.ts:135-138, coding-agent/edit-diff.ts:604-618)
+  // Flags calling both `diffLines(old, new)` AND `createTwoFilesPatch`/`structuredPatch`
+  // with the exact same `(old, new)` operands in the same function (2x Myers diff).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("diffLines(") &&
+    /(?:createTwoFilesPatch|createPatch|structuredPatch)\s*\(/.test(sourceText)
+  ) {
+    const scanDupDiff = (node) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node);
+      if (isFn && node.body) {
+        const diffPairs = new Set();
+        let dupNode = null;
+        const walkFn = (n) => {
+          if (ts.isCallExpression(n)) {
+            const name = ts.isIdentifier(n.expression)
+              ? n.expression.text
+              : ts.isPropertyAccessExpression(n.expression)
+                ? n.expression.name.text
+                : "";
+            if (name === "diffLines" && n.arguments.length >= 2) {
+              diffPairs.add(`${n.arguments[0].getText(sf)}||${n.arguments[1].getText(sf)}`);
+            } else if (
+              (name === "createTwoFilesPatch" || name === "structuredPatch") &&
+              n.arguments.length >= 4
+            ) {
+              const pair = `${n.arguments[2].getText(sf)}||${n.arguments[3].getText(sf)}`;
+              if (diffPairs.has(pair)) dupNode = n;
+            } else if (name === "createPatch" && n.arguments.length >= 3) {
+              const pair = `${n.arguments[1].getText(sf)}||${n.arguments[2].getText(sf)}`;
+              if (diffPairs.has(pair)) dupNode = n;
+            }
+          }
+          ts.forEachChild(n, walkFn);
+        };
+        walkFn(node.body);
+        if (dupNode) {
+          push(
+            "duplicate-diff-pass-same-operands",
+            "high",
+            dupNode,
+            "Running both `diffLines(old, new)` and `createTwoFilesPatch`/`structuredPatch(..., old, new)` on the exact same operands runs Myers O((N+M)D) diff twice.",
+            "Compute the diff once (e.g. `structuredPatch`) and derive both the display diff and unified patch from the single hunk set.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanDupDiff);
+    };
+    scanDupDiff(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 274: parser-from-schema-in-loop (Round 8 BB #9:
+  // plugins/docs/markdown-blocks.ts:29,115)
+  // Flags constructing heavy parser instances (`DOMParser.fromSchema(...)`,
+  // `new Ajv(...)`, `new MarkdownIt(...)`, `new DOMParser()`) inside loops.
+  // -------------------------------------------------------------------------
+  if (/(?:DOMParser\.fromSchema|new\s+(?:Ajv|MarkdownIt|DOMParser))\s*\(/.test(sourceText)) {
+    const scanParserInLoop = (node, inLoop) => {
+      const isLoopOrCb =
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        (ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          (node.expression.name.text === "forEach" || node.expression.name.text === "map"));
+      const nextInLoop = inLoop || isLoopOrCb;
+      if (inLoop) {
+        const isFromSchema =
+          ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          node.expression.expression.getText(sf) === "DOMParser" &&
+          node.expression.name.text === "fromSchema";
+        const isHeavyNew =
+          ts.isNewExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          (node.expression.text === "Ajv" ||
+            node.expression.text === "MarkdownIt" ||
+            node.expression.text === "DOMParser");
+        if (isFromSchema || isHeavyNew) {
+          push(
+            "parser-from-schema-in-loop",
+            "high",
+            node,
+            `Constructing \`${node.expression.getText(sf)}(...)\` inside a loop rebuilds parser tables and regex rules on every iteration.`,
+            "Hoist the parser instance outside the loop (or memoize it in a `WeakMap` keyed by schema).",
+          );
+        }
+      }
+      ts.forEachChild(node, (child) => scanParserInLoop(child, nextInLoop));
+    };
+    scanParserInLoop(sf, false);
+  }
+
   return findings;
 }
 

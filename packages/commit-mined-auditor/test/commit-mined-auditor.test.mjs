@@ -6373,3 +6373,138 @@ export function SidebarGood({ SidebarHeaderActionsProvider, value, children }: a
     },
   );
 });
+
+test("Round 8 rules (265-274): serialization, schema validation, parsing, and IPC overhead", () => {
+  withTempRepo(
+    {
+      "r8-bad.ts": `
+export function cloneTool(tool: any) {
+  return JSON.parse(JSON.stringify(tool));
+}
+
+export function canonicalKeys(record: Record<string, unknown>) {
+  return Object.keys(record).toSorted((a, b) => a.localeCompare(b));
+}
+
+export function decodeFileBytes(bytes: Buffer) {
+  const view = Uint8Array.from(bytes);
+  return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
+}
+
+export async function parseRpcOutput(res: Response, jsonValueSchema: any) {
+  const raw = await res.json();
+  return jsonValueSchema.safeParse(raw);
+}
+
+export async function emitContext(messages: any[], snapshotEventHandlers: any) {
+  const cloned = structuredClone(messages);
+  for (const h of snapshotEventHandlers("context")) {
+    await h(cloned);
+  }
+  return cloned;
+}
+
+export function hashThreadPrefix(messages: any[]) {
+  return JSON.stringify(messages, (k, v) => (k === "cache_control" ? undefined : v));
+}
+
+export function assertDense(arr: unknown[]) {
+  for (let i = 0; i < arr.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(arr, String(i));
+    if (!d) throw new Error("sparse");
+  }
+}
+
+export function trimDigest(items: string[], maxBytes: number, renderEmailHtml: any) {
+  let html = renderEmailHtml(items);
+  let htmlBytes = html.length;
+  while (htmlBytes >= maxBytes) {
+    items.pop();
+    html = renderEmailHtml(items);
+    htmlBytes = html.length;
+  }
+  return html;
+}
+
+export function computeEditDiff(Diff: any, path: string, oldText: string, newText: string) {
+  const parts = Diff.diffLines(oldText, newText);
+  const patch = Diff.createTwoFilesPatch(path, path, oldText, newText);
+  return { parts, patch };
+}
+
+export function parseBlocks(DOMParser: any, schema: any, blocks: HTMLElement[]) {
+  return blocks.map((el) => DOMParser.fromSchema(schema).parse(el));
+}
+`,
+      "r8-good.ts": `
+export function cloneToolGood(tool: any) {
+  return structuredClone(tool);
+}
+
+export function canonicalKeysGood(record: Record<string, unknown>) {
+  return Object.keys(record).toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+export function decodeFileBytesGood(bytes: Buffer) {
+  return Uint8Array.from(bytes).buffer;
+}
+
+export async function parseRpcOutputGood(res: Response, userSchema: any) {
+  const raw = await res.json();
+  return userSchema.safeParse(raw);
+}
+
+export async function emitContextGood(messages: any[], snapshotEventHandlers: any) {
+  const handlers = snapshotEventHandlers("context");
+  if (handlers.length === 0) return messages;
+  const cloned = structuredClone(messages);
+  for (const h of handlers) {
+    await h(cloned);
+  }
+  return cloned;
+}
+
+export function assertDenseGood(arr: unknown[]) {
+  for (let i = 0; i < arr.length; i++) {
+    if (!Object.hasOwn(arr, i)) throw new Error("sparse");
+  }
+}
+
+export function computeEditDiffGood(Diff: any, path: string, oldText: string, newText: string) {
+  return Diff.structuredPatch(path, path, oldText, newText);
+}
+
+export function parseBlocksGood(DOMParser: any, schema: any, blocks: HTMLElement[]) {
+  const parser = DOMParser.fromSchema(schema);
+  return blocks.map((el) => parser.parse(el));
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("r8-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("r8-good."));
+      for (const expected of [
+        "json-parse-stringify-deep-clone",
+        "locale-compare-on-object-keys",
+        "redundant-uint8array-from-buffer-slice",
+        "redundant-json-value-schema-after-json-parse",
+        "structured-clone-before-empty-listener-check",
+        "json-stringify-replacer-for-hash",
+        "descriptor-allocation-in-array-index-loop",
+        "full-reserialize-in-trim-while-loop",
+        "duplicate-diff-pass-same-operands",
+        "parser-from-schema-in-loop",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed r8-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
