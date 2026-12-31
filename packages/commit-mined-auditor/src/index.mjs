@@ -4712,6 +4712,339 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanSyncExternalStore(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 67: prisma-n-plus-one-in-loop (cal.com #28320, #26544, #25901, #25900)
+  // Flags `await prisma.<model>.<method>(...)` inside a `for`/`while` loop
+  // (excluding cursor/skip pagination and already-batched `in:` chunk loops).
+  // -------------------------------------------------------------------------
+  const PRISMA_ROOT_RE =
+    /(?:^|\.)(?:prisma|prismaClient|prismaRead|prismaWrite|readonlyPrisma|readPrisma|writePrisma|tx|db|dbRead|dbWrite)$/i;
+  const PRISMA_LOOP_METHODS = new Set([
+    "findUnique",
+    "findUniqueOrThrow",
+    "findFirst",
+    "findFirstOrThrow",
+    "findMany",
+    "count",
+    "aggregate",
+    "groupBy",
+    "create",
+    "update",
+    "upsert",
+    "delete",
+  ]);
+
+  const getPrismaCallInfo = (callNode) => {
+    if (!ts.isCallExpression(callNode) || !ts.isPropertyAccessExpression(callNode.expression)) {
+      return null;
+    }
+    const method = callNode.expression.name.text;
+    if (!PRISMA_LOOP_METHODS.has(method)) return null;
+    const modelExpr = callNode.expression.expression;
+    if (!ts.isPropertyAccessExpression(modelExpr)) return null;
+    const model = modelExpr.name.text;
+    if (!/^[a-z][A-Za-z0-9_]*$/.test(model)) return null;
+    const rootText = modelExpr.expression.getText(sf).trim();
+    if (!PRISMA_ROOT_RE.test(rootText)) return null;
+    return { rootText, model, method };
+  };
+
+  const hasPropertyNamed = (node, names) => {
+    let found = false;
+    const walk = (c) => {
+      if (!c || found) return;
+      if (ts.isPropertyAssignment(c) || ts.isShorthandPropertyAssignment(c)) {
+        const key = ts.isIdentifier(c.name)
+          ? c.name.text
+          : ts.isStringLiteral(c.name)
+            ? c.name.text
+            : "";
+        if (names.has(key)) {
+          found = true;
+          return;
+        }
+      }
+      ts.forEachChild(c, walk);
+    };
+    walk(node);
+    return found;
+  };
+
+  if (
+    /\.(?:findUnique|findUniqueOrThrow|findFirst|findFirstOrThrow|findMany|count|aggregate|groupBy|create|update|upsert|delete)\s*\(/.test(
+      sourceText,
+    )
+  ) {
+    const PAGINATION_OR_BATCH_KEYS = new Set(["cursor", "skip", "in", "notIn"]);
+    const isLoopNode = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const scanPrismaInLoop = (n, enclosingLoop) => {
+      if (!n) return;
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+      ) {
+        ts.forEachChild(n, (c) => scanPrismaInLoop(c, null));
+        return;
+      }
+      if (isLoopNode(n)) {
+        // Only walk the loop body (not the while/for condition, which is often a uniqueness probe)
+        const body = n.statement;
+        if (body) scanPrismaInLoop(body, n);
+        return;
+      }
+      if (enclosingLoop && ts.isAwaitExpression(n) && ts.isCallExpression(n.expression)) {
+        const info = getPrismaCallInfo(n.expression);
+        if (info) {
+          const arg0 = n.expression.arguments[0];
+          const isBatchedOrPaginated = arg0
+            ? hasPropertyNamed(arg0, PAGINATION_OR_BATCH_KEYS)
+            : false;
+          // Skip `while (true)` / `while (condition)` retry or cursor loops
+          const isWhileLoop = ts.isWhileStatement(enclosingLoop) || ts.isDoStatement(enclosingLoop);
+          if (!isBatchedOrPaginated && !isWhileLoop) {
+            const batchHint =
+              info.method === "create"
+                ? "Use `createMany(...)` outside the loop to insert in a single batch."
+                : info.method === "update" || info.method === "delete"
+                  ? `Batch with \`${info.method}Many({ where: { id: { in: ids } } })\` or a single transaction outside the loop.`
+                  : "Pre-fetch all needed records once before the loop using `findMany({ where: { id: { in: ids } } })` and index them in a `Map`.";
+            push(
+              "prisma-n-plus-one-in-loop",
+              "high",
+              n,
+              `Prisma N+1 query \`await ${info.rootText}.${info.model}.${info.method}(...)\` inside a loop executes one sequential DB round-trip per iteration.`,
+              batchHint,
+            );
+            return;
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanPrismaInLoop(c, enclosingLoop));
+    };
+    scanPrismaInLoop(sf, null);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 68: prisma-findmany-for-count (cal.com #27383, #27841, #27145)
+  // Flags `const rows = await prisma.<model>.findMany(...)` where `rows` is
+  // ONLY ever read via `rows.length`, materializing all rows just to count them.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".findMany(") && sourceText.includes(".length")) {
+    const scanFindManyForCount = (n) => {
+      if (!n) return;
+      if (ts.isBlock(n)) {
+        for (const stmt of n.statements) {
+          if (!ts.isVariableStatement(stmt)) continue;
+          for (const decl of stmt.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+            if (
+              !ts.isAwaitExpression(decl.initializer) ||
+              !ts.isCallExpression(decl.initializer.expression)
+            ) {
+              continue;
+            }
+            const info = getPrismaCallInfo(decl.initializer.expression);
+            if (!info || info.method !== "findMany") continue;
+            const varName = decl.name.text;
+            let lengthReads = 0;
+            let otherReads = 0;
+            const walkScope = (c) => {
+              if (!c || otherReads > 0) return;
+              if (c === decl) return;
+              if (ts.isIdentifier(c) && c.text === varName) {
+                const p = c.parent;
+                // Skip property key names like `{ rows: ... }` or `obj.rows`
+                if (ts.isPropertyAccessExpression(p) && p.name === c) return;
+                if (ts.isPropertyAssignment(p) && p.name === c) return;
+                if (
+                  ts.isPropertyAccessExpression(p) &&
+                  p.expression === c &&
+                  p.name.text === "length"
+                ) {
+                  lengthReads++;
+                  return;
+                }
+                otherReads++;
+                return;
+              }
+              ts.forEachChild(c, walkScope);
+            };
+            walkScope(n);
+            if (lengthReads > 0 && otherReads === 0) {
+              push(
+                "prisma-findmany-for-count",
+                "high",
+                decl.initializer,
+                `\`${varName}\` is fetched via \`${info.rootText}.${info.model}.findMany(...)\` but only \`${varName}.length\` is ever read, over-fetching full rows from the database.`,
+                `Replace \`findMany(...)\` with \`${info.rootText}.${info.model}.count({ where: ... })\` (or \`findFirst({ select: { id: true } })\` for existence checks).`,
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, scanFindManyForCount);
+    };
+    scanFindManyForCount(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 69: promise-all-db-query-in-map (cal.com #27399, #25900, #25901)
+  // Flags `Promise.all(items.map(async (...) => prisma.<model>.<query>(...)))`
+  // without `in:` batching, firing N concurrent DB queries per request and
+  // exhausting the database connection pool.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("Promise.all") &&
+    /\.(?:findUnique|findUniqueOrThrow|findFirst|findFirstOrThrow|findMany|count|create|update|upsert|delete)\s*\(/.test(
+      sourceText,
+    )
+  ) {
+    const BATCH_IN_KEYS = new Set(["in", "notIn"]);
+    const scanPromiseAllDbMap = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Promise" &&
+        (n.expression.name.text === "all" || n.expression.name.text === "allSettled") &&
+        n.arguments.length === 1
+      ) {
+        const arg0 = n.arguments[0];
+        if (
+          ts.isCallExpression(arg0) &&
+          ts.isPropertyAccessExpression(arg0.expression) &&
+          arg0.expression.name.text === "map" &&
+          arg0.arguments.length >= 1
+        ) {
+          const targetArr = arg0.expression.expression;
+          // Skip small inline literal arrays like `[a, b].map(...)`
+          if (ts.isArrayLiteralExpression(targetArr) && targetArr.elements.length <= 3) {
+            ts.forEachChild(n, scanPromiseAllDbMap);
+            return;
+          }
+          const cb = arg0.arguments[0];
+          if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+            let reported = false;
+            const walkCb = (c) => {
+              if (!c || reported) return;
+              if (
+                c !== cb &&
+                (ts.isArrowFunction(c) || ts.isFunctionExpression(c) || ts.isFunctionDeclaration(c))
+              ) {
+                return;
+              }
+              if (ts.isCallExpression(c)) {
+                const info = getPrismaCallInfo(c);
+                if (info) {
+                  const qArg = c.arguments[0];
+                  const isChunkedBatch = qArg ? hasPropertyNamed(qArg, BATCH_IN_KEYS) : false;
+                  if (!isChunkedBatch) {
+                    reported = true;
+                    push(
+                      "promise-all-db-query-in-map",
+                      "high",
+                      c,
+                      `\`Promise.${n.expression.name.text}(...map(...))\` fires one concurrent \`${info.rootText}.${info.model}.${info.method}(...)\` query per item, multiplying DB round-trips and risking connection pool exhaustion.`,
+                      `Batch keys into a single \`findMany({ where: { id: { in: ids } } })\` (or \`createMany\` / \`updateMany\`), chunking large ID lists instead of issuing one query per item.`,
+                    );
+                    return;
+                  }
+                }
+              }
+              ts.forEachChild(c, walkCb);
+            };
+            walkCb(cb.body);
+          }
+        }
+      }
+      ts.forEachChild(n, scanPromiseAllDbMap);
+    };
+    scanPromiseAllDbMap(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 70: reduce-early-match-no-short-circuit (cal.com #27599 9de621eb)
+  // Flags `arr.reduce((found, item) => { if (found) return found; ... }, null)`
+  // which scans the entire array even after finding a match because `.reduce()`
+  // cannot short-circuit.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".reduce")) {
+    const isAccGuardCondition = (cond, accName) => {
+      if (!cond) return false;
+      let cur = cond;
+      while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      if (ts.isIdentifier(cur) && cur.text === accName) return true;
+      if (
+        ts.isBinaryExpression(cur) &&
+        (cur.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          cur.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
+      ) {
+        const leftIsAcc = ts.isIdentifier(cur.left) && cur.left.text === accName;
+        const rightIsNullish =
+          cur.right.kind === ts.SyntaxKind.NullKeyword ||
+          (ts.isIdentifier(cur.right) && cur.right.text === "undefined");
+        if (leftIsAcc && rightIsNullish) return true;
+      }
+      return false;
+    };
+    const isReturnAcc = (stmt, accName) => {
+      if (!stmt) return false;
+      const target = ts.isBlock(stmt) && stmt.statements.length === 1 ? stmt.statements[0] : stmt;
+      return (
+        ts.isReturnStatement(target) &&
+        Boolean(target.expression) &&
+        ts.isIdentifier(target.expression) &&
+        target.expression.text === accName
+      );
+    };
+    const scanReduceEarlyMatch = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "reduce" &&
+        n.arguments.length >= 1
+      ) {
+        const cb = n.arguments[0];
+        if (
+          (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) &&
+          cb.parameters.length >= 2 &&
+          ts.isIdentifier(cb.parameters[0].name) &&
+          ts.isBlock(cb.body) &&
+          cb.body.statements.length >= 2
+        ) {
+          const accName = cb.parameters[0].name.text;
+          const firstStmt = cb.body.statements[0];
+          if (
+            ts.isIfStatement(firstStmt) &&
+            !firstStmt.elseStatement &&
+            isAccGuardCondition(firstStmt.expression, accName) &&
+            isReturnAcc(firstStmt.thenStatement, accName)
+          ) {
+            push(
+              "reduce-early-match-no-short-circuit",
+              "medium",
+              n,
+              `\`.reduce((${accName}, ...) => { if (${accName}) return ${accName}; ... })\` cannot short-circuit and continues scanning the entire array after finding a match.`,
+              "Replace with a `for..of` loop that returns/breaks immediately on match, `.find(...)`, or a pre-built `Map` for O(1) lookup.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(n, scanReduceEarlyMatch);
+    };
+    scanReduceEarlyMatch(sf);
+  }
+
   return findings;
 }
 

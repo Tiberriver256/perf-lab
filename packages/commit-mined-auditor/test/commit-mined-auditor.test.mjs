@@ -1515,3 +1515,107 @@ export function useGoodStore(store: { subscribe: (cb: () => void) => () => void;
     },
   );
 });
+
+test("Rules 67-70: cal.com-mined Prisma N+1, findMany-for-count, Promise.all DB map, and non-short-circuit reduce", () => {
+  withTempRepo(
+    {
+      "calcom-bad.ts": `
+export async function syncHostGroups(tx: any, groups: { id: string; name: string }[]) {
+  for (const group of groups) {
+    await tx.hostGroup.update({
+      where: { id: group.id },
+      data: { name: group.name },
+    });
+  }
+}
+
+export async function hasActiveBookings(prisma: any, userId: number) {
+  const rows = await prisma.booking.findMany({
+    where: { userId, status: "ACCEPTED" },
+  });
+  return rows.length > 0;
+}
+
+export async function enrichReschedulers(prisma: any, bookings: { fromReschedule?: string }[]) {
+  return await Promise.all(
+    bookings.map(async (booking) => {
+      if (!booking.fromReschedule) return null;
+      return await prisma.booking.findUnique({
+        where: { uid: booking.fromReschedule },
+        select: { rescheduledBy: true },
+      });
+    }),
+  );
+}
+
+export function findOptionSlow(attrs: { options: { id: string }[] }[], targetId: string) {
+  return attrs.reduce<{ id: string } | null>((found, attr) => {
+    if (found) return found;
+    return attr.options.find((o) => o.id === targetId) || null;
+  }, null);
+}
+`,
+      "calcom-good.ts": `
+export async function fetchBatchedChunks(prisma: any, chunks: number[][]) {
+  const out = [];
+  for (const chunk of chunks) {
+    const rows = await prisma.booking.findMany({
+      where: { userId: { in: chunk } },
+    });
+    for (const r of rows) out.push(r);
+  }
+  return out;
+}
+
+export async function paginateBookings(prisma: any) {
+  const all = [];
+  for (let skip = 0; skip < 1000; skip += 100) {
+    const page = await prisma.booking.findMany({ take: 100, skip });
+    for (const p of page) all.push(p);
+  }
+  return all;
+}
+
+export async function countActiveBookings(prisma: any, userId: number) {
+  const total = await prisma.booking.count({
+    where: { userId, status: "ACCEPTED" },
+  });
+  return total > 0;
+}
+
+export async function fetchChunksInParallel(prisma: any, chunks: number[][]) {
+  return await Promise.all(
+    chunks.map((chunk) =>
+      prisma.booking.findMany({
+        where: { userId: { in: chunk } },
+      }),
+    ),
+  );
+}
+
+export function findOptionFast(attrs: { options: { id: string }[] }[], targetId: string) {
+  for (const attr of attrs) {
+    const match = attr.options.find((o) => o.id === targetId);
+    if (match) return match;
+  }
+  return null;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("calcom-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("calcom-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("prisma-n-plus-one-in-loop"), true);
+      assert.equal(rules.has("prisma-findmany-for-count"), true);
+      assert.equal(rules.has("promise-all-db-query-in-map"), true);
+      assert.equal(rules.has("reduce-early-match-no-short-circuit"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
