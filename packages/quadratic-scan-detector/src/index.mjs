@@ -491,17 +491,18 @@ function analyzeFile(relFile, sf, findings) {
 
             if (argRefsLoopVar) {
               const topLoop = loopStack[loopStack.length - 1];
-              const depthBonus = loopStack.length > 1 ? 5 : 0;
-              const baseScore = CALLBACK_SCAN_METHODS.has(methodName) ? 88 : 85;
+              const isDeepNested = loopStack.length > 1;
+              const depthBonus = isDeepNested ? 5 : 0;
+              const baseScore = CALLBACK_SCAN_METHODS.has(methodName) ? 84 : 80;
               const recvText = receiver.getText(sf);
               findings.push({
                 rule: "nested-linear-scan",
-                severity: "high",
+                severity: isDeepNested ? "high" : "medium",
                 score: baseScore + depthBonus,
                 file: relFile,
                 line: getLine(sf, node),
                 fn: fnName,
-                message: `O(N^2) linear scan \`${recvText}.${methodName}(...)\` inside ${topLoop.kind} loop; convert \`${recvText}\` to a Set or Map before the loop`,
+                message: `O(N^2) linear scan \`${recvText}.${methodName}(...)\` inside ${topLoop.kind} loop; if \`${recvText}\` can grow beyond a few dozen items, convert it to a Set or Map before the loop`,
               });
             }
           }

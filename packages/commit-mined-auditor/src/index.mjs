@@ -8566,16 +8566,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.arguments[0].arguments.length === 1
       ) {
         const sliceArg = n.arguments[0].arguments[0];
+        const sliceArgText = sliceArg.getText(sf);
         const isZeroOrNegLiteral =
           (ts.isNumericLiteral(sliceArg) && Number(sliceArg.text) === 0) ||
           (ts.isPrefixUnaryExpression(sliceArg) && sliceArg.operator === ts.SyntaxKind.MinusToken);
+        const isFixedPrefixLength =
+          /^(?:[A-Z][A-Z0-9_]*|prefix\w*)\.length$/.test(sliceArgText) ||
+          ts.isNumericLiteral(sliceArg);
         const recv = n.expression.expression;
         const recvText = recv.getText(sf);
         const isDbOrChildProc =
           /\b(?:stmt|statement|db|sql|sqlite|pg|pool|conn|connection|client|child_process|cp|execFile)\b/i.test(
             recvText,
           );
-        if (!isZeroOrNegLiteral && !isDbOrChildProc) {
+        if (!isZeroOrNegLiteral && !isFixedPrefixLength && !isDbOrChildProc) {
           push(
             "regex-exec-on-sliced-input",
             "medium",
@@ -17783,8 +17787,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               new RegExp(`${escaped}\\.length\\s*>\\s*0|\\b${escaped}\\.length\\b`).test(
                 condText,
               ) && new RegExp(`${escaped}\\.push\\s*\\(`).test(bodyText);
+            const isBlankLineTrim =
+              new RegExp(
+                `${escaped}\\[0\\](?:\\?\\.trim\\(\\)|\\.trim\\(\\))?\\s*===?\\s*["']["']`,
+              ).test(condText) ||
+              new RegExp(`!\\s*${escaped}\\[0\\](?:\\?\\.trim\\(\\)|\\.trim\\(\\))`).test(
+                condText,
+              ) ||
+              new RegExp(`/\\^\\\\s\\*\\$/\\.test\\(\\s*${escaped}\\[0\\]\\s*\\)`).test(condText);
             const isBudgetOrPrefixDrain =
               !isBfsGrowing &&
+              !isBlankLineTrim &&
               (new RegExp(`${escaped}\\[0\\]`).test(condText) ||
                 /\b(?:bytes|chars|size|total|retained|outputBytes|bufferBytes)\b/i.test(condText));
             if (isBfsGrowing || isBudgetOrPrefixDrain) {
@@ -22141,7 +22154,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const scanSvgDataUri = (node) => {
       if (ts.isTemplateExpression(node)) {
         const text = node.getText(sf);
-        if (/data:image\/svg\+xml[^`]*\$\{\s*encodeURIComponent\s*\(/.test(text)) {
+        if (
+          /data:image\/svg\+xml[^`]*\$\{\s*encodeURIComponent\s*\(/.test(text) &&
+          !/url\s*\(\s*["']?\s*data:image\/svg\+xml/i.test(text)
+        ) {
           push(
             "svg-data-uri-encodeuricomponent-on-image",
             "high",
@@ -24087,14 +24103,84 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Rule 352: regex-exec-on-remaining-slice-in-loop (Unscoped W6 BB #10:
   // plugins/inline-vis/assets.ts:345, 400 MB quadratic html.slice(end))
   // Flags `new RegExp(...).exec(str.slice(pos))` or `re.exec(str.slice(pos))`
-  // inside a `for`/`while` loop (O(T * N) tail-copying).
+  // inside a `for`/`while` loop when `str` is declared outside the loop AND
+  // `pos` is mutated inside the loop (O(T * N) tail-copying).
   // -------------------------------------------------------------------------
   if (sourceText.includes(".exec(") && sourceText.includes(".slice(")) {
-    const scanRegexExecSliceLoop = (node, inLoop) => {
-      const nextInLoop =
-        inLoop || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+    const collectLoopLocalNames = (loopNode) => {
+      const locals = new Set();
+      const addBinding = (name) => {
+        if (ts.isIdentifier(name)) locals.add(name.text);
+        else if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
+          for (const el of name.elements) {
+            if (ts.isBindingElement(el)) addBinding(el.name);
+          }
+        }
+      };
+      if (ts.isForOfStatement(loopNode) || ts.isForInStatement(loopNode)) {
+        if (ts.isVariableDeclarationList(loopNode.initializer)) {
+          for (const d of loopNode.initializer.declarations) addBinding(d.name);
+        }
+      } else if (ts.isForStatement(loopNode)) {
+        if (loopNode.initializer && ts.isVariableDeclarationList(loopNode.initializer)) {
+          for (const d of loopNode.initializer.declarations) addBinding(d.name);
+        }
+      }
+      const walkDecls = (n) => {
+        if (n !== loopNode && ts.isFunctionLike(n)) return;
+        if (ts.isVariableDeclaration(n)) addBinding(n.name);
+        ts.forEachChild(n, walkDecls);
+      };
+      walkDecls(loopNode.statement);
+      return locals;
+    };
+    const collectMutatedNamesInLoop = (loopNode) => {
+      const mutated = new Set();
+      const walkMut = (n) => {
+        if (n !== loopNode && ts.isFunctionLike(n)) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+          ts.isIdentifier(n.left)
+        ) {
+          mutated.add(n.left.text);
+        } else if (
+          (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+          (n.operator === ts.SyntaxKind.PlusPlusToken ||
+            n.operator === ts.SyntaxKind.MinusMinusToken) &&
+          ts.isIdentifier(n.operand)
+        ) {
+          mutated.add(n.operand.text);
+        }
+        ts.forEachChild(n, walkMut);
+      };
+      if (ts.isForStatement(loopNode) && loopNode.incrementor) walkMut(loopNode.incrementor);
+      walkMut(loopNode.statement);
+      return mutated;
+    };
+    const exprUsesAnyName = (expr, names) => {
+      let hit = false;
+      const walk = (n) => {
+        if (hit) return;
+        if (ts.isIdentifier(n)) {
+          const p = n.parent;
+          if (!(p && ts.isPropertyAccessExpression(p) && p.name === n) && names.has(n.text)) {
+            hit = true;
+            return;
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(expr);
+      return hit;
+    };
+    const scanRegexExecSliceLoop = (node, loopStack) => {
+      const isLoop =
+        ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+      const nextStack = isLoop ? [...loopStack, node] : loopStack;
       if (
-        nextInLoop &&
+        nextStack.length > 0 &&
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "exec" &&
@@ -24104,17 +24190,35 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.arguments[0].expression.name.text === "slice" &&
         node.arguments[0].arguments.length === 1
       ) {
-        push(
-          "regex-exec-on-remaining-slice-in-loop",
-          "high",
-          node,
-          "`.exec(str.slice(pos))` inside a loop copies the entire remaining string tail on every match (O(T * N) memory & CPU).",
-          "Use a precompiled global/sticky `RegExp` and set `regex.lastIndex = pos` directly before calling `regex.exec(str)`.",
-        );
+        const sliceReceiver = node.arguments[0].expression.expression;
+        const sliceArg = node.arguments[0].arguments[0];
+        let recvRoot = sliceReceiver;
+        while (ts.isPropertyAccessExpression(recvRoot) || ts.isElementAccessExpression(recvRoot)) {
+          recvRoot = recvRoot.expression;
+        }
+        const recvName = ts.isIdentifier(recvRoot) ? recvRoot.text : null;
+        const allLoopLocals = new Set();
+        const allLoopMutated = new Set();
+        for (const lp of nextStack) {
+          for (const l of collectLoopLocalNames(lp)) allLoopLocals.add(l);
+          for (const m of collectMutatedNamesInLoop(lp)) allLoopMutated.add(m);
+        }
+        const isReceiverOutsideLoop = !recvName || !allLoopLocals.has(recvName);
+        const isOffsetVaryingInLoop =
+          exprUsesAnyName(sliceArg, allLoopMutated) || exprUsesAnyName(sliceArg, allLoopLocals);
+        if (isReceiverOutsideLoop && isOffsetVaryingInLoop) {
+          push(
+            "regex-exec-on-remaining-slice-in-loop",
+            "high",
+            node,
+            "`.exec(str.slice(pos))` inside a loop copies the entire remaining string tail on every match (O(T * N) memory & CPU).",
+            "Use a precompiled sticky (`/y`) or global (`/g`) `RegExp` (replacing any leading `^` anchor with `/y`), set `regex.lastIndex = pos`, and call `regex.exec(str)`.",
+          );
+        }
       }
-      ts.forEachChild(node, (c) => scanRegexExecSliceLoop(c, nextInLoop));
+      ts.forEachChild(node, (c) => scanRegexExecSliceLoop(c, nextStack));
     };
-    scanRegexExecSliceLoop(sf, false);
+    scanRegexExecSliceLoop(sf, []);
   }
 
   // -------------------------------------------------------------------------
@@ -24238,27 +24342,108 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // -------------------------------------------------------------------------
   // Rule 356: flush-sync-inside-resize-observer (Unscoped W7 BB #5:
   // packages/shared-ui/src/lib/shared-resize-observer.ts:46-81)
-  // Flags `flushSync(...)` called inside a `ResizeObserver` callback or in
-  // the same module's ResizeObserver dispatch path.
+  // Flags `flushSync(...)` called inside a `new ResizeObserver(cb)` callback
+  // or a same-file function reachable from that callback.
   // -------------------------------------------------------------------------
   if (sourceText.includes("flushSync(") && sourceText.includes("ResizeObserver")) {
-    const scanFlushSyncRO = (node) => {
-      if (
-        ts.isCallExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        node.expression.text === "flushSync"
+    const fnBodies = new Map();
+    const roCallbacks = [];
+    const collectFnsAndRo = (node) => {
+      if (ts.isFunctionDeclaration(node) && node.name && node.body) {
+        fnBodies.set(node.name.text, node.body);
+      } else if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name) && node.body) {
+        fnBodies.set(node.name.text, node.body);
+      } else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) &&
+        node.initializer.body
       ) {
-        push(
-          "flush-sync-inside-resize-observer",
-          "high",
-          node,
-          "`flushSync(...)` inside a `ResizeObserver` dispatch path forces synchronous React reconciliation + DOM mutation before paint, triggering forced reflows and ResizeObserver loop jank.",
-          "Let React batch resize state updates normally or apply direct DOM-only adjustments in a single post-commit `requestAnimationFrame`.",
-        );
+        fnBodies.set(node.name.text, node.initializer.body);
       }
-      ts.forEachChild(node, scanFlushSyncRO);
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "ResizeObserver" &&
+        node.arguments &&
+        node.arguments.length >= 1
+      ) {
+        const cb = node.arguments[0];
+        if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+          if (cb.body) roCallbacks.push(cb.body);
+        } else if (ts.isIdentifier(cb)) {
+          const body = fnBodies.get(cb.text);
+          if (body) roCallbacks.push(body);
+          else roCallbacks.push(cb);
+        } else if (ts.isPropertyAccessExpression(cb)) {
+          roCallbacks.push(cb);
+        }
+      }
+      ts.forEachChild(node, collectFnsAndRo);
     };
-    scanFlushSyncRO(sf);
+    collectFnsAndRo(sf);
+
+    const reachableBodies = new Set();
+    const queue = [];
+    for (const cb of roCallbacks) {
+      if (ts.isIdentifier(cb)) {
+        const body = fnBodies.get(cb.text);
+        if (body && !reachableBodies.has(body)) {
+          reachableBodies.add(body);
+          queue.push(body);
+        }
+      } else if (ts.isPropertyAccessExpression(cb)) {
+        const body = fnBodies.get(cb.name.text);
+        if (body && !reachableBodies.has(body)) {
+          reachableBodies.add(body);
+          queue.push(body);
+        }
+      } else if (!reachableBodies.has(cb)) {
+        reachableBodies.add(cb);
+        queue.push(cb);
+      }
+    }
+
+    const reportedFlushSync = new Set();
+    const inspectRoBody = (rootBody) => {
+      const walk = (node) => {
+        if (ts.isCallExpression(node)) {
+          if (ts.isIdentifier(node.expression)) {
+            if (node.expression.text === "flushSync") {
+              if (!reportedFlushSync.has(node.pos)) {
+                reportedFlushSync.add(node.pos);
+                push(
+                  "flush-sync-inside-resize-observer",
+                  "high",
+                  node,
+                  "`flushSync(...)` inside a `ResizeObserver` dispatch path forces synchronous React reconciliation + DOM mutation before paint, triggering forced reflows and ResizeObserver loop jank.",
+                  "Let React batch resize state updates normally or apply direct DOM-only adjustments in a single post-commit `requestAnimationFrame`.",
+                );
+              }
+            } else {
+              const target = fnBodies.get(node.expression.text);
+              if (target && !reachableBodies.has(target)) {
+                reachableBodies.add(target);
+                queue.push(target);
+              }
+            }
+          } else if (ts.isPropertyAccessExpression(node.expression)) {
+            const target = fnBodies.get(node.expression.name.text);
+            if (target && !reachableBodies.has(target)) {
+              reachableBodies.add(target);
+              queue.push(target);
+            }
+          }
+        }
+        ts.forEachChild(node, walk);
+      };
+      walk(rootBody);
+    };
+
+    for (let qi = 0; qi < queue.length; qi++) {
+      inspectRoBody(queue[qi]);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -24514,7 +24699,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Rule 364: discarded-dirent-with-file-types (Unscoped W7 Pi #10:
   // packages/chord/src/node/plugins/base-records.ts:160-180)
   // Flags `readdirSync(..., { withFileTypes: true })` / `readdir(..., { withFileTypes: true })`
-  // inside a function that never reads `.isDirectory()`, `.isFile()`, or `.isSymbolicLink()`.
+  // inside a function that never reads `.isDirectory()`, `.isFile()`, or `.isSymbolicLink()`,
+  // excluding helper functions that return the Dirent[] result to callers.
   // -------------------------------------------------------------------------
   if (sourceText.includes("withFileTypes") && /\breaddir(?:Sync)?\s*\(/.test(sourceText)) {
     const scanDiscardedDirent = (node) => {
@@ -24524,6 +24710,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isArrowFunction(node)) &&
         node.body
       ) {
+        // Concise arrow returning readdir(...) directly hands Dirent[] to callers
+        if (!ts.isBlock(node.body)) {
+          ts.forEachChild(node, scanDiscardedDirent);
+          return;
+        }
         const bodyText = node.body.getText(sf);
         if (
           /\breaddir(?:Sync)?\s*\([^)]*withFileTypes\s*:\s*true/.test(bodyText) &&
@@ -24531,13 +24722,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             bodyText,
           )
         ) {
-          push(
-            "discarded-dirent-with-file-types",
-            "medium",
-            node,
-            "`readdir(..., { withFileTypes: true })` requests `Dirent` objects from the kernel but never inspects `.isDirectory()`/`.isFile()`/`.isSymbolicLink()`, forcing redundant `stat`/`lstat` syscalls.",
-            "Branch directly on `entry.isDirectory()` / `entry.isFile()` from the `Dirent` instead of re-statting every path.",
+          // Stay silent if the Dirent[] result leaves the function via `return`
+          const returnsReaddirDirectly =
+            /\breturn\s+(?:await\s+)?(?:[A-Za-z_$][\w$.]*\.)?readdir(?:Sync)?\s*\([^)]*withFileTypes\s*:\s*true/.test(
+              bodyText,
+            );
+          const assignedVar = bodyText.match(
+            /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:[A-Za-z_$][\w$.]*\.)?readdir(?:Sync)?\s*\([^)]*withFileTypes\s*:\s*true/,
           );
+          const returnsAssignedVar =
+            assignedVar !== null &&
+            new RegExp(`\\breturn\\s+${assignedVar[1]}\\s*(?:;|\\}|$)`, "m").test(bodyText);
+          if (!returnsReaddirDirectly && !returnsAssignedVar) {
+            push(
+              "discarded-dirent-with-file-types",
+              "medium",
+              node,
+              "`readdir(..., { withFileTypes: true })` requests `Dirent` objects from the kernel but never inspects `.isDirectory()`/`.isFile()`/`.isSymbolicLink()`, forcing redundant `stat`/`lstat` syscalls.",
+              "Branch directly on `entry.isDirectory()` / `entry.isFile()` from the `Dirent` instead of re-statting every path.",
+            );
+          }
         }
       }
       ts.forEachChild(node, scanDiscardedDirent);

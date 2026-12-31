@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -12,6 +13,60 @@ if TYPE_CHECKING:
 _NESTED_QUANTIFIER_RE = re.compile(
     r"(?<!\\)\([^()]*[+*][^()]*?(?<!\\)\)\s*[+*]|(?<!\\)\([^()]*\{[0-9]+,\}[^()]*?(?<!\\)\)\s*[+*]"
 )
+
+
+def _verify_superlinear_regex(pat: str) -> bool:
+    """Empirically verify that a nested-quantifier regex exhibits superlinear backtracking.
+
+    Linear separator-guarded patterns like ``[a-z0-9]+(?:-[a-z0-9]+)*`` finish in
+    microseconds at all probe lengths and return ``False``; genuinely catastrophic
+    patterns like ``(a+)+$`` grow ~8x per +3 chars and return ``True`` in a few ms.
+    """
+    try:
+        rx = re.compile(pat)
+    except re.error:
+        return False
+
+    # Extract a short literal prefix before the first '(' if present (e.g. `foo(a+)+$`).
+    prefix = ""
+    paren_idx = pat.find("(")
+    if paren_idx > 0:
+        raw_prefix = pat[:paren_idx].lstrip("^")
+        if raw_prefix.startswith(r"\A"):
+            raw_prefix = raw_prefix[2:]
+        if raw_prefix and not any(c in raw_prefix for c in r"[]{}*+?|\\"):
+            prefix = raw_prefix[:16]
+
+    suffix = "!" if "!" not in pat else "\x01"
+    stems = ["a", "0", " ", "_"]
+    for sep in ("-", ".", "/", ":"):
+        if sep in pat:
+            stems.append(f"a{sep}")
+
+    probe_lengths = (14, 17, 20, 23)
+    for stem in stems:
+        prev_dt = 0.0
+        for n in probe_lengths:
+            sample = prefix + (stem * n) + suffix
+            t0 = time.perf_counter()
+            rx.search(sample)
+            dt = time.perf_counter() - t0
+            if dt >= 0.025:
+                return True
+            if prev_dt > 0.0 and dt >= 0.0015 and (dt / prev_dt) >= 2.8:
+                return True
+            prev_dt = dt
+    return False
+
+
+def _expr_depends_on_loop(node: ast.AST, v: UnifiedPerfAstVisitor) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name):
+            if sub.id in v.active_loop_vars:
+                return True
+            if v.current_scope.var_decl_loop_depth.get(sub.id, -1) >= v.loop_depth:
+                return True
+    return False
 _STRUCT_FUNCS = frozenset({"pack", "unpack", "pack_into", "unpack_from", "calcsize", "iter_unpack"})
 _LOCK_NAME_HINTS = ("lock", "mutex", "rlock", "semaphore", "sem")
 _BLOCKING_IN_LOCK_CALLS = frozenset(
@@ -366,13 +421,13 @@ def check_wave3_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
         and isinstance(node.args[0].value, str)
     ):
         pat = node.args[0].value
-        if _NESTED_QUANTIFIER_RE.search(pat):
+        if _NESTED_QUANTIFIER_RE.search(pat) and _verify_superlinear_regex(pat):
             v.add(
                 rule="py-re-catastrophic-backtracking",
                 severity="critical",
                 score=92,
                 node=node,
-                message="Regex contains nested quantifiers (e.g. `(...+)+`) vulnerable to exponential catastrophic backtracking (ReDoS).",
+                message="Regex contains nested quantifiers (e.g. `(...+)+`) with verified exponential catastrophic backtracking (ReDoS).",
                 fix="Rewrite without nested quantifiers or use Python 3.11+ possessive quantifiers (`++`, `*+`) / atomic groups `(?>...)`.",
             )
             return
@@ -441,18 +496,30 @@ def check_wave3_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
             return
 
     # Wave 3 Rule 11: os.walk / glob.glob / Path.rglob inside a loop
+    # Skip when the walk root depends on the loop variable (each iteration walks a different directory).
     if dotted in {"os.walk", "glob.glob", "glob.iglob"} or (
         isinstance(node.func, ast.Attribute) and node.func.attr == "rglob"
     ):
-        v.add(
-            rule="py-filesystem-walk-in-loop",
-            severity="high",
-            score=84,
-            node=node,
-            message=f"`{dotted or 'Path.rglob'}(...)` inside a loop recursively traverses the filesystem on every iteration (O(N * files) syscalls).",
-            fix="Scan the directory tree once before the loop and index matching files in memory.",
-        )
-        return
+        root_varies = False
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "rglob":
+            root_varies = _expr_depends_on_loop(node.func.value, v)
+        elif node.args:
+            root_varies = _expr_depends_on_loop(node.args[0], v)
+        if not root_varies:
+            for kw in node.keywords:
+                if kw.arg in {"top", "root_dir", "pathname"} and _expr_depends_on_loop(kw.value, v):
+                    root_varies = True
+                    break
+        if not root_varies:
+            v.add(
+                rule="py-filesystem-walk-in-loop",
+                severity="high",
+                score=84,
+                node=node,
+                message=f"`{dotted or 'Path.rglob'}(...)` inside a loop recursively traverses the same filesystem tree on every iteration (O(N * files) syscalls).",
+                fix="Scan the directory tree once before the loop and index matching files in memory.",
+            )
+            return
 
     # Wave 3 Rule 15: outer_list.sort() inside a loop -> O(N^2 log N)
     if (

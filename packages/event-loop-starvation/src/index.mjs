@@ -17,6 +17,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "testing",
   "cli",
   "scripts",
+  "tools",
   "test",
   "tests",
   "bench",
@@ -24,7 +25,8 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "vendor",
 ]);
 
-const SKIP_FILE_RE = /(migrate|migration|seed|smoke|fixture|fake-|mock|cli\.|bin\.)/i;
+const SKIP_FILE_RE =
+  /(migrate|migration|seed|smoke|fixture|fake-|mock|cli\.|bin\.|\.config\.|build-|generate-|codegen)/i;
 const SKIP_FN_RE = /^(migrate|init|setup|shutdown|teardown|pruneRotated|closeAll)/i;
 
 const SYNC_WEIGHTS = {

@@ -722,16 +722,20 @@ export function analyzeOverMaterialization(options = {}) {
           if (mapInfo.nonTrivial) {
             // Rule 1: map-before-filter
             if (outerMethod === "filter" && node.arguments.length >= 1) {
+              const mapCb = unwrapExpr(receiver.arguments[0]);
+              const mapUsesIndex =
+                (ts.isArrowFunction(mapCb) || ts.isFunctionExpression(mapCb)) &&
+                mapCb.parameters.length >= 2;
               const predInfo = analyzeFilterPredicate(node.arguments[0], sf);
 
               // Only flag when the filter checks pass-through properties from the original element
-              // rather than values or properties computed by `.map()`.
+              // rather than values or properties computed by `.map()`, and `.map()` does not use the index param.
               let shouldFlag = false;
               let severity = "medium";
               let score = inLoop ? 86 : 80;
               let detail = `Non-trivial \`.map()\` (${mapInfo.reason}) runs on every element before \`.filter()\`.`;
 
-              if (mapInfo.isPureSingleParse) {
+              if (mapInfo.isPureSingleParse || mapUsesIndex) {
                 shouldFlag = false;
               } else if (
                 predInfo.isTruthyCheck &&

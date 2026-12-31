@@ -674,7 +674,8 @@ export function runPerfLabScan(options) {
   execTool("starvation", "context", () => {
     const res = analyzeStarvationSpans({ rootDir, include });
     return res.findings.map((f) => {
-      const normScore = Math.min(95, Math.round(60 + Math.min(35, f.score / 8)));
+      // Static sync-call spans are unmeasured heuristics; cap at high (90) rather than critical (95+)
+      const normScore = Math.min(90, Math.round(60 + Math.min(30, f.score / 8)));
       return {
         tool: "starvation",
         rule: "event-loop-starvation",

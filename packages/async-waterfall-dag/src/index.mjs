@@ -248,6 +248,41 @@ function hasLoopCarriedState(forOfNode) {
   return false;
 }
 
+function getAwaitCalleeText(expr, sf) {
+  let e = expr;
+  while (
+    ts.isParenthesizedExpression(e) ||
+    ts.isAsExpression(e) ||
+    ts.isNonNullExpression(e) ||
+    ts.isSatisfiesExpression(e)
+  ) {
+    e = e.expression;
+  }
+  if (!ts.isCallExpression(e)) {
+    return e.getText(sf);
+  }
+  const parts = [];
+  let cur = e;
+  while (ts.isCallExpression(cur)) {
+    const callee = cur.expression;
+    if (ts.isPropertyAccessExpression(callee)) {
+      parts.push(callee.name.text);
+      cur = callee.expression;
+      if (!ts.isCallExpression(cur)) {
+        parts.push(cur.getText(sf));
+        break;
+      }
+    } else if (ts.isIdentifier(callee)) {
+      parts.push(callee.text);
+      break;
+    } else {
+      parts.push(callee.getText(sf));
+      break;
+    }
+  }
+  return parts.reverse().join(".");
+}
+
 function getStatementInfo(stmt, sf) {
   const awaits = [];
   ts.forEachChild(stmt, (c) => {
@@ -275,9 +310,13 @@ function getStatementInfo(stmt, sf) {
   }
 
   const text = stmt.getText(sf);
-  const isMutating = awaits.some((a) => MUTATING_RE.test(a.expression.getText(sf)));
-  const isIoBoundary = awaits.some((a) => IO_BOUNDARY_RE.test(a.expression.getText(sf)));
-  const hasNonIoAwait = awaits.some((a) => !IO_BOUNDARY_RE.test(a.expression.getText(sf)));
+  const isMutating = awaits.some((a) => MUTATING_RE.test(getAwaitCalleeText(a.expression, sf)));
+  const isIoBoundary = awaits.some((a) =>
+    IO_BOUNDARY_RE.test(getAwaitCalleeText(a.expression, sf)),
+  );
+  const hasNonIoAwait = awaits.some(
+    (a) => !IO_BOUNDARY_RE.test(getAwaitCalleeText(a.expression, sf)),
+  );
   const hasSyncSideEffect = awaits.length === 0 && hasPotentiallySideEffectingSyncCall(stmt, sf);
   return {
     stmt,
@@ -415,10 +454,14 @@ export function analyzeAsyncWaterfalls(options) {
         const awaits = [];
         findAwaitExpressions(node.statement, awaits);
         if (awaits.length > 0) {
-          const ioAwaits = awaits.filter((a) => IO_BOUNDARY_RE.test(a.expression.getText(sf)));
-          const mutAwaits = awaits.filter((a) => MUTATING_RE.test(a.expression.getText(sf)));
+          const ioAwaits = awaits.filter((a) =>
+            IO_BOUNDARY_RE.test(getAwaitCalleeText(a.expression, sf)),
+          );
+          const mutAwaits = awaits.filter((a) =>
+            MUTATING_RE.test(getAwaitCalleeText(a.expression, sf)),
+          );
           const hasUnknownAwait = awaits.some(
-            (a) => !IO_BOUNDARY_RE.test(a.expression.getText(sf)),
+            (a) => !IO_BOUNDARY_RE.test(getAwaitCalleeText(a.expression, sf)),
           );
           const bodyText = node.statement.getText(sf);
           // Skip loops that break/return early (sequential search), have unknown/mutating awaits,

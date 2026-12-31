@@ -139,6 +139,19 @@ const KNOWN_PURE_HOISTABLE_BUILTINS = new Set([
   "Intl.supportedValuesOf",
 ]);
 
+const MUTABLE_ALLOC_BUILTINS = new Set([
+  "Array.from",
+  "Object.keys",
+  "Object.entries",
+  "Object.values",
+  "Object.getOwnPropertyNames",
+  "Object.fromEntries",
+  "Object.assign",
+  "JSON.parse",
+  "Buffer.from",
+  "structuredClone",
+]);
+
 const PURE_INTERNAL_BUILTINS = new Set([
   ...KNOWN_PURE_HOISTABLE_BUILTINS,
   "Array.isArray",
@@ -494,6 +507,7 @@ function collectPureSameFileFunctions(sf) {
       if (
         ts.isAwaitExpression(n) ||
         ts.isYieldExpression(n) ||
+        ts.isThrowStatement(n) ||
         n.kind === ts.SyntaxKind.ThisKeyword ||
         ts.isDeleteExpression(n)
       ) {
@@ -650,6 +664,86 @@ function checkBuiltinNewExpr(newExpr, variantVars, sf, relFile, findings, report
   });
 }
 
+function isUnusedExpressionResult(expr) {
+  let cur = expr;
+  while (
+    cur.parent &&
+    (ts.isParenthesizedExpression(cur.parent) ||
+      ts.isAsExpression(cur.parent) ||
+      ts.isNonNullExpression(cur.parent) ||
+      ts.isSatisfiesExpression(cur.parent))
+  ) {
+    cur = cur.parent;
+  }
+  return Boolean(cur.parent && ts.isExpressionStatement(cur.parent));
+}
+
+function isConditionallyGuardedInLoop(node, loopNode) {
+  let prev = node;
+  let cur = node.parent;
+  while (cur && cur !== loopNode) {
+    if (ts.isIfStatement(cur) && (cur.thenStatement === prev || cur.elseStatement === prev)) {
+      return true;
+    }
+    if (ts.isConditionalExpression(cur) && (cur.whenTrue === prev || cur.whenFalse === prev)) {
+      return true;
+    }
+    if (ts.isSwitchStatement(cur) || ts.isCaseClause(cur) || ts.isDefaultClause(cur)) {
+      return true;
+    }
+    if (ts.isCatchClause(cur)) {
+      return true;
+    }
+    if (
+      ts.isBinaryExpression(cur) &&
+      cur.right === prev &&
+      (cur.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+        cur.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        cur.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+    ) {
+      return true;
+    }
+    prev = cur;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function isResultEscaping(expr) {
+  let cur = expr;
+  while (
+    cur.parent &&
+    (ts.isParenthesizedExpression(cur.parent) ||
+      ts.isAsExpression(cur.parent) ||
+      ts.isNonNullExpression(cur.parent) ||
+      ts.isSatisfiesExpression(cur.parent))
+  ) {
+    cur = cur.parent;
+  }
+  const p = cur.parent;
+  if (!p) return false;
+  if (
+    ts.isPropertyAssignment(p) ||
+    ts.isArrayLiteralExpression(p) ||
+    ts.isSpreadElement(p) ||
+    ts.isReturnStatement(p)
+  ) {
+    return true;
+  }
+  if (ts.isCallExpression(p) && p.arguments.includes(cur)) {
+    return true;
+  }
+  if (
+    ts.isBinaryExpression(p) &&
+    p.right === cur &&
+    isAssignmentOp(p.operatorToken.kind) &&
+    (ts.isPropertyAccessExpression(p.left) || ts.isElementAccessExpression(p.left))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function checkInvariantCallExpr(
   callExpr,
   loopNode,
@@ -670,10 +764,17 @@ function checkInvariantCallExpr(
 
   // Never hoist awaited calls or anything inside an await / Promise (.then/.catch) chain
   if (isInsideAwaitOrPromiseChain(callExpr, loopNode)) return;
+  // Never hoist calls whose return value is unused (side-effect / throw) or conditionally guarded
+  if (isUnusedExpressionResult(callExpr)) return;
+  if (isConditionallyGuardedInLoop(callExpr, loopNode)) return;
 
   const info = getCalleeInfo(callExpr, sf);
   if (!info) return;
   if (isStatefulCall(callExpr, sf)) return;
+
+  // Never hoist calls that allocate a fresh mutable object/array when the result escapes
+  // (hoisting would share a single mutable container across all iterations).
+  if (MUTABLE_ALLOC_BUILTINS.has(info.full) && isResultEscaping(callExpr)) return;
 
   const isKnownPureBuiltin = KNOWN_PURE_HOISTABLE_BUILTINS.has(info.full);
   const isPureSameFileFn =

@@ -65,8 +65,8 @@ export function whileLoop(queue: string[], visited: string[]) {
         "whileLoop",
       ]);
       for (const f of nested) {
-        assert.equal(f.severity, "high");
-        assert.ok(f.score >= 85);
+        assert.equal(f.severity, "medium");
+        assert.ok(f.score >= 80);
         assert.equal(f.file, "src/scans.ts");
         assert.ok(f.line > 0);
       }

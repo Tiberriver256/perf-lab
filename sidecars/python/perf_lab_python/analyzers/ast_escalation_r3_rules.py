@@ -10,7 +10,59 @@ if TYPE_CHECKING:
 
 _WORKLIST_NAMES = frozenset({"stack", "queue", "todo", "frontier", "worklist", "pending"})
 _EMPTY_CONTAINER_CTORS = frozenset({"set", "list", "dict"})
+_MUTATING_CONTAINER_METHODS = frozenset(
+    {
+        "add",
+        "update",
+        "append",
+        "extend",
+        "insert",
+        "pop",
+        "popitem",
+        "remove",
+        "clear",
+        "setdefault",
+        "discard",
+        "difference_update",
+        "intersection_update",
+        "symmetric_difference_update",
+        "sort",
+        "reverse",
+    }
+)
 _REGEX_META = set(r".^$*+?{}[]\|()")
+
+
+def _collect_mutated_vars_in_fn(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    mutated: set[str] = set()
+
+    def walk(n: ast.AST) -> None:
+        if n is not fn_node and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _MUTATING_CONTAINER_METHODS:
+            if isinstance(n.func.value, ast.Name):
+                mutated.add(n.func.value.id)
+        elif isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                    mutated.add(t.value.id)
+        elif isinstance(n, ast.AnnAssign):
+            if isinstance(n.target, ast.Subscript) and isinstance(n.target.value, ast.Name):
+                mutated.add(n.target.value.id)
+        elif isinstance(n, ast.AugAssign):
+            if isinstance(n.target, ast.Name):
+                mutated.add(n.target.id)
+            elif isinstance(n.target, ast.Subscript) and isinstance(n.target.value, ast.Name):
+                mutated.add(n.target.value.id)
+        elif isinstance(n, ast.Delete):
+            for t in n.targets:
+                if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                    mutated.add(t.value.id)
+        for child in ast.iter_child_nodes(n):
+            walk(child)
+
+    walk(fn_node)
+    return mutated
 
 
 def _dotted(node: ast.AST) -> str:
@@ -135,22 +187,59 @@ def check_r3_func(v: UnifiedPerfAstVisitor, node: ast.FunctionDef | ast.AsyncFun
                         fix="Track visited nodes in a `seen: set[int]` (by `id(node)` or node identity) before expanding children.",
                     )
 
+    # Rule 1: `seen = seen_aliases or set()` / `memo = memo or {}` / `out = out or []`
+    # Only report when the bound container is actually mutated later in the function (or passed as a call arg).
+    mutated_vars = _collect_mutated_vars_in_fn(node)
+
+    def walk_falsy_or(n: ast.AST) -> None:
+        if n is not node and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if (
+            isinstance(n, ast.Assign)
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name)
+            and isinstance(n.value, ast.BoolOp)
+            and isinstance(n.value.op, ast.Or)
+            and len(n.value.values) == 2
+        ):
+            lhs, rhs = n.value.values
+            target_name = n.targets[0].id
+            if isinstance(lhs, ast.Name) and _is_empty_mutable_ctor(rhs) and target_name in mutated_vars:
+                v.add(
+                    rule="py-falsy-mutable-default-or",
+                    severity="medium",
+                    score=74,
+                    node=n.value,
+                    message=f"`{lhs.id} or <empty container>` treats an empty caller-provided container as falsy and replaces it with a disconnected copy before mutating `{target_name}`.",
+                    fix=f"Use an explicit `None` check: `{lhs.id} if {lhs.id} is not None else ...` so empty shared sets/dicts/lists are preserved.",
+                )
+        elif (
+            isinstance(n, ast.AnnAssign)
+            and isinstance(n.target, ast.Name)
+            and isinstance(n.value, ast.BoolOp)
+            and isinstance(n.value.op, ast.Or)
+            and len(n.value.values) == 2
+        ):
+            lhs, rhs = n.value.values
+            target_name = n.target.id
+            if isinstance(lhs, ast.Name) and _is_empty_mutable_ctor(rhs) and target_name in mutated_vars:
+                v.add(
+                    rule="py-falsy-mutable-default-or",
+                    severity="medium",
+                    score=74,
+                    node=n.value,
+                    message=f"`{lhs.id} or <empty container>` treats an empty caller-provided container as falsy and replaces it with a disconnected copy before mutating `{target_name}`.",
+                    fix=f"Use an explicit `None` check: `{lhs.id} if {lhs.id} is not None else ...` so empty shared sets/dicts/lists are preserved.",
+                )
+        for child in ast.iter_child_nodes(n):
+            walk_falsy_or(child)
+
+    walk_falsy_or(node)
+
 
 def check_r3_boolop(v: UnifiedPerfAstVisitor, node: ast.BoolOp) -> None:
-    if v.is_cold:
-        return
-    # Rule 1: `seen_aliases or set()` / `memo or {}` / `out or []` (Mypy get_type_triggers 65.3x & 36.7x less peak RAM)
-    if isinstance(node.op, ast.Or) and len(node.values) == 2:
-        lhs, rhs = node.values
-        if isinstance(lhs, ast.Name) and _is_empty_mutable_ctor(rhs):
-            v.add(
-                rule="py-falsy-mutable-default-or",
-                severity="critical",
-                score=92,
-                node=node,
-                message=f"`{lhs.id} or <empty container>` treats an empty caller-provided container as falsy and silently replaces it with a new disconnected instance.",
-                fix=f"Use an explicit `None` check: `{lhs.id} if {lhs.id} is not None else ...` so empty shared sets/dicts/lists are preserved.",
-            )
+    # Handled with function-level mutation analysis in check_r3_func.
+    return
 
 
 def check_r3_aug_assign(v: UnifiedPerfAstVisitor, node: ast.AugAssign) -> None:

@@ -479,3 +479,164 @@ test("detectRepoProfile warns on skipped top-level source dirs and CLI --include
     },
   );
 });
+
+test("0.67.0 Part A (a01–a07): 0 false positives across all 7 JS/TS user-reported cases", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "fp-067-repro" }),
+      // 1. waterfalls/sequential-await-waterfall: "find" in arg or "list" in string literal
+      "src/a01.js": `export async function journey(page, find, act) {
+  await act(page, { key: "Tab" }, find);
+  await act(page, { key: "Enter" }, find);
+  await act(page, { key: "Escape" }, find);
+}
+export async function stringArg(page, act) {
+  await act(page, "open the list");
+  await act(page, "find the item");
+}
+`,
+      // 2. over-materialization/map-before-filter: .map callback uses index parameter
+      "src/a02.js": `export function openRows(rows) {
+  return rows.map((row, i) => ({ row, i })).filter((x) => x.row.isOpen).map((x) => x.i + 1);
+}
+`,
+      // 3. loop-hoist/loop-invariant-call: fresh Array.from stored per iteration
+      "src/a03.js": `export function grid(names, width) {
+  const out = [];
+  for (const name of names) out.push({ name, cells: Array.from({ length: width }, () => 0) });
+  return out;
+}
+`,
+      // 4. loop-hoist/loop-invariant-call: throwing/guarded call with unused return value
+      "src/a04.js": `const stop = (why) => { throw new Error(why); };
+export function check(items, limit) {
+  for (const item of items) if (item.size > limit) stop(\`larger than \${limit}\`);
+}
+`,
+      // 5. commit-mined/regex-exec-on-remaining-slice-in-loop: loop variable + constant prefix
+      "src/a05.js": `const PREFIX = "item:";
+export function ids(keys) {
+  const out = [];
+  for (const key of keys) {
+    const m = /^(\\d+)-(.+)$/.exec(key.slice(PREFIX.length));
+    if (m) out.push(m[1]);
+  }
+  return out;
+}
+`,
+      // 6. commit-mined/flush-sync-inside-resize-observer: unrelated flushSync in same file
+      "src/a06.jsx": `import { flushSync } from "react-dom";
+export function watchWidth(node, setWide) {
+  const seen = new ResizeObserver(([entry]) => setWide(entry.contentRect.width > 600));
+  seen.observe(node);
+  return () => seen.disconnect();
+}
+export function SkipLink({ setMenu, target }) {
+  const go = () => {
+    flushSync(() => setMenu(false));
+    target.current.focus();
+  };
+  return <button onClick={go}>Skip</button>;
+}
+`,
+      // 7. commit-mined/discarded-dirent-with-file-types: helper returning Dirent[] to caller
+      "src/a07.js": `import { readdirSync } from "node:fs";
+const entries = (dir) => { try { return readdirSync(dir, { withFileTypes: true }); } catch { return []; } };
+export const folders = (dir) => entries(dir).filter((e) => e.isDirectory()).map((e) => e.name);
+`,
+      // Part B: blank-line trim shift loop + CSS url() SVG data URI + build script sync FS
+      "src/b01.js": `export function trimBlankLines(lines) {
+  while (lines.length && lines[0].trim() === "") lines.shift();
+  return lines;
+}
+export function cssIcon(svg) {
+  return \`background-image: url("data:image/svg+xml,\${encodeURIComponent(svg)}");\`;
+}
+`,
+      "src/build-assets.js": `import fs from "node:fs";
+export function buildAll(files) {
+  for (const f of files) {
+    fs.writeFileSync(f + ".out", fs.readFileSync(f, "utf8"));
+  }
+}
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: ["context", "react", "v8", "commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}`),
+        [],
+        `Expected 0 false positives across 0.67.0 Part A & Part B repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
+
+test("0.67.0 Part A true positives still fire on real bugs", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "tp-067-repro" }),
+      "src/tp.js": `import { flushSync } from "react-dom";
+import { readdirSync, statSync } from "node:fs";
+
+export async function realWaterfall(a, b, c) {
+  const x = await fetch(a);
+  const y = await fetch(b);
+  const z = await fetch(c);
+  return [x, y, z];
+}
+
+export function realTokenizer(html) {
+  let pos = 0;
+  const out = [];
+  while (pos < html.length) {
+    const m = /^\\w+/.exec(html.slice(pos));
+    if (!m) { pos += 1; continue; }
+    out.push(m[0]);
+    pos += m[0].length;
+  }
+  return out;
+}
+
+export function realRoFlush(node, setWide) {
+  const ro = new ResizeObserver(([entry]) => {
+    flushSync(() => setWide(entry.contentRect.width > 600));
+  });
+  ro.observe(node);
+}
+
+export function realDiscardedDirent(dir) {
+  const items = readdirSync(dir, { withFileTypes: true });
+  return items.map((e) => statSync(dir + "/" + e.name).size);
+}
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: ["waterfalls", "commit-mined"],
+      });
+      const rules = new Set(report.findings.map((f) => f.rule));
+      assert.ok(
+        rules.has("sequential-await-waterfall"),
+        `missing sequential-await-waterfall in ${[...rules]}`,
+      );
+      assert.ok(
+        rules.has("regex-exec-on-remaining-slice-in-loop"),
+        `missing regex-exec-on-remaining-slice-in-loop in ${[...rules]}`,
+      );
+      assert.ok(
+        rules.has("flush-sync-inside-resize-observer") ||
+          rules.has("flush-sync-in-observer-callback"),
+        `missing ResizeObserver flushSync rule in ${[...rules]}`,
+      );
+      assert.ok(
+        rules.has("discarded-dirent-with-file-types"),
+        `missing discarded-dirent-with-file-types in ${[...rules]}`,
+      );
+    },
+  );
+});

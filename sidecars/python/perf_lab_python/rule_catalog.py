@@ -157,7 +157,7 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-noop-regex-sub-identity", AST_TOOL, "regex", "high", "Calling regex .sub(...) as a standalone statement discards the allocated output string; use .finditer()"),
     RuleDescriptor("py-loop-invariant-collection-clear-rebuild", AST_TOOL, "collections", "high", "Clearing an outer container with .clear() and repopulating it inside a loop rebuilds O(N^2); update incrementally"),
     # Escalation Round 3 AST rules (10) — Django, SQLAlchemy, Mypy, Pandas
-    RuleDescriptor("py-falsy-mutable-default-or", AST_TOOL, "algorithms", "critical", "Expression 'seen or set()' / 'memo or {}' treats empty shared containers as falsy and replaces them with disconnected copies"),
+    RuleDescriptor("py-falsy-mutable-default-or", AST_TOOL, "algorithms", "medium", "Expression 'seen or set()' / 'memo or {}' treats empty shared containers as falsy and replaces them with disconnected copies before mutation"),
     RuleDescriptor("py-tuple-concat-in-loop", AST_TOOL, "collections", "high", "Tuple += (...) concatenation inside a loop copies the entire immutable tuple on every iteration (O(N^2))"),
     RuleDescriptor("py-argsort-index-extremum", AST_TOOL, "data-science", "high", "Indexing .argsort()[0]/[-1] runs O(N log N) sort and allocates an O(N) int64 array solely to find a single extremum; use argmin/argmax"),
     RuleDescriptor("py-del-method-lazy-attr-clear", AST_TOOL, "allocations", "high", "Calling self.<attr>.clear() unconditionally inside __del__ triggers lazy descriptors to allocate containers during GC teardown"),

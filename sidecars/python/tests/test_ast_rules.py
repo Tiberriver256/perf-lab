@@ -845,6 +845,64 @@ def good_waves16_18(lines: list[str], raw_items: list[dict], keys: list[str], nu
         good_rules = {f.rule for f in analyze_source(good, "good_w1618.py")}
         self.assertEqual(good_rules & (expected | {"py-lru-cache-on-method"}), set())
 
+    def test_067_false_positives_regression(self) -> None:
+        # Verbatim cases 8, 9, 10 from the 0.67.0 false-positive report must produce 0 findings.
+        safe_code = """
+import re
+
+NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+def is_slug(text):
+    return NAME.fullmatch(text) is not None
+
+def plan(settings=None):
+    settings = settings or {}
+    return sorted(settings)
+
+def sizes(folders):
+    out = {}
+    for folder in folders:
+        out[folder.name] = sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
+    return out
+"""
+        safe_findings = analyze_source(safe_code, "safe_067.py")
+        safe_rules = {f.rule for f in safe_findings}
+        self.assertEqual(
+            safe_rules & {
+                "py-re-catastrophic-backtracking",
+                "py-falsy-mutable-default-or",
+                "py-filesystem-walk-in-loop",
+            },
+            set(),
+            f"Unexpected false positives on 0.67.0 Python repros: {safe_findings}",
+        )
+
+        # True positives must still fire, with py-falsy-mutable-default-or at medium severity.
+        bad_code = """
+import re
+
+EVIL = re.compile(r"(a+)+$")
+
+def mutate_default(items, seen=None):
+    seen = seen or set()
+    for x in items:
+        seen.add(x)
+    return seen
+
+def walk_same_root(names, root):
+    out = {}
+    for name in names:
+        out[name] = sum(1 for p in root.rglob("*") if p.name == name)
+    return out
+"""
+        bad_findings = analyze_source(bad_code, "bad_067.py")
+        by_rule = {f.rule: f for f in bad_findings}
+        self.assertIn("py-re-catastrophic-backtracking", by_rule)
+        self.assertEqual(by_rule["py-re-catastrophic-backtracking"].severity, "critical")
+        self.assertIn("py-falsy-mutable-default-or", by_rule)
+        self.assertEqual(by_rule["py-falsy-mutable-default-or"].severity, "medium")
+        self.assertIn("py-filesystem-walk-in-loop", by_rule)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -382,6 +382,7 @@ def bad_r3(items, arr, df, idx, queryset, seen_aliases=None):
     # 2. py-tuple-concat-in-loop (SQLAlchemy Select.where)
     criteria = ()
     for x in items:
+        seen.add(x)
         criteria += (x,)
 
     # 3. py-argsort-index-extremum (Pandas IntervalArray.min/max)
