@@ -1,15 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import {
-  ANALYZER_REGISTRY,
-  detectRepoProfile,
-  formatMarkdown,
-  formatSarif,
-  formatText,
-  runFullPerfLabScan,
-} from "./index.mjs";
-import { createProgressReporter } from "./progress.mjs";
+import { ANALYZER_REGISTRY } from "./registry.mjs";
 
 const SEVERITY_RANK = { critical: 3, high: 2, medium: 1, low: 0 };
 const GROUP_NAMES = new Set(["context", "react", "v8", "core", "dotnet", "symbolic"]);
@@ -94,6 +86,10 @@ if (opts.baseline && fs.existsSync(path.resolve(opts.baseline))) {
 }
 
 const resolvedRoot = path.resolve(opts.rootDir);
+const [
+  { detectRepoProfile, formatMarkdown, formatSarif, formatText, runFullPerfLabScan },
+  { createProgressReporter },
+] = await Promise.all([import("./index.mjs"), import("./progress.mjs")]);
 const profile = detectRepoProfile(resolvedRoot);
 const enableJsTs = !isDotnetOnly && (profile.hasJsTs || !profile.hasDotnet);
 const willRunStatic = !isSymbolicOnly;

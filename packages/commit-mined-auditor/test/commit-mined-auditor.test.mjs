@@ -5054,3 +5054,59 @@ export const args = parseArgs({ args: process.argv.slice(2) });
     },
   );
 });
+
+test("Rules 183-184: MCP eager SDK/Zod before initialize and runtime zodToJsonSchema detect issues with 0 FPs", () => {
+  withTempRepo(
+    {
+      "src/server-bad.ts": `#!/usr/bin/env node
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+
+export async function main() {
+  const server = new McpServer({ name: "demo", version: "1.0.0" });
+  server.registerTool("ping", { inputSchema: z.object({ msg: z.string() }) }, async () => ({ content: [] }));
+  const schema = z.toJSONSchema(z.object({ msg: z.string() }));
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  return schema;
+}
+`,
+      "scripts/generate-tools-manifest.mjs": `
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+export function buildManifest() {
+  void McpServer;
+  return JSON.stringify(z.toJSONSchema(z.object({ ok: z.boolean() })));
+}
+`,
+      "src/server-good.ts": `#!/usr/bin/env node
+import { createStdioFastPath } from "./stdio-fast-path.js";
+
+export async function main() {
+  const fastPath = createStdioFastPath({ manifestPath: "./dist/tools-manifest.json" });
+  await fastPath.start(async () => {
+    const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
+    return new StdioServerTransport();
+  });
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("server-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter(
+        (f) => f.file.includes("server-good.") || f.file.includes("generate-tools-manifest."),
+      );
+      assert.equal(badRules.has("mcp-eager-sdk-zod-before-initialize"), true);
+      assert.equal(badRules.has("mcp-runtime-zod-to-json-schema"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fast-path & build-script code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

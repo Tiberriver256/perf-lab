@@ -16916,6 +16916,88 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 183: mcp-eager-sdk-zod-before-initialize (mcp-server-azure-devops PR #598)
+  // Flags MCP stdio server entrypoints that eagerly import `@modelcontextprotocol/sdk`
+  // + `zod` (or synchronously register tools before `server.connect(transport)`) without
+  // a static tools-manifest / stdio fast path, adding 150–350 ms of cold-start latency.
+  // -------------------------------------------------------------------------
+  if (
+    !/(?:^|\/)scripts\//i.test(relPath) &&
+    /\bStdioServerTransport\b/.test(sourceText) &&
+    !/tools-manifest|tools-list-all|stdio-fast-path|fastPath/i.test(sourceText)
+  ) {
+    let sdkStdioImport = null;
+    let hasEagerZod = false;
+    for (const stmt of sf.statements) {
+      if (
+        ts.isImportDeclaration(stmt) &&
+        stmt.importClause &&
+        !stmt.importClause.isTypeOnly &&
+        ts.isStringLiteral(stmt.moduleSpecifier)
+      ) {
+        const mod = stmt.moduleSpecifier.text;
+        if (/^@modelcontextprotocol\/sdk\/server\/stdio(?:\.js)?$/.test(mod)) {
+          sdkStdioImport = stmt;
+        } else if (/^zod(?:\/|$)/.test(mod)) {
+          hasEagerZod = true;
+        }
+      }
+    }
+    if (sdkStdioImport) {
+      const registersToolsBeforeConnect =
+        hasEagerZod ||
+        /\b(?:configureAllTools|registerAllTools|registerTools)\s*\(/.test(sourceText) ||
+        /\b(?:server|mcpServer)\s*\.\s*(?:tool|registerTool)\s*\(/.test(sourceText);
+      if (registersToolsBeforeConnect) {
+        push(
+          "mcp-eager-sdk-zod-before-initialize",
+          "medium",
+          sdkStdioImport,
+          "MCP stdio entrypoint eagerly loads `@modelcontextprotocol/sdk` and tool schemas before `initialize`, adding ~150–350 ms of cold-start latency on Node.js.",
+          "Pre-generate a build-time `tools-manifest.json` (and pre-serialized `tools/list` payload) and answer `initialize` + static `tools/list` over a lightweight stdio fast path before lazily loading the SDK on `tools/call`.",
+        );
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 184: mcp-runtime-zod-to-json-schema (mcp-server-azure-devops PR #598)
+  // Flags runtime `zodToJsonSchema(...)` or `z.toJSONSchema(...)` calls in MCP server
+  // code (excluding build/codegen scripts), which burn startup/`tools/list` CPU converting
+  // static Zod tool definitions that can be pre-generated into JSON at build time.
+  // -------------------------------------------------------------------------
+  if (
+    !/(?:^|\/)(?:scripts|codegen)\/|generate-.*manifest|build-.*manifest/i.test(relPath) &&
+    /(?:zodToJsonSchema|toJSONSchema)\s*\(/.test(sourceText) &&
+    /@modelcontextprotocol\/sdk/.test(sourceText) &&
+    /\b(?:ListToolsRequestSchema|McpServer|StdioServerTransport|registerTool|setRequestHandler|tools\/list)\b/.test(
+      sourceText,
+    )
+  ) {
+    const scanRuntimeZodToJson = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression;
+        const isZodToJson =
+          (ts.isIdentifier(callee) && callee.text === "zodToJsonSchema") ||
+          (ts.isPropertyAccessExpression(callee) &&
+            (callee.name.text === "toJSONSchema" || callee.name.text === "zodToJsonSchema"));
+        if (isZodToJson) {
+          push(
+            "mcp-runtime-zod-to-json-schema",
+            "medium",
+            node,
+            "Converting Zod schemas to JSON Schema at runtime inside MCP server startup/`tools/list` burns CPU and GC on static tool metadata.",
+            "Pre-generate a static `tools-manifest.json` at build time so `tools/list` serves pre-serialized JSON without loading Zod at startup.",
+          );
+          return;
+        }
+      }
+      ts.forEachChild(node, scanRuntimeZodToJson);
+    };
+    scanRuntimeZodToJson(sf);
+  }
+
   return findings;
 }
 
