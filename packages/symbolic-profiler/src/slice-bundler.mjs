@@ -106,8 +106,9 @@ const packageImportsCache = new Map();
 function loadTsconfigPathsForDir(startDir, repoRoot) {
   const absStart = path.resolve(startDir);
   const absRoot = repoRoot ? path.resolve(repoRoot) : null;
-  if (tsconfigPathsCache.has(absStart)) {
-    return tsconfigPathsCache.get(absStart);
+  const cacheKey = `${absStart}\0${absRoot ?? ""}`;
+  if (tsconfigPathsCache.has(cacheKey)) {
+    return tsconfigPathsCache.get(cacheKey);
   }
 
   let dir = absStart;
@@ -133,7 +134,7 @@ function loadTsconfigPathsForDir(startDir, repoRoot) {
     dir = parent;
   }
 
-  tsconfigPathsCache.set(absStart, result);
+  tsconfigPathsCache.set(cacheKey, result);
   return result;
 }
 
@@ -2032,7 +2033,26 @@ function createMacroStubObject() {
         }
         return makeStub("", depth + 1);
       },
-      construct() {
+      construct(target, _args, newTarget) {
+        if (
+          newTarget &&
+          newTarget !== target &&
+          newTarget.prototype &&
+          typeof newTarget.prototype === "object"
+        ) {
+          const instance = Object.create(newTarget.prototype);
+          return new Proxy(instance, {
+            get(t, prop, receiver) {
+              if (prop in t) return Reflect.get(t, prop, receiver);
+              if (prop === "then" || typeof prop === "symbol") return undefined;
+              return makeStub(typeof prop === "string" ? prop : "", depth + 1);
+            },
+            set(t, prop, value) {
+              t[prop] = value;
+              return true;
+            },
+          });
+        }
         return makeStub("", depth + 1);
       },
     });

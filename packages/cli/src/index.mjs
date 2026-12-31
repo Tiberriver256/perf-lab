@@ -24,7 +24,7 @@ import { analyzeRedundantClones } from "../../redundant-clone/src/index.mjs";
 import { analyzeSqlSchema } from "../../sql-schema-auditor/src/index.mjs";
 import { analyzeStreamLifecycle } from "../../stream-lifecycle/src/index.mjs";
 import { analyzeSubprocessRedundancy } from "../../subprocess-redundancy/src/index.mjs";
-import { scanDirectory } from "../../symbolic-profiler/src/index.mjs";
+import { detectRepoRoot, scanDirectory } from "../../symbolic-profiler/src/index.mjs";
 import { analyzeTanstackQueries } from "../../tanstack-query-auditor/src/index.mjs";
 import { analyzeUiMountAndMotion } from "../../ui-mount-and-motion/src/index.mjs";
 import { analyzeV8Bytecode } from "../../v8-bytecode-scanner/src/index.mjs";
@@ -1127,7 +1127,7 @@ export async function runFullPerfLabScan(options) {
   const t0 = performance.now();
   const symResult = await scanDirectory({
     dir: rootDir,
-    repoRoot: rootDir,
+    repoRoot: detectRepoRoot(rootDir),
     include: symInclude,
     includeTests: Boolean(options.includeTests),
     testsOnly: Boolean(options.testsOnly),

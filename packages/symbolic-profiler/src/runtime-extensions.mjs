@@ -1300,7 +1300,26 @@ function makeStubModuleProxy() {
       if (prop === "then") return undefined;
       return makeStubModuleProxy();
     },
-    construct() {
+    construct(target, _args, newTarget) {
+      if (
+        newTarget &&
+        newTarget !== target &&
+        newTarget.prototype &&
+        typeof newTarget.prototype === "object"
+      ) {
+        const instance = Object.create(newTarget.prototype);
+        return new Proxy(instance, {
+          get(t, prop, receiver) {
+            if (prop in t) return Reflect.get(t, prop, receiver);
+            if (prop === "then" || typeof prop === "symbol") return undefined;
+            return makeStubModuleProxy();
+          },
+          set(t, prop, value) {
+            t[prop] = value;
+            return true;
+          },
+        });
+      }
       return makeStubModuleProxy();
     },
   });

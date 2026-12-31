@@ -3491,6 +3491,14 @@ function generateValueFromSchema(
             inFnReturn: true,
           });
       }
+      if (
+        retSchema.kind === "boolean" &&
+        propName &&
+        /^(?:step|hasNext|moveNext|advance|read|more)$/i.test(propName)
+      ) {
+        let stepCalls = 0;
+        return () => ++stepCalls <= 2;
+      }
       // Guard against infinite tree/parent-walk loops (`while (node.parent) node = store.get(node.parent)`)
       // and infinite recursive tree traversals (`visit(child)` over `values()`/`children()`), using a
       // shared per-method budget so freshly-minted chained closures (`index().get().values()`) are bounded too.

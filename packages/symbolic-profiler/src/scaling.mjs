@@ -140,6 +140,14 @@ function finalizeScaling(
  * Returns synchronously when `invoke(instFn, scaled)` is synchronous,
  * and returns a Promise when `invoke(instFn, scaled)` is async.
  */
+function isUnboundedExecutionError(msg) {
+  return (
+    msg.includes("SYM_LOOP_LIMIT") ||
+    msg.includes("SYM_UNSETTLED_PROMISE") ||
+    msg.includes("Maximum call stack size exceeded")
+  );
+}
+
 function safeIsThenable(val) {
   if (val == null || (typeof val !== "object" && typeof val !== "function")) return false;
   try {
@@ -187,7 +195,7 @@ export function measureParametricScaling({
         if (safeIsThenable(res)) await awaitWithSettleCap(res);
       } catch (err) {
         const msg = safeErrorMessage(err);
-        if (msg.includes("SYM_LOOP_LIMIT") || msg.includes("SYM_UNSETTLED_PROMISE")) {
+        if (isUnboundedExecutionError(msg)) {
           hitLoopLimit = true;
           return;
         }
@@ -246,7 +254,7 @@ export function measureParametricScaling({
       }
       ret = invoke(instFn, scaled);
     } catch (err) {
-      if (safeErrorMessage(err).includes("SYM_LOOP_LIMIT")) {
+      if (isUnboundedExecutionError(safeErrorMessage(err))) {
         hitLoopLimit = true;
         snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
         lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
@@ -303,7 +311,7 @@ export function measureParametricScaling({
           await awaitWithSettleCap(ret);
         } catch (err) {
           const errMsg = safeErrorMessage(err);
-          if (errMsg.includes("SYM_LOOP_LIMIT") || errMsg.includes("SYM_UNSETTLED_PROMISE")) {
+          if (isUnboundedExecutionError(errMsg)) {
             hitLoopLimit = true;
             snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
@@ -339,7 +347,7 @@ export function measureParametricScaling({
             }
           } catch (err) {
             const errMsg = safeErrorMessage(err);
-            if (errMsg.includes("SYM_LOOP_LIMIT") || errMsg.includes("SYM_UNSETTLED_PROMISE")) {
+            if (isUnboundedExecutionError(errMsg)) {
               hitLoopLimit = true;
               snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
               lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);

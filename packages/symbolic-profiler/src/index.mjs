@@ -1,6 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 
+function isUnboundedExecutionError(msg) {
+  return (
+    msg.includes("SYM_LOOP_LIMIT") ||
+    msg.includes("SYM_UNSETTLED_PROMISE") ||
+    msg.includes("Maximum call stack size exceeded")
+  );
+}
+
 function safeIsThenable(val) {
   if (val == null || (typeof val !== "object" && typeof val !== "function")) return false;
   try {
@@ -1273,10 +1281,7 @@ async function prepareAndSearchTarget({
       }
       if (fastSweep) {
         if (ok) hasSeenOkEval = true;
-        if (
-          error &&
-          (error.includes("SYM_LOOP_LIMIT") || error.includes("SYM_UNSETTLED_PROMISE"))
-        ) {
+        if (error && isUnboundedExecutionError(error)) {
           earlyStopped = true;
         }
         const tr = inst.trace;
@@ -1399,10 +1404,7 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5, { allowThrow = false
       ret = fn();
     } catch (err) {
       const msg = safeErrorMessage(err);
-      if (
-        allowThrow ||
-        (!msg.includes("SYM_UNSETTLED_PROMISE") && !msg.includes("SYM_LOOP_LIMIT"))
-      ) {
+      if (allowThrow || !isUnboundedExecutionError(msg)) {
         return;
       }
       throw err;
@@ -1502,9 +1504,7 @@ async function projectSinglePath({
     instIoBoundary.attachClockBridge(null);
   }
   const templateHitLoopLimit = Boolean(
-    prepared.search?.best?.error &&
-    (String(prepared.search.best.error).includes("SYM_LOOP_LIMIT") ||
-      String(prepared.search.best.error).includes("SYM_UNSETTLED_PROMISE")),
+    prepared.search?.best?.error && isUnboundedExecutionError(String(prepared.search.best.error)),
   );
   const calN = scaling.hitLoopLimit
     ? (scaling.lastSafeN ?? smallNs[0])

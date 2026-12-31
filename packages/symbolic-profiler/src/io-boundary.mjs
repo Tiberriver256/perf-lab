@@ -1267,6 +1267,7 @@ export function createIoBoundary(options = {}) {
   function createFluentDbProxy(clientName = "db", proxyOpts = {}) {
     const latencyOverride = proxyOpts.latencyMs ?? null;
     let lastOp = "query";
+    let cursorStepCount = 0;
     const fallbackProxyCache = new Map();
 
     const fluentProxy = new Proxy(
@@ -1309,6 +1310,28 @@ export function createIoBoundary(options = {}) {
           }
           if (method === "$client") {
             return fluentProxy;
+          }
+          if (method === "step" || method === "hasNext" || method === "moveNext") {
+            return () => {
+              cursorStepCount += 1;
+              return cursorStepCount <= 2;
+            };
+          }
+          if (method === "getAsObject") {
+            return () => makeSyntheticRow(Math.max(0, cursorStepCount - 1));
+          }
+          if (method === "prepare" || method === "bind" || method === "reset") {
+            return () => {
+              lastOp = method;
+              cursorStepCount = 0;
+              return fluentProxy;
+            };
+          }
+          if (method === "free" || method === "close") {
+            return () => {
+              cursorStepCount = 0;
+              return undefined;
+            };
           }
           if (method === "transaction") {
             return (cb) => {
