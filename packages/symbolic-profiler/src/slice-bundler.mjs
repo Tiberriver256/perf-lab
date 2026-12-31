@@ -39,6 +39,60 @@ function escapeRegexLiteral(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function replaceImportMetaExpressions(inputCode, absFile) {
+  const sf = ts.createSourceFile(
+    absFile,
+    inputCode,
+    ts.ScriptTarget.ES2022,
+    true,
+    scriptKindForFilename(absFile),
+  );
+  const metaUrl = JSON.stringify(pathToFileURL(absFile).href);
+  const metaDir = JSON.stringify(path.dirname(absFile));
+  const metaFile = JSON.stringify(absFile);
+  const metaObj = `({ url: ${metaUrl}, dirname: ${metaDir}, filename: ${metaFile}, env: __SYM_IMPORT_META_ENV__ })`;
+  const edits = [];
+  const visit = (node) => {
+    if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
+      const parent = node.parent;
+      if (parent && ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+        const prop = parent.name.text;
+        if (prop === "url") {
+          edits.push({ start: parent.getStart(sf), end: parent.getEnd(), text: metaUrl });
+          return;
+        }
+        if (prop === "dirname") {
+          edits.push({ start: parent.getStart(sf), end: parent.getEnd(), text: metaDir });
+          return;
+        }
+        if (prop === "filename") {
+          edits.push({ start: parent.getStart(sf), end: parent.getEnd(), text: metaFile });
+          return;
+        }
+        if (prop === "env") {
+          edits.push({
+            start: parent.getStart(sf),
+            end: parent.getEnd(),
+            text: "__SYM_IMPORT_META_ENV__",
+          });
+          return;
+        }
+      }
+      edits.push({ start: node.getStart(sf), end: node.getEnd(), text: metaObj });
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  if (edits.length === 0) return inputCode;
+  edits.sort((a, b) => b.start - a.start);
+  let out = inputCode;
+  for (const e of edits) {
+    out = out.slice(0, e.start) + e.text + out.slice(e.end);
+  }
+  return out;
+}
+
 function getParsedTypeFile(absFile) {
   if (parsedTypeFileCache.has(absFile)) {
     return parsedTypeFileCache.get(absFile);
@@ -2354,18 +2408,7 @@ export function createWorkspaceModuleLoader({
         inputCode = inputCode.replace(/^#![^\r\n]*/, "");
       }
       if (inputCode.includes("import.meta")) {
-        const metaUrl = JSON.stringify(pathToFileURL(absFile).href);
-        const metaDir = JSON.stringify(path.dirname(absFile));
-        const metaFile = JSON.stringify(absFile);
-        inputCode = inputCode
-          .replace(/\bimport\.meta\.url\b/g, metaUrl)
-          .replace(/\bimport\.meta\.dirname\b/g, metaDir)
-          .replace(/\bimport\.meta\.filename\b/g, metaFile)
-          .replace(/\bimport\.meta\.env\b/g, "__SYM_IMPORT_META_ENV__")
-          .replace(
-            /\bimport\.meta\b/g,
-            `({ url: ${metaUrl}, dirname: ${metaDir}, filename: ${metaFile}, env: __SYM_IMPORT_META_ENV__ })`,
-          );
+        inputCode = replaceImportMetaExpressions(inputCode, absFile);
       }
       const out = swc.transformSync(inputCode, {
         filename: absFile,
