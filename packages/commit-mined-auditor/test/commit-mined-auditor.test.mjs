@@ -4142,3 +4142,148 @@ export function paintScreenRowsGood(screen: string[], rows: number) {
     },
   );
 });
+
+test("detects Prettier-mined rules (Rules 152-156) with zero false positives on fixed code", () => {
+  withTempRepo(
+    {
+      "src/prettier-bad.js": `
+// Rule 152: string-splice-rewrite-in-loop (Prettier #20322)
+function stripCommentsBad(text, comments) {
+  for (const comment of comments) {
+    text = text.slice(0, comment.start) + " ".repeat(comment.end - comment.start) + text.slice(comment.end);
+  }
+  return text;
+}
+
+// Rule 153: array-join-in-push-loop (Prettier #18342)
+function printDocBad(commands) {
+  let out = [];
+  const cursors = [];
+  for (const cmd of commands) {
+    if (cmd.type === "cursor") {
+      const text = out.join("");
+      out = [text];
+      cursors.push(text.length);
+    } else {
+      out.push(cmd.value);
+    }
+  }
+  return { formatted: out.join(""), cursors };
+}
+
+// Rule 154: slice-trim-ends-starts-check (Prettier #18774)
+function isBetweenParensBad(text, comment) {
+  return (
+    text.slice(0, comment.start).trimEnd().endsWith("(") &&
+    text.slice(comment.end).trimStart().startsWith(")")
+  );
+}
+
+// Rule 155: map-then-reduce-string-concat (Prettier #17972)
+function buildCssTemplateBad(quasis) {
+  return quasis
+    .map((q) => q.value.raw)
+    .reduce((prev, curr, idx) => (idx === 0 ? curr : prev + "@placeholder-" + idx + curr), "");
+}
+
+// Rule 156: split-length-presence-check
+function hasMultipleLinesBad(text) {
+  return text.split("\\n").length > 1;
+}
+
+module.exports = {
+  stripCommentsBad,
+  printDocBad,
+  isBetweenParensBad,
+  buildCssTemplateBad,
+  hasMultipleLinesBad,
+};
+`,
+      "src/prettier-good.js": `
+// Rule 152 fixed: moving-cursor chunk accumulation
+function stripCommentsGood(text, comments) {
+  if (comments.length === 0) return text;
+  let result = "";
+  let prevEnd = 0;
+  for (const comment of comments) {
+    result += text.slice(prevEnd, comment.start) + " ".repeat(comment.end - comment.start);
+    prevEnd = comment.end;
+  }
+  return result + text.slice(prevEnd);
+}
+
+// Rule 153 fixed: direct string accumulation + chunk-flush reset (arr = [] / arr.length = 0)
+function printDocGood(commands, rows) {
+  let output = "";
+  const cursors = [];
+  for (const cmd of commands) {
+    if (cmd.type === "cursor") {
+      cursors.push(output.length);
+    } else {
+      output += cmd.value;
+    }
+  }
+  const batches = [];
+  let lines = [];
+  for (const row of rows) {
+    if (lines.length >= 50) {
+      batches.push(lines.join("\\n"));
+      lines = [];
+    }
+    lines.push(row);
+  }
+  return { output, cursors, batches };
+}
+
+// Rule 154 fixed: charCodeAt scan + tiny fixed-width slice
+function isBetweenParensGood(text, comment) {
+  let i = comment.start - 1;
+  while (i >= 0 && text.charCodeAt(i) === 32) i--;
+  let j = comment.end;
+  while (j < text.length && text.charCodeAt(j) === 32) j++;
+  const fixedCheck = text.slice(0, 4).trimEnd().endsWith("(");
+  return text.charCodeAt(i) === 40 && text.charCodeAt(j) === 41 && !fixedCheck;
+}
+
+// Rule 155 fixed: single for loop
+function buildCssTemplateGood(quasis) {
+  let text = "";
+  for (let i = 0; i < quasis.length; i++) {
+    if (i > 0) text += "@placeholder-" + i;
+    text += quasis[i].value.raw;
+  }
+  return text;
+}
+
+// Rule 156 fixed: includes() and non-presence count (> 3)
+function hasMultipleLinesGood(text) {
+  return text.includes("\\n") && text.split("\\n").length > 3;
+}
+
+module.exports = {
+  stripCommentsGood,
+  printDocGood,
+  isBetweenParensGood,
+  buildCssTemplateGood,
+  hasMultipleLinesGood,
+};
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("prettier-bad.js"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("prettier-good.js"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("string-splice-rewrite-in-loop"), true);
+      assert.equal(rules.has("array-join-in-push-loop"), true);
+      assert.equal(rules.has("slice-trim-ends-starts-check"), true);
+      assert.equal(rules.has("map-then-reduce-string-concat"), true);
+      assert.equal(rules.has("split-length-presence-check"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

@@ -14080,6 +14080,537 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanLinearProbe(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 152: string-splice-rewrite-in-loop (Prettier #20322)
+  // Flags `text = text.slice(0, start) + ... + text.slice(end)` (or `.substring`
+  // / template literal) inside a loop on a string declared outside the loop,
+  // which copies the entire string on every iteration (O(K * L)).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".slice(") || sourceText.includes(".substring(")) {
+    const unwrapParens147 = (expr) => {
+      let cur = expr;
+      while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      return cur;
+    };
+    const isZeroNum147 = (expr) => {
+      const e = unwrapParens147(expr);
+      return Boolean(e && ts.isNumericLiteral(e) && Number(e.text) === 0);
+    };
+    const collectBound147 = (nameNode, set) => {
+      if (!nameNode) return;
+      if (ts.isIdentifier(nameNode)) {
+        set.add(nameNode.text);
+      } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+        for (const el of nameNode.elements) {
+          if (ts.isBindingElement(el)) collectBound147(el.name, set);
+        }
+      }
+    };
+    const hasPrefixAndSuffixSlice = (rhs, varName) => {
+      let hasPrefix = false;
+      let hasSuffix = false;
+      const walk = (n) => {
+        if (!n || (hasPrefix && hasSuffix)) return;
+        if (ts.isFunctionLike(n)) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          (n.expression.name.text === "slice" || n.expression.name.text === "substring") &&
+          ts.isIdentifier(n.expression.expression) &&
+          n.expression.expression.text === varName
+        ) {
+          if (n.arguments.length === 2 && isZeroNum147(n.arguments[0])) {
+            hasPrefix = true;
+          } else if (n.arguments.length === 1) {
+            hasSuffix = true;
+          }
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(rhs);
+      return hasPrefix && hasSuffix;
+    };
+    const isFollowedByExit147 = (assignNode) => {
+      let cur = assignNode;
+      while (cur && !ts.isExpressionStatement(cur)) cur = cur.parent;
+      if (!cur || !cur.parent || !ts.isBlock(cur.parent)) return false;
+      const stmts = cur.parent.statements;
+      const idx = stmts.indexOf(cur);
+      if (idx < 0 || idx + 1 >= stmts.length) return false;
+      const next = stmts[idx + 1];
+      return ts.isReturnStatement(next) || ts.isBreakStatement(next) || ts.isThrowStatement(next);
+    };
+    const scanStringSpliceRewrite = (node, loopDepth, loopLocals) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      const nextDepth = isLoop ? loopDepth + 1 : loopDepth;
+      let nextLocals = loopLocals;
+      if (isLoop) {
+        nextLocals = new Set(loopLocals);
+        if (
+          (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) collectBound147(d.name, nextLocals);
+        } else if (
+          ts.isForStatement(node) &&
+          node.initializer &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) collectBound147(d.name, nextLocals);
+        }
+        if (node.statement && ts.isBlock(node.statement)) {
+          for (const st of node.statement.statements) {
+            if (ts.isVariableStatement(st)) {
+              for (const d of st.declarationList.declarations) collectBound147(d.name, nextLocals);
+            }
+          }
+        }
+      }
+
+      if (
+        loopDepth > 0 &&
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(node.left) &&
+        !nextLocals.has(node.left.text)
+      ) {
+        const rhs = unwrapParens147(node.right);
+        const isConcatOrTemplate =
+          rhs &&
+          ((ts.isBinaryExpression(rhs) && rhs.operatorToken.kind === ts.SyntaxKind.PlusToken) ||
+            ts.isTemplateExpression(rhs));
+        if (
+          isConcatOrTemplate &&
+          hasPrefixAndSuffixSlice(rhs, node.left.text) &&
+          !isFollowedByExit147(node)
+        ) {
+          push(
+            "string-splice-rewrite-in-loop",
+            "high",
+            node,
+            `\`${node.left.text} = ${node.left.text}.slice(0, ...) + ... + ${node.left.text}.slice(...)\` copies the full string on every loop iteration, causing O(K * L) work.`,
+            "Accumulate segments with a moving cursor (`result += text.slice(prevEnd, start) + replacement; prevEnd = end`) and append `text.slice(prevEnd)` once after the loop.",
+          );
+        }
+      }
+
+      if (ts.isFunctionLike(node)) {
+        ts.forEachChild(node, (c) => scanStringSpliceRewrite(c, 0, new Set()));
+      } else {
+        ts.forEachChild(node, (c) => scanStringSpliceRewrite(c, nextDepth, nextLocals));
+      }
+    };
+    scanStringSpliceRewrite(sf, 0, new Set());
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 153: array-join-in-push-loop (Prettier #18342)
+  // Flags `arr.join(...)` inside a loop on an array declared outside the loop
+  // that also receives `.push(...)` / `.unshift(...)` in the same loop (outside
+  // exit branches), causing O(N^2) repeated flattening of accumulated chunks.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes(".join(") &&
+    (sourceText.includes(".push(") || sourceText.includes(".unshift("))
+  ) {
+    const collectBound148 = (nameNode, set) => {
+      if (!nameNode) return;
+      if (ts.isIdentifier(nameNode)) {
+        set.add(nameNode.text);
+      } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+        for (const el of nameNode.elements) {
+          if (ts.isBindingElement(el)) collectBound148(el.name, set);
+        }
+      }
+    };
+    const isInExitOrResetBranch148 = (callNode, loopNode, recv) => {
+      // If `const text = arr.join(...)`, track `text` so `arr = [text]` is NOT treated as a fresh reset.
+      let joinVarName = null;
+      if (
+        callNode.parent &&
+        ts.isVariableDeclaration(callNode.parent) &&
+        ts.isIdentifier(callNode.parent.name)
+      ) {
+        joinVarName = callNode.parent.name.text;
+      }
+      const refsJoinedResult = (expr) => {
+        let found = false;
+        const walk = (n) => {
+          if (!n || found) return;
+          if (n === callNode) {
+            found = true;
+            return;
+          }
+          if (joinVarName && ts.isIdentifier(n) && n.text === joinVarName) {
+            found = true;
+            return;
+          }
+          ts.forEachChild(n, walk);
+        };
+        walk(expr);
+        return found;
+      };
+      const hasFreshReset = (blockNode) => {
+        let found = false;
+        const walk = (n) => {
+          if (!n || found || ts.isFunctionLike(n)) return;
+          if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+            // `arr = []` or `arr = [freshItem]` (not referencing the joined string)
+            if (
+              ts.isIdentifier(n.left) &&
+              n.left.text === recv &&
+              ts.isArrayLiteralExpression(n.right) &&
+              !refsJoinedResult(n.right)
+            ) {
+              found = true;
+              return;
+            }
+            // `arr.length = 0`
+            if (
+              ts.isPropertyAccessExpression(n.left) &&
+              ts.isIdentifier(n.left.expression) &&
+              n.left.expression.text === recv &&
+              n.left.name.text === "length" &&
+              ts.isNumericLiteral(n.right) &&
+              Number(n.right.text) === 0
+            ) {
+              found = true;
+              return;
+            }
+          }
+          // `arr.splice(0)` or `arr.splice(0, arr.length)`
+          if (
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            ts.isIdentifier(n.expression.expression) &&
+            n.expression.expression.text === recv &&
+            n.expression.name.text === "splice" &&
+            n.arguments.length >= 1 &&
+            ts.isNumericLiteral(n.arguments[0]) &&
+            Number(n.arguments[0].text) === 0 &&
+            (n.arguments.length === 1 ||
+              (n.arguments.length === 2 &&
+                ts.isPropertyAccessExpression(n.arguments[1]) &&
+                n.arguments[1].name.text === "length"))
+          ) {
+            found = true;
+            return;
+          }
+          ts.forEachChild(n, walk);
+        };
+        walk(blockNode);
+        return found;
+      };
+      if (hasFreshReset(loopNode.statement)) {
+        return true;
+      }
+      let cur = callNode;
+      while (cur && cur !== loopNode) {
+        if (ts.isReturnStatement(cur) || ts.isThrowStatement(cur) || ts.isBreakStatement(cur)) {
+          return true;
+        }
+        if (ts.isBlock(cur) && cur.statements.length > 0) {
+          const last = cur.statements[cur.statements.length - 1];
+          if (
+            ts.isReturnStatement(last) ||
+            ts.isThrowStatement(last) ||
+            ts.isBreakStatement(last)
+          ) {
+            return true;
+          }
+          if (hasFreshReset(cur)) {
+            return true;
+          }
+        }
+        cur = cur.parent;
+      }
+      return false;
+    };
+    const scanArrayJoinInPushLoop = (node, outerLocals) => {
+      const isLoop =
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
+      if (isLoop) {
+        const bodyLocals = new Set(outerLocals);
+        if (
+          (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) collectBound148(d.name, bodyLocals);
+        } else if (
+          ts.isForStatement(node) &&
+          node.initializer &&
+          ts.isVariableDeclarationList(node.initializer)
+        ) {
+          for (const d of node.initializer.declarations) collectBound148(d.name, bodyLocals);
+        }
+        const pushedNames = new Set();
+        const joinCalls = [];
+        const declaredInBody = new Set();
+        const inspectBody = (c) => {
+          if (!c) return;
+          if (ts.isFunctionLike(c)) return;
+          if (ts.isVariableDeclaration(c)) {
+            collectBound148(c.name, declaredInBody);
+          }
+          if (
+            ts.isCallExpression(c) &&
+            ts.isPropertyAccessExpression(c.expression) &&
+            ts.isIdentifier(c.expression.expression)
+          ) {
+            const recv = c.expression.expression.text;
+            const meth = c.expression.name.text;
+            if (meth === "push" || meth === "unshift") {
+              pushedNames.add(recv);
+            } else if (meth === "join") {
+              joinCalls.push({ node: c, recv });
+            }
+          }
+          ts.forEachChild(c, inspectBody);
+        };
+        inspectBody(node.statement);
+        for (const { node: joinNode, recv } of joinCalls) {
+          if (
+            pushedNames.has(recv) &&
+            !declaredInBody.has(recv) &&
+            !bodyLocals.has(recv) &&
+            !isInExitOrResetBranch148(joinNode, node, recv)
+          ) {
+            push(
+              "array-join-in-push-loop",
+              "high",
+              joinNode,
+              `\`${recv}.join(...)\` inside a loop that pushes to \`${recv}\` repeatedly flattens all accumulated chunks, degrading O(N) output building to O(N^2).`,
+              `Accumulate directly into a string (\`output += chunk\`) or track \`totalLength\` incrementally instead of calling \`${recv}.join(...)\` inside the loop.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, (c) => scanArrayJoinInPushLoop(c, outerLocals));
+    };
+    scanArrayJoinInPushLoop(sf, new Set());
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 154: slice-trim-ends-starts-check (Prettier #18774)
+  // Flags `text.slice(0, dynamicEnd).trimEnd().endsWith(...)` or
+  // `text.slice(dynamicStart).trimStart().startsWith(...)` (also `.substring`/`.trim`),
+  // which allocates two up-to-O(L) substrings just to inspect adjacent characters.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes(".endsWith(") || sourceText.includes(".startsWith(")) &&
+    (sourceText.includes(".trimEnd(") ||
+      sourceText.includes(".trimStart(") ||
+      sourceText.includes(".trim(")) &&
+    (sourceText.includes(".slice(") || sourceText.includes(".substring("))
+  ) {
+    const unwrapParens149 = (expr) => {
+      let cur = expr;
+      while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      return cur;
+    };
+    const isSmallConstNum149 = (expr) => {
+      const e = unwrapParens149(expr);
+      return Boolean(e && ts.isNumericLiteral(e));
+    };
+    const isZeroNum149 = (expr) => {
+      const e = unwrapParens149(expr);
+      return Boolean(e && ts.isNumericLiteral(e) && Number(e.text) === 0);
+    };
+    const scanSliceTrimCheck = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "endsWith" || node.expression.name.text === "startsWith")
+      ) {
+        const trimCall = unwrapParens149(node.expression.expression);
+        if (
+          trimCall &&
+          ts.isCallExpression(trimCall) &&
+          ts.isPropertyAccessExpression(trimCall.expression) &&
+          (trimCall.expression.name.text === "trimEnd" ||
+            trimCall.expression.name.text === "trimStart" ||
+            trimCall.expression.name.text === "trim")
+        ) {
+          const sliceCall = unwrapParens149(trimCall.expression.expression);
+          if (
+            sliceCall &&
+            ts.isCallExpression(sliceCall) &&
+            ts.isPropertyAccessExpression(sliceCall.expression) &&
+            (sliceCall.expression.name.text === "slice" ||
+              sliceCall.expression.name.text === "substring")
+          ) {
+            const isDynamicPrefix =
+              sliceCall.arguments.length === 2 &&
+              isZeroNum149(sliceCall.arguments[0]) &&
+              !isSmallConstNum149(sliceCall.arguments[1]);
+            const isDynamicSuffix =
+              sliceCall.arguments.length === 1 && !isSmallConstNum149(sliceCall.arguments[0]);
+            if (isDynamicPrefix || isDynamicSuffix) {
+              push(
+                "slice-trim-ends-starts-check",
+                "high",
+                node,
+                `\`${sliceCall.getText(sf)}.${trimCall.expression.name.text}().${node.expression.name.text}(...)\` allocates two O(L) substrings just to check adjacent non-whitespace characters.`,
+                "Scan backwards/forwards from the offset with `charCodeAt` skipping whitespace and compare at that index with zero substring allocations.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanSliceTrimCheck);
+    };
+    scanSliceTrimCheck(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 155: map-then-reduce-string-concat (Prettier #17972)
+  // Flags `arr.map(...).reduce((acc, item, ...) => ..., "")` where an
+  // intermediate mapped array is allocated solely to concatenate a string.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".map(") && sourceText.includes(".reduce(")) {
+    const unwrapParens150 = (expr) => {
+      let cur = expr;
+      while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      return cur;
+    };
+    const scanMapReduceString = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "reduce" &&
+        node.arguments.length === 2
+      ) {
+        const initArg = unwrapParens150(node.arguments[1]);
+        const isStringInit =
+          initArg && (ts.isStringLiteral(initArg) || ts.isNoSubstitutionTemplateLiteral(initArg));
+        const mapCall = unwrapParens150(node.expression.expression);
+        if (
+          isStringInit &&
+          mapCall &&
+          ts.isCallExpression(mapCall) &&
+          ts.isPropertyAccessExpression(mapCall.expression) &&
+          mapCall.expression.name.text === "map" &&
+          mapCall.arguments.length >= 1
+        ) {
+          push(
+            "map-then-reduce-string-concat",
+            "medium",
+            node,
+            '`arr.map(...).reduce(..., "")` allocates an intermediate array and runs two closure chains just to concatenate a string.',
+            'Accumulate directly into `let result = ""` in a single `for` loop (or use `.join(...)` when joining with a constant separator).',
+          );
+        }
+      }
+      ts.forEachChild(node, scanMapReduceString);
+    };
+    scanMapReduceString(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 156: split-length-presence-check (Prettier string/formatter pattern)
+  // Flags `str.split(nonEmptyLiteral).length > 1` / `>= 2` / `=== 1` / `!== 1` /
+  // `< 2`, which allocates an O(N) array of substrings just to test `str.includes(sep)`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".split(") && sourceText.includes(".length")) {
+    const unwrapParens151 = (expr) => {
+      let cur = expr;
+      while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+      return cur;
+    };
+    const isSplitLengthOnLiteral = (expr) => {
+      const e = unwrapParens151(expr);
+      if (!e || !ts.isPropertyAccessExpression(e) || e.name.text !== "length") return null;
+      const call = unwrapParens151(e.expression);
+      if (
+        !call ||
+        !ts.isCallExpression(call) ||
+        !ts.isPropertyAccessExpression(call.expression) ||
+        call.expression.name.text !== "split" ||
+        call.arguments.length !== 1
+      ) {
+        return null;
+      }
+      const sep = unwrapParens151(call.arguments[0]);
+      if (
+        sep &&
+        (ts.isStringLiteral(sep) || ts.isNoSubstitutionTemplateLiteral(sep)) &&
+        sep.text.length >= 1
+      ) {
+        return { call, sepText: sep.text };
+      }
+      return null;
+    };
+    const getNumericVal151 = (expr) => {
+      const e = unwrapParens151(expr);
+      if (e && ts.isNumericLiteral(e)) return Number(e.text);
+      return null;
+    };
+    const scanSplitLengthPresence = (node) => {
+      if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind;
+        const leftSplit = isSplitLengthOnLiteral(node.left);
+        const rightNum = getNumericVal151(node.right);
+        const rightSplit = !leftSplit ? isSplitLengthOnLiteral(node.right) : null;
+        const leftNum = rightSplit ? getNumericVal151(node.left) : null;
+
+        let matched = false;
+        let info = null;
+        if (leftSplit && rightNum !== null) {
+          if (
+            (rightNum === 1 &&
+              (op === ts.SyntaxKind.GreaterThanToken ||
+                op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                op === ts.SyntaxKind.EqualsEqualsToken ||
+                op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+                op === ts.SyntaxKind.ExclamationEqualsToken ||
+                op === ts.SyntaxKind.LessThanEqualsToken)) ||
+            (rightNum === 2 &&
+              (op === ts.SyntaxKind.GreaterThanEqualsToken || op === ts.SyntaxKind.LessThanToken))
+          ) {
+            matched = true;
+            info = leftSplit;
+          }
+        } else if (rightSplit && leftNum !== null) {
+          if (
+            (leftNum === 1 &&
+              (op === ts.SyntaxKind.LessThanToken ||
+                op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                op === ts.SyntaxKind.EqualsEqualsToken ||
+                op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+                op === ts.SyntaxKind.ExclamationEqualsToken ||
+                op === ts.SyntaxKind.GreaterThanEqualsToken)) ||
+            (leftNum === 2 &&
+              (op === ts.SyntaxKind.LessThanEqualsToken || op === ts.SyntaxKind.GreaterThanToken))
+          ) {
+            matched = true;
+            info = rightSplit;
+          }
+        }
+        if (matched && info) {
+          push(
+            "split-length-presence-check",
+            "medium",
+            node,
+            `\`${node.getText(sf)}\` allocates an array of every split substring just to check whether ${JSON.stringify(info.sepText)} occurs in the string.`,
+            `Use \`includes(${JSON.stringify(info.sepText)})\` (or \`!includes(${JSON.stringify(info.sepText)})\`) for O(1) allocation and early exit on the first match.`,
+          );
+        }
+      }
+      ts.forEachChild(node, scanSplitLengthPresence);
+    };
+    scanSplitLengthPresence(sf);
+  }
+
   return findings;
 }
 
