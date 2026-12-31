@@ -958,6 +958,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
                 CheckModernDotNetObjectCreation(node, simpleType);
                 CheckStreamingObjectCreation(node, simpleType);
                 CheckCollectionsAndProtocolObjectCreation(node, simpleType);
+                CheckMilestone200ObjectCreation(node, simpleType);
             }
         }
 
@@ -1177,6 +1178,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckMvvmAndIoInvocation(node, ma, methodName);
             // Wave 19 Dictionary TryAdd, HttpClient Streaming, Non-Generic Collections, LINQ Chains & Substring Span Rules (169–176)
             CheckCollectionsAndProtocolInvocation(node, ma, methodName);
+            // Wave 20 Milestone 200 Rules: Blazor DotNetObjectReference, ValueTask.AsTask, LINQ Single/Last/Reverse/Distinct, Writers & Streams (177–189)
+            CheckMilestone200Invocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

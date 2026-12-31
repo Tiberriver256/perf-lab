@@ -688,6 +688,134 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor RegexIsMatchPlainLiteral = new(
+        id: "PLAB085",
+        title: "Use string.Contains instead of Regex.IsMatch with a plain literal pattern",
+        messageFormat: "Regex.IsMatch with a plain literal pattern invokes the regex engine; use string.Contains with StringComparison instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ValueTaskAsTaskInLoop = new(
+        id: "PLAB086",
+        title: "Avoid ValueTask.AsTask() inside a loop",
+        messageFormat: "Calling ValueTask.AsTask() inside a loop allocates a Task wrapper per iteration; await the ValueTask directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor LinqCountPredicateInLoop = new(
+        id: "PLAB087",
+        title: "Avoid LINQ Count(predicate) inside a loop",
+        messageFormat: "Calling Enumerable.Count(predicate) inside a loop scans the full collection per iteration; pre-aggregate counts into a Dictionary",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor LinqLastPredicateInLoop = new(
+        id: "PLAB088",
+        title: "Avoid LINQ Last(predicate) inside a loop",
+        messageFormat: "Calling Enumerable.{0}(predicate) inside a loop scans O(N) per iteration; pre-index into a Dictionary or iterate backward",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor EncodingNewInLoop = new(
+        id: "PLAB089",
+        title: "Avoid allocating Encoding instances inside a loop",
+        messageFormat: "Allocating new {0}() inside a loop repeats encoding construction per iteration; reuse Encoding.UTF8 or a static readonly instance",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor OrderByThenReverse = new(
+        id: "PLAB090",
+        title: "Use OrderByDescending instead of OrderBy().Reverse()",
+        messageFormat: "Calling {0}().Reverse() sorts and buffers the entire sequence a second time; use the opposite sort direction directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor DistinctThenAny = new(
+        id: "PLAB091",
+        title: "Avoid Enumerable.Distinct() before Any()",
+        messageFormat: "Calling Distinct().Any() builds a hash set solely to test non-emptiness; call Any() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ToArrayThenAsSpan = new(
+        id: "PLAB092",
+        title: "Avoid ToArray().AsSpan() buffer copy",
+        messageFormat: "Calling ToArray().AsSpan() allocates a full heap array copy solely to create a Span; use CollectionsMarshal.AsSpan or Memory.Span",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StreamReadOrWriteByteInLoop = new(
+        id: "PLAB093",
+        title: "Avoid Stream.ReadByte or Stream.WriteByte inside a loop",
+        messageFormat: "Calling Stream.{0}() inside a loop dispatches per byte; buffer reads and writes using a Span<byte> or byte[]",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TaskWhenAllSingleTask = new(
+        id: "PLAB094",
+        title: "Avoid Task.WhenAll with a single-element array",
+        messageFormat: "Task.WhenAll with a single-element array allocates both the array and a WhenAllPromise wrapper; await the single task directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor XmlOrJsonWriterInLoop = new(
+        id: "PLAB095",
+        title: "Avoid allocating XmlWriter or Utf8JsonWriter inside a loop",
+        messageFormat: "Allocating {0} inside a loop creates writer buffers on every iteration; reuse a single writer outside the loop",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StringJoinSingleCharInLoop = new(
+        id: "PLAB096",
+        title: "Use char overload of string.Join inside a loop",
+        messageFormat: "Calling string.Join with a single-character string separator inside a loop misses the faster char overload; use a char literal",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StreamFlushInLoop = new(
+        id: "PLAB097",
+        title: "Avoid unconditional Stream or TextWriter Flush inside a loop",
+        messageFormat: "Unconditional {0}() on a buffered stream or writer inside a loop defeats buffering; flush once after the loop",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor DictionaryKeysThenIndexerLoop = new(
+        id: "PLAB098",
+        title: "Iterate Dictionary directly instead of foreach over Keys with indexer lookup",
+        messageFormat: "Iterating over Dictionary.Keys and indexing back into the dictionary performs a redundant hash lookup per entry; iterate KeyValuePair entries directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor TakeOneThenFirst = new(
+        id: "PLAB099",
+        title: "Avoid redundant Enumerable.Take(1) before First or FirstOrDefault",
+        messageFormat: "Calling Take(1).{0}() allocates a needless Take iterator; call {0}() directly",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ArrayEmptyViaNewZero = new(
+        id: "PLAB100",
+        title: "Use Array.Empty<T>() instead of allocating a zero-length array",
+        messageFormat: "Allocating a zero-length array via new T[0] allocates a new object on the heap; use cached Array.Empty<T>() instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -772,7 +900,23 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         ChainedSelectInline,
         TaskFactoryStartNewAsync,
         FileReadAllTextSplitLines,
-        SubstringBeforeStartsWithOrContains);
+        SubstringBeforeStartsWithOrContains,
+        RegexIsMatchPlainLiteral,
+        ValueTaskAsTaskInLoop,
+        LinqCountPredicateInLoop,
+        LinqLastPredicateInLoop,
+        EncodingNewInLoop,
+        OrderByThenReverse,
+        DistinctThenAny,
+        ToArrayThenAsSpan,
+        StreamReadOrWriteByteInLoop,
+        TaskWhenAllSingleTask,
+        XmlOrJsonWriterInLoop,
+        StringJoinSingleCharInLoop,
+        StreamFlushInLoop,
+        DictionaryKeysThenIndexerLoop,
+        TakeOneThenFirst,
+        ArrayEmptyViaNewZero);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -824,13 +968,24 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 DirectoryType: c.GetTypeByMetadataName("System.IO.Directory"),
                 ArrayListType: c.GetTypeByMetadataName("System.Collections.ArrayList"),
                 HashtableType: c.GetTypeByMetadataName("System.Collections.Hashtable"),
-                TaskFactoryType: c.GetTypeByMetadataName("System.Threading.Tasks.TaskFactory"));
+                TaskFactoryType: c.GetTypeByMetadataName("System.Threading.Tasks.TaskFactory"),
+                ValueTaskType: c.GetTypeByMetadataName("System.Threading.Tasks.ValueTask"),
+                ValueTaskGeneric: c.GetTypeByMetadataName("System.Threading.Tasks.ValueTask`1"),
+                XmlWriterType: c.GetTypeByMetadataName("System.Xml.XmlWriter"),
+                Utf8JsonWriterType: c.GetTypeByMetadataName("System.Text.Json.Utf8JsonWriter"),
+                TextWriterType: c.GetTypeByMetadataName("System.IO.TextWriter"),
+                StringWriterType: c.GetTypeByMetadataName("System.IO.StringWriter"),
+                MemoryExtensionsType: c.GetTypeByMetadataName("System.MemoryExtensions"),
+                MemoryGeneric: c.GetTypeByMetadataName("System.Memory`1"),
+                ReadOnlyMemoryGeneric: c.GetTypeByMetadataName("System.ReadOnlyMemory`1"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeInvocation(ctx, symbols), OperationKind.Invocation);
             compilationCtx.RegisterOperationAction(ctx => AnalyzePropertyReference(ctx, symbols), OperationKind.PropertyReference);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeConditional(ctx, symbols), OperationKind.Conditional);
+            compilationCtx.RegisterOperationAction(ctx => AnalyzeLoop(ctx, symbols), OperationKind.Loop);
+            compilationCtx.RegisterOperationAction(ctx => AnalyzeArrayCreation(ctx), OperationKind.ArrayCreation);
             compilationCtx.RegisterSymbolAction(ctx => AnalyzeMethodSymbol(ctx, symbols), SymbolKind.Method);
         });
     }
@@ -877,7 +1032,16 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? DirectoryType,
         INamedTypeSymbol? ArrayListType,
         INamedTypeSymbol? HashtableType,
-        INamedTypeSymbol? TaskFactoryType)
+        INamedTypeSymbol? TaskFactoryType,
+        INamedTypeSymbol? ValueTaskType,
+        INamedTypeSymbol? ValueTaskGeneric,
+        INamedTypeSymbol? XmlWriterType,
+        INamedTypeSymbol? Utf8JsonWriterType,
+        INamedTypeSymbol? TextWriterType,
+        INamedTypeSymbol? StringWriterType,
+        INamedTypeSymbol? MemoryExtensionsType,
+        INamedTypeSymbol? MemoryGeneric,
+        INamedTypeSymbol? ReadOnlyMemoryGeneric)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -921,6 +1085,15 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? ArrayListType { get; } = ArrayListType;
         public INamedTypeSymbol? HashtableType { get; } = HashtableType;
         public INamedTypeSymbol? TaskFactoryType { get; } = TaskFactoryType;
+        public INamedTypeSymbol? ValueTaskType { get; } = ValueTaskType;
+        public INamedTypeSymbol? ValueTaskGeneric { get; } = ValueTaskGeneric;
+        public INamedTypeSymbol? XmlWriterType { get; } = XmlWriterType;
+        public INamedTypeSymbol? Utf8JsonWriterType { get; } = Utf8JsonWriterType;
+        public INamedTypeSymbol? TextWriterType { get; } = TextWriterType;
+        public INamedTypeSymbol? StringWriterType { get; } = StringWriterType;
+        public INamedTypeSymbol? MemoryExtensionsType { get; } = MemoryExtensionsType;
+        public INamedTypeSymbol? MemoryGeneric { get; } = MemoryGeneric;
+        public INamedTypeSymbol? ReadOnlyMemoryGeneric { get; } = ReadOnlyMemoryGeneric;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -1085,6 +1258,23 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             || SymbolEqualityComparer.Default.Equals(type, s.HashtableType))
         {
             ctx.ReportDiagnostic(Diagnostic.Create(NonGenericCollectionAlloc, creation.Syntax.GetLocation(), type.Name));
+            return;
+        }
+
+        // PLAB089: new UTF8Encoding / ASCIIEncoding / UnicodeEncoding inside a loop
+        if (IsInsideLoop(creation)
+            && DerivesFrom(type, s.Encoding)
+            && type.Name is "UTF8Encoding" or "ASCIIEncoding" or "UnicodeEncoding" or "UTF32Encoding")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(EncodingNewInLoop, creation.Syntax.GetLocation(), type.Name));
+            return;
+        }
+
+        // PLAB095: new Utf8JsonWriter(...) inside a loop
+        if (IsInsideLoop(creation)
+            && SymbolEqualityComparer.Default.Equals(type, s.Utf8JsonWriterType))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(XmlOrJsonWriterInLoop, creation.Syntax.GetLocation(), "Utf8JsonWriter"));
         }
     }
 
@@ -2053,6 +2243,213 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && subStrInv.TargetMethod.Name == "Substring")
         {
             ctx.ReportDiagnostic(Diagnostic.Create(SubstringBeforeStartsWithOrContains, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB085: Regex.IsMatch(input, "plainLiteral")
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Regex)
+            && method.IsStatic
+            && method.Name == "IsMatch"
+            && inv.Arguments.Length == 2
+            && inv.Arguments[1].Value.ConstantValue is { HasValue: true, Value: string isMatchPattern }
+            && IsPlainLiteralPattern(isMatchPattern))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(RegexIsMatchPlainLiteral, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB086: ValueTask.AsTask() inside a loop (exempting concurrent fan-out tasks.Add(vt.AsTask()))
+        if (method.Name == "AsTask"
+            && inv.Arguments.Length == 0
+            && IsInsideLoop(inv)
+            && (SymbolEqualityComparer.Default.Equals(containingType, s.ValueTaskType)
+                || SymbolEqualityComparer.Default.Equals(containingType.OriginalDefinition, s.ValueTaskGeneric))
+            && inv.Parent is not IArgumentOperation { Parent: IInvocationOperation { TargetMethod.Name: "Add" or "Enqueue" } })
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ValueTaskAsTaskInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB087: Enumerable.Count(pred) inside a loop
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "Count"
+            && inv.Arguments.Length == 2
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(LinqCountPredicateInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB088: Enumerable.Last(pred) / LastOrDefault(pred) inside a loop
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "Last" or "LastOrDefault"
+            && inv.Arguments.Length == 2
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(LinqLastPredicateInLoop, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB090: OrderBy(...).Reverse() / OrderByDescending(...).Reverse()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "Reverse"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation prevOrderRevInv
+            && SymbolEqualityComparer.Default.Equals(prevOrderRevInv.TargetMethod.ContainingType, s.Enumerable)
+            && prevOrderRevInv.TargetMethod.Name is "OrderBy" or "OrderByDescending" or "Order" or "OrderDescending")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(OrderByThenReverse, inv.Syntax.GetLocation(), prevOrderRevInv.TargetMethod.Name));
+            return;
+        }
+
+        // PLAB091: Distinct().Any()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name == "Any"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation prevDistAnyInv
+            && SymbolEqualityComparer.Default.Equals(prevDistAnyInv.TargetMethod.ContainingType, s.Enumerable)
+            && prevDistAnyInv.TargetMethod.Name == "Distinct")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(DistinctThenAny, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB092: list.ToArray().AsSpan() / memory.ToArray().AsSpan() / ms.ToArray().AsSpan()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.MemoryExtensionsType)
+            && method.Name == "AsSpan"
+            && inv.Arguments.Length >= 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation toArrSpanInv
+            && toArrSpanInv.TargetMethod.Name == "ToArray"
+            && toArrSpanInv.Instance?.Type is INamedTypeSymbol arrSrcType
+            && (SymbolEqualityComparer.Default.Equals(arrSrcType.OriginalDefinition, s.ListGeneric)
+                || SymbolEqualityComparer.Default.Equals(arrSrcType.OriginalDefinition, s.MemoryGeneric)
+                || SymbolEqualityComparer.Default.Equals(arrSrcType.OriginalDefinition, s.ReadOnlyMemoryGeneric)
+                || DerivesFrom(arrSrcType, s.MemoryStream)))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ToArrayThenAsSpan, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB093: Stream.ReadByte() / Stream.WriteByte(nonConst) inside a loop (excluding MemoryStream)
+        if (method.Name is "ReadByte" or "WriteByte"
+            && IsInsideLoop(inv)
+            && inv.Instance?.Type is INamedTypeSymbol byteStreamType
+            && DerivesFrom(byteStreamType, s.Stream)
+            && !DerivesFrom(byteStreamType, s.MemoryStream)
+            && !(method.Name == "WriteByte" && inv.Arguments.Length == 1 && inv.Arguments[0].Value.ConstantValue.HasValue))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StreamReadOrWriteByteInLoop, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB094: Task.WhenAll(new[] { singleTask })
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.TaskType)
+            && method.Name == "WhenAll"
+            && inv.Arguments.Length == 1
+            && IsSingleElementArrayOp(inv.Arguments[0].Value))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(TaskWhenAllSingleTask, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB095b: XmlWriter.Create(...) inside a loop
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.XmlWriterType)
+            && method.Name == "Create"
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(XmlOrJsonWriterInLoop, inv.Syntax.GetLocation(), "XmlWriter"));
+            return;
+        }
+
+        // PLAB096: string.Join(",", ...) with 1-char string separator inside a loop
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.IsStatic
+            && method.Name == "Join"
+            && inv.Arguments.Length >= 2
+            && IsInsideLoop(inv)
+            && inv.Arguments[0].Value.ConstantValue is { HasValue: true, Value: string joinSep }
+            && joinSep.Length == 1)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StringJoinSingleCharInLoop, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB097: Unconditional Stream/TextWriter Flush() or FlushAsync() inside a loop (excluding MemoryStream/StringWriter)
+        if (method.Name is "Flush" or "FlushAsync"
+            && IsInsideLoop(inv)
+            && inv.Instance?.Type is INamedTypeSymbol flushType
+            && ((DerivesFrom(flushType, s.Stream) && !DerivesFrom(flushType, s.MemoryStream))
+                || (DerivesFrom(flushType, s.TextWriterType) && !DerivesFrom(flushType, s.StringWriterType)))
+            && !IsInsideConditionalInLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(StreamFlushInLoop, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB099: Enumerable.Take(1).First()/FirstOrDefault()/Any()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "First" or "FirstOrDefault" or "Any"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation prevTakeInv
+            && SymbolEqualityComparer.Default.Equals(prevTakeInv.TargetMethod.ContainingType, s.Enumerable)
+            && prevTakeInv.TargetMethod.Name == "Take"
+            && prevTakeInv.Arguments.Length == 2
+            && prevTakeInv.Arguments[1].Value.ConstantValue is { HasValue: true, Value: 1 })
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(TakeOneThenFirst, inv.Syntax.GetLocation(), method.Name));
+        }
+    }
+
+    private static bool IsInsideConditionalInLoop(IOperation op)
+    {
+        for (var cur = op.Parent; cur != null; cur = cur.Parent)
+        {
+            if (cur is ILoopOperation) return false;
+            if (cur is IConditionalOperation or ISwitchOperation or ISwitchExpressionOperation) return true;
+        }
+        return false;
+    }
+
+    private static void AnalyzeLoop(OperationAnalysisContext ctx, WellKnownSymbols s)
+    {
+        // PLAB098: foreach (var key in dict.Keys) { ... dict[key] ... }
+        if (ctx.Operation is not IForEachLoopOperation foreachOp) return;
+        if (UnwrapConversion(foreachOp.Collection) is not IPropertyReferenceOperation { Property.Name: "Keys", Instance: { } dictExpr }) return;
+        if (dictExpr.Type is not INamedTypeSymbol dictType
+            || !SymbolEqualityComparer.Default.Equals(dictType.OriginalDefinition, s.DictGeneric))
+        {
+            return;
+        }
+
+        var keySymbol = foreachOp.LoopControlVariable is IVariableDeclaratorOperation loopVar
+            ? loopVar.Symbol
+            : foreachOp.Locals.Length > 0 ? foreachOp.Locals[0] : null;
+        if (keySymbol == null) return;
+        var dictText = dictExpr.Syntax.ToString();
+
+        foreach (var desc in foreachOp.Body.Descendants())
+        {
+            if (desc is IPropertyReferenceOperation { Property.IsIndexer: true, Instance: { } idxDict, Arguments.Length: 1 } propRef
+                && !(propRef.Parent is IAssignmentOperation assignOp && assignOp.Target == propRef)
+                && idxDict.Syntax.ToString() == dictText
+                && UnwrapConversion(propRef.Arguments[0].Value) is ILocalReferenceOperation localRef
+                && SymbolEqualityComparer.Default.Equals(localRef.Local, keySymbol))
+            {
+                ctx.ReportDiagnostic(Diagnostic.Create(DictionaryKeysThenIndexerLoop, foreachOp.Syntax.GetLocation()));
+                return;
+            }
+        }
+    }
+
+    private static void AnalyzeArrayCreation(OperationAnalysisContext ctx)
+    {
+        // PLAB100: new T[0] instead of Array.Empty<T>()
+        var arrOp = (IArrayCreationOperation)ctx.Operation;
+        if (arrOp.IsImplicit) return;
+        if (arrOp.DimensionSizes.Length != 1) return;
+        if (arrOp.DimensionSizes[0].ConstantValue is { HasValue: true, Value: 0 })
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ArrayEmptyViaNewZero, arrOp.Syntax.GetLocation()));
         }
     }
 

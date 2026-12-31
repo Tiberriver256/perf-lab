@@ -213,7 +213,22 @@ public static class RuleCatalog
         new("cs-file-readalltext-then-split-lines", "dotnet-roslyn", "streams", "high", "File.ReadAllText(path).Split('\\n') buffers full file + string[] instead of lazy File.ReadLines"),
         new("cs-string-substring-then-startswith", "dotnet-roslyn", "strings", "medium", "str.Substring(...).StartsWith/EndsWith/Contains allocates a throwaway substring instead of AsSpan()"),
 
-        // ECMA-335 IL bytecode rules (20)
+        // Wave 20 Milestone 200 rules: Blazor DotNetObjectReference, ValueTask.AsTask, LINQ Single/Last/Reverse/Distinct, Writers & Streams (13 -> 174 Roslyn AST, 200 total)
+        new("cs-blazor-dotnetobjectreference-without-dispose", "dotnet-roslyn", "blazor", "critical", "DotNetObjectReference.Create(...) without Dispose/using leaks JS interop handles and roots components"),
+        new("cs-regex-ismatch-plain-literal", "dotnet-roslyn", "regex", "medium", "Regex.IsMatch with plain literal pattern runs regex engine instead of SIMD string.Contains"),
+        new("cs-valuetask-astask-in-loop", "dotnet-roslyn", "async", "high", "ValueTask.AsTask() inside a loop allocates a Task wrapper per iteration"),
+        new("cs-linq-last-predicate-in-loop", "dotnet-roslyn", "linq", "high", "LINQ .Last(pred)/.LastOrDefault(pred) inside a loop scans O(N^2)"),
+        new("cs-linq-count-predicate-in-loop", "dotnet-roslyn", "linq", "high", "LINQ .Count(pred) inside a loop scans the full collection per iteration (O(N^2))"),
+        new("cs-string-join-single-char-in-loop", "dotnet-roslyn", "strings", "medium", "string.Join(\"x\", ...) in a loop misses the faster single-char separator overload"),
+        new("cs-xmlwriter-or-jsonwriter-in-loop", "dotnet-roslyn", "serialization", "high", "XmlWriter.Create() / new Utf8JsonWriter() inside a loop allocates writer buffers per iteration"),
+        new("cs-encoding-new-in-loop", "dotnet-roslyn", "allocations", "medium", "new UTF8Encoding()/ASCIIEncoding()/UnicodeEncoding() inside a loop allocates per iteration"),
+        new("cs-linq-orderby-then-reverse", "dotnet-roslyn", "linq", "high", ".OrderBy().Reverse() sorts and allocates a full reverse buffer instead of .OrderByDescending()"),
+        new("cs-linq-distinct-then-any", "dotnet-roslyn", "linq", "medium", ".Distinct().Any() allocates a hash set solely to test non-emptiness instead of .Any()"),
+        new("cs-linq-toarray-then-span", "dotnet-roslyn", "allocations", "medium", ".ToArray().AsSpan() allocates a heap copy solely to obtain a Span<T>"),
+        new("cs-stream-writebyte-in-loop", "dotnet-roslyn", "streams", "high", "stream.WriteByte() inside a loop dispatches per byte instead of buffered stream.Write(Span<byte>)"),
+        new("cs-task-whenall-single-task", "dotnet-roslyn", "async", "medium", "Task.WhenAll(new[] { task }) allocates an array and WhenAllPromise wrapper for a single task"),
+
+        // ECMA-335 IL bytecode rules (24)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
         new("il-boxed-enumerator-in-loop", "dotnet-il", "il-allocations", "high", "IL box of a value-type Enumerator inside a natural loop"),
         new("il-enum-hasflag-boxing", "dotnet-il", "il-allocations", "high", "IL box before Enum.HasFlag inside a natural loop"),
@@ -234,6 +249,10 @@ public static class RuleCatalog
         new("il-cultureinfo-newobj-in-loop", "dotnet-il", "il-strings", "medium", "IL newobj CultureInfo::.ctor inside a natural loop allocates and resolves culture tables per iteration"),
         new("il-stopwatch-startnew-in-loop", "dotnet-il", "il-allocations", "medium", "IL call Stopwatch::StartNew inside a natural loop allocates a Stopwatch per iteration"),
         new("il-string-replace-string-in-loop", "dotnet-il", "il-strings", "medium", "IL callvirt String::Replace(string, ...) inside a natural loop allocates intermediate strings per iteration"),
+        new("il-encoding-newobj-in-loop", "dotnet-il", "il-allocations", "medium", "IL newobj UTF8Encoding/ASCIIEncoding/UnicodeEncoding inside a natural loop allocates per iteration"),
+        new("il-valuetask-astask-in-loop", "dotnet-il", "il-async", "high", "IL call ValueTask::AsTask inside a natural loop allocates a Task wrapper per iteration"),
+        new("il-json-serializer-options-newobj", "dotnet-il", "il-serialization", "high", "IL newobj JsonSerializerOptions::.ctor inside a natural loop rebuilds reflection caches per iteration"),
+        new("il-stream-copyto-in-async-state-machine", "dotnet-il", "il-async", "high", "IL callvirt Stream::CopyTo inside an IAsyncStateMachine.MoveNext blocks a thread-pool worker"),
 
         // Compiled reflection + GC allocation scaling rules (2)
         new("dotnet-symbolic-superlinear-cpu", "dotnet-symbolic", "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),

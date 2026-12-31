@@ -16,16 +16,17 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(183, RuleCatalog.All.Count);
-        Assert.Equal(183, RuleCatalog.ById.Count);
-        Assert.Equal(161, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
-        Assert.Equal(20, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
+        Assert.Equal(200, RuleCatalog.All.Count);
+        Assert.Equal(200, RuleCatalog.ById.Count);
+        Assert.Equal(174, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(24, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
+        Assert.Equal(100, new PerfLabDiagnosticAnalyzer().SupportedDiagnostics.Length);
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(183, roundTrip!.Count);
+        Assert.Equal(200, roundTrip!.Count);
     }
 
     [Fact]
@@ -1087,6 +1088,136 @@ public class ArchitectureAndSemanticTests
                 var first = File.ReadLines(path).FirstOrDefault();
                 var has = text.AsSpan(1).StartsWith("ab", StringComparison.Ordinal);
                 return $"{list.Count}:{projected.Count()}:{first}:{has}";
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Wave20_PLAB085_Through_PLAB100()
+    {
+        var bad = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Text;
+        using System.Text.Json;
+        using System.Text.RegularExpressions;
+        using System.Threading.Tasks;
+        using System.Xml;
+
+        public class Wave20SemanticBad
+        {
+            public async Task<string> RunAsync(
+                List<int> list,
+                Dictionary<string, int> dict,
+                ValueTask<int> vt,
+                FileStream fs,
+                MemoryStream ms,
+                StreamWriter sw,
+                string[] items,
+                string text,
+                Task singleTask)
+            {
+                var plainHit = Regex.IsMatch(text, "hello");
+                int sum = 0;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    var t = vt.AsTask();
+                    var s1 = list.Count(x => x == i);
+                    var l1 = list.LastOrDefault(x => x == i);
+                    var enc = new UTF8Encoding(false);
+                    using var xw = XmlWriter.Create(ms);
+                    using var jw = new Utf8JsonWriter(ms);
+                    var j = string.Join(",", items);
+                    sw.Flush();
+                    fs.WriteByte((byte)i);
+                    sum += t.Id + s1 + l1 + enc.CodePage + j.Length;
+                }
+
+                foreach (var key in dict.Keys)
+                {
+                    sum += dict[key];
+                }
+
+                var rev = list.OrderBy(x => x).Reverse().ToList();
+                var anyDist = list.Distinct().Any();
+                var spanLen = list.ToArray().AsSpan().Length;
+                await Task.WhenAll(new[] { singleTask });
+                var one = list.Take(1).FirstOrDefault();
+                var empty = new int[0];
+
+                return $"{plainHit}:{sum}:{rev.Count}:{anyDist}:{spanLen}:{one}:{empty.Length}";
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        for (int n = 85; n <= 100; n++)
+        {
+            Assert.Contains($"PLAB{n:D3}", ids);
+        }
+
+        var good = """
+        using System;
+        using System.Collections.Generic;
+        using System.IO;
+        using System.Linq;
+        using System.Runtime.InteropServices;
+        using System.Text;
+        using System.Text.Json;
+        using System.Text.RegularExpressions;
+        using System.Threading.Tasks;
+        using System.Xml;
+
+        public class Wave20SemanticGood
+        {
+            public async Task<string> RunAsync(
+                List<int> list,
+                Dictionary<string, int> dict,
+                ValueTask<int> vt,
+                FileStream fs,
+                MemoryStream ms,
+                StreamWriter sw,
+                string[] items,
+                string text,
+                Task t1,
+                Task t2)
+            {
+                var regexHit = Regex.IsMatch(text, @"\d+");
+                var plainHit = text.Contains("hello", StringComparison.Ordinal);
+                using var xw = XmlWriter.Create(ms);
+                using var jw = new Utf8JsonWriter(ms);
+                int sum = 0;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    sum += await vt;
+                    var j = string.Join(',', items);
+                    if (i % 10 == 0) sw.Flush();
+                    ms.WriteByte((byte)i);
+                    sum += j.Length + Encoding.UTF8.CodePage;
+                }
+                sw.Flush();
+
+                foreach (var kv in dict)
+                {
+                    sum += kv.Value;
+                }
+
+                var desc = list.OrderByDescending(x => x).ToList();
+                var any = list.Any();
+                var spanLen = CollectionsMarshal.AsSpan(list).Length;
+                await fs.WriteAsync(new byte[] { 1, 2 });
+                await Task.WhenAll(new[] { t1, t2 });
+                var one = list.FirstOrDefault();
+                var empty = Array.Empty<int>();
+
+                return $"{regexHit}:{plainHit}:{sum}:{desc.Count}:{any}:{spanLen}:{one}:{empty.Length}";
             }
         }
         """;

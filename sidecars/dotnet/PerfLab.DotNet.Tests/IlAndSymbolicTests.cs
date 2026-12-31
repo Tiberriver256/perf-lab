@@ -399,5 +399,67 @@ public sealed class IlAndSymbolicTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void IlAnalyzer_Wave20_Detects_Encoding_ValueTaskAsTask_JsonOptions_And_StreamCopyToInAsync()
+    {
+        var src = """
+        using System;
+        using System.IO;
+        using System.Text;
+        using System.Text.Json;
+        using System.Threading.Tasks;
+
+        public sealed class IlWave20 {
+            public int LoopsBad(int n, ValueTask<int> vt) {
+                int sum = 0;
+                for (int i = 0; i < n; i++) {
+                    var enc = new UTF8Encoding(false);
+                    var opts = new JsonSerializerOptions();
+                    var task = vt.AsTask();
+                    sum += enc.CodePage + opts.MaxDepth + task.Id;
+                }
+                return sum;
+            }
+
+            public async Task SyncCopyInAsync(Stream srcStream, Stream dstStream) {
+                await Task.Yield();
+                srcStream.CopyTo(dstStream);
+            }
+
+            public async Task CleanCopyInAsync(Stream srcStream, Stream dstStream) {
+                await Task.Yield();
+                await srcStream.CopyToAsync(dstStream);
+            }
+        }
+        """;
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"perflab-il-w20-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var csPath = Path.Combine(tempDir, "IlWave20.cs");
+            File.WriteAllText(csPath, src);
+            var (_, _, peBytes, pdbBytes) = DotNetSymbolicProfiler.CompileAndProfileSource(src, csPath, maxTargets: 0);
+            Assert.NotNull(peBytes);
+            Assert.NotNull(pdbBytes);
+
+            var dllPath = Path.Combine(tempDir, "IlWave20.dll");
+            File.WriteAllBytes(dllPath, peBytes!);
+            File.WriteAllBytes(Path.ChangeExtension(dllPath, ".pdb"), pdbBytes!);
+
+            var findings = IlBytecodeAnalyzer.AnalyzeAssembly(dllPath, tempDir);
+            Assert.Contains(findings, f => f.Rule == "il-encoding-newobj-in-loop" && f.Fn.Contains("LoopsBad"));
+            Assert.Contains(findings, f => f.Rule == "il-json-serializer-options-newobj" && f.Fn.Contains("LoopsBad"));
+            Assert.Contains(findings, f => f.Rule == "il-valuetask-astask-in-loop" && f.Fn.Contains("LoopsBad"));
+            Assert.Contains(findings, f => f.Rule == "il-stream-copyto-in-async-state-machine" && f.Fn.Contains("SyncCopyInAsync"));
+            Assert.DoesNotContain(findings, f => f.Rule == "il-stream-copyto-in-async-state-machine" && f.Fn.Contains("CleanCopyInAsync"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }
+
 

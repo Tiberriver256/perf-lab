@@ -270,6 +270,7 @@ public static class IlBytecodeAnalyzer
                                 && (declType == "System.Threading.Tasks.Task" || declType.StartsWith("System.Threading.Tasks.Task`1", StringComparison.Ordinal))
                                 && callName is "Wait" or "get_Result";
                             var isThreadSleep = declType == "System.Threading.Thread" && callName == "Sleep";
+                            var isSyncStreamCopy = declType == "System.IO.Stream" && callName == "CopyTo";
 
                             if (isBlockingTaskCall || isThreadSleep)
                             {
@@ -289,6 +290,24 @@ public static class IlBytecodeAnalyzer
                                     Fix: isThreadSleep
                                         ? "Replace `Thread.Sleep(...)` with `await Task.Delay(...)`."
                                         : "Replace blocking `.Wait()` / `.Result` with `await`."
+                                ));
+                            }
+                            else if (isSyncStreamCopy)
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-stream-copyto-in-async-state-machine";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 84,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `callvirt System.IO.Stream::CopyTo` inside an `async` state machine (`IAsyncStateMachine.MoveNext`) blocks a thread-pool worker during I/O copy.",
+                                    Fix: "Replace synchronous `stream.CopyTo(...)` with `await stream.CopyToAsync(...)`."
                                 ));
                             }
                         }
@@ -480,6 +499,42 @@ public static class IlBytecodeAnalyzer
                                     Fix: "Use cached `CultureInfo.GetCultureInfo(...)` or hoist to a `static readonly CultureInfo` field."
                                 ));
                             }
+                            else if (ctorDecl is "System.Text.UTF8Encoding" or "System.Text.ASCIIEncoding" or "System.Text.UnicodeEncoding" or "System.Text.UTF32Encoding")
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-encoding-newobj-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "medium",
+                                    Score: 76,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: $"IL `newobj {ctorDecl}::.ctor` inside a loop allocates an encoding instance on every iteration.",
+                                    Fix: "Reuse `Encoding.UTF8` / `Encoding.ASCII` / `Encoding.Unicode` or cache a `static readonly` encoding outside the loop."
+                                ));
+                            }
+                            else if (ctorDecl == "System.Text.Json.JsonSerializerOptions")
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-json-serializer-options-newobj";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 88,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `newobj System.Text.Json.JsonSerializerOptions::.ctor` inside a loop rebuilds reflection/metadata caches on every iteration.",
+                                    Fix: "Hoist and reuse a single `static readonly JsonSerializerOptions` instance."
+                                ));
+                            }
                         }
                         else if (ins.OpCode == OpCodes.Newarr)
                         {
@@ -612,6 +667,27 @@ public static class IlBytecodeAnalyzer
                                     Fn: $"{fullType}.{methodName}",
                                     Message: "IL `call System.Diagnostics.Stopwatch::StartNew` inside a loop allocates a `Stopwatch` heap object on every iteration.",
                                     Fix: "Use allocation-free `long start = Stopwatch.GetTimestamp()` with `Stopwatch.GetElapsedTime(start)` (.NET 7+)."
+                                ));
+                            }
+                            else if (callName == "AsTask"
+                                && declType != null
+                                && (declType == "System.Threading.Tasks.ValueTask"
+                                    || declType.StartsWith("System.Threading.Tasks.ValueTask`1", StringComparison.Ordinal)))
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-valuetask-astask-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 80,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: $"IL `call {declType}::AsTask` inside a loop allocates a `Task` wrapper on every iteration.",
+                                    Fix: "Await the `ValueTask` directly inside the loop instead of converting it to `Task`."
                                 ));
                             }
                             else if ((callName == "Start"
