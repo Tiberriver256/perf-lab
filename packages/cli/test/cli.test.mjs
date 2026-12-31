@@ -42,7 +42,13 @@ test("unified perf-lab scan auto-detects React + context bugs, exports valid SAR
     const report = runPerfLabScan({ rootDir: dir });
     assert.equal(report.profile.hasReact, true);
     assert.ok(report.hotspots.length >= 1);
+    assert.ok(report.findings.every((f) => typeof f.message === "string" && f.message.length > 0));
     assert.ok(report.findings.every((f) => typeof f.fix === "string" && f.fix.length > 10));
+    // Post-filter run counts must match actual findings per tool
+    const totalRunCount = report.runs
+      .filter((r) => r.status === "ok")
+      .reduce((s, r) => s + r.count, 0);
+    assert.equal(totalRunCount, report.findings.length);
     assert.ok(report.findings.some((f) => typeof f.codeLine === "string" && f.codeLine.length > 0));
     assert.ok(
       report.findings.some((f) => f.tool === "react-effects" && f.rule === "unstable-effect-dep"),

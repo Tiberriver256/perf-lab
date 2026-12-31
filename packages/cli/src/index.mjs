@@ -804,7 +804,8 @@ export function runPerfLabScan(options) {
       file: f.file,
       line: f.line,
       fn: f.fn,
-      message: f.message,
+      message: f.message ?? f.detail ?? f.rule,
+      ...(f.fix ? { fix: f.fix } : {}),
     }));
 
   execTool("over-materialization", "context", () =>
@@ -1019,7 +1020,16 @@ export function runPerfLabScan(options) {
     }));
 
   const bySeverity = { critical: 0, high: 0, medium: 0, low: 0 };
-  for (const f of findings) bySeverity[f.severity]++;
+  const postFilterByTool = new Map();
+  for (const f of findings) {
+    bySeverity[f.severity]++;
+    postFilterByTool.set(f.tool, (postFilterByTool.get(f.tool) ?? 0) + 1);
+  }
+  for (const r of runs) {
+    if (r.status === "ok") {
+      r.count = postFilterByTool.get(r.id) ?? 0;
+    }
+  }
 
   return {
     rootDir,
@@ -1407,8 +1417,10 @@ export function formatMarkdown(report, limit = 30) {
     `| ---: | --- | --- | --- | --- |`,
   );
   for (const [i, f] of report.findings.slice(0, limit).entries()) {
-    const msg = f.message.replace(/\|/g, "\\|").replace(/\n/g, " ");
-    const fix = f.fix.replace(/\|/g, "\\|");
+    const msg = String(f.message ?? f.detail ?? f.rule ?? "")
+      .replace(/\|/g, "\\|")
+      .replace(/\n/g, " ");
+    const fix = String(f.fix ?? "").replace(/\|/g, "\\|");
     const code = f.codeLine ? `<br>\`${f.codeLine.replace(/\|/g, "\\|").replace(/`/g, "'")}\`` : "";
     lines.push(
       `| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${f.file}:${f.line}\` | ${msg}${code}<br>*Fix:* ${fix} |`,

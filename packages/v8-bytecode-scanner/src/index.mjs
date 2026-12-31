@@ -27,7 +27,7 @@ export const DEFAULT_IGNORE_DIRS = new Set([
 
 const SOURCE_EXT_RE = /\.(js|mjs|cjs|jsx|ts|tsx|mts|cts)$/i;
 const TS_OR_JSX_EXT_RE = /\.(ts|tsx|mts|cts|jsx)$/i;
-const SKIP_FILE_RE = /\.(test|spec|d)\.[^.]+$|\.d\.ts$/i;
+const SKIP_FILE_RE = /\.(?:test|spec|e2e|d)(?:\.[^./]+)*\.[cm]?[jt]sx?$|\.d\.ts$/i;
 
 const IGNORED_RUNTIME_CALLS = new Set([
   "StackGuard",

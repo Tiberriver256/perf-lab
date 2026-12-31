@@ -367,7 +367,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               "intl-hot-alloc",
               ctx.inSort ? "high" : "medium",
               node,
-              `\`${meth}(...)\` called inside ${ctx.inSort ? "a sort comparator (O(N log N) ICU lookups)" : "a loop"} with locale/options.`,
+              `\`${meth}(...)\` called inside ${ctx.inSort ? "a sort comparator (O(N log N) ICU lookups)" : "a loop"}${hasOptionsArg ? " with locale/options" : ""}.`,
               meth === "localeCompare"
                 ? "Hoist a reusable `new Intl.Collator(...)` and call `collator.compare(a, b)`."
                 : "Hoist a reusable `new Intl.DateTimeFormat(...)` / `new Intl.NumberFormat(...)` outside the loop.",
@@ -460,13 +460,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         /\.delete\s*\(/.test(bodyText) &&
         !/\bbreak\b/.test(bodyText)
       ) {
-        push(
-          "ttl-map-full-scan",
-          "medium",
-          node,
-          "TTL cache pruning loop scans every entry in the Map without an early `else break` once fresh entries are reached.",
-          "For monotonic TTL caches (insertion-ordered Map), add an `else break;` (or track `unorderedUntil` when variable TTLs occur).",
-        );
+        // Skip caches with non-monotonic expiration order (LRU promotion on read or variable per-entry TTL/JWT exp)
+        const fileText = sf.text;
+        const isNonMonotonic =
+          /\b(?:lru|mru)\b/i.test(fileText) ||
+          /options\??\.(?:expiresAt|ttlMs|ttl)\b/.test(fileText) ||
+          /Math\.min\([^)]*expiresAt/i.test(fileText) ||
+          /\b(?:jwt|token|claims|payload)\??\.exp\b/i.test(fileText);
+        if (!isNonMonotonic) {
+          push(
+            "ttl-map-full-scan",
+            "medium",
+            node,
+            "TTL cache pruning loop scans every entry in the Map without an early `else break` once fresh entries are reached.",
+            "For monotonic TTL caches (insertion-ordered Map), add an `else break;` (or track `unorderedUntil` when variable TTLs occur).",
+          );
+        }
       }
 
       // ---------------------------------------------------------------------
