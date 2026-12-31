@@ -16813,7 +16813,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const args = node.arguments ?? [];
         const hasRestriction =
           args.length > 0 &&
-          /\b(?:exclude|managedIdentityClientId|authorityHost|additionallyAllowedTenants)\b/.test(
+          /\b(?:requiredEnvVars|managedIdentityClientId|workloadIdentityClientId|managedIdentityResourceId|authorityHost|additionallyAllowedTenants)\b/.test(
             args[0].getText(sf),
           );
         if (!hasRestriction) {
@@ -16822,7 +16822,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             "high",
             node,
             "`new DefaultAzureCredential()` probes IMDS, Managed Identity, Azure CLI, and PowerShell sequentially, causing multi-second to multi-minute cold-start stalls on developer machines.",
-            "Use an explicit credential (e.g. `AzureCliCredential` or `ChainedTokenCredential` with only the needed providers) or pass `exclude*` options.",
+            "Use an explicit credential (`AzureCliCredential` or `ChainedTokenCredential` with only the needed providers) or constrain it via `requiredEnvVars` / `AZURE_TOKEN_CREDENTIALS`.",
           );
         }
       }
