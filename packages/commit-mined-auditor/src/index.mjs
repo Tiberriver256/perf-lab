@@ -24193,6 +24193,358 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanMapStringifyJoinSlice(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 355: spread-segmenter-for-edge-element (Unscoped W7 Pi #2:
+  // packages/tui/src/components/editor.ts:1346, input.ts:175, 27,714x faster)
+  // Flags `[...segmenter.segment(...)]` when the resulting array is only
+  // indexed at `[0]` or `[arr.length - 1]` / `.at(-1)`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".segment(") && sourceText.includes("...")) {
+    const scanSpreadSegmenter = (node) => {
+      if (ts.isBlock(node)) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const stText = stmts[i].getText(sf);
+          const m = stText.match(
+            /^(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*\[\s*\.\.\.[^[\]]*\.segment\s*\(/,
+          );
+          if (m) {
+            const arr = m[1];
+            const rest = stmts
+              .slice(i + 1)
+              .map((s) => s.getText(sf))
+              .join("\n");
+            if (
+              new RegExp(
+                `\\b${arr}\\s*(?:\\[\\s*(?:0|${arr}\\.length\\s*-\\s*1)\\s*\\]|\\.at\\s*\\(\\s*-1\\s*\\))`,
+              ).test(rest)
+            ) {
+              push(
+                "spread-segmenter-for-edge-element",
+                "high",
+                stmts[i],
+                "`[...segmenter.segment(...)]` allocates a full array of `SegmentData` objects across the entire line solely to read the first or last grapheme.",
+                "Use an O(1) printable-ASCII fast path (`0x20..0x7E`) and iterate a bounded window via `segmenter.segment(...)` without spreading into an array.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, scanSpreadSegmenter);
+    };
+    scanSpreadSegmenter(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 356: flush-sync-inside-resize-observer (Unscoped W7 BB #5:
+  // packages/shared-ui/src/lib/shared-resize-observer.ts:46-81)
+  // Flags `flushSync(...)` called inside a `ResizeObserver` callback or in
+  // the same module's ResizeObserver dispatch path.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("flushSync(") && sourceText.includes("ResizeObserver")) {
+    const scanFlushSyncRO = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "flushSync"
+      ) {
+        push(
+          "flush-sync-inside-resize-observer",
+          "high",
+          node,
+          "`flushSync(...)` inside a `ResizeObserver` dispatch path forces synchronous React reconciliation + DOM mutation before paint, triggering forced reflows and ResizeObserver loop jank.",
+          "Let React batch resize state updates normally or apply direct DOM-only adjustments in a single post-commit `requestAnimationFrame`.",
+        );
+      }
+      ts.forEachChild(node, scanFlushSyncRO);
+    };
+    scanFlushSyncRO(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 357: set-spread-object-keys-in-recursive-diff (Unscoped W7 BB #6:
+  // apps/server/src/services/threads/stored-timeline-check.ts:20-42)
+  // Flags `new Set([...Object.keys(a), ...Object.keys(b)])` allocating 2
+  // arrays + 1 Set at every node during object comparison/diffing.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Set(") && sourceText.includes("Object.keys(")) {
+    const scanSetObjectKeys = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        node.expression.getText(sf) === "Set" &&
+        node.arguments &&
+        node.arguments.length === 1 &&
+        /\[\s*\.\.\.Object\.keys\s*\([\s\S]*?\)\s*,\s*\.\.\.Object\.keys\s*\(/.test(
+          node.arguments[0].getText(sf),
+        )
+      ) {
+        push(
+          "set-spread-object-keys-in-recursive-diff",
+          "medium",
+          node,
+          "`new Set([...Object.keys(a), ...Object.keys(b)])` allocates two key arrays plus a Set at every object node.",
+          "Compare `Object.keys(a)` directly against `b` using `Object.hasOwn(b, k)` and check `Object.keys(b).length` (with a separate numeric loop for `Array.isArray`).",
+        );
+      }
+      ts.forEachChild(node, scanSetObjectKeys);
+    };
+    scanSetObjectKeys(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 358: readable-stream-start-read-enqueue-loop (Unscoped W7 BB #9:
+  // plugins/mcp-gateway/src/engine/gateway.ts:453-488)
+  // Flags `new ReadableStream({ start(controller) { ... reader.read() ... controller.enqueue(...) } })`
+  // pumping an upstream reader inside `start()` instead of `pull()`.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("new ReadableStream(") &&
+    sourceText.includes(".read()") &&
+    sourceText.includes(".enqueue(")
+  ) {
+    const scanStartPumpStream = (node) => {
+      if (
+        ts.isNewExpression(node) &&
+        node.expression.getText(sf) === "ReadableStream" &&
+        node.arguments &&
+        node.arguments.length >= 1
+      ) {
+        const argText = node.arguments[0].getText(sf);
+        if (
+          /\bstart\s*\(/.test(argText) &&
+          !/\bpull\s*\(/.test(argText) &&
+          /\.read\s*\(\s*\)/.test(argText) &&
+          argText.includes(".enqueue(") &&
+          !argText.includes("desiredSize")
+        ) {
+          push(
+            "readable-stream-start-read-enqueue-loop",
+            "high",
+            node,
+            "Pumping `reader.read()` -> `controller.enqueue()` inside `ReadableStream.start()` bypasses backpressure and buffers unbounded memory on slow downstream clients.",
+            "Move `reader.read()` into `pull(controller)` so downstream backpressure propagates naturally to the upstream reader.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanStartPumpStream);
+    };
+    scanStartPumpStream(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 359: chained-replaceall-in-loop (Unscoped W7 BB #2:
+  // apps/app/src/components/thread/timeline/TerminalOutputBlock.tsx:44-58)
+  // Flags `out = out.replaceAll(...)` inside a `for`/`while` loop scanning
+  // the entire string N times instead of a single compiled regex pass.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".replaceAll(")) {
+    const scanReplaceAllLoop = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+      if (
+        nextInLoop &&
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isCallExpression(node.right) &&
+        ts.isPropertyAccessExpression(node.right.expression) &&
+        node.right.expression.name.text === "replaceAll" &&
+        node.left.getText(sf) === node.right.expression.expression.getText(sf)
+      ) {
+        push(
+          "chained-replaceall-in-loop",
+          "high",
+          node,
+          "`" +
+            node.left.getText(sf) +
+            " = " +
+            node.left.getText(sf) +
+            ".replaceAll(...)` inside a loop rescans and reallocates the entire string on every iteration.",
+          "Combine all token replacements into a single precompiled `/g` RegExp with a replacer callback (1 pass instead of N).",
+        );
+      }
+      ts.forEachChild(node, (c) => scanReplaceAllLoop(c, nextInLoop));
+    };
+    scanReplaceAllLoop(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 360: buffer-concat-rolling-tail-in-handler (Unscoped W7 Pi #8:
+  // packages/mcp/src/transports/lines.ts:82-87, 48.1x faster)
+  // Flags `this.x = Buffer.concat([this.x, chunk])` paired with
+  // `.subarray(-...)` or `.slice(-...)` (O(N^2) tail-buffer memcpy/chunk).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Buffer.concat(") && /\.(?:subarray|slice)\s*\(\s*-/.test(sourceText)) {
+    const scanRollingTailConcat = (node) => {
+      if (
+        (ts.isMethodDeclaration(node) ||
+          ts.isFunctionDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        const m = bodyText.match(
+          /(this\.[A-Za-z_$][\w$]*)\s*=\s*Buffer\.concat\s*\(\s*\[\s*\1\s*,/,
+        );
+        if (
+          m &&
+          new RegExp(`${m[1].replace(".", "\\.")}\\.(?:subarray|slice)\\s*\\(\\s*-`).test(bodyText)
+        ) {
+          push(
+            "buffer-concat-rolling-tail-in-handler",
+            "high",
+            node,
+            "`" +
+              m[1] +
+              " = Buffer.concat([" +
+              m[1] +
+              ", chunk])` with tail truncation reallocates and copies the entire rolling buffer on every chunk (O(N^2) memcpy).",
+            "Maintain a bounded chunk queue (`chunks[]` + `head` index + `totalBytes`) and concatenate lazily only when the tail is read.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanRollingTailConcat);
+    };
+    scanRollingTailConcat(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 361: uncached-spawnsync-version-probe (Unscoped W7 Pi #3:
+  // packages/coding-agent/src/utils/tools-manager.ts:59-89)
+  // Flags `spawnSync(cmd, ["--version"], ...)` / `execFileSync(cmd, ["--version"])`
+  // inside a helper with no in-memory cache lookup.
+  // -------------------------------------------------------------------------
+  if (
+    (sourceText.includes("spawnSync(") || sourceText.includes("execFileSync(")) &&
+    /["']--version["']/.test(sourceText)
+  ) {
+    const scanUncachedVersionProbe = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\b(?:spawnSync|execFileSync)\s*\([^)]*\[[^\]]*["']--version["']/.test(bodyText) &&
+          !/cache|memo/i.test(bodyText)
+        ) {
+          push(
+            "uncached-spawnsync-version-probe",
+            "high",
+            node,
+            "Uncached `spawnSync(..., ['--version'])` blocks the event loop with a full fork+exec subprocess on every tool/command invocation.",
+            "Memoize resolved binary availability in a module-level `Map` keyed by `(cmd, process.env.PATH)` (or use async `fs.access(X_OK)`).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUncachedVersionProbe);
+    };
+    scanUncachedVersionProbe(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 362: sort-tolowercase-localecompare (Unscoped W7 Pi #6:
+  // packages/coding-agent/src/core/tools/ls.ts:118)
+  // Flags `.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))`
+  // allocating 2 lowercase strings + uncached ICU collation per comparison.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".localeCompare(") && sourceText.includes(".toLowerCase()")) {
+    const scanSortLowerLocale = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        (node.expression.name.text === "sort" || node.expression.name.text === "toSorted") &&
+        node.arguments.length >= 1
+      ) {
+        const cmpText = node.arguments[0].getText(sf);
+        if (/\.toLowerCase\(\)\.localeCompare\s*\([^)]*\.toLowerCase\(\)/.test(cmpText)) {
+          push(
+            "sort-tolowercase-localecompare",
+            "medium",
+            node,
+            "`.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))` allocates two lowercased strings and runs uncached ICU collation on every O(N log N) comparison.",
+            "Use a module-level `new Intl.Collator(undefined, { sensitivity: 'base' }).compare` (or Schwartzian transform with pre-lowercased keys).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSortLowerLocale);
+    };
+    scanSortLowerLocale(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 363: unthrottled-selectionchange-range-scan (Unscoped W7 Pi #7 &
+  // Kinloom #7: comments.tsx:35-43, TextSelectionPopover.tsx:215-309)
+  // Flags `addEventListener("selectionchange", fn)` where `fn` synchronously
+  // calls `getSelection()` / `createTreeWalker` without rAF/debounce.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("selectionchange") && sourceText.includes("addEventListener(")) {
+    const scanUnthrottledSelectionChange = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "addEventListener" &&
+        node.arguments.length >= 2 &&
+        /["']selectionchange["']/.test(node.arguments[0].getText(sf))
+      ) {
+        let cur = node.parent;
+        while (cur && !ts.isBlock(cur) && !ts.isSourceFile(cur)) cur = cur.parent;
+        const scopeText = cur ? cur.getText(sf) : "";
+        if (
+          (scopeText.includes("getSelection(") || scopeText.includes("createTreeWalker(")) &&
+          !scopeText.includes("requestAnimationFrame") &&
+          !scopeText.includes("setTimeout")
+        ) {
+          push(
+            "unthrottled-selectionchange-range-scan",
+            "high",
+            node,
+            "Unthrottled `selectionchange` listener runs synchronous DOM selection/range scans on every drag frame (60–120 Hz).",
+            "Coalesce `selectionchange` work behind `requestAnimationFrame` or debounce until `pointerup`/idle.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnthrottledSelectionChange);
+    };
+    scanUnthrottledSelectionChange(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 364: discarded-dirent-with-file-types (Unscoped W7 Pi #10:
+  // packages/chord/src/node/plugins/base-records.ts:160-180)
+  // Flags `readdirSync(..., { withFileTypes: true })` / `readdir(..., { withFileTypes: true })`
+  // inside a function that never reads `.isDirectory()`, `.isFile()`, or `.isSymbolicLink()`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("withFileTypes") && /\breaddir(?:Sync)?\s*\(/.test(sourceText)) {
+    const scanDiscardedDirent = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\breaddir(?:Sync)?\s*\([^)]*withFileTypes\s*:\s*true/.test(bodyText) &&
+          !/\.(?:isDirectory|isFile|isSymbolicLink|isBlockDevice|isCharacterDevice|isFIFO|isSocket)\s*\(\s*\)/.test(
+            bodyText,
+          )
+        ) {
+          push(
+            "discarded-dirent-with-file-types",
+            "medium",
+            node,
+            "`readdir(..., { withFileTypes: true })` requests `Dirent` objects from the kernel but never inspects `.isDirectory()`/`.isFile()`/`.isSymbolicLink()`, forcing redundant `stat`/`lstat` syscalls.",
+            "Branch directly on `entry.isDirectory()` / `entry.isFile()` from the `Dirent` instead of re-statting every path.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanDiscardedDirent);
+    };
+    scanDiscardedDirent(sf);
+  }
+
   return findings;
 }
 

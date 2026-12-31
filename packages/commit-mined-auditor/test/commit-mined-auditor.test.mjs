@@ -7679,3 +7679,154 @@ export function getPreparedGood(cache: Map<string, any>, db: any, sql: string) {
     },
   );
 });
+
+test("Unscoped Wave 7 rules (355-364): segmenter spread, flushSync RO, start-pump, and hot loops", () => {
+  withTempRepo(
+    {
+      "w7-bad.ts": `
+export function lastGrapheme(segmenter: Intl.Segmenter, before: string) {
+  const graphemes = [...segmenter.segment(before)];
+  return graphemes[graphemes.length - 1];
+}
+
+export function observeResize(el: HTMLElement, flushSync: any, update: () => void) {
+  const ro = new ResizeObserver(() => {
+    flushSync(() => update());
+  });
+  ro.observe(el);
+}
+
+export function diffObjects(a: Record<string, any>, b: Record<string, any>) {
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (a[key] !== b[key]) return key;
+  }
+  return null;
+}
+
+export function relayStream(response: Response) {
+  return new ReadableStream({
+    start(controller) {
+      const reader = response.body!.getReader();
+      (async () => {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          controller.enqueue(chunk.value);
+        }
+      })();
+    },
+  });
+}
+
+export function rewriteColors(html: string, indexes: number[]) {
+  let out = html;
+  for (const idx of indexes) {
+    out = out.replaceAll(\`var(--ansi-\${idx})\`, \`var(--fg-\${idx})\`);
+  }
+  return out;
+}
+
+export class LineReader {
+  stderrBuffer = Buffer.alloc(0);
+  readStderr(chunk: Uint8Array, maxBytes: number) {
+    this.stderrBuffer = Buffer.concat([this.stderrBuffer, chunk]);
+    if (this.stderrBuffer.length > maxBytes) {
+      this.stderrBuffer = this.stderrBuffer.subarray(-maxBytes);
+    }
+  }
+}
+
+export function commandExists(spawnSync: any, cmd: string) {
+  const res = spawnSync(cmd, ["--version"], { stdio: "pipe" });
+  return res.error == null;
+}
+
+export function sortNames(entries: string[]) {
+  return entries.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+}
+
+export function watchSelection(doc: Document, setRange: (s: string) => void) {
+  const onChange = () => {
+    const sel = doc.getSelection();
+    if (sel) setRange(sel.toString());
+  };
+  doc.addEventListener("selectionchange", onChange);
+}
+
+export function listSourceFiles(readdirSync: any, dir: string, recurse: (p: string) => string[]) {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  return entries.flatMap((e: any) => recurse(dir + "/" + e.name));
+}
+`,
+      "w7-good.ts": `
+export function lastGraphemeGood(segmenter: Intl.Segmenter, before: string) {
+  let last = "";
+  for (const seg of segmenter.segment(before.slice(-32))) {
+    last = seg.segment;
+  }
+  return last;
+}
+
+export function relayStreamGood(response: Response) {
+  const reader = response.body!.getReader();
+  return new ReadableStream({
+    async pull(controller) {
+      const chunk = await reader.read();
+      if (chunk.done) controller.close();
+      else controller.enqueue(chunk.value);
+    },
+  });
+}
+
+const collator = new Intl.Collator(undefined, { sensitivity: "base" });
+export function sortNamesGood(entries: string[]) {
+  return entries.sort(collator.compare);
+}
+
+export function watchSelectionGood(doc: Document, setRange: (s: string) => void) {
+  let raf = 0;
+  const onChange = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      const sel = doc.getSelection();
+      if (sel) setRange(sel.toString());
+    });
+  };
+  doc.addEventListener("selectionchange", onChange);
+}
+
+export function listSourceFilesGood(readdirSync: any, dir: string) {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  return entries.filter((e: any) => e.isFile()).map((e: any) => e.name);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => f.file.includes("w7-bad.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("w7-good."));
+      for (const expected of [
+        "spread-segmenter-for-edge-element",
+        "flush-sync-inside-resize-observer",
+        "set-spread-object-keys-in-recursive-diff",
+        "readable-stream-start-read-enqueue-loop",
+        "chained-replaceall-in-loop",
+        "buffer-concat-rolling-tail-in-handler",
+        "uncached-spawnsync-version-probe",
+        "sort-tolowercase-localecompare",
+        "unthrottled-selectionchange-range-scan",
+        "discarded-dirent-with-file-types",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed w7-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
