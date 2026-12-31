@@ -1719,6 +1719,35 @@ export function inferParameterSchemas(
     return { exportName, found: false, params: [], paramNames: [], bodyHints: new Map() };
   }
 
+  // Bind generic type parameter constraints (e.g. `<TPromise extends Promise<unknown>>`)
+  // into a local copy of typeAliases so parameter types resolve to concrete constraints
+  // instead of opaque `{ kind: "external", name: "TPromise" }`.
+  let scopedDecls = decls;
+  const typeParamLists = [];
+  if (fnNode.parent && "typeParameters" in fnNode.parent && fnNode.parent.typeParameters?.length) {
+    typeParamLists.push(fnNode.parent.typeParameters);
+  }
+  if (fnNode.typeParameters?.length) {
+    typeParamLists.push(fnNode.typeParameters);
+  }
+  if (typeParamLists.length > 0) {
+    const scopedAliases = new Map(decls.typeAliases);
+    let added = false;
+    for (const tpList of typeParamLists) {
+      for (const tp of tpList) {
+        const tpName = tp.name?.text;
+        const bound = tp.constraint ?? tp.default;
+        if (tpName && bound) {
+          scopedAliases.set(tpName, bound);
+          added = true;
+        }
+      }
+    }
+    if (added) {
+      scopedDecls = { ...decls, typeAliases: scopedAliases };
+    }
+  }
+
   const params = [];
   const paramNames = [];
   let hasThisParam = false;
@@ -1733,7 +1762,7 @@ export function inferParameterSchemas(
     const hasDefault = Boolean(p.initializer);
     const optional = Boolean(p.questionToken || hasDefault);
     const effectiveTypeNode = p.type ?? (i === 0 ? propsTypeNode : null);
-    let schema = typeNodeToSchema(effectiveTypeNode, decls, sf);
+    let schema = typeNodeToSchema(effectiveTypeNode, scopedDecls, sf);
     if (schema.kind === "unknown" && p.initializer) {
       if (ts.isStringLiteral(p.initializer) || ts.isNoSubstitutionTemplateLiteral(p.initializer)) {
         schema = { kind: "string" };
@@ -2651,6 +2680,30 @@ function makeBuiltinExternalValue(typeName, index = 0, ioBoundary = null) {
         },
       };
     }
+    case "ReadableStreamDefaultReader": {
+      const chunk = new Uint8Array([0x7b, 0x7d, 0x0a]); // "{}\n"
+      if (typeof ReadableStream === "function") {
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(chunk);
+            controller.close();
+          },
+        }).getReader();
+      }
+      let done = false;
+      return {
+        closed: Promise.resolve(undefined),
+        async read() {
+          if (done) return { done: true, value: undefined };
+          done = true;
+          return { done: false, value: chunk };
+        },
+        async cancel() {
+          done = true;
+        },
+        releaseLock() {},
+      };
+    }
     case "WritableStream":
       if (typeof WritableStream === "function") {
         return new WritableStream({ write() {}, close() {} });
@@ -2773,6 +2826,30 @@ function schemaNeedsDiscovery(schema) {
   return false;
 }
 
+function makeObservableSubscribeFn() {
+  return (observer) => {
+    let unsubscribed = false;
+    queueMicrotask(() => {
+      if (unsubscribed) return;
+      try {
+        if (typeof observer === "function") {
+          observer("sym_0");
+        } else if (observer && typeof observer === "object") {
+          if (typeof observer.next === "function") observer.next("sym_0");
+          if (!unsubscribed && typeof observer.complete === "function") observer.complete();
+        }
+      } catch {
+        // Ignore observer callback errors during symbolic synthesis
+      }
+    });
+    return {
+      unsubscribe() {
+        unsubscribed = true;
+      },
+    };
+  };
+}
+
 function buildAsyncClientProxyFromSchema(
   schema,
   { propName = null, ioBoundary = null, mode = "active", depth = 0 } = {},
@@ -2837,6 +2914,14 @@ function buildAsyncClientProxyFromSchema(
         });
       }
     }
+  }
+
+  if (
+    /observable/i.test(clientName) &&
+    !("subscribe" in syncMethodHandlers) &&
+    !("subscribe" in methods)
+  ) {
+    syncMethodHandlers.subscribe = makeObservableSubscribeFn();
   }
 
   const proxyOpts = {
@@ -2932,6 +3017,12 @@ function buildProbeValue(
   if (schema.kind === "function") {
     if (schema.isFetch) {
       return generateValueFromSchema(schema, { mode: "active", propName: tagPrefix, ioBoundary });
+    }
+    if (
+      tagPrefix.endsWith(".subscribe") &&
+      (schema.returnSchema?.props?.unsubscribe || /observable/i.test(tagPrefix))
+    ) {
+      return makeObservableSubscribeFn();
     }
     const ret = schema.returnSchema;
     if (ret && ret.kind !== "undefined" && ret.kind !== "null") {
@@ -3029,10 +3120,28 @@ function buildProbeValue(
     }
     return obj;
   }
+  if (schema.kind === "promise") {
+    return Promise.resolve(
+      buildProbeValue(schema.inner, recordsByTag, `${tagPrefix}.then`, ioBoundary, depth + 1),
+    );
+  }
   if (schema.kind === "union" && schema.members?.length > 0) {
-    return buildProbeValue(schema.members[0], recordsByTag, tagPrefix, ioBoundary, depth + 1);
+    const preferred = pickPreferredUnionMember(schema.members);
+    return buildProbeValue(preferred, recordsByTag, tagPrefix, ioBoundary, depth + 1);
   }
   return "sym_0";
+}
+
+function pickPreferredUnionMember(members) {
+  // Prefer pull-based Web ReadableStream(-esque) over push-based NodeJS `{ on }`
+  // streams so stream consumers settle cleanly without external event emitters.
+  const webStream = members.find(
+    (m) =>
+      (m?.kind === "external" && m.name === "ReadableStream") ||
+      (m?.kind === "object" && Boolean(m.props?.getReader)),
+  );
+  if (webStream) return webStream;
+  return members[0];
 }
 
 function mergeDiscoveredIntoSchema(schema, recordsByTag, tagPrefix) {
@@ -3317,6 +3426,12 @@ function generateValueFromSchema(
     case "null":
       return null;
     case "function": {
+      if (
+        propName === "subscribe" &&
+        (schema.returnSchema?.props?.unsubscribe || /observable/i.test(currentObjectName ?? ""))
+      ) {
+        return makeObservableSubscribeFn();
+      }
       if (schema.isFetch || (propName && /fetch/i.test(propName))) {
         if (ioBoundary?.globals?.fetch) return ioBoundary.globals.fetch;
         const jsonText = '{"ok":true,"data":{}}';
@@ -3445,7 +3560,7 @@ function generateValueFromSchema(
       return schema.value;
     case "union": {
       if (schema.members?.length > 0) {
-        return generateValueFromSchema(schema.members[0], {
+        return generateValueFromSchema(pickPreferredUnionMember(schema.members), {
           mode,
           propName,
           index,
@@ -3468,7 +3583,21 @@ function generateValueFromSchema(
       }
       return null;
     case "array": {
-      if (mode === "minimal") return [];
+      if (mode === "minimal") {
+        // Promise.race([]) / Promise.any([]) never settle; seed a single resolved Promise.
+        if (schema.element?.kind === "promise") {
+          return [
+            generateValueFromSchema(schema.element, {
+              mode: "active",
+              propName,
+              index: 0,
+              ioBoundary,
+              depth: depth + 1,
+            }),
+          ];
+        }
+        return [];
+      }
       if (schemaContainsRecursiveRef(schema.element)) return [];
       const el0 = generateValueFromSchema(schema.element, {
         mode: "active",
@@ -4277,6 +4406,9 @@ function cloneElementWithIndex(
   }
   if (utilTypes.isProxy(sample)) {
     return sample;
+  }
+  if (sample instanceof Promise || typeof sample.then === "function") {
+    return Promise.resolve(`r_${index}`);
   }
   if (Array.isArray(sample)) {
     // Preserve index 0 of tuples (often a numeric or string discriminant tag like `[0, ...]`)
