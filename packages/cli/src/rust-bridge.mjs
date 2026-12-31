@@ -1,0 +1,183 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PERF_LAB_ROOT = path.resolve(__dirname, "../../..");
+
+function commandExists(cmd, args = ["--version"]) {
+  const res = spawnSync(cmd, args, { stdio: "ignore", timeout: 4000 });
+  return res.status === 0;
+}
+
+function findPythonExecutable() {
+  for (const candidate of ["python3", "python"]) {
+    if (
+      commandExists(candidate, [
+        "-c",
+        "import sys, tree_sitter, tree_sitter_rust; assert sys.version_info >= (3, 10)",
+      ])
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves the zero-bloat Rust AST + Z3 symbolic sidecar (`perf-lab-rust`) without bundling
+ * sidecar sources or binaries into npm.
+ * Resolution order:
+ *   1. Explicit `--rust-bin` or `PERF_LAB_RUST_BIN`
+ *   2. Local perf-lab checkout under `<perf-lab>/sidecars/rust` via `python3 -m perf_lab_rust`
+ *   3. Global `perf-lab-rust` executable on PATH
+ */
+export function resolveRustSidecar({ rustBin = null } = {}) {
+  const explicit = rustBin || process.env.PERF_LAB_RUST_BIN || null;
+  if (explicit) {
+    const absExplicit = path.resolve(explicit);
+    if (!fs.existsSync(absExplicit)) {
+      return {
+        available: false,
+        reason: `Configured Rust sidecar binary does not exist: ${absExplicit}`,
+      };
+    }
+    if (absExplicit.endsWith(".py")) {
+      const py = findPythonExecutable();
+      if (!py) {
+        return {
+          available: false,
+          reason: "Python 3.10+ with tree-sitter-rust is required to run the Rust sidecar script.",
+        };
+      }
+      return {
+        available: true,
+        cmd: py,
+        prefixArgs: [absExplicit],
+        env: {},
+        source: "explicit-script",
+      };
+    }
+    return {
+      available: true,
+      cmd: absExplicit,
+      prefixArgs: [],
+      env: {},
+      source: "explicit-bin",
+    };
+  }
+
+  const sidecarDir = path.join(PERF_LAB_ROOT, "sidecars", "rust");
+  const sidecarPkg = path.join(sidecarDir, "perf_lab_rust", "__main__.py");
+  if (fs.existsSync(sidecarPkg)) {
+    const py = findPythonExecutable();
+    if (py) {
+      return {
+        available: true,
+        cmd: py,
+        prefixArgs: ["-m", "perf_lab_rust"],
+        env: {
+          PYTHONPATH: process.env.PYTHONPATH
+            ? `${sidecarDir}${path.delimiter}${process.env.PYTHONPATH}`
+            : sidecarDir,
+        },
+        source: "local-sidecar",
+      };
+    }
+  }
+
+  if (commandExists("perf-lab-rust", ["--help"])) {
+    return {
+      available: true,
+      cmd: "perf-lab-rust",
+      prefixArgs: [],
+      env: {},
+      source: "path",
+    };
+  }
+
+  return {
+    available: false,
+    reason:
+      "The optional Rust AST + Z3 symbolic sidecar (`perf-lab-rust`) is not installed. " +
+      "Ensure `sidecars/rust` and Python 3.10+ (`tree-sitter-rust`, `z3-solver`) are available, " +
+      "place `perf-lab-rust` on PATH, or pass `--rust-bin <path>` / `PERF_LAB_RUST_BIN`.",
+  };
+}
+
+/**
+ * Invokes the Rust sidecar (`rust-ast` and `rust-symbolic`) and returns parsed runs + findings
+ * in the unified perf-lab schema.
+ */
+export function runRustSidecarScan(options) {
+  const resolved = resolveRustSidecar({
+    rustBin: options.rustBin ?? null,
+  });
+
+  if (!resolved.available) {
+    return {
+      available: false,
+      reason: resolved.reason,
+      runs: [
+        {
+          id: "rust-ast",
+          group: "rust",
+          status: "skipped",
+          ms: 0,
+          count: 0,
+          error: resolved.reason,
+        },
+      ],
+      findings: [],
+      filesScanned: 0,
+    };
+  }
+
+  const args = [...resolved.prefixArgs, "scan", "--root", path.resolve(options.rootDir)];
+
+  if (
+    options.include &&
+    options.include.length > 0 &&
+    !(options.include.length === 1 && options.include[0] === ".")
+  ) {
+    args.push("--include", options.include.join(","));
+  }
+
+  const rustOnly = (options.only ?? []).filter((id) => id.startsWith("rust-"));
+  if (rustOnly.length > 0) {
+    args.push("--only", rustOnly.join(","));
+  }
+
+  const rustSkip = (options.skip ?? []).filter((id) => id.startsWith("rust-"));
+  if (rustSkip.length > 0) {
+    args.push("--skip", rustSkip.join(","));
+  }
+
+  if (options.rustSymbolic === false) {
+    args.push("--no-symbolic");
+  }
+  if (options.includeTests) {
+    args.push("--include-tests");
+  }
+  if (options.testsOnly) {
+    args.push("--tests-only");
+  }
+
+  const stdout = execFileSync(resolved.cmd, args, {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: options.timeoutMs ?? 180_000,
+    env: { ...process.env, ...resolved.env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  const parsed = JSON.parse(stdout.trim());
+  return {
+    available: true,
+    source: resolved.source,
+    filesScanned: parsed.filesScanned ?? 0,
+    runs: Array.isArray(parsed.runs) ? parsed.runs : [],
+    findings: Array.isArray(parsed.findings) ? parsed.findings : [],
+  };
+}

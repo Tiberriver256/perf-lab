@@ -165,6 +165,16 @@ export const ANALYZER_REGISTRY = [
     description: "CI workflow Rust/Cargo build cache configuration auditor",
   },
   {
+    id: "rust-ast",
+    group: "rust",
+    description: "Parallel Tree-sitter Rust AST perf, O(N^2), GPU/lock & systemic leak analyzer",
+  },
+  {
+    id: "rust-symbolic",
+    group: "rust",
+    description: "Z3 SMT Rust bounded-loop, cubic polynomial degree & AB-BA lock-order prover",
+  },
+  {
     id: "symbolic-profiler",
     group: "symbolic",
     description: "Concolic + V8-calibrated scaling exponent (α) & serial I/O waterfall profiler",

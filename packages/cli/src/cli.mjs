@@ -12,9 +12,10 @@ const GROUP_NAMES = new Set([
   "dotnet",
   "python",
   "cargo",
+  "rust",
   "symbolic",
 ]);
-const GROUP_ALIASES = { rust: "cargo" };
+const GROUP_ALIASES = {};
 
 const argv = process.argv.slice(2);
 const opts = {
@@ -96,8 +97,19 @@ const isSymbolicOnly = Boolean(onlySet && onlySet.size === 1 && onlySet.has("sym
 const isDotnetOnly = Boolean(onlySet && [...onlySet].every((id) => id.startsWith("dotnet-")));
 const isPythonOnly = Boolean(onlySet && [...onlySet].every((id) => id.startsWith("python-")));
 const isCargoOnly = Boolean(onlySet && [...onlySet].every((id) => id.startsWith("cargo-")));
+const isRustOnly = Boolean(
+  onlySet && [...onlySet].every((id) => id.startsWith("rust-") || id.startsWith("cargo-")),
+);
 const runSymbolic = onlySet ? onlySet.has("symbolic-profiler") : true;
-const lang = isDotnetOnly ? "dotnet" : isPythonOnly ? "python" : isCargoOnly ? "cargo" : "auto";
+const lang = isDotnetOnly
+  ? "dotnet"
+  : isPythonOnly
+    ? "python"
+    : isCargoOnly
+      ? "cargo"
+      : isRustOnly
+        ? "rust"
+        : "auto";
 
 let baselineFingerprints = [];
 if (opts.baseline && fs.existsSync(path.resolve(opts.baseline))) {
@@ -116,6 +128,7 @@ const enableJsTs =
   !isDotnetOnly &&
   !isPythonOnly &&
   !isCargoOnly &&
+  !isRustOnly &&
   (profile.hasJsTs || (!profile.hasDotnet && !profile.hasPython && !profile.hasCargo));
 const willRunStatic = !isSymbolicOnly;
 const willRunSymbolic = runSymbolic && enableJsTs;

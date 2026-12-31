@@ -31,6 +31,7 @@ import { analyzeV8Bytecode } from "../../v8-bytecode-scanner/src/index.mjs";
 import { runCargoSidecarScan } from "./cargo-bridge.mjs";
 import { detectLanguageEcosystems, runDotnetSidecarScan } from "./dotnet-bridge.mjs";
 import { runPythonSidecarScan } from "./python-bridge.mjs";
+import { runRustSidecarScan } from "./rust-bridge.mjs";
 import { ANALYZER_REGISTRY } from "./registry.mjs";
 
 export { ANALYZER_REGISTRY };
@@ -443,6 +444,13 @@ export function runPerfLabScan(options) {
     groupFilter === "cargo" ||
     Boolean(only && [...only].some((id) => id.startsWith("cargo-"))) ||
     (lang === "auto" && profile.hasCargo);
+  const enableRust =
+    lang === "rust" ||
+    lang === "cargo" ||
+    lang === "all" ||
+    groupFilter === "rust" ||
+    Boolean(only && [...only].some((id) => id.startsWith("rust-"))) ||
+    (lang === "auto" && profile.hasCargo);
 
   const shouldRun = (id, group) => {
     if (only && !only.has(id)) return false;
@@ -466,6 +474,13 @@ export function runPerfLabScan(options) {
     }
     if (group === "cargo") {
       return enableCargo;
+    }
+    if (group === "rust") {
+      if (!enableRust) return false;
+      if (id === "rust-symbolic" && options.rustSymbolic === false && !only?.has("rust-symbolic")) {
+        return false;
+      }
+      return true;
     }
     if (!enableJsTs && !only) return false;
     if (group === "react" && !only && !profile.hasReact && groupFilter !== "react") return false;
@@ -1087,6 +1102,89 @@ export function runPerfLabScan(options) {
     }
   }
 
+  let rustMeta = null;
+  const requestedRustIds = ["rust-ast", "rust-symbolic"].filter((id) => shouldRun(id, "rust"));
+  if (requestedRustIds.length > 0) {
+    for (const id of requestedRustIds) {
+      onProgress?.({
+        phase: "tool:start",
+        id,
+        group: "rust",
+        completed: completedCount,
+        total: plannedCount,
+      });
+    }
+    const t0 = performance.now();
+    try {
+      const sidecar = runRustSidecarScan({
+        rootDir,
+        include,
+        only: requestedRustIds,
+        skip: [...skip],
+        rustBin: options.rustBin ?? null,
+        rustSymbolic: requestedRustIds.includes("rust-symbolic"),
+        includeTests: Boolean(options.includeTests),
+        testsOnly: Boolean(options.testsOnly),
+      });
+      rustMeta = {
+        available: sidecar.available,
+        source: sidecar.source ?? null,
+        filesScanned: sidecar.filesScanned ?? 0,
+        reason: sidecar.reason ?? null,
+      };
+      for (const r of sidecar.runs) {
+        runs.push(r);
+        if (requestedRustIds.includes(r.id)) {
+          completedCount++;
+          onProgress?.({
+            phase: "tool:done",
+            id: r.id,
+            group: "rust",
+            completed: completedCount,
+            total: plannedCount,
+            count: r.count ?? 0,
+            ms: r.ms ?? 0,
+            error: r.error,
+          });
+        }
+      }
+      for (const f of sidecar.findings) {
+        rawFindings.push({
+          tool: f.tool,
+          rule: f.rule,
+          severity: normalizeSeverity(f.severity, f.score),
+          score: Math.min(98, f.score ?? 85),
+          file: f.file,
+          line: f.line ?? 1,
+          fn: f.fn ?? "rust",
+          message: f.message,
+          fix: f.fix,
+        });
+      }
+    } catch (err) {
+      const ms = +(performance.now() - t0).toFixed(0);
+      const errMsg = String(err?.message ?? err);
+      for (const id of requestedRustIds) {
+        completedCount++;
+        runs.push({ id, group: "rust", status: "error", ms, count: 0, error: errMsg });
+        onProgress?.({
+          phase: "tool:done",
+          id,
+          group: "rust",
+          completed: completedCount,
+          total: plannedCount,
+          count: 0,
+          ms,
+          error: errMsg,
+        });
+      }
+    }
+  } else {
+    for (const id of ["rust-ast", "rust-symbolic"]) {
+      runs.push({ id, group: "rust", status: "skipped", ms: 0, count: 0 });
+    }
+  }
+
   const isTestFile = (relFile) =>
     /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)(?:__tests__|tests?|testassets|e2e|fixtures|benchmarks?|microbenchmarks)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
@@ -1286,6 +1384,7 @@ export function runPerfLabScan(options) {
     ...(dotnetMeta ? { dotnet: dotnetMeta } : {}),
     ...(pythonMeta ? { python: pythonMeta } : {}),
     ...(cargoMeta ? { cargo: cargoMeta } : {}),
+    ...(rustMeta ? { rust: rustMeta } : {}),
     runs,
     hotspots,
     summary: {
