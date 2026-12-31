@@ -6687,13 +6687,15 @@ export function growArray(target: unknown[], delta: number) {
   return target;
 }
 
-export function definePlain(copy: Record<string, unknown>, key: string, value: unknown) {
-  Object.defineProperty(copy, key, {
-    configurable: true,
-    enumerable: true,
-    value,
-    writable: true,
-  });
+export function definePlain(copy: Record<string, unknown>, entries: Array<[string, unknown]>) {
+  for (const [key, value] of entries) {
+    Object.defineProperty(copy, key, {
+      configurable: true,
+      enumerable: true,
+      value,
+      writable: true,
+    });
+  }
 }
 
 export function scrubWithClone(rawPattern: RegExp, text: string) {

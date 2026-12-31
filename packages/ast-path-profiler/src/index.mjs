@@ -246,6 +246,14 @@ function detectSink(sf, node) {
     if (prop === "parse" || prop === "stringify") {
       const recvText = expr.expression.getText(sf);
       if (recvText === "JSON") {
+        // Skip JSON.stringify inside a throw statement (fatal error formatting, never a hot loop)
+        if (prop === "stringify") {
+          let cur = node.parent;
+          while (cur && !ts.isFunctionLike(cur)) {
+            if (ts.isThrowStatement(cur)) return null;
+            cur = cur.parent;
+          }
+        }
         return {
           category: "CPU",
           sinkName: `JSON.${prop}`,

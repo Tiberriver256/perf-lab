@@ -195,14 +195,20 @@ export function analyzeRenderAmplifiers(options) {
           (ts.isJsxExpression(n.parent) || /<[A-Za-z]/.test(n.getText(sf)))
         ) {
           const cb = n.arguments[0];
-          const p0 =
-            cb &&
-            ts.isFunctionLike(cb) &&
-            cb.parameters[0] &&
-            ts.isIdentifier(cb.parameters[0].name)
-              ? cb.parameters[0].name.text
-              : "__map__";
-          nextMapItemParam = p0;
+          const names = new Set();
+          if (cb && ts.isFunctionLike(cb) && cb.parameters[0]) {
+            const pName = cb.parameters[0].name;
+            if (ts.isIdentifier(pName)) {
+              names.add(pName.text);
+            } else if (ts.isObjectBindingPattern(pName) || ts.isArrayBindingPattern(pName)) {
+              for (const el of pName.elements) {
+                if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+                  names.add(el.name.text);
+                }
+              }
+            }
+          }
+          nextMapItemParam = names.size > 0 ? names : "__map__";
         }
         const nextInJsxMap = nextMapItemParam !== null;
 
@@ -241,10 +247,10 @@ export function analyzeRenderAmplifiers(options) {
             } else if (prop === "find" || prop === "indexOf") {
               const recv = n.expression.expression.getText(sf);
               // Skip likely string .indexOf() AND per-item sub-array scans like `item.sources.find(...)`
+              // or destructured per-item arrays like `rows.map(({ group, lines }) => lines.find(...))`
               const isPerItemSubarray =
-                nextMapItemParam &&
-                nextMapItemParam !== "__map__" &&
-                recv.startsWith(`${nextMapItemParam}.`);
+                nextMapItemParam instanceof Set &&
+                [...nextMapItemParam].some((p) => recv === p || recv.startsWith(`${p}.`));
               if (
                 !isPerItemSubarray &&
                 !/^(text|str|name|label|title|path|url|line|value)$/i.test(recv)

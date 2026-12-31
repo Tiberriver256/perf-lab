@@ -402,17 +402,25 @@ function scanCodeFile(file, relFile, text, findings) {
       }
       const nb = stmt.importClause.namedBindings;
       if (nb && ts.isNamedImports(nb)) {
-        for (const el of nb.elements) {
-          if (el.isTypeOnly) continue;
-          const localName = el.name.text;
-          if (MODAL_COMPONENT_RE.test(localName)) {
-            modalImports.set(localName, {
-              localName,
-              moduleSpec: spec,
-              line: importLine,
-              gatedUsages: [],
-              ungatedUsages: [],
-            });
+        // If this import statement also imports non-modal symbols from the same module
+        // (e.g. `import { Modal, useStyles2, useTheme2 } from '@grafana/ui'`), React.lazy()
+        // cannot split that module out of the initial bundle.
+        const hasNonModalSibling = nb.elements.some(
+          (el) => !el.isTypeOnly && !MODAL_COMPONENT_RE.test(el.name.text),
+        );
+        if (!hasNonModalSibling) {
+          for (const el of nb.elements) {
+            if (el.isTypeOnly) continue;
+            const localName = el.name.text;
+            if (MODAL_COMPONENT_RE.test(localName)) {
+              modalImports.set(localName, {
+                localName,
+                moduleSpec: spec,
+                line: importLine,
+                gatedUsages: [],
+                ungatedUsages: [],
+              });
+            }
           }
         }
       }

@@ -7,6 +7,13 @@ if (!manifestPath) {
 }
 
 const entries = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+// Warm up Node's internal vm.Script wrapper bytecode before printing any ===FILE: sentinel
+// so internal bootstrap/wrapper functions are never attributed to a user file.
+try {
+  new vm.Script("");
+} catch {
+  // ignore
+}
 for (const entry of entries) {
   fs.writeSync(1, `\n===FILE:${entry.relPath}===\n`);
   try {
@@ -15,4 +22,5 @@ for (const entry of entries) {
   } catch {
     // Ignore syntax or ESM edge cases so a single file never crashes the batch.
   }
+  fs.writeSync(1, "\n===END_FILE===\n");
 }

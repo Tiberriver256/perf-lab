@@ -104,7 +104,7 @@ test("runFullPerfLabScan combines static + symbolic profiling, surfaces superlin
       rootDir: dir,
       symbolic: true,
       symbolicMaxTargets: 5,
-      symbolicLargeN: 150,
+      symbolicLargeN: 1000,
       onStaticProgress: (ev) => staticEvents.push(ev.phase),
       onSymbolicProgress: (ev) => symEvents.push(ev.phase),
     });

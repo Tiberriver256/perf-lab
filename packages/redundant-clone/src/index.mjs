@@ -306,7 +306,7 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
   const mutations = []; // { node, reason }
   let escapes = false;
 
-  // Pass 1: collect local aliases (`const sub = copy.items; const alias = copy;`)
+  // Pass 1: collect local aliases (`const sub = copy.items; const alias = copy; for (const el of copy)`)
   function collectAliases(node) {
     if (node !== scopeBlock && ts.isFunctionLike(node)) return;
     if (
@@ -318,6 +318,15 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
       const root = getRootIdentifier(node.initializer);
       if (root && aliases.has(root)) {
         aliases.add(node.name.text);
+      }
+    } else if (node.getStart(sf) >= declEndPos && ts.isForOfStatement(node)) {
+      const iterRoot = getRootIdentifier(node.expression);
+      if (iterRoot && aliases.has(iterRoot) && ts.isVariableDeclarationList(node.initializer)) {
+        for (const decl of node.initializer.declarations) {
+          if (ts.isIdentifier(decl.name)) {
+            aliases.add(decl.name.text);
+          }
+        }
       }
     }
     ts.forEachChild(node, collectAliases);
@@ -543,7 +552,7 @@ function areAllMutationsConditional(mutations, scopeBlock) {
           if (!ifBranchCoverage.has(parent)) ifBranchCoverage.set(parent, new Set());
           ifBranchCoverage.get(parent).add("else");
         }
-      } else if (!foundIf && isLoopNode(cur)) {
+      } else if (isLoopNode(cur)) {
         insideUnconditionalLoop = true;
       }
       cur = parent;
@@ -694,7 +703,12 @@ export function analyzeRedundantClones(options = {}) {
           let flaggedFresh = false;
 
           // Rule 1: clone-of-fresh-parse (inline fresh expression or exclusive fresh local variable)
-          const inlineFresh = classifyFreshExpression(cloneInfo.arg, sf);
+          // Skip `Object.getPrototypeOf(structuredClone({}))` cross-realm prototype probes
+          const isPrototypeProbe =
+            cloneInfo.callNode.parent &&
+            ts.isCallExpression(cloneInfo.callNode.parent) &&
+            cloneInfo.callNode.parent.expression.getText(sf) === "Object.getPrototypeOf";
+          const inlineFresh = isPrototypeProbe ? null : classifyFreshExpression(cloneInfo.arg, sf);
           if (inlineFresh) {
             flaggedFresh = true;
             findings.push({

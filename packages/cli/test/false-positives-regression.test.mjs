@@ -6,7 +6,13 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { verifySuperlinearProbe } from "../../perffuzz/src/regex-redos.mjs";
-import { detectRepoProfile, formatMarkdown, formatText, runPerfLabScan } from "../src/index.mjs";
+import {
+  detectRepoProfile,
+  formatMarkdown,
+  formatText,
+  runFullPerfLabScan,
+  runPerfLabScan,
+} from "../src/index.mjs";
 
 const CLI_PATH = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 
@@ -1030,6 +1036,187 @@ export function formatGroups(digits: string[], gSize: number) {
         [],
         `Expected 0 false positives across Blind Batch 2 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
       );
+    },
+  );
+});
+
+test("0.74.0 Blind Batch 3 FPs (Directus, Grafana, Rollup, tldraw)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-batch3-fp-repro",
+        dependencies: { react: "^19.0.0" },
+      }),
+      // Directus: constructor-only S3Client helper, loadProjectEnv, stat-before-readdir, JSON.stringify in throw, import()+return
+      "src/directus.ts": `import { readdir, stat } from "node:fs/promises";
+class S3Client { constructor(_c: any) {} }
+export class DriverS3 {
+  private readonly client: S3Client;
+  constructor(private config: any) {
+    this.client = this.getClient();
+  }
+  private getClient() {
+    return new S3Client(this.config);
+  }
+}
+export function loadProjectEnv(parsed: Record<string, string>) {
+  for (const [key, value] of Object.entries(parsed)) {
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+}
+export async function checkEmptyDir(targetPath: string) {
+  const info = await stat(targetPath);
+  if (!info.isDirectory()) throw new Error("not dir");
+  const files = await readdir(targetPath);
+  return files.length === 0;
+}
+export function deepMapFilter(items: any[], filter: unknown) {
+  for (const item of items) {
+    if (typeof filter !== "object") {
+      throw new Error(\`bad filter: \${JSON.stringify(filter)}\`);
+    }
+    void item;
+  }
+}
+export async function loadConfig(paths: string[]) {
+  for (const p of paths) {
+    if (p.endsWith(".mjs")) {
+      const mod = await import(p);
+      return mod.default;
+    }
+  }
+  return null;
+}
+`,
+      // Grafana: shared package Modal import, data[i].splice, context.addEventListener('abort'), dense new Array(n), test-fixtures/story/graveyard
+      "src/grafana.tsx": `import { Modal, useStyles2, useTheme2 } from "@grafana/ui";
+export function RawEditor({ open }: { open: boolean }) {
+  const theme = useTheme2();
+  const styles = useStyles2(() => theme);
+  return <div className={String(styles)}>{open && <Modal />}</div>;
+}
+export function trimColumns(data: number[][], count: number) {
+  for (let i = 0; i < data.length; i++) {
+    data[i].splice(0, count);
+  }
+}
+export function adaptProvider(context: any, controller: AbortController) {
+  context.addEventListener("abort", () => controller.abort());
+}
+export function flattenOptions(groupedOptions: Map<string, string[]>, total: number) {
+  const result = new Array(total);
+  let currentIndex = 0;
+  for (const [, groupOptions] of groupedOptions) {
+    for (const option of groupOptions) {
+      result[currentIndex++] = option;
+    }
+  }
+  return result;
+}
+`,
+      // Rollup: loop-local unshift, copy* loop-invariant helper, non-loop defineProperty, ArrayBuffer.isView guard
+      "src/rollup.ts": `function copyNameToModulesMap(m: Map<string, string>) {
+  return new Map(m);
+}
+export function emitSystem(deps: Array<{ star: boolean }>, base: Map<string, string>) {
+  const out = [];
+  for (const dep of deps) {
+    const reexportedNames: string[] = [];
+    if (dep.star) reexportedNames.unshift("*");
+    out.push(reexportedNames, copyNameToModulesMap(base));
+  }
+  return out;
+}
+export function getNodeValue(node: any, key: string, createValue: () => unknown) {
+  const value = createValue();
+  Object.defineProperty(node, key, { configurable: true, enumerable: true, value, writable: true });
+  return value;
+}
+export function isUint8Array(value: unknown): boolean {
+  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === "[object Uint8Array]";
+}
+`,
+      // tldraw: for..of mutation of structuredClone, Object.getPrototypeOf(structuredClone({})), string recursive slice,
+      // destructured per-item lines.find in JSX .map(), DevTools performance.measure, mount-only SSR hydration useEffect
+      "src/tldraw.tsx": `import { useEffect, useState } from "react";
+export const STRUCTURED_CLONE_OBJECT_PROTOTYPE = Object.getPrototypeOf(structuredClone({}));
+export function bumpSlides(getCurrentSlides: () => Array<{ index: number }>, idx: number) {
+  const slides = structuredClone(getCurrentSlides());
+  let bumping = false;
+  for (const slide of slides) {
+    if (slide.index === idx) bumping = true;
+    if (bumping) slide.index++;
+  }
+  return slides;
+}
+export function midpoint(a: string, b: string | null): string {
+  if (a.length === 0) return b ?? "";
+  return a[0] + midpoint(a.slice(1), null);
+}
+export function recordDevToolsTrack(step: string, start: number, end: number) {
+  performance.measure(\`tla:\${step}\`, {
+    start,
+    end,
+    detail: { devtools: { dataType: "track-entry", track: "App" } },
+  });
+}
+export function Trends({ rows, detailKey }: { rows: Array<{ group: string; lines: Array<{ key: string }> }>; detailKey?: string }) {
+  return (
+    <div>
+      {rows.map(({ group, lines }) => {
+        const focus = lines.find((line) => line.key === detailKey);
+        return <span key={group}>{focus?.key}</span>;
+      })}
+    </div>
+  );
+}
+export function ThemeSwitch({ initialTheme }: { initialTheme: string }) {
+  const [theme, setTheme] = useState<string>();
+  useEffect(() => {
+    setTheme(initialTheme);
+  }, []);
+  return <span>{theme}</span>;
+}
+`,
+      // Type-only files to verify sharded v8-bytecode never leaks Node bootstrap bytecode (`createIgnoreMatcher`)
+      "src/types/a.ts": `// types for foo while bar\nexport interface A { x: string; }\n`,
+      "src/types/b.ts": `// types for bar while baz\nexport type B = { y: number };\n`,
+      "src/types/c.ts": `// types for baz while qux\nexport type C = string | number;\n`,
+      "src/types/d.ts": `// types for qux while foo\nexport interface D { z: boolean; }\n`,
+      // Non-production paths that must be excluded by default
+      "src/test-fixtures/clone.ts": `export function f(x: any) { const c = structuredClone(x); return x; }\n`,
+      "src/jest/mocks/svg.ts": `export const re = /(.+)\\/(.+)\\.svg$/;\n`,
+      "src/Button.story.tsx": `export function Story(arr: number[]) { for (let i = 0; i < arr.length; i++) arr.splice(0, 1); }\n`,
+      "src/graveyard/old.ts": `export function old(arr: number[]) { for (let i = 0; i < arr.length; i++) arr.splice(0, 1); }\n`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: [
+          "v8-bytecode",
+          "ui-mount-motion",
+          "redundant-clone",
+          "loop-hoist",
+          "ast-paths",
+          "react-effects",
+          "react-render",
+          "commit-mined",
+          "regex-redos",
+        ],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 3 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+      const v8Runs = report.runs.filter((r) => r.id === "v8-bytecode");
+      assert.equal(
+        v8Runs.length,
+        1,
+        `Expected exactly 1 v8-bytecode run entry, got ${v8Runs.length}`,
+      );
+      assert.equal(v8Runs[0].status, "ok");
     },
   );
 });

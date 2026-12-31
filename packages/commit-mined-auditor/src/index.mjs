@@ -695,9 +695,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         arg0.text === "abort"
       ) {
         if (meth === "addEventListener") {
+          const recv = node.expression.expression;
+          const isNonSignalContext = ts.isIdentifier(recv) && /^(?:context|ctx)$/i.test(recv.text);
           const optsArg = node.arguments[2];
           const hasAbortSignalOption = optsArg && /\bsignal\s*[:},]/.test(optsArg.getText(sf));
-          if (!isOwnAbortSignal(node) && !hasAbortSignalOption) {
+          if (!isOwnAbortSignal(node) && !hasAbortSignalOption && !isNonSignalContext) {
             abortAdds.push(node);
           }
         } else if (meth === "removeEventListener") {
@@ -3153,6 +3155,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.arguments.length >= 2
       ) {
         const recv = n.expression.expression;
+        // Skip distinct per-iteration indexed receivers like `data[i].splice(0, count)`
+        if (ts.isElementAccessExpression(recv)) return;
         const rootId = ts.isIdentifier(recv) ? recv.text : null;
         const isDeclaredInsideLoop = rootId
           ? loopLocalsStack.some((set) => set.has(rootId))
@@ -7121,6 +7125,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.expression.expression.text === "performance" &&
         n.expression.name.text === "measure"
       ) {
+        // Skip Chrome DevTools Performance Track extensibility API (`detail: { devtools: ... }`)
+        const optsArg = n.arguments[1];
+        if (optsArg && /\bdevtools\b/.test(optsArg.getText(sf))) return;
         push(
           "uncleared-performance-measure",
           "high",
@@ -8630,6 +8637,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (!fnName || !fnNode.body) return;
       const paramNames = new Set();
       for (const p of fnNode.parameters) {
+        // Skip parameters explicitly typed as `string` (string.slice is not an O(N^2) array copy)
+        if (
+          p.type &&
+          /\bstring\b/.test(p.type.getText(sf)) &&
+          !/\[\]|Array\b/.test(p.type.getText(sf))
+        ) {
+          continue;
+        }
         if (ts.isIdentifier(p.name)) paramNames.add(p.name.text);
       }
       if (paramNames.size === 0) return;
@@ -11535,6 +11550,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       let found = false;
       const visit = (n) => {
         if (found) return;
+        // Recognize `ArrayBuffer.isView(x)` / `Array.isArray(x)` as valid non-primitive object guards
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.arguments.length === 1 &&
+          n.arguments[0].getText(sf) === targetText
+        ) {
+          const callee = n.expression.getText(sf);
+          if (callee === "ArrayBuffer.isView" || callee === "Array.isArray") {
+            found = true;
+            return;
+          }
+        }
         if (
           ts.isBinaryExpression(n) &&
           (n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
@@ -17785,20 +17813,40 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // `break`/`return`/`throw`, causing O(K^2) right-shifting of all elements.
   // -------------------------------------------------------------------------
   if (sourceText.includes(".unshift(")) {
-    const scanUnshiftInLoop = (node, inLoop) => {
-      const nextInLoop =
-        inLoop ||
+    const collectLoopLocals = (stmt) => {
+      const names = new Set();
+      const walk = (n) => {
+        if (!n || ts.isFunctionLike(n)) return;
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) names.add(n.name.text);
+        ts.forEachChild(n, walk);
+      };
+      walk(stmt);
+      return names;
+    };
+    const scanUnshiftInLoop = (node, loopLocalsStack) => {
+      const isLoop =
         ts.isForStatement(node) ||
         ts.isForOfStatement(node) ||
         ts.isForInStatement(node) ||
         ts.isWhileStatement(node) ||
         ts.isDoStatement(node);
+      if (isLoop) {
+        loopLocalsStack.push(collectLoopLocals(node.statement));
+        ts.forEachChild(node, (c) => scanUnshiftInLoop(c, loopLocalsStack));
+        loopLocalsStack.pop();
+        return;
+      }
       if (
-        inLoop &&
+        loopLocalsStack.length > 0 &&
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "unshift"
       ) {
+        // Skip arrays created fresh inside the loop (at most one unshift per array)
+        const recv = node.expression.expression;
+        if (ts.isIdentifier(recv) && loopLocalsStack.some((set) => set.has(recv.text))) {
+          return;
+        }
         // Check if immediately followed by break/return/throw in the same block
         const stmt = node.parent;
         let exitsImmediately = false;
@@ -17822,9 +17870,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           );
         }
       }
-      ts.forEachChild(node, (c) => scanUnshiftInLoop(c, nextInLoop));
+      ts.forEachChild(node, (c) => scanUnshiftInLoop(c, loopLocalsStack));
     };
-    scanUnshiftInLoop(sf, false);
+    scanUnshiftInLoop(sf, []);
   }
 
   // -------------------------------------------------------------------------
@@ -21324,7 +21372,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (
         ts.isForOfStatement(node) &&
         node.expression.getText(sf).includes("Object.entries(") &&
-        !/^(?:init|boot|loadEnv|setup|configure)/i.test(nextFnName) &&
+        !/^(?:init|boot|load\w*Env|setup|configure)/i.test(nextFnName) &&
         /process\.env\[[^\]]+\]\s*=/.test(node.statement.getText(sf))
       ) {
         push(
@@ -21757,8 +21805,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // into slow C++ `DefineOwnPropertyIgnoreAttributes`.
   // -------------------------------------------------------------------------
   if (sourceText.includes("Object.defineProperty(")) {
-    const scanPlainDefineProp = (node) => {
+    const scanPlainDefineProp = (node, inLoop) => {
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node);
       if (
+        inLoop &&
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.expression.getText(sf) === "Object" &&
@@ -21786,9 +21842,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           );
         }
       }
-      ts.forEachChild(node, scanPlainDefineProp);
+      ts.forEachChild(node, (c) => scanPlainDefineProp(c, nextInLoop));
     };
-    scanPlainDefineProp(sf);
+    scanPlainDefineProp(sf, false);
   }
 
   // -------------------------------------------------------------------------
@@ -21950,8 +22006,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const denseInitRe = new RegExp(
             `for\\s*\\(\\s*let\\s+(\\w+)\\s*=\\s*0[^{]*\\{[\\s\\S]*?\\b${name}\\[\\1\\]\\s*=`,
           );
-          const forOfUseRe = new RegExp(`for\\s*\\([^)]*\\bof\\b[^{]*\\{[\\s\\S]*?\\b${name}\\[`);
-          if (forOfUseRe.test(bodyText) && !denseInitRe.test(bodyText)) {
+          // Skip dense sequential fill `arr[idx++] = ...` where every slot is written before any read
+          const denseCursorFillRe = new RegExp(`\\b${name}\\[\\w+\\+\\+\\]\\s*=`);
+          // Require an actual sparse read inside a for..of loop (not just a write `arr[i] = ...`)
+          const forOfSparseReadRe = new RegExp(
+            `for\\s*\\([^)]*\\bof\\b[^{]*\\{[\\s\\S]*?\\b${name}\\[[^\\]]+\\](?!\\s*=(?!=))`,
+          );
+          if (
+            forOfSparseReadRe.test(bodyText) &&
+            !denseInitRe.test(bodyText) &&
+            !denseCursorFillRe.test(bodyText)
+          ) {
             push(
               "v8-holey-new-array-sparse-read",
               "medium",
@@ -22127,6 +22192,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           !/constructor|init|singleton|pool|cache/i.test(fnName) &&
           !/\.get\s*\(|\.has\s*\(|cached\w*|\?\?=|\.destroy\s*\(/i.test(bodyText)
         ) {
+          // Skip private class helpers called only from the class constructor (one-time setup)
+          if (
+            ts.isMethodDeclaration(node) &&
+            fnName &&
+            node.parent &&
+            ts.isClassLike(node.parent)
+          ) {
+            const classText = node.parent.getText(sf);
+            const callRe = new RegExp(`this\\.${fnName}\\s*\\(`, "g");
+            const totalCalls = (classText.match(callRe) ?? []).length;
+            const ctorMember = node.parent.members.find((mem) => ts.isConstructorDeclaration(mem));
+            const ctorCalls = ctorMember ? (ctorMember.getText(sf).match(callRe) ?? []).length : 0;
+            if (totalCalls > 0 && totalCalls === ctorCalls) return;
+          }
           push(
             "per-request-cloud-sdk-client-instantiation",
             "high",
@@ -23404,17 +23483,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.body
       ) {
         const bodyText = node.body.getText(sf);
-        if (
-          /\breaddir\s*\(\s*[^,)]+\s*\)/.test(bodyText) &&
-          /\b(?:isDirectory|fs\.stat|stat\s*\()/.test(bodyText)
-        ) {
-          push(
-            "readdir-without-filetypes-then-stat",
-            "medium",
-            node,
-            "`readdir(dir)` omits `{ withFileTypes: true }` and then runs `stat()` / `isDirectory` on every entry (including regular files).",
-            "Pass `{ withFileTypes: true }` to `readdir` and check `dirent.isDirectory()` directly, only calling `stat()` for symlinks.",
-          );
+        const readdirMatch = bodyText.match(/\breaddir\s*\(\s*[^,)]+\s*\)/);
+        if (readdirMatch) {
+          // Only flag when `stat(` / `isDirectory` appears AFTER `readdir(...)` (not a single
+          // pre-check `stat(targetPath)` on the parent directory before calling `readdir(targetPath)`).
+          const afterReaddir = bodyText.slice(readdirMatch.index + readdirMatch[0].length);
+          if (/\b(?:isDirectory|fs\.stat|stat\s*\()/.test(afterReaddir)) {
+            push(
+              "readdir-without-filetypes-then-stat",
+              "medium",
+              node,
+              "`readdir(dir)` omits `{ withFileTypes: true }` and then runs `stat()` / `isDirectory` on every entry (including regular files).",
+              "Pass `{ withFileTypes: true }` to `readdir` and check `dirent.isDirectory()` directly, only calling `stat()` for symlinks.",
+            );
+          }
         }
       }
       ts.forEachChild(node, scanReaddirThenStat);

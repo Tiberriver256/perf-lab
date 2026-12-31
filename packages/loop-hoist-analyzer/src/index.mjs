@@ -777,6 +777,12 @@ function checkInvariantCallExpr(
   // (hoisting would share a single mutable container across all iterations).
   if (MUTABLE_ALLOC_BUILTINS.has(info.full) && isResultEscaping(callExpr)) return;
 
+  // Never hoist copy/clone helpers (e.g. `copyNameToModulesMap(x)`, `cloneDeep(x)`):
+  // they are called inside a loop specifically to give each iteration a fresh mutable copy.
+  if (/^(?:copy|clone|duplicate|shallowCopy|deepCopy|shallowClone|deepClone)/i.test(info.method)) {
+    return;
+  }
+
   const isKnownPureBuiltin = KNOWN_PURE_HOISTABLE_BUILTINS.has(info.full);
   const isPureSameFileFn =
     !info.receiver &&

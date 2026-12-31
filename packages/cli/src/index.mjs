@@ -1195,7 +1195,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)(?:__tests__|tests?|type-tests|testassets|e2e|fixtures|benchmarks?|microbenchmarks)\/)/i.test(
+    /(?:\.(?:test|spec|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|testassets|test-fixtures|e2e|fixtures|jest\/mocks|graveyard|benchmarks?|microbenchmarks)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -1451,6 +1451,7 @@ function symbolicEntryToFinding(rootDir, entry) {
  * symbolic profiler in one unified async scan, with live progress and AbortSignal support.
  */
 export async function runFullPerfLabScan(options) {
+  const fullScanStartMs = performance.now();
   const rootDir = path.resolve(options.rootDir);
   const profile = detectRepoProfile(rootDir);
   const include = options.include && options.include.length > 0 ? options.include : profile.include;
@@ -1510,8 +1511,10 @@ export async function runFullPerfLabScan(options) {
       let v8Baselined = 0;
       for (const f of v8Res.findings) {
         if (
-          /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|fixtures|benchmarks?)\/)/i.test(
-            f.file ?? "",
+          !options.includeTests &&
+          !options.testsOnly &&
+          /(?:\.(?:test|spec|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|testassets|test-fixtures|e2e|fixtures|jest\/mocks|graveyard|benchmarks?|microbenchmarks)\/)/i.test(
+            String(f.file ?? "").replaceAll("\\", "/"),
           )
         ) {
           continue;
@@ -1543,7 +1546,13 @@ export async function runFullPerfLabScan(options) {
         });
         v8Added++;
       }
-      report.runs.push({ id: "v8-bytecode", group: "v8", status: "ok", ms: v8Ms, count: v8Added });
+      const v8RunEntry = { id: "v8-bytecode", group: "v8", status: "ok", ms: v8Ms, count: v8Added };
+      const existingV8Idx = report.runs.findIndex((r) => r.id === "v8-bytecode");
+      if (existingV8Idx >= 0) {
+        report.runs[existingV8Idx] = v8RunEntry;
+      } else {
+        report.runs.push(v8RunEntry);
+      }
       report.findings.sort(
         (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || b.score - a.score,
       );
@@ -1553,7 +1562,7 @@ export async function runFullPerfLabScan(options) {
         totalFindings: report.findings.length,
         baselinedCount: report.summary.baselinedCount + v8Baselined,
         bySeverity,
-        totalMs: report.summary.totalMs,
+        totalMs: Math.round(performance.now() - fullScanStartMs),
       };
     }
     options.onStaticDone?.(report);
@@ -1613,7 +1622,7 @@ export async function runFullPerfLabScan(options) {
   const baselineSet = new Set(options.baselineFingerprints ?? []);
   const actionableSymbolic = symResult.ranked.filter(
     (r) =>
-      (r.isSuperlinear && (r.globalR2 ?? 0) >= 0.85 && (r.predictedCpuMs ?? 0) >= 5) ||
+      (r.isSuperlinear && (r.globalR2 ?? 0) >= 0.85 && (r.predictedCpuMs ?? 0) >= 1) ||
       r.isSerialWaterfall,
   );
 
@@ -1677,7 +1686,7 @@ export async function runFullPerfLabScan(options) {
     totalFindings: report.findings.length,
     baselinedCount: report.summary.baselinedCount + symBaselined,
     bySeverity,
-    totalMs: report.runs.reduce((s, r) => s + r.ms, 0),
+    totalMs: Math.round(performance.now() - fullScanStartMs),
   };
 
   report.symbolic = {
