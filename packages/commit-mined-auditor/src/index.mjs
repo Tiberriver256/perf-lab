@@ -8732,6 +8732,749 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     walkFns(sf);
   }
 
+  // Rule 102: unrevoked-object-url (angular/angular 299d0cdd)
+  // `URL.createObjectURL(...)` pins the entire Blob/File in browser memory until page unload
+  // unless `URL.revokeObjectURL(...)` is called. When the returned URL stays strictly local to a
+  // function (e.g. download anchor `a.href = url; a.click();`) and never escapes or gets revoked,
+  // every invocation leaks the full payload.
+  {
+    const isCreateObjectUrlCall = (expr) => {
+      if (!expr || !ts.isCallExpression(expr) || !ts.isPropertyAccessExpression(expr.expression)) {
+        return false;
+      }
+      if (expr.expression.name.text !== "createObjectURL") return false;
+      const recv = expr.expression.expression;
+      if (ts.isIdentifier(recv) && (recv.text === "URL" || recv.text === "webkitURL")) return true;
+      if (
+        ts.isPropertyAccessExpression(recv) &&
+        (recv.name.text === "URL" || recv.name.text === "webkitURL")
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const subtreeHasRevokeObjectUrl = (node) => {
+      let found = false;
+      const walk = (n) => {
+        if (found) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "revokeObjectURL"
+        ) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(node);
+      return found;
+    };
+
+    const checkFnObjectUrls = (fnNode, enclosingClass) => {
+      if (!fnNode.body) return;
+      if (subtreeHasRevokeObjectUrl(enclosingClass ?? fnNode.body)) return;
+
+      const localVars = new Set();
+      const urlVars = new Map();
+
+      const collect = (n) => {
+        if (
+          n !== fnNode &&
+          (ts.isFunctionDeclaration(n) ||
+            ts.isFunctionExpression(n) ||
+            ts.isArrowFunction(n) ||
+            ts.isMethodDeclaration(n))
+        ) {
+          return;
+        }
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+          localVars.add(n.name.text);
+          if (n.initializer && isCreateObjectUrlCall(n.initializer)) {
+            urlVars.set(n.name.text, n.initializer);
+          }
+        }
+        ts.forEachChild(n, collect);
+      };
+      collect(fnNode.body);
+
+      if (urlVars.size === 0) return;
+
+      for (const [varName, callNode] of urlVars) {
+        let escaped = false;
+        let usedLocally = false;
+
+        const inspectRefs = (n, inReturn) => {
+          if (escaped) return;
+          if (ts.isReturnStatement(n)) {
+            ts.forEachChild(n, (c) => inspectRefs(c, true));
+            return;
+          }
+          if (ts.isIdentifier(n) && n.text === varName) {
+            const p = n.parent;
+            if (ts.isVariableDeclaration(p) && p.name === n) return;
+            if (ts.isPropertyAccessExpression(p) && p.name === n) return;
+            if (ts.isPropertyAssignment(p) && p.name === n) return;
+            if (inReturn) {
+              escaped = true;
+              return;
+            }
+            // Local DOM element assignment: `anchor.href = url` or `img.src = url`
+            if (
+              ts.isBinaryExpression(p) &&
+              p.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+              p.right === n &&
+              ts.isPropertyAccessExpression(p.left) &&
+              (p.left.name.text === "href" || p.left.name.text === "src") &&
+              ts.isIdentifier(p.left.expression) &&
+              localVars.has(p.left.expression.text)
+            ) {
+              usedLocally = true;
+              return;
+            }
+            // `localEl.setAttribute('href' | 'src', url)` or `window.open(url, ...)`
+            if (ts.isCallExpression(p) && p.arguments.includes(n)) {
+              if (
+                ts.isPropertyAccessExpression(p.expression) &&
+                p.expression.name.text === "setAttribute" &&
+                ts.isIdentifier(p.expression.expression) &&
+                localVars.has(p.expression.expression.text)
+              ) {
+                usedLocally = true;
+                return;
+              }
+              if (
+                ts.isPropertyAccessExpression(p.expression) &&
+                p.expression.name.text === "open" &&
+                ts.isIdentifier(p.expression.expression) &&
+                p.expression.expression.text === "window"
+              ) {
+                usedLocally = true;
+                return;
+              }
+              escaped = true;
+              return;
+            }
+            // Any other usage (storing in field/object/array, passing to callback, etc.) escapes.
+            escaped = true;
+            return;
+          }
+          ts.forEachChild(n, (c) => inspectRefs(c, inReturn));
+        };
+        inspectRefs(fnNode.body, false);
+
+        if (!escaped && usedLocally) {
+          push(
+            "unrevoked-object-url",
+            "high",
+            callNode,
+            `\`URL.createObjectURL(...)\` assigned to local \`${varName}\` is never revoked with \`URL.revokeObjectURL(${varName})\`, leaking the entire Blob in memory until page unload.`,
+            `Call \`URL.revokeObjectURL(${varName})\` once the download or navigation has been triggered (or in a \`finally\` / cleanup handler).`,
+          );
+        }
+      }
+    };
+
+    const scanObjectUrls = (n, enclosingClass) => {
+      const nextClass = ts.isClassDeclaration(n) || ts.isClassExpression(n) ? n : enclosingClass;
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+      ) {
+        checkFnObjectUrls(n, nextClass);
+      }
+      ts.forEachChild(n, (c) => scanObjectUrls(c, nextClass));
+    };
+    scanObjectUrls(sf, null);
+  }
+
+  // Rule 103: map-set-clone-in-loop (angular/angular 95060309)
+  // Cloning an existing `Map` or `Set` (`new Map(prev)` / `new Set(prev)`) on every loop iteration
+  // turns O(N) accumulation into O(N^2) allocations and full hash-table copies.
+  {
+    const isLoopNode = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const isForEachCall = (n) =>
+      ts.isCallExpression(n) &&
+      ts.isPropertyAccessExpression(n.expression) &&
+      n.expression.name.text === "forEach" &&
+      n.arguments.length >= 1 &&
+      (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]));
+
+    const hasImmediateExitAfter = (stmt) => {
+      if (!stmt || !stmt.parent || !ts.isBlock(stmt.parent)) return false;
+      const stmts = stmt.parent.statements;
+      const idx = stmts.indexOf(stmt);
+      if (idx === -1 || idx + 1 >= stmts.length) return false;
+      const next = stmts[idx + 1];
+      return ts.isBreakStatement(next) || ts.isReturnStatement(next);
+    };
+
+    const enclosingStmt = (node) => {
+      let cur = node;
+      while (cur && !ts.isStatement(cur)) cur = cur.parent;
+      return cur;
+    };
+
+    const isMapOrSetClone = (expr, targetText) => {
+      if (!expr || !ts.isNewExpression(expr) || !ts.isIdentifier(expr.expression)) return null;
+      const ctor = expr.expression.text;
+      if (ctor !== "Map" && ctor !== "Set") return null;
+      if (!expr.arguments || expr.arguments.length !== 1) return null;
+      if (expr.arguments[0].getText(sf) !== targetText) return null;
+      return ctor;
+    };
+
+    const scanMapSetClone = (n, inLoop) => {
+      if (isForEachCall(n)) {
+        scanMapSetClone(n.arguments[0].body, true);
+        return;
+      }
+      // Do not propagate loop context into deferred callbacks/closures created inside a loop.
+      if (
+        inLoop &&
+        (ts.isFunctionDeclaration(n) ||
+          ts.isFunctionExpression(n) ||
+          ts.isArrowFunction(n) ||
+          ts.isMethodDeclaration(n))
+      ) {
+        ts.forEachChild(n, (c) => scanMapSetClone(c, false));
+        return;
+      }
+      const nextInLoop = inLoop || isLoopNode(n);
+
+      if (inLoop) {
+        // Case A: `x = new Map(x)` or `x = new Set(x)` directly inside a loop
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          !hasImmediateExitAfter(enclosingStmt(n))
+        ) {
+          const lhsText = n.left.getText(sf);
+          const ctor = isMapOrSetClone(n.right, lhsText);
+          if (ctor) {
+            push(
+              "map-set-clone-in-loop",
+              "high",
+              n,
+              `Cloning \`${lhsText}\` via \`new ${ctor}(${lhsText})\` inside a loop copies the entire collection on every iteration (O(N^2)).`,
+              `Clone or create the \`${ctor}\` once before the loop, mutate it in place during iteration, and assign once after the loop.`,
+            );
+          }
+        }
+
+        // Case B: `signal.update((prev) => { const m = new Map(prev); ... })` or `setState((prev) => new Set(prev))` in a loop
+        if (
+          ts.isCallExpression(n) &&
+          n.arguments.length >= 1 &&
+          (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0])) &&
+          !hasImmediateExitAfter(enclosingStmt(n))
+        ) {
+          const calleeName = ts.isPropertyAccessExpression(n.expression)
+            ? n.expression.name.text
+            : ts.isIdentifier(n.expression)
+              ? n.expression.text
+              : null;
+          if (
+            calleeName &&
+            (calleeName === "update" || /^set[A-Z]/.test(calleeName)) &&
+            n.arguments[0].parameters.length >= 1 &&
+            ts.isIdentifier(n.arguments[0].parameters[0].name)
+          ) {
+            const paramName = n.arguments[0].parameters[0].name.text;
+            let cloneNode = null;
+            let cloneCtor = null;
+            const findClone = (sub) => {
+              if (cloneNode) return;
+              const ctor = isMapOrSetClone(sub, paramName);
+              if (ctor) {
+                cloneNode = sub;
+                cloneCtor = ctor;
+                return;
+              }
+              ts.forEachChild(sub, findClone);
+            };
+            findClone(n.arguments[0].body);
+            if (cloneNode && cloneCtor) {
+              push(
+                "map-set-clone-in-loop",
+                "high",
+                cloneNode,
+                `Cloning \`${paramName}\` via \`new ${cloneCtor}(${paramName})\` inside a loop updater (\`${calleeName}\`) copies the entire collection on every iteration (O(N^2)).`,
+                `Accumulate updates in a local \`${cloneCtor}\` during the loop and call \`set\` / \`${calleeName}\` once after the loop.`,
+              );
+            }
+          }
+        }
+      }
+
+      ts.forEachChild(n, (c) => scanMapSetClone(c, nextInLoop));
+    };
+    scanMapSetClone(sf, false);
+  }
+
+  // Rule 104: abort-without-reason-in-loop (angular/angular 833c1f2c)
+  // Calling `AbortController.prototype.abort()` with no reason argument inside a loop instantiates
+  // a new `DOMException('AbortError')` and captures a full V8 stack trace on every iteration.
+  {
+    const ABORT_CTRL_NAME_RE = /(?:abort|controller|ctrl|ac)$/i;
+    const NON_ABORT_CTRL_RE =
+      /(?:xhr|xmlhttp|stream|reader|writer|transaction|tx|span|upload|download|request|req|parser|lexer|tokenizer)/i;
+
+    const isLoopNode = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const hasImmediateExitAfter = (stmt) => {
+      if (!stmt || !stmt.parent || !ts.isBlock(stmt.parent)) return false;
+      const stmts = stmt.parent.statements;
+      const idx = stmts.indexOf(stmt);
+      if (idx === -1 || idx + 1 >= stmts.length) return false;
+      const next = stmts[idx + 1];
+      return ts.isBreakStatement(next) || ts.isReturnStatement(next);
+    };
+
+    const enclosingStmt = (node) => {
+      let cur = node;
+      while (cur && !ts.isStatement(cur)) cur = cur.parent;
+      return cur;
+    };
+
+    const isAbortControllerType = (typeNode) => {
+      if (!typeNode) return false;
+      if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+        return typeNode.typeName.text === "AbortController";
+      }
+      return false;
+    };
+
+    const isAbortControllerCollectionType = (typeNode) => {
+      if (!typeNode) return false;
+      return /\bAbortController\b/.test(typeNode.getText(sf));
+    };
+
+    const loopHasAwait = (loopNode) => {
+      if (ts.isForOfStatement(loopNode) && loopNode.awaitModifier) return true;
+      let found = false;
+      const walk = (n) => {
+        if (found) return;
+        if (
+          n !== loopNode &&
+          (ts.isFunctionDeclaration(n) ||
+            ts.isFunctionExpression(n) ||
+            ts.isArrowFunction(n) ||
+            ts.isMethodDeclaration(n))
+        ) {
+          return;
+        }
+        if (ts.isAwaitExpression(n)) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(loopNode);
+      return found;
+    };
+
+    const scanAbortInLoop = (node, inLoop, knownCtrlVars, knownCtrlCollections) => {
+      let ctrlVars = knownCtrlVars;
+      let ctrlCols = knownCtrlCollections;
+      let curInLoop = inLoop;
+
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)
+      ) {
+        curInLoop = false;
+        ctrlVars = new Set(knownCtrlVars);
+        ctrlCols = new Set(knownCtrlCollections);
+        for (const p of node.parameters) {
+          if (ts.isIdentifier(p.name)) {
+            if (isAbortControllerType(p.type)) ctrlVars.add(p.name.text);
+            else if (isAbortControllerCollectionType(p.type)) ctrlCols.add(p.name.text);
+          }
+        }
+      }
+
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+        if (
+          isAbortControllerType(node.type) ||
+          (node.initializer &&
+            ts.isNewExpression(node.initializer) &&
+            ts.isIdentifier(node.initializer.expression) &&
+            node.initializer.expression.text === "AbortController")
+        ) {
+          ctrlVars.add(node.name.text);
+        } else if (isAbortControllerCollectionType(node.type)) {
+          ctrlCols.add(node.name.text);
+        }
+      }
+
+      if (ts.isPropertyDeclaration(node) && ts.isIdentifier(node.name)) {
+        if (isAbortControllerType(node.type)) ctrlVars.add(`this.${node.name.text}`);
+        else if (isAbortControllerCollectionType(node.type)) ctrlCols.add(`this.${node.name.text}`);
+      }
+
+      // Track loop variable when iterating over a known AbortController collection
+      if (ts.isForOfStatement(node)) {
+        const iterText = node.expression.getText(sf);
+        const isCtrlIter =
+          ctrlCols.has(iterText) ||
+          Array.from(ctrlCols).some((c) => iterText.startsWith(`${c}.`)) ||
+          /(?:abort|controller|ctrl)s?\b/i.test(iterText);
+        if (isCtrlIter && ts.isVariableDeclarationList(node.initializer)) {
+          const decl = node.initializer.declarations[0];
+          if (decl && ts.isIdentifier(decl.name)) {
+            ctrlVars = new Set(ctrlVars);
+            ctrlVars.add(decl.name.text);
+          }
+        }
+      }
+
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "forEach" &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        const recvText = node.expression.expression.getText(sf);
+        const isCtrlIter =
+          ctrlCols.has(recvText) ||
+          Array.from(ctrlCols).some((c) => recvText.startsWith(`${c}.`)) ||
+          /(?:abort|controller|ctrl)s?\b/i.test(recvText);
+        const nextCtrlVars = new Set(ctrlVars);
+        if (
+          isCtrlIter &&
+          node.arguments[0].parameters.length >= 1 &&
+          ts.isIdentifier(node.arguments[0].parameters[0].name)
+        ) {
+          nextCtrlVars.add(node.arguments[0].parameters[0].name.text);
+        }
+        scanAbortInLoop(node.arguments[0].body, true, nextCtrlVars, ctrlCols);
+        return;
+      }
+
+      if (
+        curInLoop &&
+        ts.isCallExpression(node) &&
+        node.arguments.length === 0 &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "abort" &&
+        !hasImmediateExitAfter(enclosingStmt(node))
+      ) {
+        const recv = node.expression.expression;
+        const recvText = recv.getText(sf);
+        const leafName = ts.isIdentifier(recv)
+          ? recv.text
+          : ts.isPropertyAccessExpression(recv)
+            ? recv.name.text
+            : "";
+        const isKnown =
+          ctrlVars.has(recvText) ||
+          (leafName && ABORT_CTRL_NAME_RE.test(leafName) && !NON_ABORT_CTRL_RE.test(recvText));
+        if (isKnown) {
+          push(
+            "abort-without-reason-in-loop",
+            "medium",
+            node,
+            `Calling \`${recvText}.abort()\` without a reason inside a loop allocates a new \`DOMException\` and captures a full V8 stack trace on every iteration.`,
+            "Pre-allocate a single shared reason outside the loop (e.g. `const reason = new DOMException('Aborted', 'AbortError')`) and pass `controller.abort(reason)`.",
+          );
+        }
+      }
+
+      let nextInLoop = curInLoop;
+      if (isLoopNode(node)) {
+        nextInLoop = !loopHasAwait(node);
+      }
+      ts.forEachChild(node, (c) => scanAbortInLoop(c, nextInLoop, ctrlVars, ctrlCols));
+    };
+    scanAbortInLoop(sf, false, new Set(), new Set());
+  }
+
+  // Rule 105: unbounded-array-for-count-and-last (angular/angular 8d1204a1)
+  // A private class array field that only grows via `.push(...)` (never trimmed/cleared) and is
+  // only ever read via `.length` and/or last-element indexing (`[arr.length - 1]` or `.at(-1)`)
+  // leaks memory unboundedly when two O(1) scalars (`count` and `lastValue`) suffice.
+  {
+    const isPrivateProp = (member) => {
+      if (!ts.isPropertyDeclaration(member)) return false;
+      if (ts.isPrivateIdentifier(member.name)) return true;
+      return Boolean(member.modifiers?.some((m) => m.kind === ts.SyntaxKind.PrivateKeyword));
+    };
+
+    const isEmptyArrayInit = (expr) =>
+      Boolean(expr && ts.isArrayLiteralExpression(expr) && expr.elements.length === 0);
+
+    const checkClassUnboundedArrays = (clsNode) => {
+      const candidates = new Map();
+      for (const member of clsNode.members) {
+        if (isPrivateProp(member) && isEmptyArrayInit(member.initializer)) {
+          const name = member.name.getText(sf);
+          candidates.set(name, { decl: member, pushes: 0, countOrLastReads: 0, otherUse: false });
+        }
+      }
+      if (candidates.size === 0) return;
+
+      const walk = (n) => {
+        if (ts.isPropertyAccessExpression(n) && n.expression.kind === ts.SyntaxKind.ThisKeyword) {
+          const propName = n.name.getText(sf);
+          const info = candidates.get(propName);
+          if (info && !info.otherUse) {
+            const p = n.parent;
+            // `this.arr.push(...)`
+            if (
+              ts.isPropertyAccessExpression(p) &&
+              p.expression === n &&
+              p.name.text === "push" &&
+              ts.isCallExpression(p.parent) &&
+              p.parent.expression === p
+            ) {
+              info.pushes++;
+              return;
+            }
+            // `this.arr.length` (read only, not `this.arr.length = 0`)
+            if (
+              ts.isPropertyAccessExpression(p) &&
+              p.expression === n &&
+              p.name.text === "length"
+            ) {
+              const gp = p.parent;
+              if (
+                ts.isBinaryExpression(gp) &&
+                gp.left === p &&
+                gp.operatorToken.kind === ts.SyntaxKind.EqualsToken
+              ) {
+                info.otherUse = true;
+              } else {
+                info.countOrLastReads++;
+              }
+              return;
+            }
+            // `this.arr.at(-1)`
+            if (
+              ts.isPropertyAccessExpression(p) &&
+              p.expression === n &&
+              p.name.text === "at" &&
+              ts.isCallExpression(p.parent) &&
+              p.parent.expression === p &&
+              p.parent.arguments.length === 1 &&
+              p.parent.arguments[0].getText(sf).replace(/\s+/g, "") === "-1"
+            ) {
+              info.countOrLastReads++;
+              return;
+            }
+            // `this.arr[this.arr.length - 1]`
+            if (ts.isElementAccessExpression(p) && p.expression === n) {
+              const idxText = p.argumentExpression?.getText(sf).replace(/\s+/g, "") ?? "";
+              if (idxText === `this.${propName}.length-1`) {
+                info.countOrLastReads++;
+                return;
+              }
+            }
+            // Any other read/write/call/pass means the array elements are actually needed or trimmed.
+            info.otherUse = true;
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(clsNode);
+
+      for (const [name, info] of candidates) {
+        if (info.pushes > 0 && info.countOrLastReads > 0 && !info.otherUse) {
+          push(
+            "unbounded-array-for-count-and-last",
+            "medium",
+            info.decl,
+            `Private array \`this.${name}\` grows unboundedly via \`.push(...)\` while only \`.length\` and/or its last element are ever read.`,
+            `Replace \`this.${name}\` with scalar \`count\` and \`last\` fields to avoid unbounded memory growth.`,
+          );
+        }
+      }
+    };
+
+    const scanClasses = (n) => {
+      if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
+        checkClassUnboundedArrays(n);
+      }
+      ts.forEachChild(n, scanClasses);
+    };
+    scanClasses(sf);
+  }
+
+  // Rule 106: signal-write-in-loop (angular/angular 95060309, b11b96b6)
+  // Calling `.set(...)` / `.update(...)` on a reactive signal (or `.next(...)` on a BehaviorSubject)
+  // inside a synchronous loop notifies reactive dependents on every iteration instead of batching
+  // once after the loop.
+  {
+    const isLoopNode = (n) =>
+      ts.isForStatement(n) ||
+      ts.isForOfStatement(n) ||
+      ts.isForInStatement(n) ||
+      ts.isWhileStatement(n) ||
+      ts.isDoStatement(n);
+
+    const hasImmediateExitAfter = (stmt) => {
+      if (!stmt || !stmt.parent || !ts.isBlock(stmt.parent)) return false;
+      const stmts = stmt.parent.statements;
+      const idx = stmts.indexOf(stmt);
+      if (idx === -1 || idx + 1 >= stmts.length) return false;
+      const next = stmts[idx + 1];
+      return ts.isBreakStatement(next) || ts.isReturnStatement(next);
+    };
+
+    const enclosingStmt = (node) => {
+      let cur = node;
+      while (cur && !ts.isStatement(cur)) cur = cur.parent;
+      return cur;
+    };
+
+    const loopContainsAwait = (loopNode) => {
+      if (ts.isForOfStatement(loopNode) && loopNode.awaitModifier) return true;
+      let found = false;
+      const walk = (n) => {
+        if (found) return;
+        if (
+          n !== loopNode &&
+          (ts.isFunctionDeclaration(n) ||
+            ts.isFunctionExpression(n) ||
+            ts.isArrowFunction(n) ||
+            ts.isMethodDeclaration(n))
+        ) {
+          return;
+        }
+        if (ts.isAwaitExpression(n)) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(loopNode);
+      return found;
+    };
+
+    const getReactiveKind = (typeNode, initExpr) => {
+      if (typeNode) {
+        const t = typeNode.getText(sf);
+        if (/\bWritableSignal\b/.test(t)) return "signal";
+        if (/\bBehaviorSubject\b/.test(t)) return "subject";
+      }
+      if (initExpr) {
+        if (
+          ts.isCallExpression(initExpr) &&
+          ts.isIdentifier(initExpr.expression) &&
+          (initExpr.expression.text === "signal" || initExpr.expression.text === "linkedSignal")
+        ) {
+          return "signal";
+        }
+        if (
+          ts.isNewExpression(initExpr) &&
+          ts.isIdentifier(initExpr.expression) &&
+          initExpr.expression.text === "BehaviorSubject"
+        ) {
+          return "subject";
+        }
+      }
+      return null;
+    };
+
+    const scanSignalWrites = (node, inSyncLoop, reactiveVars) => {
+      let vars = reactiveVars;
+      let curInSyncLoop = inSyncLoop;
+
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        curInSyncLoop = false;
+        vars = new Map(reactiveVars);
+        for (const m of node.members) {
+          if (
+            ts.isPropertyDeclaration(m) &&
+            (ts.isIdentifier(m.name) || ts.isPrivateIdentifier(m.name))
+          ) {
+            const kind = getReactiveKind(m.type, m.initializer);
+            if (kind) vars.set(`this.${m.name.getText(sf)}`, kind);
+          }
+        }
+      } else if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)
+      ) {
+        curInSyncLoop = false;
+        vars = new Map(reactiveVars);
+        for (const p of node.parameters) {
+          if (ts.isIdentifier(p.name)) {
+            const kind = getReactiveKind(p.type, null);
+            if (kind) vars.set(p.name.text, kind);
+          }
+        }
+      }
+
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+        const kind = getReactiveKind(node.type, node.initializer);
+        if (kind) vars.set(node.name.text, kind);
+      }
+
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "forEach" &&
+        node.arguments.length >= 1 &&
+        (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
+      ) {
+        const cb = node.arguments[0];
+        const isAsyncCb = Boolean(cb.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+        scanSignalWrites(cb.body, !isAsyncCb, vars);
+        return;
+      }
+
+      if (
+        curInSyncLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        !hasImmediateExitAfter(enclosingStmt(node))
+      ) {
+        const method = node.expression.name.text;
+        const recvText = node.expression.expression.getText(sf);
+        const kind = vars.get(recvText);
+        if (
+          (kind === "signal" && (method === "set" || method === "update")) ||
+          (kind === "subject" && method === "next")
+        ) {
+          push(
+            "signal-write-in-loop",
+            "medium",
+            node,
+            `Calling \`${recvText}.${method}(...)\` inside a synchronous loop triggers reactive notifications on every iteration.`,
+            `Compute the final state in a local variable during the loop and call \`${recvText}.${kind === "signal" ? "set" : "next"}(...)\` once after the loop.`,
+          );
+        }
+      }
+
+      let nextInSyncLoop = curInSyncLoop;
+      if (isLoopNode(node)) {
+        nextInSyncLoop = !loopContainsAwait(node);
+      }
+      ts.forEachChild(node, (c) => scanSignalWrites(c, nextInSyncLoop, vars));
+    };
+    scanSignalWrites(sf, false, new Map());
+  }
+
   return findings;
 }
 

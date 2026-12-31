@@ -2659,3 +2659,170 @@ export function dispatchEventGood(event: Record<string, unknown>, path: unknown[
     },
   );
 });
+
+test("Angular-mined Rules 102-106 detect unrevoked-object-url, map-set-clone-in-loop, abort-without-reason-in-loop, unbounded-array-for-count-and-last, and signal-write-in-loop with 0 FP on fixed code", () => {
+  withTempRepo(
+    {
+      "angular-bad.ts": `
+export function downloadZipBad(blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "project.zip";
+  anchor.click();
+  anchor.remove();
+}
+
+export function filterForestBad(items: string[], matchedNodes: { update: (fn: (m: Map<number, string>) => Map<number, string>) => void }) {
+  for (let i = 0; i < items.length; i++) {
+    matchedNodes.update((matched) => {
+      const map = new Map(matched);
+      map.set(i, items[i]);
+      return map;
+    });
+  }
+}
+
+export function teardownControllersBad(controllers: AbortController[]) {
+  for (const ctrl of controllers) {
+    ctrl.abort();
+  }
+}
+
+export class CdAnalyzerBad {
+  private durations: number[] = [];
+
+  record(ms: number) {
+    this.durations.push(ms);
+  }
+
+  getSummary() {
+    return {
+      count: this.durations.length,
+      last: this.durations[this.durations.length - 1] ?? 0,
+    };
+  }
+}
+
+declare function signal<T>(init: T): { set(v: T): void; update(fn: (v: T) => T): void };
+
+export class CounterComponentBad {
+  total = signal(0);
+
+  addAll(nums: number[]) {
+    for (const n of nums) {
+      this.total.update((cur) => cur + n);
+    }
+  }
+}
+`,
+      "angular-good.ts": `
+export function downloadZipGood(blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "project.zip";
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+export function createPreviewUrlGood(blob: Blob): string {
+  const url = URL.createObjectURL(blob);
+  return url;
+}
+
+export function filterForestGood(items: string[], matchedNodes: { set: (m: Map<number, string>) => void }) {
+  const matched = new Map<number, string>();
+  for (let i = 0; i < items.length; i++) {
+    matched.set(i, items[i]);
+  }
+  matchedNodes.set(matched);
+}
+
+export function teardownControllersGood(controllers: AbortController[]) {
+  const reason = new DOMException("Aborted", "AbortError");
+  for (const ctrl of controllers) {
+    ctrl.abort(reason);
+  }
+}
+
+export class CdAnalyzerGood {
+  private count = 0;
+  private lastDuration = 0;
+
+  record(ms: number) {
+    this.count++;
+    this.lastDuration = ms;
+  }
+
+  getSummary() {
+    return { count: this.count, last: this.lastDuration };
+  }
+}
+
+export class HistoryTrackerGood {
+  private durations: number[] = [];
+
+  record(ms: number) {
+    this.durations.push(ms);
+  }
+
+  getAll() {
+    return this.durations.slice();
+  }
+}
+
+declare function signal<T>(init: T): { set(v: T): void; update(fn: (v: T) => T): void };
+
+export class CounterComponentGood {
+  total = signal(0);
+
+  addAll(nums: number[]) {
+    let sum = 0;
+    for (const n of nums) {
+      sum += n;
+    }
+    this.total.set(sum);
+  }
+}
+
+export function buildHandlersGood(keys: string[], setState: (fn: (m: Map<string, number>) => Map<string, number>) => void) {
+  const handlers = new Map<string, (v: number) => void>();
+  for (const k of keys) {
+    handlers.set(k, (v) => setState((prev) => new Map(prev).set(k, v)));
+  }
+  return handlers;
+}
+
+export async function retryFetchGood(urls: string[], fetchFn: (u: string, s: AbortSignal) => Promise<void>) {
+  for (const url of urls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      await fetchFn(url, controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("angular-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("angular-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("unrevoked-object-url"), true);
+      assert.equal(rules.has("map-set-clone-in-loop"), true);
+      assert.equal(rules.has("abort-without-reason-in-loop"), true);
+      assert.equal(rules.has("unbounded-array-for-count-and-last"), true);
+      assert.equal(rules.has("signal-write-in-loop"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
