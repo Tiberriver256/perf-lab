@@ -19321,7 +19321,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           /\boffset\s*\+=/i.test(bodyText) &&
           /\bawait\b[\s\S]*\boffset\b/.test(bodyText) &&
-          /(?:\bSELECT\s|\bLIMIT\s|\b(?:db|sql|prisma|drizzle|knex|query|findMany|fetchPage|listPage|paginate)\b)/i.test(
+          /(?:\bSELECT\s|\bLIMIT\b|\b(?:db|sql|prisma|drizzle|knex|query|findMany|fetchPage|listPage|paginate)\b)/i.test(
             bodyText,
           ) &&
           !/\bcursor\b/i.test(bodyText)
