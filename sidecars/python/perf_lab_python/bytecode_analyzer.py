@@ -430,6 +430,32 @@ def _walk_code_object(
                 fix="Use `datetime.fromisoformat(...)` (30x+ faster for ISO-8601) or cache/parse outside the hot loop.",
             )
 
+        # Rule 14 (bytecode, Wave 2): np.append(...) inside a natural loop
+        elif op in {"LOAD_ATTR", "LOAD_METHOD"} and ins.argval == "append":
+            prev_op = instructions[idx - 1] if idx > 0 else None
+            if prev_op and prev_op.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and prev_op.argval in {"np", "numpy"}:
+                emit(
+                    rule="pybc-numpy-append-in-loop",
+                    severity="critical",
+                    score=94,
+                    line=cur_line,
+                    message="CPython bytecode invokes `np.append(...)` inside a natural loop (O(N^2) contiguous array reallocation).",
+                    fix="Append items to a Python `list` and call `np.concatenate(...)` / `np.asarray(...)` once after the loop.",
+                )
+
+        # Rule 15 (bytecode, Wave 2): torch.cuda.synchronize() inside a natural loop
+        elif op in {"LOAD_ATTR", "LOAD_METHOD"} and ins.argval == "synchronize":
+            prev_op = instructions[idx - 1] if idx > 0 else None
+            if prev_op and prev_op.opname in {"LOAD_ATTR", "LOAD_GLOBAL", "LOAD_NAME"} and prev_op.argval == "cuda":
+                emit(
+                    rule="pybc-torch-cuda-sync-in-loop",
+                    severity="high",
+                    score=86,
+                    line=cur_line,
+                    message="CPython bytecode invokes `cuda.synchronize()` inside a natural loop, stalling GPU/CPU overlap every step.",
+                    fix="Remove per-iteration synchronization or synchronize only at epoch/profiling boundaries.",
+                )
+
     # Recursively inspect nested compiled code objects (functions, methods, classes)
     for const in code.co_consts:
         if isinstance(const, types.CodeType):

@@ -15,11 +15,13 @@ from perf_lab_python.symbolic_profiler import profile_source
 
 
 class TestBytecodeAndSymbolic(unittest.TestCase):
-    def test_all_13_bytecode_rules_detect_real_issues(self) -> None:
+    def test_all_15_bytecode_rules_detect_real_issues(self) -> None:
         bad = """
 import copy
+import numpy as np
 import re
 import time
+import torch
 from datetime import datetime
 
 async def blocking_coro():
@@ -28,6 +30,7 @@ async def blocking_coro():
 def bad_loops(items, df):
     s = ""
     groups = {}
+    arr = np.zeros(1)
     for x in items:
         def helper(v):
             return v + 1
@@ -42,7 +45,9 @@ def bad_loops(items, df):
         items.remove(x)
         groups.setdefault(x, []).append(x)
         datetime.strptime(str(x), "%Y-%m-%d")
-        _ = (helper, DynBox, math)
+        arr = np.append(arr, 1)
+        torch.cuda.synchronize()
+        _ = (helper, DynBox, math, arr)
     for _, row in df.iterrows():
         _ = row
     return s
@@ -63,6 +68,8 @@ def bad_loops(items, df):
             "pybc-list-remove-or-index-in-loop",
             "pybc-dict-setdefault-alloc-in-loop",
             "pybc-strptime-in-loop",
+            "pybc-numpy-append-in-loop",
+            "pybc-torch-cuda-sync-in-loop",
         }
         for rid in expected:
             self.assertIn(rid, rules, f"Missing bytecode rule: {rid}")

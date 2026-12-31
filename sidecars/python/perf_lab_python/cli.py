@@ -52,6 +52,10 @@ def _canonical_bucket(rule: str) -> str:
         return "dict-setdefault-alloc-in-loop"
     if rule in {"py-datetime-strptime-in-loop", "pybc-strptime-in-loop"}:
         return "strptime-in-loop"
+    if rule in {"py-numpy-append-or-concat-in-loop", "pybc-numpy-append-in-loop"}:
+        return "numpy-append-in-loop"
+    if rule in {"py-torch-cuda-sync-in-loop", "pybc-torch-cuda-sync-in-loop"}:
+        return "torch-cuda-sync-in-loop"
     return rule
 
 

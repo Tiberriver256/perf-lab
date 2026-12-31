@@ -369,6 +369,89 @@ async def good_wave1(items: list[str], nested: list[list[int]], http_client, roo
         good_rules = {f.rule for f in analyze_source(good, "good_wave1.py")}
         self.assertEqual(good_rules & expected, set())
 
+    def test_wave2_ds_16_rules_detect_and_clean(self) -> None:
+        bad = """
+import numpy as np
+import pandas as pd
+import pickle
+import polars as pl
+import scipy.sparse as sp
+import torch
+from torch.utils.data import DataLoader
+
+def bad_wave2(A, b, df: pd.DataFrame, lf, expr, ds, optimizer, device, blocks, items):
+    t = torch.tensor([np.array(x) for x in items])
+    loader = DataLoader(ds, batch_size=32, num_workers=0)
+    optimizer.zero_grad(set_to_none=False)
+    top = df.sort_values("score", ascending=False).head(5)
+    mapped = expr.map_elements(lambda x: x + 1)
+    sol = np.linalg.inv(A) @ b
+    filled = np.ones((100, 100)) * 5.0
+    cloned = pickle.loads(pickle.dumps(items))
+    arr = np.zeros(10)
+    for i in range(len(items)):
+        gpu_z = torch.zeros(10).to(device)
+        sub_df = pd.DataFrame({"a": [i]})
+        df.loc[len(df)] = {"a": i}
+        merged = df.merge(sub_df, on="a")
+        collected = lf.collect()
+        arr[i] = i * 2
+        stacked = sp.vstack(blocks)
+        best = max(items, key=lambda kv: kv[1])
+        _ = (gpu_z, merged, collected, stacked, best)
+    return t, loader, top, mapped, sol, filled, cloned, arr
+"""
+        rules = {f.rule for f in analyze_source(bad, "bad_wave2.py")}
+        expected = {
+            "py-torch-tensor-from-list-of-arrays",
+            "py-torch-dataloader-num-workers-zero",
+            "py-torch-zero-grad-set-to-none-false",
+            "py-torch-cpu-alloc-then-to-device",
+            "py-pandas-dataframe-construct-in-loop",
+            "py-pandas-df-loc-append-in-loop",
+            "py-pandas-merge-in-loop",
+            "py-pandas-sort-values-then-head",
+            "py-polars-collect-in-loop",
+            "py-polars-map-elements-udf",
+            "py-numpy-linalg-inv-matmul",
+            "py-numpy-python-loop-elementwise-index",
+            "py-numpy-zeros-then-fill-or-add",
+            "py-scipy-sparse-stack-in-loop",
+            "py-pickle-loads-dumps-roundtrip",
+            "py-lambda-key-itemgetter-in-loop",
+        }
+        for rid in expected:
+            self.assertIn(rid, rules, f"Missing expected Wave 2 rule: {rid}")
+
+        good = """
+import operator
+import numpy as np
+import pandas as pd
+import polars as pl
+import scipy.sparse as sp
+import torch
+from torch.utils.data import DataLoader
+
+def good_wave2(A, b, df: pd.DataFrame, lfs, ds, optimizer, device, blocks, items):
+    t = torch.as_tensor([len(x) for x in items])
+    loader = DataLoader(ds, batch_size=32, num_workers=4, pin_memory=True)
+    optimizer.zero_grad(set_to_none=True)
+    top = df.nlargest(5, "score")
+    sol = np.linalg.solve(A, b)
+    filled = np.full((100, 100), 5.0)
+    obj_arr = np.empty(10, dtype=object)
+    for i in range(10):
+        obj_arr[i] = ("k", i)
+        gpu_z = torch.zeros(10, device=device)
+        best = max(items, key=operator.itemgetter(1))
+        _ = (gpu_z, best)
+    stacked = sp.vstack(blocks)
+    all_collected = pl.collect_all(lfs)
+    return t, loader, top, sol, filled, obj_arr, stacked, all_collected
+"""
+        good_rules = {f.rule for f in analyze_source(good, "good_wave2.py")}
+        self.assertEqual(good_rules & expected, set())
+
 
 if __name__ == "__main__":
     unittest.main()

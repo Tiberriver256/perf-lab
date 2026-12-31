@@ -139,19 +139,26 @@ def check_data_science_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
         )
         return
 
-    # Rule 24: pd.concat(...) or df.append(...) inside a loop
+    # Rule 24: pd.concat(...) (self-accumulating) or df.append(...) inside a loop
     if v.loop_depth > 0 and v.has_import("pandas"):
-        if (
-            dotted in {"pd.concat", "pandas.concat"}
-            or (attr == "append" and isinstance(recv, ast.Name) and v.is_known_df(recv.id))
-        ):
+        if attr == "append" and isinstance(recv, ast.Name) and v.is_known_df(recv.id):
             v.add(
                 rule="py-pandas-concat-in-loop",
                 severity="critical",
                 score=94,
                 node=node,
-                message=f"Calling `{dotted or 'df.append'}(...)` inside a loop reallocates and copies the entire DataFrame on every iteration (O(N^2)).",
+                message="Calling `df.append(...)` inside a loop reallocates and copies the entire DataFrame on every iteration (O(N^2)).",
                 fix="Append DataFrames/dicts to a Python `list` inside the loop and call `pd.concat(frames, ignore_index=True)` once after the loop.",
+            )
+            return
+        if dotted in {"pd.concat", "pandas.concat"} and v.is_self_accumulating_call(node):
+            v.add(
+                rule="py-pandas-concat-in-loop",
+                severity="critical",
+                score=94,
+                node=node,
+                message=f"Re-accumulating `{dotted}([acc, ...])` inside a loop reallocates and copies the entire DataFrame on every iteration (O(N^2)).",
+                fix="Append DataFrames to a Python `list` inside the loop and call `pd.concat(frames, ignore_index=True)` once after the loop.",
             )
             return
 
@@ -174,18 +181,19 @@ def check_data_science_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
             )
             return
 
-    # Rule 26: np.append / np.concatenate / np.vstack / np.hstack inside a loop
+    # Rule 26: np.append or self-accumulating np.concatenate/vstack/hstack inside a loop
     if v.loop_depth > 0 and v.has_import("numpy"):
         if isinstance(recv, ast.Name) and recv.id in {"np", "numpy"} and attr in _NP_CONCAT_FUNCS:
-            v.add(
-                rule="py-numpy-append-or-concat-in-loop",
-                severity="critical",
-                score=94,
-                node=node,
-                message=f"`{recv.id}.{attr}(...)` inside a loop allocates a fresh contiguous C array and copies all elements on every iteration (O(N^2)).",
-                fix="Collect arrays/elements in a Python `list` and call `np.concatenate(...)` once after the loop, or preallocate with `np.empty(...)`.",
-            )
-            return
+            if attr == "append" or v.is_self_accumulating_call(node):
+                v.add(
+                    rule="py-numpy-append-or-concat-in-loop",
+                    severity="critical",
+                    score=94,
+                    node=node,
+                    message=f"`{recv.id}.{attr}(...)` inside a loop allocates a fresh contiguous C array and copies all elements on every iteration (O(N^2)).",
+                    fix="Collect arrays/elements in a Python `list` and call `np.concatenate(...)` once after the loop, or preallocate with `np.empty(...)`.",
+                )
+                return
 
     # Rule 27: PyTorch GPU-CPU sync (.item() / .cpu() / .numpy() / torch.cuda.synchronize()) inside a loop
     if v.loop_depth > 0 and v.has_import("torch"):

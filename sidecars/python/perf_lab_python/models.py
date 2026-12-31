@@ -127,6 +127,7 @@ class PathFilters:
             "alembic",
             "benchmarks",
             "bench",
+            "benches",
             "benchmark",
             "examples",
             "samples",

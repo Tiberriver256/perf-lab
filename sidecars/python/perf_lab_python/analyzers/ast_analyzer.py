@@ -42,6 +42,11 @@ from .ast_wave1_rules import (
     check_wave1_compare,
     check_wave1_loop_body,
 )
+from .ast_wave2_ds_rules import (
+    check_wave2_assign,
+    check_wave2_binop,
+    check_wave2_call,
+)
 
 
 @dataclass(slots=True)
@@ -74,6 +79,22 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         self.loop_depth: int = 0
         self.async_fn_depth: int = 0
         self.cold_depth: int = 0
+        self.active_loop_vars: set[str] = set()
+        self.active_range_loop_vars: set[str] = set()
+        self._assign_target_stack: list[set[str]] = []
+
+    def is_self_accumulating_call(self, call_node: ast.Call) -> bool:
+        """True when an enclosing Assign target variable also appears inside `call_node` arguments (e.g., `out = pd.concat([out, chunk])`)."""
+        if not self._assign_target_stack:
+            return False
+        targets = self._assign_target_stack[-1]
+        if not targets:
+            return False
+        for arg in call_node.args:
+            for sub in ast.walk(arg):
+                if isinstance(sub, ast.Name) and sub.id in targets:
+                    return True
+        return False
 
     @property
     def current_scope(self) -> ScopeContext:
@@ -246,7 +267,16 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
                     "full",
                     "asarray",
                 }:
-                    scope.np_vars.add(name)
+                    is_object_dtype = any(
+                        kw.arg == "dtype"
+                        and (
+                            (isinstance(kw.value, ast.Name) and kw.value.id == "object")
+                            or (isinstance(kw.value, ast.Constant) and kw.value.value in {"object", "O"})
+                        )
+                        for kw in value.keywords
+                    )
+                    if not is_object_dtype:
+                        scope.np_vars.add(name)
                     scope.non_str_vars.add(name)
                 elif isinstance(recv, ast.Name) and recv.id == "torch" and attr in {
                     "tensor",
@@ -354,10 +384,28 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_core_for(self, node)
         check_async_io_for(self, node)
         check_wave1_loop_body(self, node)
+        added_vars: list[str] = []
+        added_range_vars: list[str] = []
+        is_range_iter = (
+            isinstance(node.iter, ast.Call)
+            and isinstance(node.iter.func, ast.Name)
+            and node.iter.func.id == "range"
+        )
+        if isinstance(node.target, ast.Name):
+            if node.target.id not in self.active_loop_vars:
+                self.active_loop_vars.add(node.target.id)
+                added_vars.append(node.target.id)
+            if is_range_iter and node.target.id not in self.active_range_loop_vars:
+                self.active_range_loop_vars.add(node.target.id)
+                added_range_vars.append(node.target.id)
         self.loop_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         self.loop_depth -= 1
+        for var in added_vars:
+            self.active_loop_vars.discard(var)
+        for var in added_range_vars:
+            self.active_range_loop_vars.discard(var)
         for stmt in node.orelse:
             self.visit(stmt)
 
@@ -366,10 +414,16 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_core_for(self, node)
         check_async_io_for(self, node)
         check_wave1_loop_body(self, node)
+        added_vars: list[str] = []
+        if isinstance(node.target, ast.Name) and node.target.id not in self.active_loop_vars:
+            self.active_loop_vars.add(node.target.id)
+            added_vars.append(node.target.id)
         self.loop_depth += 1
         for stmt in node.body:
             self.visit(stmt)
         self.loop_depth -= 1
+        for var in added_vars:
+            self.active_loop_vars.discard(var)
         for stmt in node.orelse:
             self.visit(stmt)
 
@@ -384,22 +438,41 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
             self.visit(stmt)
 
     def visit_Assign(self, node: ast.Assign) -> None:
+        target_names: set[str] = set()
         for target in node.targets:
             if isinstance(target, ast.Name):
+                target_names.add(target.id)
                 self._record_type_from_value(self.current_scope, target.id, node.value)
+            elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+                target_names.add(target.value.id)
         check_core_assign(self, node)
         check_async_io_assign(self, node)
         check_data_science_assign(self, node)
-        self.generic_visit(node)
+        check_wave2_assign(self, node)
+        self._assign_target_stack.append(target_names)
+        try:
+            self.generic_visit(node)
+        finally:
+            self._assign_target_stack.pop()
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        target_names: set[str] = set()
         if isinstance(node.target, ast.Name):
+            target_names.add(node.target.id)
             self._record_type_from_annotation(self.current_scope, node.target.id, node.annotation)
             self._record_type_from_value(self.current_scope, node.target.id, node.value)
-        self.generic_visit(node)
+        self._assign_target_stack.append(target_names)
+        try:
+            self.generic_visit(node)
+        finally:
+            self._assign_target_stack.pop()
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         check_core_aug_assign(self, node)
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        check_wave2_binop(self, node)
         self.generic_visit(node)
 
     def visit_Expr(self, node: ast.Expr) -> None:
@@ -443,6 +516,7 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_data_science_call(self, node)
         check_web_orm_call(self, node)
         check_wave1_call(self, node)
+        check_wave2_call(self, node)
         self.generic_visit(node)
 
 
