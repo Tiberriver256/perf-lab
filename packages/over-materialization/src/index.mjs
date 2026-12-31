@@ -332,7 +332,7 @@ function classifyMapCallback(arg, sf) {
         hasSpread = true;
       } else if (ts.isShorthandPropertyAssignment(prop)) {
         const propName = prop.name.text;
-        if (destructuredNames.has(propName)) {
+        if (propName === paramName || destructuredNames.has(propName)) {
           passthroughProps.add(propName);
         } else {
           computedProps.add(propName);
@@ -724,9 +724,9 @@ export function analyzeOverMaterialization(options = {}) {
             if (outerMethod === "filter" && node.arguments.length >= 1) {
               const predInfo = analyzeFilterPredicate(node.arguments[0], sf);
 
-              // Guard: skip pure single-call parse (e.g., `arr.map(s => JSON.parse(s)).filter(x => x.ok)`)
-              // where the predicate can only inspect the parsed result.
-              let shouldFlag = true;
+              // Only flag when the filter checks pass-through properties from the original element
+              // rather than values or properties computed by `.map()`.
+              let shouldFlag = false;
               let severity = "medium";
               let score = inLoop ? 86 : 80;
               let detail = `Non-trivial \`.map()\` (${mapInfo.reason}) runs on every element before \`.filter()\`.`;
@@ -746,20 +746,11 @@ export function analyzeOverMaterialization(options = {}) {
                   const allFilterableBefore = [...predInfo.accessedProps].every(
                     (p) => passthroughProps.has(p) || (hasSpread && !computedProps.has(p)),
                   );
-                  const allComputedOnly = [...predInfo.accessedProps].every(
-                    (p) => computedProps.has(p) && !passthroughProps.has(p),
-                  );
-
                   if (allFilterableBefore) {
+                    shouldFlag = true;
                     severity = "high";
                     score = inLoop ? 93 : 88;
                     detail = `Non-trivial \`.map()\` (${mapInfo.reason}) runs before \`.filter()\` even though the filter only checks pass-through properties (${[...predInfo.accessedProps].join(", ")}).`;
-                  } else if (allComputedOnly && computedProps.size <= 1) {
-                    // Only one computed property and filter checks it; cannot filter before computing it
-                    shouldFlag = false;
-                  } else {
-                    severity = "medium";
-                    score = inLoop ? 82 : 75;
                   }
                 }
               }

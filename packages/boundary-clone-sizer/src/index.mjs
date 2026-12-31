@@ -74,7 +74,34 @@ export function analyzeBoundaryClones(options) {
     );
     const relFile = path.relative(rootDir, file);
 
-    function visit(node, fnName, inLoop) {
+    const unwrapExpr = (n) => {
+      let cur = n;
+      while (
+        cur &&
+        (ts.isParenthesizedExpression(cur) ||
+          ts.isAsExpression(cur) ||
+          ts.isSatisfiesExpression(cur) ||
+          ts.isNonNullExpression(cur) ||
+          ts.isTypeAssertionExpression(cur))
+      ) {
+        cur = cur.expression;
+      }
+      return cur;
+    };
+
+    const isJsonStringifyCall = (n) => {
+      const u = unwrapExpr(n);
+      if (!u || !ts.isCallExpression(u)) return false;
+      const callee = unwrapExpr(u.expression);
+      return (
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "JSON" &&
+        callee.name.text === "stringify"
+      );
+    };
+
+    function visit(node, fnName, inLoop, stringifiedVars = new Set()) {
       let currentFn = fnName;
       if (ts.isFunctionDeclaration(node) && node.name) currentFn = node.name.text;
       else if (ts.isMethodDeclaration(node) && node.name) currentFn = node.name.getText(sf);
@@ -97,25 +124,49 @@ export function analyzeBoundaryClones(options) {
           ts.isPropertyAccessExpression(node.expression) &&
           ["map", "forEach", "filter", "flatMap", "reduce"].includes(node.expression.name.text));
 
-      // 1. Double JSON roundtrip (JSON.parse(JSON.stringify(...)) or stringify + parse in same function)
+      const nextStringifiedVars =
+        ts.isBlock(node) || ts.isFunctionLike(node) ? new Set(stringifiedVars) : stringifiedVars;
+
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        if (isJsonStringifyCall(node.initializer)) {
+          nextStringifiedVars.add(node.name.text);
+        } else {
+          nextStringifiedVars.delete(node.name.text);
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(node.left)
+      ) {
+        if (isJsonStringifyCall(node.right)) {
+          nextStringifiedVars.add(node.left.text);
+        } else {
+          nextStringifiedVars.delete(node.left.text);
+        }
+      }
+
+      // 1. Double JSON roundtrip: ONLY when the direct first argument of JSON.parse(...)
+      // IS a JSON.stringify(...) call or an unmodified local variable directly assigned from JSON.stringify(...)
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
         const exprText = node.expression.getText(sf);
         const prop = node.expression.name.text;
 
-        if (
-          exprText === "JSON.parse" &&
-          node.arguments[0] &&
-          /JSON\.stringify/.test(node.arguments[0].getText(sf))
-        ) {
-          findings.push({
-            kind: "double-json-roundtrip",
-            score: inLoop ? 95 : 80,
-            file: relFile,
-            fn: currentFn,
-            line: getLine(sf, node),
-            inLoop,
-            snippet: node.getText(sf).slice(0, 100),
-          });
+        if (exprText === "JSON.parse" && node.arguments[0]) {
+          const arg0 = unwrapExpr(node.arguments[0]);
+          const isDirectRoundtrip =
+            isJsonStringifyCall(arg0) ||
+            (ts.isIdentifier(arg0) && nextStringifiedVars.has(arg0.text));
+          if (isDirectRoundtrip) {
+            findings.push({
+              kind: "double-json-roundtrip",
+              score: inLoop ? 95 : 80,
+              file: relFile,
+              fn: currentFn,
+              line: getLine(sf, node),
+              inLoop,
+              snippet: node.getText(sf).slice(0, 100),
+            });
+          }
         }
 
         // 2. Blocking Electron ipcRenderer.sendSync
@@ -199,7 +250,7 @@ export function analyzeBoundaryClones(options) {
         }
       }
 
-      ts.forEachChild(node, (c) => visit(c, currentFn, nextInLoop));
+      ts.forEachChild(node, (c) => visit(c, currentFn, nextInLoop, nextStringifiedVars));
     }
 
     visit(sf, "<top-level>", false);

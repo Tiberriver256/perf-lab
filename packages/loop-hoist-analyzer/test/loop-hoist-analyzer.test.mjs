@@ -20,17 +20,32 @@ function withTempRepo(files, fn) {
   }
 }
 
-test("loop-invariant-call: flags invariant lookup/compute/settings calls and skips variant, mutated, stateful, and retry calls", () => {
+test("loop-invariant-call: flags known-pure builtins and provably pure same-file calls and skips unknown, awaited, mutated, stateful, and retry calls", () => {
   withTempRepo(
     {
       "src/loops.ts": `
-export async function processItems(items: any[], tenantId: string, schema: Record<string, any>) {
+function compileRule(p: string) {
+  return new RegExp(p, "i");
+}
+
+function buildSettings(env: string) {
+  return { env, strict: env === "prod" };
+}
+
+export async function processItems(
+  items: any[],
+  env: string,
+  tenantId: string,
+  schema: Record<string, any>,
+  readState: () => Promise<any>,
+) {
   const out = [];
   for (const item of items) {
-    const settings = getSettings();
-    const cfg = await fetchConfig(tenantId);
+    const settings = buildSettings(env);
+    const externalCfg = await fetchConfig(tenantId);
+    const state = await readState();
     const keys = Object.keys(schema);
-    out.push({ item, settings, cfg, keys });
+    out.push({ item, settings, externalCfg, state, keys });
   }
   return out;
 }
@@ -59,43 +74,44 @@ export function variantAndStatefulOk(items: any[], acc: Record<string, any>, ite
 }
 
 export async function retryFetchOk(url: string) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const res = await fetch(url);
-    if (res.ok) return res;
+  for (let i = 0; !(await fetch(url).then((r) => r.ok, () => false)); i++) {
+    if (i > 50) throw new Error("not ready");
+    await new Promise((r) => setTimeout(r, 100));
   }
-  return null;
 }
 
-export function eventListenerInLoopOk(buttons: any[]) {
+export function eventListenerInLoopOk(buttons: any[], schema: Record<string, any>) {
   for (const btn of buttons) {
     btn.addEventListener("click", () => {
-      return getSettings();
+      return Object.keys(schema);
     });
   }
 }
 
-declare function getSettings(): any;
 declare function fetchConfig(id: string): Promise<any>;
-declare function compileRule(p: string): RegExp;
 `,
     },
     (dir) => {
       const res = analyzeLoopHoist({ rootDir: dir });
       const licm = res.findings.filter((f) => f.rule === "loop-invariant-call");
-      assert.equal(licm.length, 4);
+      assert.equal(licm.length, 3);
       assert.deepEqual(licm.map((f) => f.fn).toSorted(), [
         "mapInvariant",
         "processItems",
         "processItems",
-        "processItems",
       ]);
-      // Awaited fetchConfig should outrank sync calls
-      assert.ok(licm[0].message.includes("await fetchConfig"));
+      const msgs = licm.map((f) => f.message).join("\n");
+      assert.ok(msgs.includes("buildSettings"));
+      assert.ok(msgs.includes("Object.keys"));
+      assert.ok(msgs.includes("compileRule"));
+      assert.ok(!msgs.includes("fetchConfig"));
+      assert.ok(!msgs.includes("readState"));
+      assert.ok(!msgs.includes("fetch("));
     },
   );
 });
 
-test("loop-builtin-alloc: flags TextEncoder/TextDecoder/Intl/invariant RegExp in loops and skips variant args or top-level", () => {
+test("loop-builtin-alloc: flags TextEncoder/TextDecoder/Intl/invariant RegExp in loops and skips variant args, nested callback params, or top-level", () => {
   withTempRepo(
     {
       "src/builtins.ts": `
@@ -124,6 +140,14 @@ export function dynamicArgsOk(items: Array<{ text: string; pattern: string; loca
     const fmt = new Intl.NumberFormat(item.locale);
     return re.test(item.text) ? fmt.format(1) : topEncoder.encode(item.text);
   });
+}
+
+export function nestedCallbackParamOk(texts: string[], names: string[]) {
+  const out = [];
+  for (const text of texts) {
+    out.push(names.filter((name) => new RegExp(\`\\\\b\${name}\\\\b\`).test(text)).length);
+  }
+  return out;
 }
 `,
     },
@@ -203,17 +227,16 @@ test("ignores test files/dirs, returns sorted summary, and CLI --json works", ()
     {
       "src/main.ts": `
 const errFmt = new Intl.DateTimeFormat("en-US");
-export function work(items: string[]) {
+export function work(items: string[], schema: Record<string, unknown>) {
   for (const x of items) {
     try {
-      const s = getSettings();
-      if (!s) throw new Error(x);
+      const s = Object.keys(schema);
+      if (s.length === 0) throw new Error(x);
     } catch {
       console.error(errFmt.format(new Date()));
     }
   }
 }
-declare function getSettings(): any;
 `,
       "src/main.spec.ts": `
 export function ignored(items: string[]) {

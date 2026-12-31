@@ -387,17 +387,132 @@ function isRedundantGroup(ops) {
   return false;
 }
 
+const NON_FS_MUTATING_METHODS = new Set([
+  "metadata",
+  "stats",
+  "resize",
+  "toBuffer",
+  "clone",
+  "jpeg",
+  "png",
+  "webp",
+  "avif",
+  "tiff",
+  "gif",
+  "rotate",
+  "extract",
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "toString",
+  "split",
+  "slice",
+  "substring",
+  "match",
+  "matchAll",
+  "replace",
+  "replaceAll",
+  "startsWith",
+  "endsWith",
+  "includes",
+  "indexOf",
+  "lastIndexOf",
+  "toLowerCase",
+  "toUpperCase",
+  "json",
+  "text",
+  "arrayBuffer",
+  "filter",
+  "map",
+  "find",
+  "findIndex",
+  "some",
+  "every",
+  "reduce",
+  "flatMap",
+  "join",
+  "concat",
+  "keys",
+  "values",
+  "entries",
+  "parse",
+  "stringify",
+  "log",
+  "warn",
+  "info",
+  "debug",
+  "error",
+  "trace",
+  "has",
+  "get",
+  "push",
+  "add",
+]);
+
+const NON_FS_MUTATING_IDENT_CALLEES = new Set([
+  "String",
+  "Number",
+  "Boolean",
+  "BigInt",
+  "Array",
+  "parseInt",
+  "parseFloat",
+  "encodeURI",
+  "encodeURIComponent",
+  "decodeURI",
+  "decodeURIComponent",
+  "isNaN",
+  "isFinite",
+]);
+
+function isKnownNonFsMutatingCall(callNode, sf) {
+  const expr = callNode.expression;
+  if (ts.isIdentifier(expr)) {
+    return NON_FS_MUTATING_IDENT_CALLEES.has(expr.text);
+  }
+  if (ts.isPropertyAccessExpression(expr)) {
+    const prop = expr.name.text;
+    const recv = expr.expression.getText(sf);
+    if (
+      recv === "Math" ||
+      recv === "Object" ||
+      recv === "Array" ||
+      recv === "JSON" ||
+      recv === "Number"
+    ) {
+      return true;
+    }
+    if (
+      recv === "path" &&
+      /^(?:join|resolve|dirname|basename|extname|normalize|relative|parse|format)$/.test(prop)
+    ) {
+      return true;
+    }
+    if (recv === "console") return true;
+    if (NON_FS_MUTATING_METHODS.has(prop)) return true;
+  }
+  return false;
+}
+
 function analyzeFnDuplicatePathOps(fnNode, fnName, relFile, sf, findings) {
   if (!fnNode.body) return;
   let nextBranchId = 1;
   const epochByPath = new Map(); // pathKey -> number
   const recordsByPathEpoch = new Map(); // `${pathKey}#${epoch}` -> Array<record>
+  const seenPaths = new Set();
 
   function bumpEpoch(pathKey) {
     epochByPath.set(pathKey, (epochByPath.get(pathKey) ?? 0) + 1);
   }
 
+  function bumpAllEpochs() {
+    for (const p of seenPaths) {
+      bumpEpoch(p);
+    }
+  }
+
   function recordOp(op, branchStack) {
+    seenPaths.add(op.pathKey);
     if (op.category === "mutate") {
       bumpEpoch(op.pathKey);
       return;
@@ -455,7 +570,18 @@ function analyzeFnDuplicatePathOps(fnNode, fnName, relFile, sf, findings) {
 
     if (ts.isCallExpression(node)) {
       const op = classifyPathOp(node, sf);
-      if (op) recordOp(op, branchStack);
+      if (op) {
+        recordOp(op, branchStack);
+        ts.forEachChild(node, (c) => walk(c, branchStack));
+        return;
+      }
+      // Walk children first (e.g. `sharp(file).metadata()` or `update(readFileSync(file))`),
+      // then treat any unknown/non-pure call as a potential filesystem barrier.
+      ts.forEachChild(node, (c) => walk(c, branchStack));
+      if (seenPaths.size > 0 && !isKnownNonFsMutatingCall(node, sf)) {
+        bumpAllEpochs();
+      }
+      return;
     }
 
     ts.forEachChild(node, (c) => walk(c, branchStack));

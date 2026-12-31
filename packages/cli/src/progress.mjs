@@ -83,6 +83,7 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
     startScan({
       rootDir,
       include,
+      skippedSourceDirs = [],
       hasReact,
       hasDotnet,
       hasPython,
@@ -93,6 +94,12 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
       totalPhases = (runStatic ? 1 : 0) + (runSymbolic ? 1 : 0);
       const stack = `include=[${include.join(", ")}]${hasReact ? " · React" : ""}${hasDotnet ? " · .NET" : ""}${hasPython ? " · Python" : ""}${hasCargo ? " · Cargo/Rust" : ""}`;
       writeLine(`${c.bold(c.cyan("perf-lab"))} scanning ${c.bold(rootDir)} ${c.dim(`(${stack})`)}`);
+      if (skippedSourceDirs.length > 0) {
+        const allDirs = [...include, ...skippedSourceDirs].join(",");
+        writeLine(
+          `  ${c.yellow("!")} Skipped top-level source dirs not in default include: [${skippedSourceDirs.join(", ")}] (pass --include . or --include ${allDirs} to scan them)`,
+        );
+      }
       if (isTTY && runSymbolic) {
         writeLine(
           c.dim("  Tip: press Ctrl+C anytime during symbolic profiling to render partial results."),

@@ -1,6 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import {
+  MUTATING_METHODS,
+  collectBindingNames,
+  collectLoopVariantVars,
+  collectParamNames,
+  getRootIdentifier,
+  isArrayIterCallback,
+  isAssignmentOp,
+} from "./loop-vars.mjs";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -21,32 +30,6 @@ export const DEFAULT_IGNORE_DIRS = new Set([
 
 const CODE_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const SKIP_FILE_RE = /\.(test|spec|d)\.[^.]+$|\.d\.ts$/;
-
-const ARRAY_ITER_METHODS = new Set([
-  "map",
-  "forEach",
-  "filter",
-  "flatMap",
-  "some",
-  "every",
-  "reduce",
-]);
-
-const MUTATING_METHODS = new Set([
-  "push",
-  "pop",
-  "shift",
-  "unshift",
-  "splice",
-  "sort",
-  "reverse",
-  "fill",
-  "copyWithin",
-  "set",
-  "add",
-  "delete",
-  "clear",
-]);
 
 const STATEFUL_FULL_CALLEES = new Set([
   "Date.now",
@@ -130,15 +113,177 @@ const STATEFUL_METHOD_NAMES = new Set([
   "require",
 ]);
 
-const HOISTABLE_EXACT_FULL = new Set([
+/**
+ * Known-pure built-in calls that allocate/parse/compile non-trivial results and
+ * are genuinely safe to hoist out of a loop when all arguments are loop-invariant.
+ */
+const KNOWN_PURE_HOISTABLE_BUILTINS = new Set([
   "Object.keys",
   "Object.entries",
   "Object.values",
   "Object.getOwnPropertyNames",
+  "Object.fromEntries",
+  "JSON.parse",
+  "JSON.stringify",
+  "Array.from",
+  "RegExp",
+  "Buffer.from",
+  "Buffer.byteLength",
+  "encodeURI",
+  "encodeURIComponent",
+  "decodeURI",
+  "decodeURIComponent",
+  "atob",
+  "btoa",
+  "Intl.getCanonicalLocales",
+  "Intl.supportedValuesOf",
 ]);
 
-const HOISTABLE_NAME_RE =
-  /^(getSettings|getConfig|get[A-Z]\w*Ids|(?:load|read|compile|build|parse|prepare|resolve|compute|fetch|query)(?:[A-Z_]\w*)?)$/;
+const PURE_INTERNAL_BUILTINS = new Set([
+  ...KNOWN_PURE_HOISTABLE_BUILTINS,
+  "Array.isArray",
+  "String",
+  "Number",
+  "Boolean",
+  "BigInt",
+  "parseInt",
+  "parseFloat",
+  "Number.isFinite",
+  "Number.isNaN",
+  "Number.isInteger",
+  "Number.parseInt",
+  "Number.parseFloat",
+  "Object.hasOwn",
+  "Object.freeze",
+  "String.fromCharCode",
+  "String.fromCodePoint",
+]);
+
+const PURE_MATH_METHODS = new Set([
+  "abs",
+  "acos",
+  "acosh",
+  "asin",
+  "asinh",
+  "atan",
+  "atan2",
+  "atanh",
+  "cbrt",
+  "ceil",
+  "clz32",
+  "cos",
+  "cosh",
+  "exp",
+  "expm1",
+  "floor",
+  "fround",
+  "hypot",
+  "imul",
+  "log",
+  "log10",
+  "log1p",
+  "log2",
+  "max",
+  "min",
+  "pow",
+  "round",
+  "sign",
+  "sin",
+  "sinh",
+  "sqrt",
+  "tan",
+  "tanh",
+  "trunc",
+]);
+
+const PURE_VALUE_METHODS = new Set([
+  "slice",
+  "substring",
+  "split",
+  "trim",
+  "trimStart",
+  "trimEnd",
+  "toLowerCase",
+  "toUpperCase",
+  "replace",
+  "replaceAll",
+  "match",
+  "matchAll",
+  "test",
+  "join",
+  "concat",
+  "map",
+  "filter",
+  "reduce",
+  "reduceRight",
+  "flatMap",
+  "flat",
+  "find",
+  "findIndex",
+  "some",
+  "every",
+  "includes",
+  "indexOf",
+  "lastIndexOf",
+  "startsWith",
+  "endsWith",
+  "charAt",
+  "charCodeAt",
+  "codePointAt",
+  "padStart",
+  "padEnd",
+  "repeat",
+  "at",
+  "toString",
+  "valueOf",
+  "has",
+  "get",
+  "keys",
+  "values",
+  "entries",
+  "format",
+]);
+
+const PURE_CTORS = new Set([
+  "RegExp",
+  "Set",
+  "Map",
+  "URL",
+  "URLSearchParams",
+  "TextEncoder",
+  "TextDecoder",
+  "Uint8Array",
+  "Int32Array",
+  "Float64Array",
+  "Array",
+  "Error",
+  "TypeError",
+  "RangeError",
+]);
+
+const IMPURE_GLOBALS = new Set([
+  "fetch",
+  "process",
+  "fs",
+  "document",
+  "window",
+  "globalThis",
+  "global",
+  "console",
+  "Date",
+  "performance",
+  "crypto",
+  "localStorage",
+  "sessionStorage",
+  "XMLHttpRequest",
+  "WebSocket",
+  "setTimeout",
+  "setInterval",
+  "setImmediate",
+  "queueMicrotask",
+  "requestAnimationFrame",
+  "require",
+]);
 
 const LOOP_BUILTIN_DIRECT = new Set(["TextEncoder", "TextDecoder", "RegExp"]);
 const LOOP_BUILTIN_INTL = new Set(["DateTimeFormat", "NumberFormat", "Collator", "PluralRules"]);
@@ -148,8 +293,6 @@ const COLD_INTL_CTORS = new Set(["DateTimeFormat", "NumberFormat", "Collator"]);
 const COLD_FN_NAME_RE = /(Error|Fallback|Failure|Exception|Panic|Crash|Diagnos)/i;
 const COLD_IF_COND_RE =
   /\b(err|error|ex|exception|fault|failure|failed)\b|!\s*\w+\.ok\b|\.status\s*>=\s*400/;
-
-const RETRY_VAR_RE = /^(attempt|attempts|retry|retries|tryCount|tries)$/i;
 
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -201,134 +344,6 @@ function getEnclosingFnName(node, sf) {
   return "<module>";
 }
 
-function isArrayIterCallback(fnNode) {
-  if (!ts.isArrowFunction(fnNode) && !ts.isFunctionExpression(fnNode)) return false;
-  const p = fnNode.parent;
-  if (!p || !ts.isCallExpression(p)) return false;
-  if (p.arguments[0] !== fnNode) return false;
-  if (!ts.isPropertyAccessExpression(p.expression)) return false;
-  return ARRAY_ITER_METHODS.has(p.expression.name.text);
-}
-
-function collectBindingNames(binding, out) {
-  if (!binding) return;
-  if (ts.isIdentifier(binding)) {
-    out.add(binding.text);
-  } else if (ts.isObjectBindingPattern(binding) || ts.isArrayBindingPattern(binding)) {
-    for (const el of binding.elements) {
-      if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
-    }
-  }
-}
-
-function getRootIdentifier(expr) {
-  let cur = expr;
-  while (cur) {
-    if (ts.isIdentifier(cur)) return cur.text;
-    if (cur.kind === ts.SyntaxKind.ThisKeyword) return "this";
-    if (ts.isPropertyAccessExpression(cur) || ts.isElementAccessExpression(cur)) {
-      cur = cur.expression;
-    } else if (
-      ts.isParenthesizedExpression(cur) ||
-      ts.isAsExpression(cur) ||
-      ts.isNonNullExpression(cur)
-    ) {
-      cur = cur.expression;
-    } else {
-      return null;
-    }
-  }
-  return null;
-}
-
-function isAssignmentOp(kind) {
-  return (
-    kind === ts.SyntaxKind.EqualsToken ||
-    kind === ts.SyntaxKind.PlusEqualsToken ||
-    kind === ts.SyntaxKind.MinusEqualsToken ||
-    kind === ts.SyntaxKind.AsteriskEqualsToken ||
-    kind === ts.SyntaxKind.SlashEqualsToken ||
-    kind === ts.SyntaxKind.PercentEqualsToken ||
-    kind === ts.SyntaxKind.AmpersandEqualsToken ||
-    kind === ts.SyntaxKind.BarEqualsToken ||
-    kind === ts.SyntaxKind.CaretEqualsToken ||
-    kind === ts.SyntaxKind.LessThanLessThanEqualsToken ||
-    kind === ts.SyntaxKind.GreaterThanGreaterThanEqualsToken ||
-    kind === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
-    kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
-    kind === ts.SyntaxKind.BarBarEqualsToken ||
-    kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken
-  );
-}
-
-function collectLoopVariantVars(loopNode) {
-  const variant = new Set();
-
-  if (ts.isForStatement(loopNode)) {
-    if (loopNode.initializer) {
-      if (ts.isVariableDeclarationList(loopNode.initializer)) {
-        for (const decl of loopNode.initializer.declarations) {
-          collectBindingNames(decl.name, variant);
-        }
-      } else {
-        collectMutations(loopNode.initializer, variant, loopNode);
-      }
-    }
-    if (loopNode.incrementor) {
-      collectMutations(loopNode.incrementor, variant, loopNode);
-    }
-    collectMutations(loopNode.statement, variant, loopNode);
-  } else if (ts.isForOfStatement(loopNode) || ts.isForInStatement(loopNode)) {
-    if (ts.isVariableDeclarationList(loopNode.initializer)) {
-      for (const decl of loopNode.initializer.declarations) {
-        collectBindingNames(decl.name, variant);
-      }
-    } else {
-      const root = getRootIdentifier(loopNode.initializer);
-      if (root) variant.add(root);
-    }
-    collectMutations(loopNode.statement, variant, loopNode);
-  } else if (ts.isWhileStatement(loopNode) || ts.isDoStatement(loopNode)) {
-    collectMutations(loopNode.expression, variant, loopNode);
-    collectMutations(loopNode.statement, variant, loopNode);
-  } else if (ts.isArrowFunction(loopNode) || ts.isFunctionExpression(loopNode)) {
-    for (const param of loopNode.parameters) {
-      collectBindingNames(param.name, variant);
-    }
-    collectMutations(loopNode.body, variant, loopNode);
-  }
-
-  return variant;
-}
-
-function collectMutations(node, variant, rootLoop) {
-  if (!node) return;
-  function walk(n) {
-    if (n !== rootLoop && ts.isFunctionLike(n) && !isArrayIterCallback(n)) return;
-
-    if (ts.isVariableDeclaration(n)) {
-      collectBindingNames(n.name, variant);
-    } else if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
-      const root = getRootIdentifier(n.left);
-      if (root) variant.add(root);
-    } else if (
-      (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
-      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
-    ) {
-      const root = getRootIdentifier(n.operand);
-      if (root) variant.add(root);
-    } else if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
-      if (MUTATING_METHODS.has(n.expression.name.text)) {
-        const root = getRootIdentifier(n.expression.expression);
-        if (root) variant.add(root);
-      }
-    }
-
-    ts.forEachChild(n, walk);
-  }
-  walk(node);
-}
-
 function isIdentifierValueRef(node) {
   if (!ts.isIdentifier(node)) return false;
   const p = node.parent;
@@ -357,7 +372,7 @@ function isExpressionInvariant(expr, variantVars, sf) {
         invariant = false;
         return;
       }
-    } else if (ts.isYieldExpression(n)) {
+    } else if (ts.isYieldExpression(n) || ts.isAwaitExpression(n)) {
       invariant = false;
       return;
     } else if (ts.isCallExpression(n)) {
@@ -402,19 +417,194 @@ function isStatefulCall(callExpr, sf) {
   return false;
 }
 
-function isHoistableCallee(info) {
-  if (!info) return false;
-  if (HOISTABLE_EXACT_FULL.has(info.full)) return true;
-  if (info.full.startsWith("Intl.")) return true;
-  if (HOISTABLE_NAME_RE.test(info.method)) return true;
+function isInsideAwaitOrPromiseChain(callExpr, loopNode) {
+  let cur = callExpr.parent;
+  let prev = callExpr;
+  while (cur && cur !== loopNode) {
+    if (ts.isAwaitExpression(cur)) return true;
+    if (
+      ts.isPropertyAccessExpression(cur) &&
+      cur.expression === prev &&
+      (cur.name.text === "then" || cur.name.text === "catch" || cur.name.text === "finally")
+    ) {
+      return true;
+    }
+    prev = cur;
+    cur = cur.parent;
+  }
   return false;
 }
 
-function isRetryLoop(loopNode, variantVars) {
-  for (const v of variantVars) {
-    if (RETRY_VAR_RE.test(v)) return true;
+/**
+ * Collects top-level same-file functions that are provably pure (no async/await,
+ * no `.then`, no I/O, no mutation of non-local state, no impure globals, and only
+ * pure built-in or pure helper calls).
+ */
+function collectPureSameFileFunctions(sf) {
+  const mutableModuleVars = new Set();
+  const candidates = new Map(); // name -> FunctionLike
+
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      candidates.set(stmt.name.text, stmt);
+    } else if (ts.isVariableStatement(stmt)) {
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      for (const decl of stmt.declarationList.declarations) {
+        if (!isConst) {
+          collectBindingNames(decl.name, mutableModuleVars);
+        } else if (
+          ts.isIdentifier(decl.name) &&
+          decl.initializer &&
+          (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) &&
+          decl.initializer.body
+        ) {
+          candidates.set(decl.name.text, decl.initializer);
+        }
+      }
+    }
   }
-  return false;
+
+  if (candidates.size === 0) return new Set();
+
+  function isFnPure(fnNode, knownPureNames) {
+    if (fnNode.asteriskToken) return false;
+    if (fnNode.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return false;
+
+    const locals = new Set();
+    collectParamNames(fnNode, locals);
+
+    function collectLocalDecls(n) {
+      if (!n) return;
+      if (n !== fnNode && ts.isFunctionLike(n)) {
+        collectParamNames(n, locals);
+      }
+      if (ts.isVariableDeclaration(n)) {
+        collectBindingNames(n.name, locals);
+      }
+      ts.forEachChild(n, collectLocalDecls);
+    }
+    collectLocalDecls(fnNode.body);
+
+    let pure = true;
+
+    function walk(n) {
+      if (!pure || !n) return;
+      if (ts.isTypeNode(n)) return;
+
+      if (
+        ts.isAwaitExpression(n) ||
+        ts.isYieldExpression(n) ||
+        n.kind === ts.SyntaxKind.ThisKeyword ||
+        ts.isDeleteExpression(n)
+      ) {
+        pure = false;
+        return;
+      }
+
+      if (ts.isIdentifier(n) && isIdentifierValueRef(n)) {
+        if (IMPURE_GLOBALS.has(n.text) || mutableModuleVars.has(n.text)) {
+          // Allow Math.max etc. (Math is not in IMPURE_GLOBALS)
+          if (!locals.has(n.text)) {
+            pure = false;
+            return;
+          }
+        }
+      }
+
+      if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
+        const root = getRootIdentifier(n.left);
+        if (!root || !locals.has(root)) {
+          pure = false;
+          return;
+        }
+        // Mutating a property of a parameter object mutates caller state
+        if (
+          (ts.isPropertyAccessExpression(n.left) || ts.isElementAccessExpression(n.left)) &&
+          fnNode.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === root)
+        ) {
+          pure = false;
+          return;
+        }
+      }
+
+      if (
+        (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+        (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
+      ) {
+        const root = getRootIdentifier(n.operand);
+        if (!root || !locals.has(root)) {
+          pure = false;
+          return;
+        }
+      }
+
+      if (ts.isNewExpression(n)) {
+        const ctorText = n.expression.getText(sf);
+        if (!PURE_CTORS.has(ctorText) && !ctorText.startsWith("Intl.")) {
+          pure = false;
+          return;
+        }
+      }
+
+      if (ts.isCallExpression(n)) {
+        const info = getCalleeInfo(n, sf);
+        if (!info || isStatefulCall(n, sf)) {
+          pure = false;
+          return;
+        }
+        if (info.method === "then" || info.method === "catch" || info.method === "finally") {
+          pure = false;
+          return;
+        }
+        if (info.receiver) {
+          if (info.receiverRoot === "Math" && PURE_MATH_METHODS.has(info.method)) {
+            // pure Math.*
+          } else if (PURE_INTERNAL_BUILTINS.has(info.full)) {
+            // pure builtin static method
+          } else if (PURE_VALUE_METHODS.has(info.method)) {
+            // pure value method
+          } else if (MUTATING_METHODS.has(info.method)) {
+            // Allow mutating only freshly-created local collections (not parameters or outer vars)
+            const isParam = fnNode.parameters.some(
+              (p) => ts.isIdentifier(p.name) && p.name.text === info.receiverRoot,
+            );
+            if (!info.receiverRoot || !locals.has(info.receiverRoot) || isParam) {
+              pure = false;
+              return;
+            }
+          } else {
+            pure = false;
+            return;
+          }
+        } else {
+          if (!PURE_INTERNAL_BUILTINS.has(info.method) && !knownPureNames.has(info.method)) {
+            pure = false;
+            return;
+          }
+        }
+      }
+
+      ts.forEachChild(n, walk);
+    }
+
+    walk(fnNode.body);
+    return pure;
+  }
+
+  const pureNames = new Set();
+  for (let pass = 0; pass < 3; pass++) {
+    let added = false;
+    for (const [name, fnNode] of candidates) {
+      if (pureNames.has(name)) continue;
+      if (isFnPure(fnNode, pureNames)) {
+        pureNames.add(name);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+
+  return pureNames;
 }
 
 function checkBuiltinNewExpr(newExpr, variantVars, sf, relFile, findings, reportedNodes) {
@@ -460,21 +650,11 @@ function checkBuiltinNewExpr(newExpr, variantVars, sf, relFile, findings, report
   });
 }
 
-function isPollingOrRetryLoop(loopNode, variantVars, fnName, sf) {
-  if (isRetryLoop(loopNode, variantVars)) return true;
-  if (/^(waitFor|poll|retry|watch|acquire)/i.test(fnName) || /Retry$/i.test(fnName)) return true;
-  if (ts.isWhileStatement(loopNode) || ts.isDoStatement(loopNode)) return true;
-  const bodyText = loopNode.getText(sf);
-  if (/\b(sleep|delay|setTimeout|backoff|attempt|retries|maxAttempts|deadline)\b/i.test(bodyText)) {
-    return true;
-  }
-  return false;
-}
-
 function checkInvariantCallExpr(
   callExpr,
   loopNode,
   variantVars,
+  pureSameFileFns,
   sf,
   relFile,
   findings,
@@ -488,16 +668,20 @@ function checkInvariantCallExpr(
     return;
   }
 
+  // Never hoist awaited calls or anything inside an await / Promise (.then/.catch) chain
+  if (isInsideAwaitOrPromiseChain(callExpr, loopNode)) return;
+
   const info = getCalleeInfo(callExpr, sf);
   if (!info) return;
   if (isStatefulCall(callExpr, sf)) return;
-  if (!isHoistableCallee(info)) return;
 
-  const isAwaited = ts.isAwaitExpression(callExpr.parent);
-  const fnName = getEnclosingFnName(callExpr, sf);
-  // Skip awaited calls inside polling / wait / retry loops (re-fetching is the purpose of the loop)
-  if (isAwaited && isPollingOrRetryLoop(loopNode, variantVars, fnName, sf)) return;
-  if (/^fetch/i.test(info.method) && isRetryLoop(loopNode, variantVars)) return;
+  const isKnownPureBuiltin = KNOWN_PURE_HOISTABLE_BUILTINS.has(info.full);
+  const isPureSameFileFn =
+    !info.receiver &&
+    pureSameFileFns.has(info.method) &&
+    !isShadowedAt(callExpr.expression, info.method, sf);
+
+  if (!isKnownPureBuiltin && !isPureSameFileFn) return;
 
   // Check receiver invariance
   if (info.receiver && !isExpressionInvariant(info.receiver, variantVars, sf)) return;
@@ -508,44 +692,70 @@ function checkInvariantCallExpr(
   }
 
   reportedNodes.add(callExpr.pos);
-  const severity = isAwaited ? "high" : "medium";
-  const score = isAwaited ? 92 : 84;
+  const fnName = getEnclosingFnName(callExpr, sf);
 
   findings.push({
     rule: "loop-invariant-call",
-    severity,
-    score,
+    severity: "medium",
+    score: 84,
     file: relFile,
     line: getLine(sf, callExpr),
     fn: fnName,
-    message: `Loop-invariant call \`${isAwaited ? "await " : ""}${info.full}(...)\` does not depend on loop state; hoist before the loop`,
+    message: `Loop-invariant call \`${info.full}(...)\` does not depend on loop state; hoist before the loop`,
   });
 }
 
-function inspectLoop(loopNode, sf, relFile, findings, reportedNodes) {
-  const variantVars = collectLoopVariantVars(loopNode);
+function inspectLoop(loopNode, pureSameFileFns, sf, relFile, findings, reportedNodes) {
+  const baseVariantVars = collectLoopVariantVars(loopNode, {
+    includeLocals: true,
+    includeMutatingMethods: true,
+    includeNestedCallbackParams: false,
+  });
 
-  function walkBody(n) {
-    if (n !== loopNode && ts.isFunctionLike(n) && !isArrayIterCallback(n)) return;
+  function walkBody(n, variantVars) {
+    if (n !== loopNode && ts.isFunctionLike(n)) {
+      if (!isArrayIterCallback(n)) return;
+      // Lexical nested callback: add its parameters and internal loop-variant vars
+      const nestedVars = new Set(variantVars);
+      collectParamNames(n, nestedVars);
+      for (const v of collectLoopVariantVars(n, {
+        includeLocals: true,
+        includeMutatingMethods: true,
+        includeNestedCallbackParams: false,
+      })) {
+        nestedVars.add(v);
+      }
+      walkBody(n.body, nestedVars);
+      return;
+    }
 
     if (ts.isNewExpression(n)) {
       checkBuiltinNewExpr(n, variantVars, sf, relFile, findings, reportedNodes);
     } else if (ts.isCallExpression(n)) {
-      checkInvariantCallExpr(n, loopNode, variantVars, sf, relFile, findings, reportedNodes);
+      checkInvariantCallExpr(
+        n,
+        loopNode,
+        variantVars,
+        pureSameFileFns,
+        sf,
+        relFile,
+        findings,
+        reportedNodes,
+      );
     }
 
-    ts.forEachChild(n, walkBody);
+    ts.forEachChild(n, (c) => walkBody(c, variantVars));
   }
 
   if (ts.isForStatement(loopNode)) {
-    if (loopNode.condition) walkBody(loopNode.condition);
-    walkBody(loopNode.statement);
+    if (loopNode.condition) walkBody(loopNode.condition, baseVariantVars);
+    walkBody(loopNode.statement, baseVariantVars);
   } else if (ts.isForOfStatement(loopNode) || ts.isForInStatement(loopNode)) {
-    walkBody(loopNode.statement);
+    walkBody(loopNode.statement, baseVariantVars);
   } else if (ts.isWhileStatement(loopNode) || ts.isDoStatement(loopNode)) {
-    walkBody(loopNode.statement);
+    walkBody(loopNode.statement, baseVariantVars);
   } else if (ts.isArrowFunction(loopNode) || ts.isFunctionExpression(loopNode)) {
-    walkBody(loopNode.body);
+    walkBody(loopNode.body, baseVariantVars);
   }
 }
 
@@ -699,6 +909,7 @@ export function analyzeLoopHoist(options = {}) {
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, getScriptKind(file));
     const relFile = path.relative(rootDir, file);
     const reportedNodes = new Set();
+    const pureSameFileFns = collectPureSameFileFunctions(sf);
 
     function walk(node) {
       if (
@@ -709,7 +920,7 @@ export function analyzeLoopHoist(options = {}) {
         ts.isDoStatement(node) ||
         isArrayIterCallback(node)
       ) {
-        inspectLoop(node, sf, relFile, findings, reportedNodes);
+        inspectLoop(node, pureSameFileFns, sf, relFile, findings, reportedNodes);
       }
       ts.forEachChild(node, walk);
     }

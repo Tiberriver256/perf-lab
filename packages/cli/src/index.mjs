@@ -245,6 +245,62 @@ function readSourceLine(rootDir, relFile, lineNum) {
   return lines[lineNum - 1].trim().slice(0, 120);
 }
 
+const NON_SOURCE_TOP_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  "target",
+  "vendor",
+  "third_party",
+  "compiled",
+  "generated",
+  "docs",
+  "doc",
+  "test",
+  "tests",
+  "__tests__",
+  "__mocks__",
+  "fixtures",
+  "__fixtures__",
+  "e2e",
+  "bench",
+  "benchmarks",
+  "evals",
+  "examples",
+  "demo",
+  "public",
+  "static",
+  "assets",
+  "skills",
+]);
+
+function dirContainsSourceFiles(dir, maxDepth = 3) {
+  if (maxDepth < 0) return false;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const ent of entries) {
+    if (ent.name.startsWith(".")) continue;
+    if (ent.isFile()) {
+      if (
+        /\.(?:[cm]?[jt]sx?|css|py|cs)$/.test(ent.name) &&
+        !ent.name.endsWith(".d.ts") &&
+        !/\.(?:test|spec|e2e)\./.test(ent.name)
+      ) {
+        return true;
+      }
+    } else if (ent.isDirectory() && maxDepth > 0 && !NON_SOURCE_TOP_DIRS.has(ent.name)) {
+      if (dirContainsSourceFiles(path.join(dir, ent.name), maxDepth - 1)) return true;
+    }
+  }
+  return false;
+}
+
 export function detectRepoProfile(rootDir) {
   const absRoot = path.resolve(rootDir);
   const candidateDirs = ["apps", "packages", "plugins", "src", "lib", "server", "client", "web"];
@@ -263,6 +319,25 @@ export function detectRepoProfile(rootDir) {
     ? ["."]
     : candidateDirs.filter((d) => fs.existsSync(path.join(absRoot, d)));
   if (include.length === 0) include.push(".");
+
+  const skippedSourceDirs = [];
+  if (!(include.length === 1 && include[0] === ".")) {
+    const includedSet = new Set(include);
+    try {
+      for (const ent of fs.readdirSync(absRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        if (ent.name.startsWith(".")) continue;
+        if (includedSet.has(ent.name)) continue;
+        if (NON_SOURCE_TOP_DIRS.has(ent.name)) continue;
+        if (dirContainsSourceFiles(path.join(absRoot, ent.name))) {
+          skippedSourceDirs.push(ent.name);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    skippedSourceDirs.sort();
+  }
 
   let hasReact = false;
   let hasTanstackQuery = false;
@@ -301,6 +376,7 @@ export function detectRepoProfile(rootDir) {
 
   return {
     include,
+    skippedSourceDirs,
     hasReact,
     hasTanstackQuery,
     hasDotnet,
@@ -1020,15 +1096,20 @@ export function runPerfLabScan(options) {
 
   const baselineSet = new Set(options.baselineFingerprints ?? []);
   const seen = new Set();
+  const seenOverlap = new Set();
+  const byFileLine = new Map(); // `${file}:${line}` -> primary finding entry
   const findings = [];
   let baselinedCount = 0;
 
-  // Sort rawFindings descending by severity/score first so cross-tool deduplication keeps the strongest finding
+  // Sort rawFindings descending by severity/score (preferring specific AST rules over generic v8-bytecode on ties)
   const sortedRaw = rawFindings.toSorted(
-    (a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || b.score - a.score,
+    (a, b) =>
+      SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] ||
+      b.score - a.score ||
+      (a.tool === "v8-bytecode" ? 1 : 0) - (b.tool === "v8-bytecode" ? 1 : 0),
   );
 
-  // Map overlapping dotnet-il + dotnet-roslyn rules on the exact same file:line to one canonical bucket
+  // Map overlapping cross-tool rules on the exact same file:line to one canonical bucket
   const canonicalOverlapKey = (f) => {
     if (f.tool === "dotnet-il" || f.tool === "dotnet-roslyn") {
       if (f.rule === "il-linq-in-loop" || /^cs-linq-.*-in-loop$/.test(f.rule)) {
@@ -1037,6 +1118,57 @@ export function runPerfLabScan(options) {
       if (f.rule === "il-string-concat-in-loop" || f.rule === "cs-string-concat-in-loop") {
         return `${f.file}:${f.line}:dotnet-string-concat-in-loop`;
       }
+    }
+    if (
+      f.rule === "bytecode-loop-regexp-alloc" ||
+      f.rule === "regexp-compile-replace-in-loop" ||
+      f.rule === "map-new-regexp" ||
+      f.rule === "render-new-regexp" ||
+      (f.rule === "loop-builtin-alloc" && /RegExp/.test(f.message ?? ""))
+    ) {
+      return `${f.file}:${f.line}:loop-regexp-alloc`;
+    }
+    if (
+      f.rule === "intl-hot-alloc" ||
+      (f.rule === "loop-builtin-alloc" && /Intl\./.test(f.message ?? ""))
+    ) {
+      return `${f.file}:${f.line}:loop-intl-alloc`;
+    }
+    if (f.rule === "sequential-await-waterfall" || f.rule === "serial-independent-awaits") {
+      return `${f.file}:${f.line}:sequential-awaits`;
+    }
+    if (
+      f.rule === "serial-await-loop" ||
+      f.rule === "serial-fs-loop" ||
+      f.rule === "unbatched-db-read-in-loop"
+    ) {
+      return `${f.file}:${f.line}:serial-async-loop`;
+    }
+    if (
+      f.rule === "double-json-roundtrip" ||
+      f.rule === "hot-structured-clone" ||
+      f.rule === "clone-of-fresh-parse" ||
+      f.rule === "clone-without-mutation" ||
+      f.rule === "conditional-mutation-clone"
+    ) {
+      return `${f.file}:${f.line}:redundant-clone`;
+    }
+    if (f.rule === "loop-storage-parse" || f.rule === "map-sync-storage") {
+      return `${f.file}:${f.line}:loop-storage-read`;
+    }
+    if (
+      f.rule === "nested-linear-scan" ||
+      f.rule === "map-n2-scan" ||
+      f.rule === "array-includes-dedup-push-in-loop" ||
+      f.rule === "nested-string-includes-over-collection"
+    ) {
+      return `${f.file}:${f.line}:nested-linear-scan`;
+    }
+    if (f.rule === "css-layout-transition" || f.rule === "layout-thrashing-transition") {
+      return `${f.file}:${f.line}:css-layout-transition`;
+    }
+    if (f.rule === "forced-sync-reflow" || f.rule === "dom-read-write-in-loop") {
+      return `${f.file}:${f.line}:dom-reflow`;
     }
     return null;
   };
@@ -1049,19 +1181,55 @@ export function runPerfLabScan(options) {
     const fp = fingerprint(f);
     const dedupKey = `${f.file}:${f.line}:${f.rule}`;
     const overlapKey = canonicalOverlapKey(f);
-    if (seen.has(dedupKey) || (overlapKey && seen.has(overlapKey))) continue;
+    const lineKey = `${f.file}:${f.line}`;
+
+    if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
-    if (overlapKey) seen.add(overlapKey);
+
+    const isLineSpecific = f.line > 0 && !f.tool.startsWith("cargo-");
+    const existingOnLine = isLineSpecific ? byFileLine.get(lineKey) : undefined;
+    if (overlapKey && seenOverlap.has(overlapKey)) {
+      if (existingOnLine) {
+        const tag = `${f.tool}/${f.rule}`;
+        if (!existingOnLine.relatedRules) existingOnLine.relatedRules = [];
+        if (!existingOnLine.relatedRules.includes(tag)) existingOnLine.relatedRules.push(tag);
+      }
+      continue;
+    }
+    if (overlapKey) seenOverlap.add(overlapKey);
+
+    if (existingOnLine) {
+      // Join multiple findings targeting the exact same file:line onto the primary finding
+      const tag = `${f.tool}/${f.rule}`;
+      if (!existingOnLine.relatedRules) existingOnLine.relatedRules = [];
+      if (!existingOnLine.relatedRules.includes(tag)) existingOnLine.relatedRules.push(tag);
+      if (f.tool !== "v8-bytecode") {
+        if (!existingOnLine.relatedFindings) existingOnLine.relatedFindings = [];
+        existingOnLine.relatedFindings.push({
+          tool: f.tool,
+          rule: f.rule,
+          severity: f.severity,
+          score: f.score,
+          message: f.message,
+          fix: f.fix || getFixHint(f.tool, f.rule),
+        });
+      }
+      continue;
+    }
+
     if (baselineSet.has(fp)) {
       baselinedCount++;
       continue;
     }
-    findings.push({
+
+    const entryObj = {
       ...f,
       fingerprint: fp,
       codeLine: readSourceLine(rootDir, f.file, f.line),
       fix: f.fix || getFixHint(f.tool, f.rule),
-    });
+    };
+    if (isLineSpecific) byFileLine.set(lineKey, entryObj);
+    findings.push(entryObj);
   }
 
   findings.sort(
@@ -1109,9 +1277,12 @@ export function runPerfLabScan(options) {
     }
   }
 
+  const skippedSourceDirs =
+    options.include && options.include.length > 0 ? [] : (profile.skippedSourceDirs ?? []);
+
   return {
     rootDir,
-    profile: { ...profile, include, entry },
+    profile: { ...profile, include, entry, skippedSourceDirs },
     ...(dotnetMeta ? { dotnet: dotnetMeta } : {}),
     ...(pythonMeta ? { python: pythonMeta } : {}),
     ...(cargoMeta ? { cargo: cargoMeta } : {}),
@@ -1175,6 +1346,8 @@ export async function runFullPerfLabScan(options) {
   const rootDir = path.resolve(options.rootDir);
   const profile = detectRepoProfile(rootDir);
   const include = options.include && options.include.length > 0 ? options.include : profile.include;
+  const skippedSourceDirs =
+    options.include && options.include.length > 0 ? [] : (profile.skippedSourceDirs ?? []);
   const entry = options.entry ?? profile.detectedEntry;
   const only = options.only && options.only.length > 0 ? new Set(options.only) : null;
   const skip = new Set(options.skip ?? []);
@@ -1206,7 +1379,7 @@ export async function runFullPerfLabScan(options) {
   } else {
     report = {
       rootDir,
-      profile: { ...profile, include, entry },
+      profile: { ...profile, include, entry, skippedSourceDirs },
       runs: [],
       hotspots: [],
       summary: {
@@ -1423,6 +1596,14 @@ export function formatMarkdown(report, limit = 30) {
     lines.push(``);
   }
 
+  if (report.profile.skippedSourceDirs?.length > 0) {
+    const suggested = [...report.profile.include, ...report.profile.skippedSourceDirs].join(",");
+    lines.push(
+      `> **Warning (Skipped top-level source directories):** Auto-detected \`include=[${report.profile.include.join(", ")}]\` did not scan \`[${report.profile.skippedSourceDirs.join(", ")}]\`. Pass \`--include .\` or \`--include ${suggested}\` to include them.`,
+      ``,
+    );
+  }
+
   if (report.dotnet && report.dotnet.available === false) {
     lines.push(
       `> **Warning (.NET sidecar unavailable):** ${report.dotnet.reason || "perf-lab-dotnet sidecar binary not found"}`,
@@ -1500,8 +1681,12 @@ export function formatMarkdown(report, limit = 30) {
       .replace(/\n/g, " ");
     const fix = String(f.fix ?? "").replace(/\|/g, "\\|");
     const code = f.codeLine ? `<br>\`${f.codeLine.replace(/\|/g, "\\|").replace(/`/g, "'")}\`` : "";
+    const also =
+      f.relatedRules?.length > 0
+        ? `<br>*Also matched on line:* ${f.relatedRules.map((r) => `\`${r}\``).join(", ")}`
+        : "";
     lines.push(
-      `| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${f.file}:${f.line}\` | ${msg}${code}<br>*Fix:* ${fix} |`,
+      `| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${f.file}:${f.line}\` | ${msg}${code}${also}<br>*Fix:* ${fix} |`,
     );
   }
   return lines.join("\n") + "\n";
@@ -1515,6 +1700,13 @@ export function formatText(report, limit = 25) {
     `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.hasDotnet ? ` dotnet=true` : ""}${report.profile.hasPython ? ` python=true` : ""}${report.profile.hasCargo ? ` cargo=true` : ""}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
     `  findings: ${totalFindings} (critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}, low=${bySeverity.low})${baselinedCount ? ` | baselined=${baselinedCount}` : ""} | ${totalMs}ms`,
   ];
+
+  if (report.profile.skippedSourceDirs?.length > 0) {
+    const suggested = [...report.profile.include, ...report.profile.skippedSourceDirs].join(",");
+    lines.push(
+      `  WARNING (skipped source dirs): [${report.profile.skippedSourceDirs.join(", ")}] not scanned by default include=[${report.profile.include.join(", ")}] — pass --include . or --include ${suggested}`,
+    );
+  }
 
   if (report.dotnet && report.dotnet.available === false) {
     lines.push(
@@ -1576,8 +1768,9 @@ export function formatText(report, limit = 25) {
   lines.push("", `Top ${shownCount}${truncNote} Findings:`);
   for (const [i, f] of report.findings.slice(0, limit).entries()) {
     const fnSuffix = f.fn ? ` (${f.fn})` : "";
+    const alsoSuffix = f.relatedRules?.length > 0 ? ` (+ ${f.relatedRules.join(", ")})` : "";
     lines.push(
-      `[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line}${fnSuffix}`,
+      `[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line}${fnSuffix}${alsoSuffix}`,
     );
     lines.push(`    Issue: ${f.message}`);
     if (f.codeLine) lines.push(`    Code:  ${f.codeLine}`);

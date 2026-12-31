@@ -268,6 +268,34 @@ function getEnclosingBlock(declNode) {
   return null;
 }
 
+const READONLY_CALLEES = new Set([
+  "console.log",
+  "console.info",
+  "console.warn",
+  "console.error",
+  "console.debug",
+  "console.trace",
+  "console.dir",
+  "console.table",
+  "JSON.stringify",
+  "Object.keys",
+  "Object.values",
+  "Object.entries",
+  "Object.getOwnPropertyNames",
+  "Object.getPrototypeOf",
+  "Object.isFrozen",
+  "Object.isSealed",
+  "Object.hasOwn",
+  "Array.isArray",
+  "Reflect.ownKeys",
+  "Reflect.get",
+  "Reflect.has",
+  "String",
+  "Number",
+  "Boolean",
+  "structuredClone",
+]);
+
 /**
  * Analyzes all usages of `varName` (and its local aliases) inside `scopeBlock`
  * after `declEndPos`.
@@ -298,7 +326,7 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
   // Pass 2: collect mutations and escapes
   function scan(node) {
     if (node !== scopeBlock && ts.isFunctionLike(node)) {
-      // If `copy` is captured inside a nested closure, check if the closure mutates it
+      // If `copy` is captured inside a nested closure, check if the closure mutates or escapes it
       let closureMutates = false;
       function scanClosure(inner) {
         if (ts.isBinaryExpression(inner) && ASSIGNMENT_OPS.has(inner.operatorToken.kind)) {
@@ -313,15 +341,23 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
             closureMutates = true;
             mutations.push({ node: inner, reason: `delete ${inner.expression.getText(sf)}` });
           }
-        } else if (
-          ts.isCallExpression(inner) &&
-          ts.isPropertyAccessExpression(unwrapExpr(inner.expression))
-        ) {
+        } else if (ts.isCallExpression(inner)) {
           const expr = unwrapExpr(inner.expression);
-          const root = getRootIdentifier(expr.expression);
-          if (root && aliases.has(root) && MUTATING_METHODS.has(expr.name.text)) {
-            closureMutates = true;
-            mutations.push({ node: inner, reason: `.${expr.name.text}()` });
+          const fullCallee = expr.getText(sf);
+          if (ts.isPropertyAccessExpression(expr)) {
+            const root = getRootIdentifier(expr.expression);
+            if (root && aliases.has(root) && MUTATING_METHODS.has(expr.name.text)) {
+              closureMutates = true;
+              mutations.push({ node: inner, reason: `.${expr.name.text}()` });
+            }
+          }
+          if (!READONLY_CALLEES.has(fullCallee)) {
+            for (const arg of inner.arguments) {
+              const argRoot = getRootIdentifier(arg);
+              if (argRoot && aliases.has(argRoot)) {
+                escapes = true;
+              }
+            }
           }
         }
         ts.forEachChild(inner, scanClosure);
@@ -385,7 +421,7 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
       }
     }
 
-    // 4. Call expressions: mutating methods, Object.assign, mutating helpers, or escaping into store/array
+    // 4. Call expressions: mutating methods, Object.assign, mutating helpers, or escaping into unknown calls/stores
     if (ts.isCallExpression(node)) {
       const callee = unwrapExpr(node.expression);
       if (ts.isPropertyAccessExpression(callee)) {
@@ -409,7 +445,7 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
             mutations.push({ node, reason: `\`${fullCallee}(${varName}, ...)\`` });
           }
         } else {
-          // Check if `copy` is passed to a mutating helper or stored in a collection (`cache.set(k, copy)`, `arr.push(copy)`)
+          // Check if `copy` is passed to a mutating helper, stored in a collection, or passed to any unknown call
           for (const arg of node.arguments) {
             const argU = unwrapExpr(arg);
             const argRoot = getRootIdentifier(argU);
@@ -422,6 +458,8 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
                 escapes = true;
               } else if (MUTATING_HELPER_RE.test(method)) {
                 mutations.push({ node, reason: `passed to mutating helper \`.${method}()\`` });
+              } else if (!READONLY_CALLEES.has(fullCallee)) {
+                escapes = true;
               }
             }
           }
@@ -430,8 +468,20 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
         const fnName = callee.text;
         for (const arg of node.arguments) {
           const argRoot = getRootIdentifier(arg);
-          if (argRoot && aliases.has(argRoot) && MUTATING_HELPER_RE.test(fnName)) {
-            mutations.push({ node, reason: `passed to mutating helper \`${fnName}()\`` });
+          if (argRoot && aliases.has(argRoot)) {
+            if (MUTATING_HELPER_RE.test(fnName)) {
+              mutations.push({ node, reason: `passed to mutating helper \`${fnName}()\`` });
+            } else if (!READONLY_CALLEES.has(fnName)) {
+              // Unknown function call may mutate `copy` (e.g. `change(copy)`) -> treat as escape
+              escapes = true;
+            }
+          }
+        }
+      } else {
+        for (const arg of node.arguments) {
+          const argRoot = getRootIdentifier(arg);
+          if (argRoot && aliases.has(argRoot)) {
+            escapes = true;
           }
         }
       }

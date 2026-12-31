@@ -5152,7 +5152,7 @@ export const jsonValueSchema: any = z.lazy(() =>
 );
 
 export function toPreview(text: string) {
-  return text.replace(/\\s+/g, " ").slice(0, 200);
+  return text.replace(/[\\r\\n\\t]/g, " ").slice(0, 200);
 }
 
 export function cleanTerminal(s: string) {
@@ -5197,7 +5197,11 @@ export const cmdSchema = z.discriminatedUnion("type", [
 ]);
 
 export function toPreview(text: string) {
-  return text.slice(0, 400).replace(/\\s+/g, " ").slice(0, 200);
+  return text.slice(0, 400).replace(/[\\r\\n\\t]/g, " ").slice(0, 200);
+}
+
+export function collapseRunsPreview(text: string) {
+  return text.replace(/\\s+/g, " ").slice(0, 80);
 }
 
 export function captureScroll(pane: Element) {

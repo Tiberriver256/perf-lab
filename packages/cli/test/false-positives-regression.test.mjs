@@ -1,0 +1,481 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { verifySuperlinearProbe } from "../../perffuzz/src/regex-redos.mjs";
+import { detectRepoProfile, formatMarkdown, formatText, runPerfLabScan } from "../src/index.mjs";
+
+const CLI_PATH = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
+
+function withTempRepo(files, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-fp-reg-"));
+  try {
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, "utf8");
+    }
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("Part A (a01–a16): 0 false positives across all 15 user-reported cases while true positives still fire", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "fp-repro", type: "module" }),
+      // A1: Reads around a write/unknown call must not be grouped as independent
+      "src/a01.js": `import { readFile } from "node:fs/promises";
+export async function changes(file, tool) {
+  const before = await readFile(file, "utf8");
+  await tool.run(file);
+  const after = await readFile(file, "utf8");
+  return before !== after;
+}
+`,
+      // A2: Loop carrying state across iterations must not be flagged as parallel
+      "src/a02.js": `import { readFile } from "node:fs/promises";
+export async function migrate(files, apply) {
+  let state = {};
+  for (const file of files) {
+    const step = JSON.parse(await readFile(file, "utf8"));
+    state = await apply(state, step);
+  }
+  return state;
+}
+`,
+      // A3a: Awaited state-reading call without loop args is not pure/hoistable
+      "src/a03.js": `export async function play(steps, readState) {
+  const seen = [];
+  for (const step of steps) {
+    await step.run();
+    const state = await readState();
+    seen.push(state);
+  }
+  return seen;
+}
+`,
+      // A3b: Polling fetch().then(...) inside await is not hoistable
+      "src/a04.js": `export async function untilReady(url) {
+  for (let i = 0; !(await fetch(url).then((r) => r.ok, () => false)); i++) {
+    if (i > 50) throw new Error("not ready");
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+`,
+      // A4: Parameter of nested callback is loop-variant, not loop-invariant
+      "src/a05.js": `export function namesUsed(texts, names) {
+  const out = [];
+  for (const text of texts) {
+    out.push(names.filter((name) => new RegExp(\`\\\\b\${name}\\\\b\`).test(text)).length);
+  }
+  return out;
+}
+`,
+      // A5: Passing cloned object to unknown function escapes (may mutate)
+      "src/a06.js": `export function variant(base, change) {
+  const copy = structuredClone(base);
+  change(copy);
+  return Object.keys(copy).length;
+}
+`,
+      // A6: Destructured loop binding writes different files each iteration
+      "src/a07.js": `import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+export function writePages(dir, pages) {
+  for (const [name, html] of Object.entries(pages)) writeFileSync(join(dir, name), html);
+}
+`,
+      // A7: JSON.parse(native.call("invoke", JSON.stringify(value))) is NOT a double JSON roundtrip
+      "src/a08.js": `export function ask(native, value) {
+  return JSON.parse(native.call("invoke", JSON.stringify(value)));
+}
+`,
+      // A8: Unknown call between two file reads resets duplicate-read tracking
+      "src/a09.js": `import { readFileSync } from "node:fs";
+export function changed(file, update) {
+  const before = readFileSync(file, "utf8");
+  update(file);
+  return before !== readFileSync(file, "utf8");
+}
+`,
+      // A9: Bounded small arrays (ternary of small literals, .map on small literal) are not unbounded spreads
+      "src/a10.js": `export function flags(items) {
+  const out = [];
+  for (const item of items) out.push(...(item.hidden ? ["--hidden", item.name] : []));
+  return out;
+}
+export const widest = () => Math.max(...["id", "name", "size"].map((s) => s.length));
+`,
+      // A10: Tree walk reassigning `at` in loop is not a quadratic scan on a static list
+      "src/a11.js": `export function nodeAt(root, names) {
+  let at = root;
+  for (const name of names) at = at.children.find((c) => c.name === name);
+  return at;
+}
+`,
+      // A11: Filter checking mapped value or computed property cannot run before map
+      "src/a12.js": `export function heavy(files, measure) {
+  return files.map((file) => ({ file, size: measure(file) })).filter((f) => f.size > 1000);
+}
+export function values(lines) {
+  return lines.map((line) => line.split(":")[1]).filter((v) => v !== "none");
+}
+`,
+      // A12: Locally owned AbortController signal does not leak on caller signal
+      "src/a13.js": `export async function withLimit(ms, work) {
+  const own = new AbortController();
+  const timer = setTimeout(() => own.abort(), ms);
+  own.signal.addEventListener("abort", () => console.warn("stopped"), { once: true });
+  try { return await work(own.signal); } finally { clearTimeout(timer); }
+}
+`,
+      // A13: Variable-length whitespace collapse before slice changes output if pre-sliced
+      "src/a14.js": `export const preview = (text) => text.replace(/\\s+/g, " ").slice(0, 80);
+`,
+      // A14: 1-arg localeCompare hits V8 fast ASCII path (beats Intl.Collator)
+      "src/a15.js": `export const byName = (rows) => rows.sort((a, b) => a.name.localeCompare(b.name));
+`,
+      // A15: Linear alternation regex is never catastrophic backtracking
+      "src/a16.js": `export const WORD = /^(x-.*|red|green|blue|black|white|yellow|orange|purple)$/;
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: [
+          "waterfalls",
+          "loop-hoist",
+          "redundant-clone",
+          "commit-mined",
+          "boundary-clones",
+          "subprocess-redundancy",
+          "quadratic-scans",
+          "over-materialization",
+          "regex-redos",
+        ],
+      });
+
+      // Every Part A reported rule must emit 0 false positives across a01–a16
+      // (Note: on a05.js, commit-mined/regexp-compile-replace-in-loop validly notes per-iteration
+      // Irregexp compilation across outer texts * inner names — the FP was loop-hoist/loop-builtin-alloc
+      // claiming `name` was loop-invariant.)
+      const nonExpectedFindings = report.findings.filter(
+        (f) => !(f.file === "src/a05.js" && f.rule === "regexp-compile-replace-in-loop"),
+      );
+      assert.equal(
+        nonExpectedFindings.length,
+        0,
+        `Expected 0 false positives across a01–a16, got:\n${nonExpectedFindings
+          .map((f) => `${f.file}:${f.line} [${f.severity}] ${f.tool}/${f.rule} — ${f.message}`)
+          .join("\n")}`,
+      );
+      assert.equal(
+        report.findings.filter((f) => f.file === "src/a05.js" && f.tool === "loop-hoist").length,
+        0,
+        "a05.js must not trigger loop-hoist/loop-builtin-alloc on nested callback param `name`",
+      );
+    },
+  );
+});
+
+test("True positives still fire cleanly for all hardened rules (with calibrated severities)", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "tp-verify", type: "module" }),
+      "src/bugs.js": `import { readFile } from "node:fs/promises";
+import { readFileSync, writeFileSync } from "node:fs";
+
+// TP A1: Two genuinely independent reads with no intervening side effect
+export async function loadBoth(a, b) {
+  const x = await readFile(a, "utf8");
+  const y = await readFile(b, "utf8");
+  return x + y;
+}
+
+// TP A2: Independent serial-await loop (no loop-carried state)
+export async function readAll(files) {
+  const out = [];
+  for (const file of files) {
+    out.push(await readFile(file, "utf8"));
+  }
+  return out;
+}
+
+// TP A3: Pure builtin + pure same-file helper called with loop-invariant args
+function compilePattern(raw) {
+  return new RegExp(raw, "i");
+}
+export function checkAll(items, schema, rawPat) {
+  const out = [];
+  for (const item of items) {
+    const ks = Object.keys(schema);
+    const rx = compilePattern(rawPat);
+    out.push(rx.test(item) && ks.length > 0);
+  }
+  return out;
+}
+
+// TP A5: Read-only clone never mutated or passed to unknown call
+export function readOnlyClone(cfg) {
+  const copy = structuredClone(cfg);
+  return Object.keys(copy).length;
+}
+
+// TP A6: Sync write to same fd in loop
+export function writeSameFd(fd, lines) {
+  for (const line of lines) {
+    writeFileSync(fd, line);
+  }
+}
+
+// TP A7: Direct double JSON roundtrip (both inline and via local variable)
+export function doubleJson(val) {
+  const a = JSON.parse(JSON.stringify(val));
+  const raw = JSON.stringify(val);
+  const b = JSON.parse(raw);
+  return [a, b];
+}
+
+// TP A8: Duplicate readFileSync on same path with no intervening unknown call
+export function dupRead(file) {
+  const a = readFileSync(file, "utf8");
+  const b = readFileSync(file, "utf8");
+  return a.length + b.length;
+}
+
+// TP A9: Unbounded spread push & Math.max spread (medium severity)
+export function unboundedSpread(batches, scores) {
+  const out = [];
+  for (const batch of batches) out.push(...batch);
+  return Math.max(...scores) + out.length;
+}
+
+// TP A10: Genuine O(N^2) linear scan on static outer array
+export function quadScan(users, blockedIds) {
+  return users.filter((u) => blockedIds.includes(u.id));
+}
+
+// TP A11: Map before filter where filter only reads pass-through prop
+export function mapThenFilter(rows) {
+  return rows
+    .map((r) => ({ id: r.id, active: r.active, html: formatHtml(r.raw) }))
+    .filter((x) => x.active);
+}
+
+// TP A12: Caller-owned AbortSignal without removeEventListener
+export function callerSignal(signal, cb) {
+  signal.addEventListener("abort", cb, { once: true });
+}
+
+// TP A13: Non-shortening single-char replace before slice
+export function replaceNewlines(text) {
+  return text.replace(/[\\r\\n\\t]/g, " ").slice(0, 120);
+}
+
+// TP A14: localeCompare WITH locale/options inside sort comparator
+export function sortWithOptions(rows) {
+  return rows.sort((a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base" }));
+}
+
+function formatHtml(s) { return s; }
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: [
+          "waterfalls",
+          "loop-hoist",
+          "redundant-clone",
+          "commit-mined",
+          "boundary-clones",
+          "subprocess-redundancy",
+          "quadratic-scans",
+          "over-materialization",
+        ],
+      });
+
+      const byRule = new Map();
+      for (const f of report.findings) {
+        if (!byRule.has(f.rule)) byRule.set(f.rule, []);
+        byRule.get(f.rule).push(f);
+        for (const r of f.relatedRules ?? []) {
+          const ruleName = r.split("/")[1];
+          if (!byRule.has(ruleName)) byRule.set(ruleName, []);
+          byRule.get(ruleName).push(f);
+        }
+      }
+
+      for (const expectedRule of [
+        "sequential-await-waterfall",
+        "serial-await-loop",
+        "loop-invariant-call",
+        "clone-without-mutation",
+        "sync-write-same-fd-in-loop",
+        "double-json-roundtrip",
+        "duplicate-path-decode-or-stat",
+        "spread-push-in-loop",
+        "math-minmax-spread-array",
+        "nested-linear-scan",
+        "map-before-filter",
+        "abort-signal-listener-leak",
+        "regex-replace-before-slice",
+        "intl-hot-alloc",
+      ]) {
+        assert.ok(
+          byRule.has(expectedRule),
+          `Expected true-positive rule ${expectedRule} to fire; got rules: ${[...byRule.keys()].join(", ")}`,
+        );
+      }
+
+      // A9: Verify severity calibration to medium for unbounded spreads
+      assert.equal(byRule.get("spread-push-in-loop")[0].severity, "medium");
+      assert.equal(byRule.get("math-minmax-spread-array")[0].severity, "medium");
+
+      // A13: Verify shortening caveat is documented in fix message
+      assert.match(byRule.get("regex-replace-before-slice")[0].fix, /shorten/i);
+    },
+  );
+});
+
+test("A15 regex-redos: verifySuperlinearProbe rejects linear WORD regex and confirms catastrophic /(a+)+$/", () => {
+  const safeRe = /^(x-.*|red|green|blue|black|white|yellow|orange|purple)$/;
+  const safeVerdict = verifySuperlinearProbe(
+    safeRe,
+    "^(x-.*|red|green|blue|black|white|yellow|orange|purple)$",
+    "spaces+!",
+    24,
+    0.0001,
+  );
+  assert.equal(safeVerdict, null, "linear alternation regex must not show superlinear growth");
+
+  const evilRe = /(a+)+$/;
+  const evilVerdict = verifySuperlinearProbe(evilRe, "(a+)+$", "a+!", 24, 2);
+  assert.ok(evilVerdict, "catastrophic regex /(a+)+$/ must be confirmed");
+  assert.ok(
+    evilVerdict.growthRatio >= 2.5,
+    `expected superlinear growthRatio >= 2.5, got ${evilVerdict.growthRatio}`,
+  );
+});
+
+test("Part B CSS: infinite-vsync-css-animation skips transform/opacity-only keyframes and flags width/layout animations", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "css-test" }),
+      "src/styles.css": `
+@keyframes spin-gpu {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes pulse-opacity {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+@keyframes grow-layout {
+  from { width: 10%; }
+  to { width: 100%; }
+}
+
+.loading-spinner {
+  animation: spin-gpu 1s linear infinite;
+}
+.skeleton-pulse {
+  animation: pulse-opacity 1.5s ease-in-out infinite;
+}
+.loading-bar {
+  animation: grow-layout 1s linear infinite;
+}
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({ rootDir: dir, only: ["commit-mined"] });
+      const cssFindings = report.findings.filter((f) => f.rule === "infinite-vsync-css-animation");
+      assert.equal(
+        cssFindings.length,
+        1,
+        `Expected only .loading-bar (width) to fire, got: ${JSON.stringify(cssFindings)}`,
+      );
+      assert.match(cssFindings[0].codeLine, /grow-layout/);
+    },
+  );
+});
+
+test("Same-line finding deduplication joins overlapping rules on the exact same file:line", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "dedup-test" }),
+      "src/hot.ts": `export function formatDates(dates: Date[]) {
+  return dates.map((d) => new Intl.DateTimeFormat("en-US").format(d));
+}
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: ["loop-hoist", "commit-mined", "v8-bytecode"],
+      });
+      const line2 = report.findings.filter((f) => f.file === "src/hot.ts" && f.line === 2);
+      assert.equal(
+        line2.length,
+        1,
+        `Expected 1 joined finding on src/hot.ts:2, got ${line2.length}`,
+      );
+      assert.ok(
+        Array.isArray(line2[0].relatedRules) && line2[0].relatedRules.length >= 1,
+        `Expected relatedRules to record joined rule(s), got ${JSON.stringify(line2[0])}`,
+      );
+      const text = formatText(report);
+      assert.match(text, /\(\+/);
+    },
+  );
+});
+
+test("detectRepoProfile warns on skipped top-level source dirs and CLI --include scans them", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "tools-repo" }),
+      "plugins/p.js": `export const ok = 1;\n`,
+      "tools/scan-me.js": `export function slow(users, blocked) {
+  return users.filter((u) => blocked.includes(u.id));
+}
+`,
+    },
+    (dir) => {
+      const profile = detectRepoProfile(dir);
+      assert.deepEqual(profile.include, ["plugins"]);
+      assert.deepEqual(profile.skippedSourceDirs, ["tools"]);
+
+      const defaultReport = runPerfLabScan({ rootDir: dir, only: ["quadratic-scans"] });
+      assert.equal(defaultReport.findings.length, 0);
+      assert.deepEqual(defaultReport.profile.skippedSourceDirs, ["tools"]);
+      assert.match(formatText(defaultReport), /WARNING \(skipped source dirs\): \[tools\]/);
+      assert.match(formatText(defaultReport), /--include/);
+      assert.match(formatMarkdown(defaultReport), /Skipped top-level source directories/);
+
+      // CLI --include plugins,tools scans tools/ and clears skippedSourceDirs warning
+      const jsonOut = execFileSync(
+        process.execPath,
+        [
+          CLI_PATH,
+          dir,
+          "--include",
+          "plugins,tools",
+          "--only",
+          "quadratic-scans",
+          "--format",
+          "json",
+        ],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const parsed = JSON.parse(jsonOut);
+      assert.equal(parsed.findings.length, 1);
+      assert.equal(parsed.findings[0].file, "tools/scan-me.js");
+      assert.deepEqual(parsed.profile.skippedSourceDirs, []);
+    },
+  );
+});

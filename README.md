@@ -6,7 +6,7 @@
 
 **Polyglot performance engineering CLI for TypeScript, JavaScript, .NET/C#, Python, and Cargo/Rust codebases.**
 
-`@tiberriver256/perf-lab` bundles **30 specialized performance analyzers** into a single zero-config CLI — combining static AST/dataflow analysis, **176 zero-false-positive commit-mined TS/JS rules**, **V8 Ignition bytecode & runtime IC/deopt mining**, **concolic `.cpuprofile` scaling projection**, and an **optional zero-bloat .NET/C# sidecar** (**155 Roslyn AST, ECMA-335 IL bytecode, and GC-allocation scaling rules** plus a **66-rule semantic Roslyn IDE analyzer `PLAB001`–`PLAB066`**).
+`@tiberriver256/perf-lab` bundles **30 specialized performance analyzers** into a single zero-config CLI — combining static AST/dataflow analysis, **176 commit-mined TS/JS rules**, **V8 Ignition bytecode & runtime IC/deopt mining**, **concolic `.cpuprofile` scaling projection**, and an **optional zero-bloat .NET/C# sidecar** (**155 Roslyn AST, ECMA-335 IL bytecode, and GC-allocation scaling rules** plus a **66-rule semantic Roslyn IDE analyzer `PLAB001`–`PLAB066`**).
 
 ```bash
 # Zero-install scan on any TypeScript or JavaScript repository
@@ -24,7 +24,7 @@ npx @tiberriver256/perf-lab /path/to/your-repo
 Most linters catch syntax nits; most profilers only show what happened on one tiny local test input. `perf-lab` bridges both worlds:
 
 - **Disjoint, high-signal analyzers:** Every package targets a distinct failure mode — context-switch waterfalls, React render/effect storms, SQL/ORM N+1s, V8 hidden-class/bytecode traps, ECMA-335 IL boxing, and superlinear $O(N^2)$ scaling.
-- **Battle-tested for zero false positives:** All **176 commit-mined TS/JS rules**, **155 .NET sidecar rules**, and the **symbolic profiler** were hardened across **32 flagship TS/JS waves** (React, Next.js, VS Code, Angular, Svelte 5, Solid, MUI, React Spectrum, Vite, Rollup, Webpack, Prettier, Undici, Hono, Fastify, Drizzle ORM, Kysely, Prisma, tRPC, Valibot, Excalidraw, tldraw, Grafana, Directus, Cal.com, Outline, Backstage, TanStack Table) and **134+ .NET repositories** (EF Core, ASP.NET Core, .NET Runtime, Roslyn, Dapper, Npgsql, Orleans, Avalonia, Jellyfin, OrchardCore, and more).
+- **Hardened for high precision on real-world repositories:** The **176 commit-mined TS/JS rules**, **155 .NET sidecar rules**, and the **symbolic profiler** were regression-tested and tuned for low noise across **32 open-source TS/JS repos** (React, Next.js, VS Code, Angular, Svelte 5, Solid, MUI, React Spectrum, Vite, Rollup, Webpack, Prettier, Undici, Hono, Fastify, Drizzle ORM, Kysely, Prisma, tRPC, Valibot, Excalidraw, tldraw, Grafana, Directus, Cal.com, Outline, Backstage, TanStack Table) and **134+ .NET repositories** (EF Core, ASP.NET Core, .NET Runtime, Roslyn, Dapper, Npgsql, Orleans, Avalonia, Jellyfin, OrchardCore, and more). Static analysis cannot prove hotness or runtime input size on every codebase, so pair findings with profiles or baselines (`--write-baseline`) on large repos.
 - **Polyglot without npm bloat:** TypeScript/JavaScript users get a lean single-package npm CLI; when `.sln`, `.slnx`, `.csproj`, or `.cs` files are present, `perf-lab` automatically invokes the optional `.NET` sidecar (`PerfLab.DotNet`) on demand.
 - **CI-native outputs:** Human-readable terminal reports, GitHub-ready Markdown, JSON, **SARIF 2.1.0** for GitHub Code Scanning, and fingerprint **baselines** (`--write-baseline` / `--baseline` / `--fail-on`).
 
@@ -39,7 +39,7 @@ flowchart LR
     subgraph TS["TypeScript / JavaScript Engine (27 analyzers)"]
         CTX["Context-Switch & Dataflow<br/>(15 analyzers)"]
         RCT["React & node_modules<br/>(7 analyzers)"]
-        CMA["Commit-Mined Auditor<br/>(176 zero-FP rules)"]
+        CMA["Commit-Mined Auditor<br/>(176 high-precision rules)"]
         V8["V8 Bytecode & Deopt<br/>(Ignition + IC/Deopt)"]
         SYM["Symbolic Profiler<br/>(Concolic + V8 .cpuprofile)"]
     end
@@ -125,7 +125,7 @@ perf-lab . --format markdown --out perf-report.md
 
 | Analyzer / Package                                                    | Technique                                                                                              | What It Finds                                                                                                                                                                                   |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@perf-lab/commit-mined-auditor`](./packages/commit-mined-auditor)   | **176 zero-FP AST rules** mined from merged perf/leak PRs across 32 flagship waves                     | Listener/timer/AbortSignal/Map/DB-pool leaks, $O(N^2)$ loops & spreads, ReDoS/Irregexp bombs, per-request allocs, React/Svelte/Angular/Solid/Prisma/Sequelize/Knex/Drizzle/Kysely anti-patterns |
+| [`@perf-lab/commit-mined-auditor`](./packages/commit-mined-auditor)   | **176 high-precision AST rules** mined from merged perf/leak PRs across 32 flagship waves              | Listener/timer/AbortSignal/Map/DB-pool leaks, $O(N^2)$ loops & spreads, ReDoS/Irregexp bombs, per-request allocs, React/Svelte/Angular/Solid/Prisma/Sequelize/Knex/Drizzle/Kysely anti-patterns |
 | [`@perf-lab/symbolic-profiler`](./packages/symbolic-profiler)         | Concolic execution + hybrid V8/Chromium frame-level `.cpuprofile` projection (`pnpm symbolic-profile`) | Reconstructs large-`N` Chrome DevTools `.cpuprofile` hotspots with source-map attribution across ESM, CommonJS, Flow JS, TS, async I/O waterfalls, React `.tsx`, and frozen object namespaces   |
 | [`@perf-lab/ast-path-profiler`](./packages/ast-path-profiler)         | Inter-procedural AST call-graph path enumeration                                                       | Multi-hop (0–4 hops) loops into SQLite/DB N+1 storms, serial `await` subprocess/fs waterfalls, sync I/O inside `.map()`, nested-loop CPU sinks                                                  |
 | [`@perf-lab/perffuzz`](./packages/perffuzz)                           | Complexity-guided scaling fuzzer, mutation hill-climber & ReDoS scanner                                | Superlinear algorithmic blowups ($O(N^2)$, $O(N^2 \log N)$), worst-case inputs, and catastrophic backtracking regexes                                                                           |

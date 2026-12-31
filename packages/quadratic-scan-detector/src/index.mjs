@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import {
+  collectBindingNames,
+  collectLoopVariantVars,
+  collectParamNames,
+} from "../../loop-hoist-analyzer/src/loop-vars.mjs";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
   "node_modules",
@@ -86,37 +91,11 @@ function unwrapExpr(node) {
 }
 
 function extractBindingNames(binding, out = new Set()) {
-  if (!binding) return out;
-  if (ts.isIdentifier(binding)) {
-    out.add(binding.text);
-  } else if (ts.isObjectBindingPattern(binding) || ts.isArrayBindingPattern(binding)) {
-    for (const el of binding.elements) {
-      if (ts.isBindingElement(el)) extractBindingNames(el.name, out);
-    }
-  } else if (ts.isVariableDeclarationList(binding)) {
-    for (const decl of binding.declarations) extractBindingNames(decl.name, out);
-  } else if (
-    ts.isBinaryExpression(binding) &&
-    binding.operatorToken.kind === ts.SyntaxKind.EqualsToken
-  ) {
-    extractBindingNames(binding.left, out);
-  } else if (ts.isArrayLiteralExpression(binding)) {
-    for (const el of binding.elements) extractBindingNames(el, out);
-  } else if (ts.isObjectLiteralExpression(binding)) {
-    for (const prop of binding.properties) {
-      if (ts.isShorthandPropertyAssignment(prop)) out.add(prop.name.text);
-      else if (ts.isPropertyAssignment(prop)) extractBindingNames(prop.initializer, out);
-    }
-  }
-  return out;
+  return collectBindingNames(binding, out);
 }
 
 function extractParamNames(fnNode) {
-  const names = new Set();
-  for (const param of fnNode.parameters) {
-    extractBindingNames(param.name, names);
-  }
-  return names;
+  return collectParamNames(fnNode);
 }
 
 function getRootIdentifier(expr) {
@@ -278,6 +257,15 @@ function analyzeFile(relFile, sf, findings) {
     return out;
   }
 
+  function getAllLoopVariantVars() {
+    const out = new Set();
+    for (const frame of loopStack) {
+      for (const v of frame.locals) out.add(v);
+      for (const v of frame.variantVars) out.add(v);
+    }
+    return out;
+  }
+
   function isLocalToAnyLoop(name) {
     for (const frame of loopStack) {
       if (frame.locals.has(name)) return true;
@@ -324,9 +312,14 @@ function analyzeFile(relFile, sf, findings) {
     // Statement loops
     if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
       const vars = extractBindingNames(node.initializer);
+      const variantVars = collectLoopVariantVars(node, {
+        includeLocals: true,
+        includeMutatingMethods: false,
+        includeNestedCallbackParams: true,
+      });
       const kind = ts.isForOfStatement(node) ? "for..of" : "for..in";
       walk(node.expression, fnName);
-      loopStack.push({ kind, vars, locals: new Set(vars), node });
+      loopStack.push({ kind, vars, locals: new Set(vars), variantVars, node });
       walk(node.statement, fnName);
       loopStack.pop();
       return;
@@ -334,10 +327,15 @@ function analyzeFile(relFile, sf, findings) {
 
     if (ts.isForStatement(node)) {
       const vars = extractBindingNames(node.initializer);
+      const variantVars = collectLoopVariantVars(node, {
+        includeLocals: true,
+        includeMutatingMethods: false,
+        includeNestedCallbackParams: true,
+      });
       if (node.initializer) walk(node.initializer, fnName);
       if (node.condition) walk(node.condition, fnName);
       if (node.incrementor) walk(node.incrementor, fnName);
-      loopStack.push({ kind: "for", vars, locals: new Set(vars), node });
+      loopStack.push({ kind: "for", vars, locals: new Set(vars), variantVars, node });
       walk(node.statement, fnName);
       loopStack.pop();
       return;
@@ -357,8 +355,13 @@ function analyzeFile(relFile, sf, findings) {
         ts.forEachChild(n, collectCondIds);
       }
       collectCondIds(node.expression);
+      const variantVars = collectLoopVariantVars(node, {
+        includeLocals: true,
+        includeMutatingMethods: false,
+        includeNestedCallbackParams: true,
+      });
       walk(node.expression, fnName);
-      loopStack.push({ kind, vars, locals: new Set(), node });
+      loopStack.push({ kind, vars, locals: new Set(), variantVars, node });
       walk(node.statement, fnName);
       loopStack.pop();
       return;
@@ -449,7 +452,9 @@ function analyzeFile(relFile, sf, findings) {
 
         if (isValidReceiver && !isSmallInlineArray && !isStringRec) {
           const rootId = getRootIdentifier(receiver);
-          const isOuterScoped = !rootId || !isLocalToAnyLoop(rootId);
+          const allVariantVars = getAllLoopVariantVars();
+          const isOuterScoped =
+            (!rootId || !isLocalToAnyLoop(rootId)) && !referencesAnyVar(receiver, allVariantVars);
           const isSmallConst = ts.isIdentifier(receiver) && smallConstArrays.has(receiver.text);
           const recvText = receiver.getText(sf);
           const isConstEnumLike =
@@ -527,10 +532,16 @@ function analyzeFile(relFile, sf, findings) {
         walk(node.expression, fnName);
         const cb = node.arguments[0];
         const params = extractParamNames(cb);
+        const variantVars = collectLoopVariantVars(cb, {
+          includeLocals: true,
+          includeMutatingMethods: false,
+          includeNestedCallbackParams: true,
+        });
         loopStack.push({
           kind: `.${methodName}()`,
           vars: params,
           locals: new Set(params),
+          variantVars,
           node: cb,
         });
         walk(cb.body, fnName);

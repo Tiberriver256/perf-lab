@@ -84,6 +84,170 @@ function findAwaitExpressions(node, out = []) {
   });
 }
 
+const PURE_SYNC_CALLEES = new Set([
+  "JSON.parse",
+  "JSON.stringify",
+  "Object.keys",
+  "Object.values",
+  "Object.entries",
+  "Object.fromEntries",
+  "Array.isArray",
+  "Array.from",
+  "String",
+  "Number",
+  "Boolean",
+  "parseInt",
+  "parseFloat",
+  "encodeURI",
+  "encodeURIComponent",
+  "decodeURI",
+  "decodeURIComponent",
+  "path.join",
+  "path.resolve",
+  "path.dirname",
+  "path.basename",
+  "path.extname",
+  "join",
+  "resolve",
+  "dirname",
+  "basename",
+  "extname",
+]);
+
+function hasPotentiallySideEffectingSyncCall(node, sf) {
+  let found = false;
+  function walk(n) {
+    if (found || ts.isFunctionLike(n)) return;
+    if (ts.isCallExpression(n)) {
+      const calleeText = n.expression.getText(sf);
+      if (
+        !PURE_SYNC_CALLEES.has(calleeText) &&
+        !calleeText.startsWith("Math.") &&
+        !calleeText.startsWith("Number.")
+      ) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, walk);
+  }
+  walk(node);
+  return found;
+}
+
+function isAssignmentOp(kind) {
+  return (
+    kind === ts.SyntaxKind.EqualsToken ||
+    kind === ts.SyntaxKind.PlusEqualsToken ||
+    kind === ts.SyntaxKind.MinusEqualsToken ||
+    kind === ts.SyntaxKind.AsteriskEqualsToken ||
+    kind === ts.SyntaxKind.SlashEqualsToken ||
+    kind === ts.SyntaxKind.PercentEqualsToken ||
+    kind === ts.SyntaxKind.AsteriskAsteriskEqualsToken ||
+    kind === ts.SyntaxKind.AmpersandEqualsToken ||
+    kind === ts.SyntaxKind.BarEqualsToken ||
+    kind === ts.SyntaxKind.CaretEqualsToken ||
+    kind === ts.SyntaxKind.LessThanLessThanEqualsToken ||
+    kind === ts.SyntaxKind.GreaterThanGreaterThanEqualsToken ||
+    kind === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
+    kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
+    kind === ts.SyntaxKind.BarBarEqualsToken ||
+    kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken
+  );
+}
+
+function collectDestructuringAssignNames(lhs, out) {
+  if (!lhs) return;
+  if (ts.isIdentifier(lhs)) out.add(lhs.text);
+  else if (ts.isParenthesizedExpression(lhs)) collectDestructuringAssignNames(lhs.expression, out);
+  else if (ts.isArrayLiteralExpression(lhs)) {
+    for (const el of lhs.elements) {
+      if (ts.isSpreadElement(el)) collectDestructuringAssignNames(el.expression, out);
+      else collectDestructuringAssignNames(el, out);
+    }
+  } else if (ts.isObjectLiteralExpression(lhs)) {
+    for (const prop of lhs.properties) {
+      if (ts.isShorthandPropertyAssignment(prop)) out.add(prop.name.text);
+      else if (ts.isPropertyAssignment(prop))
+        collectDestructuringAssignNames(prop.initializer, out);
+      else if (ts.isSpreadAssignment(prop)) collectDestructuringAssignNames(prop.expression, out);
+    }
+  }
+}
+
+/**
+ * Returns true if the loop reads AND reassigns any variable declared outside
+ * the loop (loop-carried accumulator/state like `state = await apply(state, step)`).
+ */
+function hasLoopCarriedState(forOfNode) {
+  const loopDeclared = new Set();
+  if (ts.isVariableDeclarationList(forOfNode.initializer)) {
+    for (const decl of forOfNode.initializer.declarations) {
+      collectBindingNames(decl.name, loopDeclared);
+    }
+  }
+
+  const assigned = new Set();
+  const reads = new Set();
+
+  function walk(n) {
+    if (!n || ts.isFunctionLike(n)) return;
+    if (ts.isVariableDeclaration(n)) {
+      collectBindingNames(n.name, loopDeclared);
+      if (n.initializer) walk(n.initializer);
+      return;
+    }
+    if (ts.isBinaryExpression(n) && isAssignmentOp(n.operatorToken.kind)) {
+      if (n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        if (ts.isIdentifier(n.left)) {
+          assigned.add(n.left.text);
+        } else if (ts.isArrayLiteralExpression(n.left) || ts.isObjectLiteralExpression(n.left)) {
+          collectDestructuringAssignNames(n.left, assigned);
+        } else {
+          walk(n.left);
+        }
+      } else {
+        // Compound assignment (`x += ...`) both reads and assigns `x`
+        if (ts.isIdentifier(n.left)) {
+          assigned.add(n.left.text);
+          reads.add(n.left.text);
+        } else {
+          walk(n.left);
+        }
+      }
+      walk(n.right);
+      return;
+    }
+    if (
+      (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      if (ts.isIdentifier(n.operand)) {
+        assigned.add(n.operand.text);
+        reads.add(n.operand.text);
+      }
+      return;
+    }
+    if (ts.isIdentifier(n)) {
+      const parent = n.parent;
+      if (parent && ts.isPropertyAccessExpression(parent) && parent.name === n) return;
+      if (parent && ts.isPropertyAssignment(parent) && parent.name === n) return;
+      reads.add(n.text);
+      return;
+    }
+    ts.forEachChild(n, walk);
+  }
+
+  walk(forOfNode.statement);
+
+  for (const name of assigned) {
+    if (!loopDeclared.has(name) && reads.has(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function getStatementInfo(stmt, sf) {
   const awaits = [];
   ts.forEachChild(stmt, (c) => {
@@ -113,7 +277,20 @@ function getStatementInfo(stmt, sf) {
   const text = stmt.getText(sf);
   const isMutating = awaits.some((a) => MUTATING_RE.test(a.expression.getText(sf)));
   const isIoBoundary = awaits.some((a) => IO_BOUNDARY_RE.test(a.expression.getText(sf)));
-  return { stmt, awaits, writes, reads, text, isMutating, isIoBoundary, line: getLine(sf, stmt) };
+  const hasNonIoAwait = awaits.some((a) => !IO_BOUNDARY_RE.test(a.expression.getText(sf)));
+  const hasSyncSideEffect = awaits.length === 0 && hasPotentiallySideEffectingSyncCall(stmt, sf);
+  return {
+    stmt,
+    awaits,
+    writes,
+    reads,
+    text,
+    isMutating,
+    isIoBoundary,
+    hasNonIoAwait,
+    hasSyncSideEffect,
+    line: getLine(sf, stmt),
+  };
 }
 
 /**
@@ -212,9 +389,19 @@ export function analyzeAsyncWaterfalls(options) {
             info.awaits.length > 0 &&
             (ts.isVariableStatement(info.stmt) || ts.isExpressionStatement(info.stmt))
           ) {
-            run.push(info);
-          } else if (ts.isVariableStatement(info.stmt) && info.awaits.length === 0) {
-            // Pure sync variable binding between awaits: keep run alive if it doesn't mutate external state
+            // Any intervening non-I/O, unknown, or mutating await is a state barrier
+            // that MUST end the current independent-await run.
+            if (!info.isIoBoundary || info.hasNonIoAwait || (!includeMutating && info.isMutating)) {
+              flushRun();
+            } else {
+              run.push(info);
+            }
+          } else if (
+            ts.isVariableStatement(info.stmt) &&
+            info.awaits.length === 0 &&
+            !info.hasSyncSideEffect
+          ) {
+            // Pure sync variable binding between awaits: keep run alive
             run.push(info);
           } else {
             flushRun();
@@ -229,11 +416,22 @@ export function analyzeAsyncWaterfalls(options) {
         findAwaitExpressions(node.statement, awaits);
         if (awaits.length > 0) {
           const ioAwaits = awaits.filter((a) => IO_BOUNDARY_RE.test(a.expression.getText(sf)));
-          const mutAwaits = ioAwaits.filter((a) => MUTATING_RE.test(a.expression.getText(sf)));
+          const mutAwaits = awaits.filter((a) => MUTATING_RE.test(a.expression.getText(sf)));
+          const hasUnknownAwait = awaits.some(
+            (a) => !IO_BOUNDARY_RE.test(a.expression.getText(sf)),
+          );
           const bodyText = node.statement.getText(sf);
-          // Skip loops that break/return early (sequential search) or mutate loop-carried accumulators via await
+          // Skip loops that break/return early (sequential search), have unknown/mutating awaits,
+          // or carry state across iterations (e.g. `state = await apply(state, step)`).
           const hasEarlyExit = /\b(break|return)\b/.test(bodyText);
-          if (ioAwaits.length > 0 && !hasEarlyExit && (includeMutating || mutAwaits.length === 0)) {
+          const carriesState = hasLoopCarriedState(node);
+          if (
+            ioAwaits.length > 0 &&
+            !hasEarlyExit &&
+            !carriesState &&
+            !hasUnknownAwait &&
+            (includeMutating || mutAwaits.length === 0)
+          ) {
             findings.push({
               kind: "serial-await-loop",
               score: 60 + ioAwaits.length * 10 - (mutAwaits.length > 0 ? 20 : 0),

@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import {
+  collectBindingNames,
+  collectLoopVariantVars,
+} from "../../loop-hoist-analyzer/src/loop-vars.mjs";
 
 const SKIP_DIRS = new Set([
   "node_modules",
@@ -149,6 +153,258 @@ function isSortCall(node) {
   );
 }
 
+function unwrapExpr(node) {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isTypeAssertionExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+const SIZE_BOUNDED_ARRAY_METHODS = new Set([
+  "map",
+  "filter",
+  "slice",
+  "reverse",
+  "toReversed",
+  "sort",
+  "toSorted",
+]);
+
+function isBoundedSmallArrayExpr(expr, smallConstArrays = null, maxLen = 16, depth = 0) {
+  if (!expr || depth > 8) return false;
+  const u = unwrapExpr(expr);
+  if (ts.isArrayLiteralExpression(u)) {
+    if (u.elements.length > maxLen) return false;
+    for (const el of u.elements) {
+      if (
+        ts.isSpreadElement(el) &&
+        !isBoundedSmallArrayExpr(el.expression, smallConstArrays, maxLen, depth + 1)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (ts.isIdentifier(u) && smallConstArrays?.has(u.text)) {
+    return true;
+  }
+  if (ts.isConditionalExpression(u)) {
+    return (
+      isBoundedSmallArrayExpr(u.whenTrue, smallConstArrays, maxLen, depth + 1) &&
+      isBoundedSmallArrayExpr(u.whenFalse, smallConstArrays, maxLen, depth + 1)
+    );
+  }
+  if (
+    ts.isBinaryExpression(u) &&
+    (u.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+      u.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+  ) {
+    return (
+      isBoundedSmallArrayExpr(u.left, smallConstArrays, maxLen, depth + 1) &&
+      isBoundedSmallArrayExpr(u.right, smallConstArrays, maxLen, depth + 1)
+    );
+  }
+  if (ts.isCallExpression(u) && ts.isPropertyAccessExpression(u.expression)) {
+    const meth = u.expression.name.text;
+    if (
+      meth === "slice" &&
+      u.arguments.length >= 2 &&
+      ts.isNumericLiteral(unwrapExpr(u.arguments[1])) &&
+      Number(unwrapExpr(u.arguments[1]).text) <= 1000
+    ) {
+      return true;
+    }
+    if (SIZE_BOUNDED_ARRAY_METHODS.has(meth)) {
+      return isBoundedSmallArrayExpr(u.expression.expression, smallConstArrays, maxLen, depth + 1);
+    }
+  }
+  return false;
+}
+
+function collectSmallConstArrays(sf, maxLen = 16) {
+  const out = new Set();
+  function walk(n) {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+      const list = n.parent;
+      if (
+        ts.isVariableDeclarationList(list) &&
+        (list.flags & ts.NodeFlags.Const) !== 0 &&
+        isBoundedSmallArrayExpr(n.initializer, out, maxLen)
+      ) {
+        out.add(n.name.text);
+      }
+    }
+    ts.forEachChild(n, walk);
+  }
+  walk(sf);
+  return out;
+}
+
+function isNewAbortController(expr) {
+  const u = unwrapExpr(expr);
+  return (
+    Boolean(u) &&
+    ts.isNewExpression(u) &&
+    ts.isIdentifier(u.expression) &&
+    u.expression.text === "AbortController"
+  );
+}
+
+/**
+ * Returns true when `signal.addEventListener("abort", ...)` attaches to an
+ * AbortSignal whose AbortController was instantiated locally in the same function.
+ */
+function isOwnAbortSignal(addCallNode) {
+  if (!ts.isPropertyAccessExpression(addCallNode.expression)) return false;
+  const recv = unwrapExpr(addCallNode.expression.expression);
+  if (!recv) return false;
+
+  // Inline `new AbortController().signal.addEventListener(...)`
+  if (
+    ts.isPropertyAccessExpression(recv) &&
+    recv.name.text === "signal" &&
+    isNewAbortController(recv.expression)
+  ) {
+    return true;
+  }
+
+  let fnScope = addCallNode.parent;
+  while (fnScope && !ts.isFunctionLike(fnScope) && !ts.isSourceFile(fnScope)) {
+    fnScope = fnScope.parent;
+  }
+  if (!fnScope || ts.isSourceFile(fnScope)) return false;
+
+  const localControllers = new Set();
+  const localSignals = new Set();
+
+  function scanDecls(n) {
+    if (!n) return;
+    if (n !== fnScope && ts.isFunctionLike(n)) return;
+    if (ts.isVariableDeclaration(n) && n.initializer) {
+      const init = unwrapExpr(n.initializer);
+      if (isNewAbortController(init)) {
+        if (ts.isIdentifier(n.name)) {
+          localControllers.add(n.name.text);
+        } else if (ts.isObjectBindingPattern(n.name)) {
+          for (const el of n.name.elements) {
+            if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+              const propName =
+                el.propertyName && ts.isIdentifier(el.propertyName)
+                  ? el.propertyName.text
+                  : el.name.text;
+              if (propName === "signal") localSignals.add(el.name.text);
+            }
+          }
+        }
+      } else if (
+        ts.isPropertyAccessExpression(init) &&
+        init.name.text === "signal" &&
+        ts.isIdentifier(unwrapExpr(init.expression)) &&
+        localControllers.has(unwrapExpr(init.expression).text)
+      ) {
+        if (ts.isIdentifier(n.name)) localSignals.add(n.name.text);
+      } else if (
+        ts.isIdentifier(init) &&
+        localControllers.has(init.text) &&
+        ts.isObjectBindingPattern(n.name)
+      ) {
+        for (const el of n.name.elements) {
+          if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) {
+            const propName =
+              el.propertyName && ts.isIdentifier(el.propertyName)
+                ? el.propertyName.text
+                : el.name.text;
+            if (propName === "signal") localSignals.add(el.name.text);
+          }
+        }
+      } else if (
+        ts.isCallExpression(init) &&
+        ts.isPropertyAccessExpression(init.expression) &&
+        ts.isIdentifier(init.expression.expression) &&
+        init.expression.expression.text === "AbortSignal" &&
+        init.expression.name.text === "timeout" &&
+        ts.isIdentifier(n.name)
+      ) {
+        localSignals.add(n.name.text);
+      }
+    }
+    ts.forEachChild(n, scanDecls);
+  }
+  scanDecls(fnScope.body ?? fnScope);
+
+  if (ts.isIdentifier(recv) && localSignals.has(recv.text)) return true;
+  if (
+    ts.isPropertyAccessExpression(recv) &&
+    recv.name.text === "signal" &&
+    ts.isIdentifier(unwrapExpr(recv.expression)) &&
+    localControllers.has(unwrapExpr(recv.expression).text)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasNonReadAwaitInNode(bodyNode, sf) {
+  let found = false;
+  function walk(n) {
+    if (found || !n || ts.isFunctionLike(n)) return;
+    if (ts.isAwaitExpression(n)) {
+      const exprText = n.expression.getText(sf);
+      if (!/\b(?:readFile|esbuildBuild|build|transform|bundle)\s*\(/.test(exprText)) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, walk);
+  }
+  walk(bodyNode);
+  return found;
+}
+
+function hasForOfLoopCarriedState(forOfNode) {
+  const loopDeclared = new Set();
+  if (ts.isVariableDeclarationList(forOfNode.initializer)) {
+    collectBindingNames(forOfNode.initializer, loopDeclared);
+  }
+  const assigned = new Set();
+  const reads = new Set();
+  function walk(n) {
+    if (!n || ts.isFunctionLike(n)) return;
+    if (ts.isVariableDeclaration(n)) {
+      collectBindingNames(n.name, loopDeclared);
+      if (n.initializer) walk(n.initializer);
+      return;
+    }
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      if (ts.isIdentifier(n.left)) assigned.add(n.left.text);
+      else walk(n.left);
+      walk(n.right);
+      return;
+    }
+    if (ts.isIdentifier(n)) {
+      const p = n.parent;
+      if (p && ts.isPropertyAccessExpression(p) && p.name === n) return;
+      if (p && ts.isPropertyAssignment(p) && p.name === n) return;
+      reads.add(n.text);
+      return;
+    }
+    ts.forEachChild(n, walk);
+  }
+  walk(forOfNode.statement);
+  for (const name of assigned) {
+    if (!loopDeclared.has(name) && reads.has(name)) return true;
+  }
+  return false;
+}
+
 function analyzeCodeFile(sourceText, filePath, relPath) {
   const sf = ts.createSourceFile(
     filePath,
@@ -158,6 +414,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scriptKindForFile(filePath),
   );
   const findings = [];
+  const smallConstArrays = collectSmallConstArrays(sf);
   const push = (rule, severity, node, message, fix) => {
     findings.push({
       rule,
@@ -360,14 +617,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
         const meth = node.expression.name.text;
         if (LOCALE_METHODS.has(meth)) {
-          const isSortLocaleCompare = meth === "localeCompare" && ctx.inSort;
-          const hasOptionsArg = node.arguments.length >= 2;
-          if (isSortLocaleCompare || hasOptionsArg) {
+          // 1-arg `a.localeCompare(b)` hits V8's fast ASCII path (faster than Intl.Collator);
+          // only flag `localeCompare` when a locale or options argument is explicitly passed.
+          const hasLocaleOrOptions = node.arguments.length >= 2;
+          if (hasLocaleOrOptions) {
             push(
               "intl-hot-alloc",
-              hasOptionsArg && ctx.inSort ? "high" : "medium",
+              ctx.inSort ? "high" : "medium",
               node,
-              `\`${meth}(...)\` called inside ${ctx.inSort ? "a sort comparator (O(N log N) ICU lookups)" : "a loop"}${hasOptionsArg ? " with locale/options" : ""}.`,
+              `\`${meth}(...)\` called inside ${ctx.inSort ? "a sort comparator (O(N log N) ICU lookups)" : "a loop"} with locale/options.`,
               meth === "localeCompare"
                 ? "Hoist a reusable `new Intl.Collator(...)` and call `collator.compare(a, b)`."
                 : "Hoist a reusable `new Intl.DateTimeFormat(...)` / `new Intl.NumberFormat(...)` outside the loop.",
@@ -379,7 +637,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
 
     // -----------------------------------------------------------------------
     // Rule 4: spread-push-in-loop (BB #9703)
-    // Flags `arr.push(...expr)` inside loops where `expr` is not a small literal array.
+    // Flags `arr.push(...expr)` inside loops where `expr` is not a bounded small array.
     // -----------------------------------------------------------------------
     if (
       ctx.inLoop &&
@@ -388,10 +646,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       (node.expression.name.text === "push" || node.expression.name.text === "unshift")
     ) {
       for (const arg of node.arguments) {
-        if (ts.isSpreadElement(arg) && !ts.isArrayLiteralExpression(arg.expression)) {
+        if (ts.isSpreadElement(arg) && !isBoundedSmallArrayExpr(arg.expression, smallConstArrays)) {
           push(
             "spread-push-in-loop",
-            "high",
+            "medium",
             node,
             `\`${node.expression.getText(sf)}(...${arg.expression.getText(sf)})\` inside a loop risks V8 call-stack overflow (>65k items) and copies all elements onto the JS argument stack.`,
             `Append with a \`for (const item of ${arg.expression.getText(sf)}) target.push(item);\` loop instead of argument spreading.`,
@@ -431,6 +689,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     // -----------------------------------------------------------------------
     // Rule 6: abort-signal-listener-leak (BB #10164)
     // Collect `signal.addEventListener("abort", ...)` and check for paired removeEventListener.
+    // Skip signals owned by a locally instantiated `new AbortController()` in the same function.
     // -----------------------------------------------------------------------
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const meth = node.expression.name.text;
@@ -441,7 +700,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         arg0.text === "abort"
       ) {
         if (meth === "addEventListener") {
-          abortAdds.push(node);
+          if (!isOwnAbortSignal(node)) {
+            abortAdds.push(node);
+          }
         } else if (meth === "removeEventListener") {
           hasAbortRemove = true;
         }
@@ -1094,11 +1355,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const hasEarlyExit = /\b(?:break|return)\b/.test(bodyText);
       const hasWriteOrMutate =
         /\b(?:writeFile|mkdir|rm|unlink|rename|appendFile|copyFile|chmod)\s*\(/.test(bodyText);
+      const hasOtherUnknownAwait = hasNonReadAwaitInNode(node.statement, sf);
+      const carriesState = hasForOfLoopCarriedState(node);
       if (
         !isSmallLiteralIter &&
         hasSerialReadOrBuild &&
         !hasEarlyExit &&
         !hasWriteOrMutate &&
+        !hasOtherUnknownAwait &&
+        !carriesState &&
         !iterText.startsWith("[")
       ) {
         push(
@@ -17016,21 +17281,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         for (const arg of node.arguments) {
           if (ts.isSpreadElement(arg)) {
             const inner = arg.expression;
-            // Skip small literal arrays like Math.max(...[1, 2, 3]) or bounded .slice(0, smallConst)
-            if (ts.isArrayLiteralExpression(inner) && inner.elements.length <= 16) continue;
-            if (
-              ts.isCallExpression(inner) &&
-              ts.isPropertyAccessExpression(inner.expression) &&
-              inner.expression.name.text === "slice" &&
-              inner.arguments.length >= 2 &&
-              ts.isNumericLiteral(inner.arguments[1]) &&
-              Number(inner.arguments[1].text) <= 1000
-            ) {
-              continue;
-            }
+            // Skip bounded small arrays (literals <= 16, ternaries of small arrays,
+            // .map/.filter/.slice on small arrays, or bounded .slice(0, <= 1000))
+            if (isBoundedSmallArrayExpr(inner, smallConstArrays)) continue;
             push(
               "math-minmax-spread-array",
-              "high",
+              "medium",
               node,
               `\`Math.${node.expression.name.text}(...${inner.getText(sf)})\` spreads an unbounded array into call arguments, risking \`RangeError: Maximum call stack size exceeded\` on large collections.`,
               `Compute the ${node.expression.name.text} with a simple \`for\` loop instead of spreading into \`Math.${node.expression.name.text}(...)\`.`,
@@ -17329,13 +17585,43 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               inner.arguments[0].text.endsWith("g"))) &&
           !/\.(?:slice|substring|substr)\s*\(/.test(inner.expression.expression.getText(sf))
         ) {
-          push(
-            "regex-replace-before-slice",
-            "medium",
-            node,
-            `Running full-string \`.${inner.expression.name.text}(...)\` before \`.slice(0, ${node.arguments[1].text})\` scans the entire input string only to discard everything past the preview cap.`,
-            `Slice to a bounded prefix first (e.g. \`.slice(0, ${Number(node.arguments[1].text) * 2})\`) before running \`.${inner.expression.name.text}(...)\`.`,
-          );
+          const searchArg = inner.arguments[0];
+          const replArg = inner.arguments[1];
+          const replIsLiteral =
+            ts.isStringLiteral(replArg) || ts.isNoSubstitutionTemplateLiteral(replArg);
+          const replText = replIsLiteral ? replArg.text : null;
+
+          // Skip replacements that can arbitrarily shorten the string (empty replacement,
+          // shorter replaceAll target, or variable-length regex quantifiers like `\s+`, `.*`),
+          // because slicing a prefix first changes the returned output.
+          let canArbitrarilyShorten = false;
+          if (replText === "") {
+            canArbitrarilyShorten = true;
+          } else if (
+            inner.expression.name.text === "replaceAll" &&
+            (ts.isStringLiteral(searchArg) || ts.isNoSubstitutionTemplateLiteral(searchArg)) &&
+            replText !== null &&
+            replText.length < searchArg.text.length
+          ) {
+            canArbitrarilyShorten = true;
+          } else if (ts.isRegularExpressionLiteral(searchArg)) {
+            const rawPattern = searchArg.text.slice(1, searchArg.text.lastIndexOf("/"));
+            // Unescaped +, *, or {m,} / {m,n} with n > 1 can collapse long runs into a shorter string
+            const unescaped = rawPattern.replace(/\\./g, "");
+            if (/[+*]|\{\d+,/.test(unescaped)) {
+              canArbitrarilyShorten = true;
+            }
+          }
+
+          if (!canArbitrarilyShorten) {
+            push(
+              "regex-replace-before-slice",
+              "medium",
+              node,
+              `Running full-string \`.${inner.expression.name.text}(...)\` before \`.slice(0, ${node.arguments[1].text})\` scans the entire input string only to discard everything past the preview cap.`,
+              `Slice to a bounded prefix first (e.g. \`.slice(0, ${Number(node.arguments[1].text) * 2})\`) before running \`.${inner.expression.name.text}(...)\` (note: pre-slicing can change output if the replacement shortens the text).`,
+            );
+          }
           return;
         }
       }
@@ -17692,14 +17978,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isDoStatement(node);
       if (isLoop) {
         nextVars = new Set(loopVars ?? []);
-        if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
-          if (
-            ts.isVariableDeclarationList(node.initializer) &&
-            node.initializer.declarations[0] &&
-            ts.isIdentifier(node.initializer.declarations[0].name)
-          ) {
-            nextVars.add(node.initializer.declarations[0].name.text);
-          }
+        for (const v of collectLoopVariantVars(node, {
+          includeLocals: true,
+          includeMutatingMethods: false,
+          includeNestedCallbackParams: true,
+        })) {
+          nextVars.add(v);
         }
       }
       if (
@@ -17716,7 +18000,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const targetText = node.arguments[0].getText(sf);
         let dependsOnLoopVar = false;
         for (const v of loopVars) {
-          if (new RegExp(`\\b${v}\\b`).test(targetText)) {
+          if (new RegExp(`\\b${v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(targetText)) {
             dependsOnLoopVar = true;
             break;
           }
@@ -22779,15 +23063,112 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   return findings;
 }
 
+const COMPOSITOR_ONLY_CSS_PROPS = new Set(["transform", "opacity"]);
+const CSS_ANIM_KEYWORDS = new Set([
+  "none",
+  "normal",
+  "reverse",
+  "alternate",
+  "alternate-reverse",
+  "forwards",
+  "backwards",
+  "both",
+  "running",
+  "paused",
+  "infinite",
+  "linear",
+  "ease",
+  "ease-in",
+  "ease-out",
+  "ease-in-out",
+  "step-start",
+  "step-end",
+  "initial",
+  "inherit",
+  "unset",
+  "revert",
+]);
+
+function normalizeCssProp(prop) {
+  return prop
+    .trim()
+    .toLowerCase()
+    .replace(/^-(?:webkit|moz|ms|o)-/, "");
+}
+
+function extractKeyframesProperties(strippedCss, out = new Map()) {
+  const kfRe = /@(?:-[a-z]+-)?keyframes\s+["']?([A-Za-z0-9_-]+)["']?\s*\{/gi;
+  let m;
+  while ((m = kfRe.exec(strippedCss)) !== null) {
+    const name = m[1];
+    let depth = 1;
+    let idx = kfRe.lastIndex;
+    while (idx < strippedCss.length && depth > 0) {
+      const ch = strippedCss.charCodeAt(idx);
+      if (ch === 123) depth++; // {
+      else if (ch === 125) depth--; // }
+      idx++;
+    }
+    const body = strippedCss.slice(kfRe.lastIndex, Math.max(kfRe.lastIndex, idx - 1));
+    let props = out.get(name);
+    if (!props) {
+      props = new Set();
+      out.set(name, props);
+    }
+    // Extract declaration property names inside each keyframe stop block `{ ... }`
+    const stopBlockRe = /\{([^{}]*)\}/g;
+    let sm;
+    while ((sm = stopBlockRe.exec(body)) !== null) {
+      const decls = sm[1];
+      const propRe = /(?:^|[;\s])(-?[a-z][a-z0-9-]*)\s*:/gi;
+      let pm;
+      while ((pm = propRe.exec(decls)) !== null) {
+        const normalized = normalizeCssProp(pm[1]);
+        if (normalized && !normalized.startsWith("--")) {
+          props.add(normalized);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function findAnimationNames(line, context) {
+  const names = [];
+  const animNameMatch = context.match(/\banimation-name\s*:\s*([^;}\n]+)/i);
+  if (animNameMatch) {
+    for (const part of animNameMatch[1].split(",")) {
+      const tok = part.trim().replace(/^["']|["']$/g, "");
+      if (tok && !CSS_ANIM_KEYWORDS.has(tok.toLowerCase())) names.push(tok);
+    }
+  }
+  const shorthandMatch = line.match(/\banimation\s*:\s*([^;}\n]+)/i);
+  if (shorthandMatch) {
+    const cleaned = shorthandMatch[1].replace(/\([^)]*\)/g, " ");
+    for (const seg of cleaned.split(",")) {
+      for (const rawTok of seg.trim().split(/\s+/)) {
+        const tok = rawTok.replace(/^["']|["']$/g, "");
+        if (!tok) continue;
+        if (/^\d+(?:\.\d+)?(?:m?s)?$/i.test(tok)) continue;
+        if (CSS_ANIM_KEYWORDS.has(tok.toLowerCase())) continue;
+        if (/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(tok)) names.push(tok);
+      }
+    }
+  }
+  return names;
+}
+
 /**
  * Rule 8: infinite-vsync-css-animation (BB #10555)
  * Flags infinite smooth CSS animations (`linear`/`ease`) on spinner/shimmer/pulse/loading
- * rules without `steps(...)` quantization.
+ * rules without `steps(...)` quantization, skipping animations whose `@keyframes` only
+ * animate compositor-promoted properties (`transform`, `opacity`).
  */
-function analyzeCssFile(sourceText, relPath) {
+function analyzeCssFile(sourceText, relPath, repoKeyframesProps = null) {
   const findings = [];
   // Strip block comments while preserving line numbers so comments don't trigger CSS rules.
   const stripped = sourceText.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+  const localKeyframesProps = extractKeyframesProperties(stripped);
   const lines = stripped.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -22818,6 +23199,23 @@ function analyzeCssFile(sourceText, relPath) {
     // Check nearby selector context (up to 6 lines above) for spinner/shimmer/pulse/loading indicators
     const context = lines.slice(Math.max(0, i - 6), i + 1).join(" ");
     if (/(?:spin|shimmer|pulse|skeleton|loading|throb|marquee|shine|activity)/i.test(context)) {
+      // Inspect @keyframes block(s): skip animations that only animate compositor-only
+      // properties (`transform`, `opacity`), which incur 0 main-thread style recalculations.
+      const animNames = findAnimationNames(line, context);
+      const matchedProps = [];
+      for (const animName of animNames) {
+        const props = localKeyframesProps.get(animName) ?? repoKeyframesProps?.get(animName);
+        if (props && props.size > 0) {
+          matchedProps.push(props);
+        }
+      }
+      if (
+        matchedProps.length > 0 &&
+        matchedProps.every((props) => [...props].every((p) => COMPOSITOR_ONLY_CSS_PROPS.has(p)))
+      ) {
+        continue;
+      }
+
       findings.push({
         rule: "infinite-vsync-css-animation",
         severity: "medium",
@@ -22825,8 +23223,8 @@ function analyzeCssFile(sourceText, relPath) {
         file: relPath,
         line: i + 1,
         message:
-          "Infinite smooth CSS indicator animation runs at every display vsync (60–120fps) instead of stepped frames.",
-        fix: "Quantize indicator motion with `steps(8, end)` (or similar) and pause offscreen/hidden indicators via IntersectionObserver / document.visibilityState.",
+          "Infinite smooth CSS indicator animation runs at every display vsync (60–120fps) and animates non-compositor properties (layout/paint).",
+        fix: "Animate compositor-only `transform`/`opacity`, or quantize with `steps(8, end)` and pause offscreen/hidden indicators via IntersectionObserver / document.visibilityState.",
       });
     }
   }
@@ -22860,6 +23258,8 @@ export function analyzeCommitMinedPatterns({ rootDir, include = null, includeTes
     findings.push(...analyzeCodeFile(text, file, relPath));
   }
 
+  const cssLoaded = [];
+  const repoKeyframesProps = new Map();
   for (const { file, relPath } of cssFiles) {
     let text;
     try {
@@ -22867,7 +23267,12 @@ export function analyzeCommitMinedPatterns({ rootDir, include = null, includeTes
     } catch {
       continue;
     }
-    findings.push(...analyzeCssFile(text, relPath));
+    cssLoaded.push({ relPath, text });
+    const stripped = text.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "));
+    extractKeyframesProperties(stripped, repoKeyframesProps);
+  }
+  for (const { relPath, text } of cssLoaded) {
+    findings.push(...analyzeCssFile(text, relPath, repoKeyframesProps));
   }
 
   // Rule 181: cli-unbundled-tsc-bin (microsoft/azure-devops-mcp package.json)

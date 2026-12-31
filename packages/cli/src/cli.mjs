@@ -19,6 +19,7 @@ const GROUP_ALIASES = { rust: "cargo" };
 const argv = process.argv.slice(2);
 const opts = {
   rootDir: process.cwd(),
+  include: [],
   only: [],
   format: "text",
   outFile: null,
@@ -33,6 +34,10 @@ for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === "-h" || a === "--help") opts.help = true;
   else if (a === "--list") opts.listTools = true;
+  else if (a === "--include" && argv[i + 1])
+    opts.include.push(...argv[++i].split(",").filter(Boolean));
+  else if (a.startsWith("--include="))
+    opts.include.push(...a.slice("--include=".length).split(",").filter(Boolean));
   else if (a === "--only" && argv[i + 1]) opts.only.push(...argv[++i].split(",").filter(Boolean));
   else if (a === "--format" && argv[i + 1]) opts.format = argv[++i].toLowerCase();
   else if (a === "--out" && argv[i + 1]) opts.outFile = argv[++i];
@@ -54,6 +59,7 @@ Auto-detects TS/JS, React, .NET/C#, Python, and Cargo/Rust in [dir] (default: cw
 full performance audit (static + bytecode + symbolic + Cargo build profiling).
 
 Options:
+  --include <dir,...>       Scan specific directories relative to [dir] (e.g. --include src,tools or --include .)
   --only <id|group,...>     Run only specific analyzers or groups (react, context, dotnet, python, cargo, rust, symbolic, v8)
   --format <fmt>            Output format: text | markdown | json | sarif (default: text)
   --out <file>              Write report to a file instead of stdout
@@ -104,6 +110,8 @@ const [
   { createProgressReporter },
 ] = await Promise.all([import("./index.mjs"), import("./progress.mjs")]);
 const profile = detectRepoProfile(resolvedRoot);
+const effectiveInclude = opts.include.length > 0 ? opts.include : profile.include;
+const skippedSourceDirs = opts.include.length > 0 ? [] : (profile.skippedSourceDirs ?? []);
 const enableJsTs =
   !isDotnetOnly &&
   !isPythonOnly &&
@@ -132,7 +140,8 @@ process.on("SIGINT", onSigint);
 
 progress.startScan({
   rootDir: resolvedRoot,
-  include: profile.include,
+  include: effectiveInclude,
+  skippedSourceDirs,
   hasReact: profile.hasReact,
   hasDotnet: profile.hasDotnet,
   hasPython: profile.hasPython,
@@ -145,6 +154,7 @@ let report;
 try {
   report = await runFullPerfLabScan({
     rootDir: resolvedRoot,
+    include: opts.include.length > 0 ? opts.include : undefined,
     lang,
     only: expandedOnly,
     baselineFingerprints,

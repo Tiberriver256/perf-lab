@@ -100,10 +100,64 @@ function buildProbes(pattern, n) {
  * @param {number} [options.polySizes=[200, 1000]]
  * @param {number} [options.thresholdMs=5]
  */
+function measureMinMs(re, str, runs = 3, abortBelowMs = 0) {
+  let minMs = Infinity;
+  for (let i = 0; i < runs; i++) {
+    const t0 = performance.now();
+    re.exec(str);
+    const ms = performance.now() - t0;
+    if (ms < minMs) minMs = ms;
+    // Fast bailout: if any run is already below threshold, the minimum cannot meet it
+    if (abortBelowMs > 0 && minMs < abortBelowMs) return minMs;
+  }
+  return minMs;
+}
+
+/**
+ * Confirm a slow probe is genuine superlinear backtracking rather than a single
+ * OS scheduling or CPU-contention pause:
+ * 1. Repeat the slow probe `confirmRuns` times and take the minimum duration.
+ * 2. Measure the same probe at a smaller input length `nSmall` and verify
+ *    superlinear growth (`minAtN / max(minAtSmall, 0.005) >= minGrowthRatio`).
+ */
+export function verifySuperlinearProbe(
+  re,
+  pattern,
+  probeLabel,
+  n,
+  thresholdMs,
+  { confirmRuns = 3, minGrowthRatio = 2.5 } = {},
+) {
+  const probeAtN = buildProbes(pattern, n).find((p) => p.label === probeLabel);
+  if (!probeAtN) return null;
+
+  const minAtN = measureMinMs(re, probeAtN.str, confirmRuns, thresholdMs);
+  if (minAtN < thresholdMs) return null;
+
+  const nSmall = n >= 100 ? Math.max(16, Math.floor(n / 2)) : Math.max(8, n - 4);
+  const probeAtSmall = buildProbes(pattern, nSmall).find((p) => p.label === probeLabel);
+  if (!probeAtSmall) return null;
+
+  const minAtSmall = measureMinMs(re, probeAtSmall.str, confirmRuns);
+  const ratio = minAtN / Math.max(minAtSmall, 0.005);
+  if (ratio < minGrowthRatio) return null;
+
+  return {
+    n,
+    probe: probeLabel,
+    ms: +minAtN.toFixed(3),
+    nSmall,
+    smallMs: +minAtSmall.toFixed(3),
+    growthRatio: +ratio.toFixed(2),
+  };
+}
+
 export function scanRegexRedos(rootDir, options = {}) {
   const absRoot = path.resolve(rootDir);
   const include = options.include && options.include.length > 0 ? options.include : ["."];
   const thresholdMs = options.thresholdMs ?? 5;
+  const confirmRuns = options.confirmRuns ?? 3;
+  const minGrowthRatio = options.minGrowthRatio ?? 2.5;
   const ignoreDirs = new Set([...DEFAULT_IGNORE_DIRS, ...(options.ignoreDirs ?? [])]);
 
   const files = [];
@@ -127,12 +181,18 @@ export function scanRegexRedos(rootDir, options = {}) {
         const t0 = performance.now();
         c.re.exec(p.str);
         const ms = performance.now() - t0;
-        if (!worst || ms > worst.ms) {
-          worst = { n, probe: p.label, ms: +ms.toFixed(3) };
-        }
-        if (ms >= thresholdMs * 4) {
-          tripped = true;
-          break;
+        if (ms >= thresholdMs) {
+          const verified = verifySuperlinearProbe(c.re, c.pattern, p.label, n, thresholdMs, {
+            confirmRuns,
+            minGrowthRatio,
+          });
+          if (verified && (!worst || verified.ms > worst.ms)) {
+            worst = verified;
+          }
+          if (verified && verified.ms >= thresholdMs * 4) {
+            tripped = true;
+            break;
+          }
         }
       }
       if (tripped) break;
