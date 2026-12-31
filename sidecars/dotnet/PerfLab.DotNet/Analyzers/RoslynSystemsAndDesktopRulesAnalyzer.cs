@@ -263,7 +263,16 @@ internal sealed partial class UnifiedPerfSyntaxWalker
     {
         foreach (var ret in body.DescendantNodes().OfType<ReturnStatementSyntax>())
         {
-            if (ret.Expression != null && SyntaxNodeHelpers.ExpressionContainsIdentifier(ret.Expression, varName))
+            if (ret.Expression == null) continue;
+            var retExpr = SyntaxNodeHelpers.UnwrapParens(ret.Expression);
+            if (SyntaxNodeHelpers.TryGetSimpleIdentifier(retExpr, out var retId) && retId == varName)
+            {
+                return true;
+            }
+            if (retExpr is TupleExpressionSyntax or ObjectCreationExpressionSyntax or ImplicitObjectCreationExpressionSyntax or ConditionalExpressionSyntax
+                && retExpr.DescendantNodes().OfType<IdentifierNameSyntax>().Any(id =>
+                    id.Identifier.Text == varName
+                    && id.Parent is not MemberAccessExpressionSyntax))
             {
                 return true;
             }

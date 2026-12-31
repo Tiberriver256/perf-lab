@@ -132,6 +132,7 @@ public static class PathFilters
         || seg.Equals("stress".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.Equals("tools".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.Equals("codegenerator".AsSpan(), StringComparison.OrdinalIgnoreCase)
+        || seg.Equals("bench".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.Equals("benchmark".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.Equals("benchmarks".AsSpan(), StringComparison.OrdinalIgnoreCase)
         || seg.Equals("benchmarkapps".AsSpan(), StringComparison.OrdinalIgnoreCase)

@@ -12,7 +12,7 @@ public sealed record RuleDescriptor(
 );
 
 /// <summary>
-/// Central registry of all 100 .NET sidecar performance rules (89 Roslyn AST, 9 IL bytecode, 2 symbolic scaling).
+/// Central registry of all 112 .NET sidecar performance rules (97 Roslyn AST, 13 IL bytecode, 2 symbolic scaling).
 /// </summary>
 public static class RuleCatalog
 {
@@ -123,7 +123,17 @@ public static class RuleCatalog
         new("cs-string-concat-array-or-tolist", "dotnet-roslyn", "strings", "medium", "string.Concat(seq.ToArray()/ToList()) allocates an unnecessary copy"),
         new("cs-linq-select-tolist-foreach", "dotnet-roslyn", "linq", "medium", ".ToList().ForEach() allocates a full list and delegate solely to iterate"),
 
-        // ECMA-335 IL bytecode rules (9)
+        // Waves 8 & 9 Crypto, GC, Concurrency & Async Safety rules (8)
+        new("cs-crypto-resource-without-dispose", "dotnet-roslyn", "disposables", "critical", "X509Chain/HashAlgorithm/Aes/RSA without using/Dispose leaks native crypto handles"),
+        new("cs-hash-create-instead-of-static-hashdata", "dotnet-roslyn", "allocations", "medium", "SHA256/SHA512/MD5.Create() for one-shot ComputeHash allocates native handle instead of HashData()"),
+        new("cs-enumerable-empty-materialize", "dotnet-roslyn", "allocations", "medium", "Enumerable.Empty<T>().ToArray()/ToList() allocates unnecessarily instead of Array.Empty<T>()"),
+        new("cs-string-format-tostring-arg", "dotnet-roslyn", "strings", "medium", "Passing x.ToString() to string.Format() allocates an unnecessary intermediate string"),
+        new("cs-async-void-non-event-handler", "dotnet-roslyn", "async", "high", "async void on non-event-handler method crashes process on exception and cannot be awaited"),
+        new("cs-gc-collect-in-prod", "dotnet-roslyn", "gc", "high", "Explicit GC.Collect() causes stop-the-world pauses and degrades GC ergonomics"),
+        new("cs-new-thread-in-loop", "dotnet-roslyn", "concurrency", "critical", "Spawning new Thread() inside a loop creates unbounded OS threads"),
+        new("cs-enum-tostring-tolower-alloc", "dotnet-roslyn", "strings", "medium", "x.ToString().ToLower*()/ToUpper*() inside a loop allocates two transient strings per iteration"),
+
+        // ECMA-335 IL bytecode rules (13)
         new("il-boxing-in-loop", "dotnet-il", "il-allocations", "high", "IL box instruction inside a natural loop"),
         new("il-boxed-enumerator-in-loop", "dotnet-il", "il-allocations", "high", "IL box of a value-type Enumerator inside a natural loop"),
         new("il-enum-hasflag-boxing", "dotnet-il", "il-allocations", "high", "IL box before Enum.HasFlag inside a natural loop"),
@@ -133,6 +143,10 @@ public static class RuleCatalog
         new("il-linq-in-loop", "dotnet-il", "il-linq", "high", "IL Enumerable materialization/sort call inside a natural loop"),
         new("il-string-concat-in-loop", "dotnet-il", "il-strings", "high", "Self-accumulating IL String::Concat inside a natural loop"),
         new("il-string-format-in-loop", "dotnet-il", "il-strings", "high", "IL String::Format allocation inside a natural loop"),
+        new("il-regex-newobj-in-loop", "dotnet-il", "il-regex", "critical", "IL newobj Regex::.ctor inside a natural loop"),
+        new("il-stream-or-buffer-newobj-in-loop", "dotnet-il", "il-allocations", "high", "IL newobj MemoryStream/StringBuilder/CancellationTokenSource inside a natural loop"),
+        new("il-async-state-machine-in-loop", "dotnet-il", "il-async", "high", "IL AsyncTaskMethodBuilder::Start inside a natural loop"),
+        new("il-reflection-call-in-loop", "dotnet-il", "il-reflection", "high", "IL reflection Activator/MethodBase/Type lookup inside a natural loop"),
 
         // Compiled reflection + GC allocation scaling rules (2)
         new("dotnet-symbolic-superlinear-cpu", "dotnet-symbolic", "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),

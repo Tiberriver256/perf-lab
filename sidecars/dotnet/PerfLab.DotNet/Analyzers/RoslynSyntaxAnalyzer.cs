@@ -405,6 +405,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckPerfPatternsMethodBody(body, ctx);
             CheckEnterpriseMethodBody(body, ctx);
             CheckSystemsMethodBody(body, ctx);
+            CheckAdvancedMethodBody(body, ctx);
             Visit(body);
         }
         else if (exprBody != null)
@@ -517,6 +518,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
     {
         CheckDeepMethodDeclaration(node);
         CheckUiMethodDeclaration(node);
+        CheckAdvancedMethodDeclaration(node);
         VisitCallable(node.Identifier.Text, node.Modifiers.Any(SyntaxKind.AsyncKeyword), node.ParameterList, node.Body, node.ExpressionBody);
     }
 
@@ -931,6 +933,7 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
                 CheckPerfPatternsObjectCreation(node, simpleType);
                 CheckEnterpriseObjectCreation(node, simpleType);
                 CheckMilestoneObjectCreation(node, simpleType);
+                CheckAdvancedObjectCreation(node, simpleType);
             }
         }
 
@@ -1132,6 +1135,8 @@ internal sealed partial class UnifiedPerfSyntaxWalker(
             CheckSystemsInvocation(node, ma, methodName);
             // Waves 6 & 7 Milestone Rules (rules 93-100)
             CheckMilestoneInvocation(node, ma, methodName);
+            // Waves 8 & 9 Advanced Crypto / GC / Concurrency Rules
+            CheckAdvancedInvocation(node, ma, methodName);
 
             // Cache factory lambdas (GetOrAdd / AddOrUpdate) only execute on cache misses, NOT per loop iteration
             if (methodName is "GetOrAdd" or "AddOrUpdate")

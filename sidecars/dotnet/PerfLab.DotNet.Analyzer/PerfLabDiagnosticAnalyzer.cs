@@ -256,6 +256,54 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true);
 
+    public static readonly DiagnosticDescriptor EnumerableEmptyMaterialize = new(
+        id: "PLAB031",
+        title: "Avoid Enumerable.Empty<T>().ToArray() or .ToList()",
+        messageFormat: "Calling Enumerable.Empty<T>().{0}() allocates unnecessarily; use Array.Empty<T>() or new List<T>()",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor NewThreadInLoop = new(
+        id: "PLAB032",
+        title: "Avoid spawning new Thread() inside a loop",
+        messageFormat: "Allocating new Thread() inside a loop spawns unbounded OS threads; use Task.Run or Parallel.ForEachAsync",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor GcCollectInProd = new(
+        id: "PLAB033",
+        title: "Avoid explicit GC.Collect() calls in production code",
+        messageFormat: "Explicit GC.Collect() triggers stop-the-world pauses and disrupts CLR GC generation tuning",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor ToStringThenToLowerInLoop = new(
+        id: "PLAB034",
+        title: "Avoid chaining .ToString().ToLower/ToUpper inside a loop",
+        messageFormat: "Chaining .ToString().{0}() inside a loop allocates two transient strings per iteration; cache normalized strings or use StringComparison.OrdinalIgnoreCase",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor StringFormatToStringArg = new(
+        id: "PLAB035",
+        title: "Avoid calling .ToString() on string.Format arguments",
+        messageFormat: "Passing x.ToString() to string.Format() allocates an unnecessary intermediate string; pass the value directly or use an interpolated string",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
+    public static readonly DiagnosticDescriptor AsyncVoidNonEventHandler = new(
+        id: "PLAB036",
+        title: "Avoid async void on non-event-handler methods",
+        messageFormat: "async void method '{0}' cannot be awaited and crashes the process on unhandled exceptions; return Task instead",
+        category: Category,
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(
         ConcurrentDictCount,
         TcsSyncContinuations,
@@ -286,7 +334,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         ToListForEach,
         StringConcatMaterialized,
         RegexReplacePlainLiteral,
-        ExpressionCompileInHotPath);
+        ExpressionCompileInHotPath,
+        EnumerableEmptyMaterialize,
+        NewThreadInLoop,
+        GcCollectInProd,
+        ToStringThenToLowerInLoop,
+        StringFormatToStringArg,
+        AsyncVoidNonEventHandler);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -324,13 +378,16 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
                 TextReader: c.GetTypeByMetadataName("System.IO.TextReader"),
                 StringReader: c.GetTypeByMetadataName("System.IO.StringReader"),
                 Random: c.GetTypeByMetadataName("System.Random"),
-                LambdaExpression: c.GetTypeByMetadataName("System.Linq.Expressions.LambdaExpression"));
+                LambdaExpression: c.GetTypeByMetadataName("System.Linq.Expressions.LambdaExpression"),
+                GcType: c.GetTypeByMetadataName("System.GC"),
+                EventArgs: c.GetTypeByMetadataName("System.EventArgs"));
 
             compilationCtx.RegisterOperationAction(ctx => AnalyzeBinary(ctx, symbols), OperationKind.Binary);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeObjectCreation(ctx, symbols), OperationKind.ObjectCreation);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeInvocation(ctx, symbols), OperationKind.Invocation);
             compilationCtx.RegisterOperationAction(ctx => AnalyzePropertyReference(ctx, symbols), OperationKind.PropertyReference);
             compilationCtx.RegisterOperationAction(ctx => AnalyzeConditional(ctx, symbols), OperationKind.Conditional);
+            compilationCtx.RegisterSymbolAction(ctx => AnalyzeMethodSymbol(ctx, symbols), SymbolKind.Method);
         });
     }
 
@@ -362,7 +419,9 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         INamedTypeSymbol? TextReader,
         INamedTypeSymbol? StringReader,
         INamedTypeSymbol? Random,
-        INamedTypeSymbol? LambdaExpression)
+        INamedTypeSymbol? LambdaExpression,
+        INamedTypeSymbol? GcType,
+        INamedTypeSymbol? EventArgs)
     {
         public INamedTypeSymbol? ConcurrentDict { get; } = ConcurrentDict;
         public INamedTypeSymbol? TcsNonGeneric { get; } = TcsNonGeneric;
@@ -392,6 +451,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         public INamedTypeSymbol? StringReader { get; } = StringReader;
         public INamedTypeSymbol? Random { get; } = Random;
         public INamedTypeSymbol? LambdaExpression { get; } = LambdaExpression;
+        public INamedTypeSymbol? GcType { get; } = GcType;
+        public INamedTypeSymbol? EventArgs { get; } = EventArgs;
     }
 
     private static void AnalyzeBinary(OperationAnalysisContext ctx, WellKnownSymbols s)
@@ -516,6 +577,13 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && creation.Parent is not ISimpleAssignmentOperation { Target: IFieldReferenceOperation or IPropertyReferenceOperation })
         {
             ctx.ReportDiagnostic(Diagnostic.Create(NewRandomPerCall, creation.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB032: new Thread(...) inside a loop
+        if (SymbolEqualityComparer.Default.Equals(type, s.Thread) && IsInsideLoop(creation))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(NewThreadInLoop, creation.Syntax.GetLocation()));
         }
     }
 
@@ -809,6 +877,88 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
             && IsInsideLoop(inv))
         {
             ctx.ReportDiagnostic(Diagnostic.Create(ExpressionCompileInHotPath, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB031: Enumerable.Empty<T>().ToArray() / .ToList()
+        if (SymbolEqualityComparer.Default.Equals(containingType, s.Enumerable)
+            && method.Name is "ToArray" or "ToList"
+            && inv.Arguments.Length == 1
+            && UnwrapConversion(inv.Arguments[0].Value) is IInvocationOperation emptyInv
+            && SymbolEqualityComparer.Default.Equals(emptyInv.TargetMethod.ContainingType, s.Enumerable)
+            && emptyInv.TargetMethod.Name == "Empty")
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(EnumerableEmptyMaterialize, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB033: GC.Collect() in production methods
+        if (method.IsStatic
+            && method.Name == "Collect"
+            && SymbolEqualityComparer.Default.Equals(containingType, s.GcType)
+            && ctx.ContainingSymbol is IMethodSymbol gcMethod
+            && gcMethod.Name.IndexOf("Dispose", StringComparison.OrdinalIgnoreCase) < 0
+            && gcMethod.Name.IndexOf("Trim", StringComparison.OrdinalIgnoreCase) < 0
+            && gcMethod.Name.IndexOf("Compact", StringComparison.OrdinalIgnoreCase) < 0
+            && gcMethod.Name.IndexOf("Memory", StringComparison.OrdinalIgnoreCase) < 0)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(GcCollectInProd, inv.Syntax.GetLocation()));
+            return;
+        }
+
+        // PLAB034: x.ToString().ToLower*()/ToUpper*() inside a loop
+        if (containingType.SpecialType == SpecialType.System_String
+            && method.Name is "ToLower" or "ToLowerInvariant" or "ToUpper" or "ToUpperInvariant"
+            && inv.Arguments.Length == 0
+            && inv.Instance != null
+            && UnwrapConversion(inv.Instance) is IInvocationOperation toStrInv
+            && toStrInv.TargetMethod.Name == "ToString"
+            && toStrInv.Arguments.Length == 0
+            && IsInsideLoop(inv))
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(ToStringThenToLowerInLoop, inv.Syntax.GetLocation(), method.Name));
+            return;
+        }
+
+        // PLAB035: string.Format(..., x.ToString())
+        if (method.IsStatic
+            && method.Name == "Format"
+            && containingType.SpecialType == SpecialType.System_String
+            && inv.Arguments.Length >= 2)
+        {
+            var startIdx = inv.Arguments[0].Value.Type?.SpecialType == SpecialType.System_String ? 1 : 2;
+            for (var i = startIdx; i < inv.Arguments.Length; i++)
+            {
+                var argVal = UnwrapConversion(inv.Arguments[i].Value);
+                if (argVal is IInvocationOperation innerToStr
+                    && innerToStr.TargetMethod.Name == "ToString"
+                    && innerToStr.Arguments.Length == 0)
+                {
+                    ctx.ReportDiagnostic(Diagnostic.Create(StringFormatToStringArg, innerToStr.Syntax.GetLocation()));
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void AnalyzeMethodSymbol(SymbolAnalysisContext ctx, WellKnownSymbols s)
+    {
+        var method = (IMethodSymbol)ctx.Symbol;
+        if (!method.IsAsync || !method.ReturnsVoid || method.IsOverride) return;
+        if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.LocalFunction)) return;
+
+        // Allow standard event handler signature `(object? sender, EventArgs e)`
+        if (method.Parameters.Length == 2
+            && method.Parameters[0].Type.SpecialType == SpecialType.System_Object
+            && (DerivesFrom(method.Parameters[1].Type as INamedTypeSymbol, s.EventArgs)
+                || method.Parameters[1].Type.Name.EndsWith("EventArgs", StringComparison.Ordinal)))
+        {
+            return;
+        }
+
+        if (method.Locations.Length > 0 && method.Locations[0].IsInSource)
+        {
+            ctx.ReportDiagnostic(Diagnostic.Create(AsyncVoidNonEventHandler, method.Locations[0], method.Name));
         }
     }
 

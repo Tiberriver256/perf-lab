@@ -16,16 +16,16 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(100, RuleCatalog.All.Count);
-        Assert.Equal(100, RuleCatalog.ById.Count);
-        Assert.Equal(89, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
-        Assert.Equal(9, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
+        Assert.Equal(112, RuleCatalog.All.Count);
+        Assert.Equal(112, RuleCatalog.ById.Count);
+        Assert.Equal(97, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
+        Assert.Equal(13, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(100, roundTrip!.Count);
+        Assert.Equal(112, roundTrip!.Count);
     }
 
     [Fact]
@@ -442,6 +442,75 @@ public class ArchitectureAndSemanticTests
                     if (fn(item)) matches++;
                 }
                 return replaced + r + matches;
+            }
+        }
+        """;
+
+        var goodDiags = await RunSemanticAnalyzerAsync(good);
+        Assert.Empty(goodDiags);
+    }
+
+    [Fact]
+    public async Task SemanticDiagnosticAnalyzer_Waves8And9_PLAB031_Through_PLAB036()
+    {
+        var bad = """
+        using System;
+        using System.Linq;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        public class Waves8And9SemanticBad
+        {
+            public async void BadAsyncVoid()
+            {
+                await Task.Yield();
+            }
+
+            public string Run(DayOfWeek[] days)
+            {
+                var empty = Enumerable.Empty<int>().ToArray();
+                GC.Collect();
+                var formatted = string.Format("len={0}", empty.Length.ToString());
+                string last = "";
+                foreach (var d in days)
+                {
+                    var t = new Thread(() => { });
+                    last = d.ToString().ToLowerInvariant() + t.ManagedThreadId;
+                }
+                return formatted + last;
+            }
+        }
+        """;
+
+        var badDiags = await RunSemanticAnalyzerAsync(bad);
+        var ids = badDiags.Select(d => d.Id).ToHashSet();
+        Assert.Contains("PLAB031", ids);
+        Assert.Contains("PLAB032", ids);
+        Assert.Contains("PLAB033", ids);
+        Assert.Contains("PLAB034", ids);
+        Assert.Contains("PLAB035", ids);
+        Assert.Contains("PLAB036", ids);
+
+        var good = """
+        using System;
+        using System.Threading.Tasks;
+
+        public class Waves8And9SemanticGood
+        {
+            public async void Button_Click(object? sender, EventArgs e)
+            {
+                await Task.Yield();
+            }
+
+            public void TrimMemory()
+            {
+                GC.Collect();
+            }
+
+            public string Run(int count)
+            {
+                var empty = Array.Empty<int>();
+                return $"len={empty.Length + count}";
             }
         }
         """;

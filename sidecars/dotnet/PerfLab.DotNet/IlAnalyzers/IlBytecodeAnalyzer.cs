@@ -327,6 +327,42 @@ public static class IlBytecodeAnalyzer
                                     ));
                                 }
                             }
+                            else if (ctorDecl == "System.Text.RegularExpressions.Regex")
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-regex-newobj-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "critical",
+                                    Score: 94,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: "IL `newobj System.Text.RegularExpressions.Regex::.ctor` inside a loop recompiles the regex engine on every iteration.",
+                                    Fix: "Hoist to a `static readonly Regex` field or use `[GeneratedRegex]`."
+                                ));
+                            }
+                            else if (ctorDecl is "System.IO.MemoryStream" or "System.Text.StringBuilder" or "System.Threading.CancellationTokenSource")
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-stream-or-buffer-newobj-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 82,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: $"IL `newobj {ctorDecl}::.ctor` inside a loop allocates a fresh buffer/disposable object on every iteration.",
+                                    Fix: "Hoist outside the loop and reuse via `Clear()` / `SetLength(0)` / `TryReset()`, or pool with `RecyclableMemoryStream`."
+                                ));
+                            }
                         }
                         else if (ins.OpCode == OpCodes.Newarr)
                         {
@@ -407,6 +443,50 @@ public static class IlBytecodeAnalyzer
                                     Fix: "Use `StringBuilder.Append($\"...\")` (`AppendInterpolatedStringHandler`), `ISpanFormattable.TryFormat`, or hoist formatting outside the loop."
                                 ));
                             }
+                            else if ((callName == "Start"
+                                && declType != null
+                                && (declType.StartsWith("System.Runtime.CompilerServices.AsyncTaskMethodBuilder", StringComparison.Ordinal)
+                                    || declType.StartsWith("System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder", StringComparison.Ordinal)))
+                                || (callName != null
+                                    && callName.Contains(">g__", StringComparison.Ordinal)
+                                    && MethodCallsAsyncBuilderStart(peReader, mdReader, ins.MetadataToken)))
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-async-state-machine-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 84,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: $"IL `call {declType}::{callName}` inside a loop launches a compiler-generated async state machine on every iteration.",
+                                    Fix: "Batch asynchronous work outside the loop or return a synchronous fast-path `ValueTask` without launching an inner async state machine per iteration."
+                                ));
+                            }
+                            else if ((declType == "System.Activator" && callName == "CreateInstance")
+                                || (declType == "System.Reflection.MethodBase" && callName == "Invoke")
+                                || (declType == "System.Type" && callName is "GetMethod" or "GetProperty" or "GetCustomAttributes"))
+                            {
+                                var (file, line) = ResolveLocation(seqPoints, ins.Offset, rootDir, relDll);
+                                const string rule = "il-reflection-call-in-loop";
+                                if (!reported.Add($"{rule}:{line}")) continue;
+
+                                findings.Add(new Finding(
+                                    Tool: ToolId,
+                                    Rule: rule,
+                                    Severity: "high",
+                                    Score: 84,
+                                    File: file,
+                                    Line: line,
+                                    Fn: $"{fullType}.{methodName}",
+                                    Message: $"IL `call {declType}::{callName}` inside a loop repeats reflection metadata lookup/invocation on every iteration.",
+                                    Fix: "Cache reflection metadata or compiled factory/invoker delegates outside the loop."
+                                ));
+                            }
                         }
                     }
                 }
@@ -414,6 +494,45 @@ public static class IlBytecodeAnalyzer
         }
 
         return findings;
+    }
+
+    private static bool MethodCallsAsyncBuilderStart(PEReader peReader, MetadataReader mdReader, int metadataToken)
+    {
+        try
+        {
+            var handle = MetadataTokens.EntityHandle(metadataToken);
+            if (handle.Kind == HandleKind.MethodSpecification)
+            {
+                handle = mdReader.GetMethodSpecification((MethodSpecificationHandle)handle).Method;
+            }
+            if (handle.Kind != HandleKind.MethodDefinition) return false;
+            var methodDef = mdReader.GetMethodDefinition((MethodDefinitionHandle)handle);
+            if (methodDef.RelativeVirtualAddress == 0) return false;
+
+            var body = peReader.GetMethodBody(methodDef.RelativeVirtualAddress);
+            var il = body.GetILBytes();
+            if (il == null || il.Length == 0) return false;
+
+            foreach (var ins in DecodeIl(il))
+            {
+                if (ins.OpCode == OpCodes.Call || ins.OpCode == OpCodes.Callvirt)
+                {
+                    var (decl, name) = ResolveMemberName(mdReader, ins.MetadataToken);
+                    if (name == "Start"
+                        && decl != null
+                        && (decl.StartsWith("System.Runtime.CompilerServices.AsyncTaskMethodBuilder", StringComparison.Ordinal)
+                            || decl.StartsWith("System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder", StringComparison.Ordinal)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed tokens/bodies
+        }
+        return false;
     }
 
     private static bool IsAccumulatingStringConcat(List<IlInstruction> instructions, int concatIdx)

@@ -181,4 +181,83 @@ public sealed class IlAndSymbolicTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void IlAnalyzer_Waves8And9_Detects_Regex_Buffer_AsyncStateMachine_And_Reflection_InLoop()
+    {
+        var src = """
+        using System;
+        using System.IO;
+        using System.Text;
+        using System.Text.RegularExpressions;
+        using System.Threading.Tasks;
+
+        public sealed class IlWaves8And9 {
+            public int RegexLoop(string[] items) {
+                int hits = 0;
+                for (int i = 0; i < items.Length; i++) {
+                    var rx = new Regex("^a+");
+                    if (rx.IsMatch(items[i])) hits++;
+                }
+                return hits;
+            }
+
+            public int BufferLoop(string[] items) {
+                int total = 0;
+                for (int i = 0; i < items.Length; i++) {
+                    var sb = new StringBuilder();
+                    sb.Append(items[i]);
+                    total += sb.Length;
+                }
+                return total;
+            }
+
+            public int ReflectionLoop(Type[] types) {
+                int total = 0;
+                for (int i = 0; i < types.Length; i++) {
+                    var obj = Activator.CreateInstance(types[i]);
+                    if (obj != null) total++;
+                }
+                return total;
+            }
+
+            public Task<int> AsyncLocalFnInLoop(int n) {
+                Task<int> last = Task.FromResult(0);
+                for (int i = 0; i < n; i++) {
+                    async Task<int> Inner(int x) {
+                        await Task.Yield();
+                        return x + 1;
+                    }
+                    last = Inner(i);
+                }
+                return last;
+            }
+        }
+        """;
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"perflab-il-w89-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var csPath = Path.Combine(tempDir, "IlWaves8And9.cs");
+            File.WriteAllText(csPath, src);
+            var (_, _, peBytes, pdbBytes) = DotNetSymbolicProfiler.CompileAndProfileSource(src, csPath, maxTargets: 0);
+            Assert.NotNull(peBytes);
+            Assert.NotNull(pdbBytes);
+
+            var dllPath = Path.Combine(tempDir, "IlWaves8And9.dll");
+            File.WriteAllBytes(dllPath, peBytes!);
+            File.WriteAllBytes(Path.ChangeExtension(dllPath, ".pdb"), pdbBytes!);
+
+            var findings = IlBytecodeAnalyzer.AnalyzeAssembly(dllPath, tempDir);
+            Assert.Contains(findings, f => f.Rule == "il-regex-newobj-in-loop" && f.Fn.Contains("RegexLoop"));
+            Assert.Contains(findings, f => f.Rule == "il-stream-or-buffer-newobj-in-loop" && f.Fn.Contains("BufferLoop"));
+            Assert.Contains(findings, f => f.Rule == "il-reflection-call-in-loop" && f.Fn.Contains("ReflectionLoop"));
+            Assert.Contains(findings, f => f.Rule == "il-async-state-machine-in-loop" && f.Fn.Contains("AsyncLocalFnInLoop"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }
