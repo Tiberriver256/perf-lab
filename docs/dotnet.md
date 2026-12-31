@@ -58,7 +58,7 @@ PERF_LAB_DOTNET_BIN=/path/to/perf-lab-dotnet perf-lab /path/to/dotnet-repo --onl
 
 ## Complete .NET Rule Catalog (200 CLI Rules)
 
-All 200 rules are registered centrally in [`sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs`](../sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs) and have been cross-vetted across **200+ .NET repositories**.
+All 200 rules are registered centrally in [`sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs`](../sidecars/dotnet/PerfLab.DotNet/RuleCatalog.cs) and have been cross-vetted across **210+ .NET repositories**.
 
 ### 1. `dotnet-roslyn` — 174 Zero-Build Roslyn AST Rules
 

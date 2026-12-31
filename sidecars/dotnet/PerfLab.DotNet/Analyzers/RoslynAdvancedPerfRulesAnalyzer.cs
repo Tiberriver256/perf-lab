@@ -56,6 +56,13 @@ internal sealed partial class UnifiedPerfSyntaxWalker
         if (node.Modifiers.Any(SyntaxKind.OverrideKeyword)) return;
 
         var mName = node.Identifier.Text;
+        if ((mName.Contains("SafeFireAndForget", StringComparison.OrdinalIgnoreCase)
+                || mName.Contains("FireAndForgetSafe", StringComparison.OrdinalIgnoreCase))
+            && node.Body != null
+            && node.Body.DescendantNodes().OfType<TryStatementSyntax>().Any())
+        {
+            return;
+        }
         if (LooksLikeEventHandlerMethod(mName, node.ParameterList)) return;
 
         _methodStack.Push(new MethodContext { Name = mName, IsAsync = true });

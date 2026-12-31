@@ -2485,6 +2485,8 @@ public sealed class PerfLabDiagnosticAnalyzer : DiagnosticAnalyzer
         var method = (IMethodSymbol)ctx.Symbol;
         if (!method.IsAsync || !method.ReturnsVoid || method.IsOverride) return;
         if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.LocalFunction)) return;
+        if (method.Name.IndexOf("SafeFireAndForget", StringComparison.OrdinalIgnoreCase) >= 0
+            || method.Name.IndexOf("FireAndForgetSafe", StringComparison.OrdinalIgnoreCase) >= 0) return;
 
         // Allow standard event handler signature `(object? sender, EventArgs e)`
         if (method.Parameters.Length == 2
