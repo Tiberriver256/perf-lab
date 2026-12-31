@@ -87,7 +87,29 @@ test("mineV8Deopts end-to-end catches live megamorphic IC, wrong map deopt, and 
   fs.writeFileSync(
     scriptPath,
     `function readX(o) {
-  return o.x;
+  let acc = 0;
+  for (let k = 0; k < 4; k++) {
+    acc += o.x;
+  }
+  // Keep bytecode above V8 Maglev/TurboFan max-inlined-bytecode-size (~460 bytes)
+  // so the wrong-map deopt is always attributed to readX instead of <anonymous>.
+  if (acc < -1e9) {
+    let a = acc + 1, b = acc + 2, c = acc + 3, d = acc + 4;
+    a = (a ^ b) + (c * d) - (a | c) + (b & d);
+    b = (b ^ c) + (d * a) - (b | d) + (c & a);
+    c = (c ^ d) + (a * b) - (c | a) + (d & b);
+    d = (d ^ a) + (b * c) - (d | b) + (a & c);
+    a = (a ^ b) + (c * d) - (a | c) + (b & d);
+    b = (b ^ c) + (d * a) - (b | d) + (c & a);
+    c = (c ^ d) + (a * b) - (c | a) + (d & b);
+    d = (d ^ a) + (b * c) - (d | b) + (a & c);
+    a = (a ^ b) + (c * d) - (a | c) + (b & d);
+    b = (b ^ c) + (d * a) - (b | d) + (c & a);
+    c = (c ^ d) + (a * b) - (c | a) + (d & b);
+    d = (d ^ a) + (b * c) - (d | b) + (a & c);
+    acc += a + b + c + d;
+  }
+  return acc;
 }
 
 const shapes = [
