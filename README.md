@@ -13,7 +13,7 @@
 npx @tiberriver256/perf-lab /path/to/your-repo
 ```
 
-> **.NET / C# note:** To keep the npm tarball lean, the optional `perf-lab-dotnet` sidecar lives in [`sidecars/dotnet/`](./sidecars/dotnet) and is not bundled in the npm package. Build it once with `dotnet build sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj -c Release` and pass `--dotnet-bin` (or `PERF_LAB_DOTNET_BIN`). See **[docs/dotnet.md](./docs/dotnet.md)**.
+> **.NET / C# note:** To keep the npm tarball lean, the optional `perf-lab-dotnet` sidecar lives in [`sidecars/dotnet/`](./sidecars/dotnet) and is not bundled in the npm package. Build it once with `dotnet build sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj -c Release` and set `PERF_LAB_DOTNET_BIN`. See **[docs/dotnet.md](./docs/dotnet.md)**.
 
 ---
 
@@ -32,7 +32,7 @@ Most linters catch syntax nits; most profilers only show what happened on one ti
 
 ```mermaid
 flowchart LR
-    CLI["perf-lab CLI<br/>(--lang auto | ts | dotnet | all)"]
+    CLI["perf-lab CLI<br/>(auto-detects TS/JS & .NET)"]
 
     subgraph TS["TypeScript / JavaScript Engine (27 analyzers)"]
         CTX["Context-Switch & Dataflow<br/>(15 analyzers)"]
@@ -66,11 +66,9 @@ flowchart LR
 # Run full scan (static + V8 bytecode + hotspot-prioritized symbolic profiling)
 npx @tiberriver256/perf-lab /path/to/repo
 
-# Focus on React or backend/context-switch analyzers
-npx @tiberriver256/perf-lab /path/to/repo --react-only
-npx @tiberriver256/perf-lab /path/to/repo --context-only
-
-# Run only the 176 commit-mined zero-FP rules
+# Focus on a single group or analyzer
+npx @tiberriver256/perf-lab /path/to/repo --only react
+npx @tiberriver256/perf-lab /path/to/repo --only context
 npx @tiberriver256/perf-lab /path/to/repo --only commit-mined
 
 # List all 30 registered analyzers
@@ -84,12 +82,7 @@ npx @tiberriver256/perf-lab --list
 perf-lab /path/to/polyglot-repo
 
 # Scan only .NET/C# (zero-build Roslyn AST + IL bytecode if compiled DLLs exist)
-perf-lab /path/to/dotnet-repo --dotnet-only
-
-# Include compiled assembly IL inspection + reflection CPU & GC allocation scaling
-perf-lab /path/to/dotnet-repo --dotnet-only \
-  --dotnet-assembly src/App/bin/Release/net9.0/App.dll \
-  --dotnet-symbolic
+perf-lab /path/to/dotnet-repo --only dotnet
 ```
 
 > See **[docs/dotnet.md](./docs/dotnet.md)** for building the optional `perf-lab-dotnet` sidecar, all **155 .NET rules**, and the **66-rule semantic Roslyn IDE DiagnosticAnalyzer (`PLAB001`–`PLAB066`)**.

@@ -166,24 +166,24 @@ public class HotService
     assert.equal(baselined.findings.length, 0);
     assert.equal(baselined.summary.baselinedCount, report.findings.length);
 
-    // CLI binary emits pure JSON on stdout with --dotnet-only
+    // CLI binary emits pure JSON on stdout with --only dotnet
     const jsonOut = execFileSync(
       process.execPath,
-      [CLI_PATH, dir, "--dotnet-only", "--format", "json"],
+      [CLI_PATH, dir, "--only", "dotnet", "--format", "json"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
     const parsed = JSON.parse(jsonOut);
     assert.ok(parsed.findings.length >= 3);
     assert.equal(parsed.dotnet.filesScanned, 1);
 
-    // Explicit --dotnet-only with missing sidecar binary must exit non-zero and warn clearly
+    // Explicit --only dotnet with missing sidecar binary must exit non-zero and warn clearly
     let failedExit = null;
     try {
-      execFileSync(
-        process.execPath,
-        [CLI_PATH, dir, "--dotnet-only", "--dotnet-bin", "/nonexistent/perf-lab-dotnet"],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-      );
+      execFileSync(process.execPath, [CLI_PATH, dir, "--only", "dotnet"], {
+        encoding: "utf8",
+        env: { ...process.env, PERF_LAB_DOTNET_BIN: "/nonexistent/perf-lab-dotnet" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
     } catch (err) {
       failedExit = err;
     }

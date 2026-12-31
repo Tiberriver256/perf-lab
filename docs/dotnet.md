@@ -41,25 +41,17 @@ dotnet build sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj -c Release
 
 ### Invoking via `perf-lab`
 
-`perf-lab` automatically discovers a built `PerfLab.DotNet` binary inside `sidecars/dotnet/`, or you can point to a prebuilt binary/DLL via `--dotnet-bin` or the `PERF_LAB_DOTNET_BIN` environment variable:
+`perf-lab` automatically discovers a built `perf-lab-dotnet` binary inside `sidecars/dotnet/`, or you can point to a prebuilt binary/DLL via the `PERF_LAB_DOTNET_BIN` environment variable:
 
 ```bash
 # Auto-detect polyglot repo (runs both TS/JS + .NET analyzers)
 perf-lab /path/to/repo
 
 # Scan only .NET/C# (zero-build Roslyn AST + auto-discovered IL assemblies)
-perf-lab /path/to/dotnet-repo --dotnet-only
-
-# Skip IL bytecode pass (pure zero-build Roslyn AST only)
-perf-lab /path/to/dotnet-repo --dotnet-only --no-dotnet-il
-
-# Pass explicit compiled assemblies and enable CPU + GC allocation scaling profiler
-perf-lab /path/to/dotnet-repo --dotnet-only \
-  --dotnet-assembly src/MyApp/bin/Release/net9.0/MyApp.dll \
-  --dotnet-symbolic
+perf-lab /path/to/dotnet-repo --only dotnet
 
 # Point to an explicit sidecar binary
-PERF_LAB_DOTNET_BIN=/path/to/perf-lab-dotnet perf-lab /path/to/dotnet-repo --dotnet-only
+PERF_LAB_DOTNET_BIN=/path/to/perf-lab-dotnet perf-lab /path/to/dotnet-repo --only dotnet
 ```
 
 ---

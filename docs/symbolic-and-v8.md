@@ -19,10 +19,10 @@ Reconstructs large-`N` Chrome DevTools `.cpuprofile` hotspots with exact source-
 
 ```bash
 # Run as part of the unified CLI (enabled by default)
-perf-lab /path/to/repo --symbolic-large-n 500 --concurrency 4
+perf-lab /path/to/repo
 
 # Symbolic pass only
-perf-lab /path/to/repo --symbolic-only --symbolic-max 100
+perf-lab /path/to/repo --only symbolic
 
 # Standalone single-target .cpuprofile projection (in-repo)
 pnpm symbolic-profile -- \

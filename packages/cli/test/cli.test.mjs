@@ -141,12 +141,25 @@ test("runFullPerfLabScan combines static + symbolic profiling, surfaces superlin
     // CLI binary keeps stdout pure JSON while progress goes to stderr
     const jsonOut = execFileSync(
       process.execPath,
-      [CLI_PATH, dir, "--symbolic-only", "--symbolic-max", "5", "--format", "json"],
+      [CLI_PATH, dir, "--only", "symbolic", "--format", "json"],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
     const parsed = JSON.parse(jsonOut);
     assert.ok(parsed.symbolic);
     assert.equal(parsed.symbolic.targetsProfiled, 1);
+
+    // Unknown flags fail fast (poka-yoke)
+    let unknownErr = null;
+    try {
+      execFileSync(process.execPath, [CLI_PATH, dir, "--fast"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      unknownErr = err;
+    }
+    assert.ok(unknownErr && unknownErr.status === 1, "expected exit code 1 for unknown flag");
+    assert.match(String(unknownErr.stderr), /Unknown option: --fast/);
 
     // Every executed static analyzer is registered in ANALYZER_REGISTRY so progress totals match
     const listOut = execFileSync(process.execPath, [CLI_PATH, "--list"], { encoding: "utf8" });
