@@ -25535,6 +25535,487 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanPreRoutingAuth(sf);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 395: unconditional-rusage-in-fast-wrapper (Unscoped W8 BB #1:
+  // apps/server/src/services/system/event-loop-work.ts:215-253)
+  // Flags `process.resourceUsage()` + `process.threadCpuUsage()` called
+  // unconditionally in a timing helper executed on every HTTP/WS/DB op.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("resourceUsage(") && sourceText.includes("threadCpuUsage(")) {
+    const scanUnconditionalRusage = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          bodyText.includes("resourceUsage(") &&
+          bodyText.includes("threadCpuUsage(") &&
+          !/diagnosticsEnabled|enabled|sampled/i.test(bodyText)
+        ) {
+          push(
+            "unconditional-rusage-in-fast-wrapper",
+            "high",
+            node,
+            "Unconditional `process.threadCpuUsage()` + `process.resourceUsage()` invokes multiple kernel syscalls on every sub-millisecond op even when below slow-work thresholds.",
+            "Record only `performance.now()` on the fast path and gate `resourceUsage()`/`threadCpuUsage()` behind an explicit diagnostics/sampling flag.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanUnconditionalRusage);
+    };
+    scanUnconditionalRusage(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 396: buffered-gunzip-before-tar-unpack (Unscoped W8 BB #3:
+  // apps/web/src/server/models/upstream.ts:99-121)
+  // Flags `DecompressionStream("gzip")` materialized into a full buffer via
+  // `boundedBytes`/`arrayBuffer()` before `unpackTar(...)`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("DecompressionStream") && sourceText.includes("unpackTar(")) {
+    const scanBufferedGunzipTar = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        const m = bodyText.match(
+          /const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+(?:boundedBytes\s*\(\s*new\s+Response|new\s+Response\s*\([^)]*\)\.arrayBuffer)/,
+        );
+        if (m && new RegExp(`unpackTar\\s*\\(\\s*${m[1]}\\b`).test(bodyText)) {
+          push(
+            "buffered-gunzip-before-tar-unpack",
+            "high",
+            node,
+            "Materializing a `DecompressionStream('gzip')` into a full in-memory buffer before `unpackTar(...)` amplifies Worker RAM by 3–6x.",
+            "Stream the decompressed `ReadableStream` directly into `unpackTar(stream, { filter })` without buffering the entire tar archive.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanBufferedGunzipTar);
+    };
+    scanBufferedGunzipTar(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 397: readfile-split-newline-for-line-slice (Unscoped W8 BB #5:
+  // packages/provider-bridge-acp/src/bridge/bridge.ts:2495-2528)
+  // Flags `fs.readFile(p, "utf8")` followed by `.split("\n")` + `.slice(...)`
+  // without a prior `stat()` size check.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("readFile(") && sourceText.includes('.split("\\n")')) {
+    const scanReadFileLineSlice = (node) => {
+      if (
+        (ts.isFunctionDeclaration(node) ||
+          ts.isMethodDeclaration(node) ||
+          ts.isArrowFunction(node)) &&
+        node.body
+      ) {
+        const bodyText = node.body.getText(sf);
+        if (
+          /\breadFile\s*\(/.test(bodyText) &&
+          bodyText.includes('.split("\\n")') &&
+          bodyText.includes(".slice(") &&
+          !/\bstat\s*\(/.test(bodyText)
+        ) {
+          push(
+            "readfile-split-newline-for-line-slice",
+            "high",
+            node,
+            "`readFile(..., 'utf8')` + `.split('\\n').slice(...)` loads the entire file into RAM without a `stat()` guard just to read a line window.",
+            "Stream lines via `fileHandle.readLines()` stopping once the requested line limit is reached (or `stat()` first with a hard cap).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanReadFileLineSlice);
+    };
+    scanReadFileLineSlice(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 398: xterm-getcell-without-reusable-cell (Unscoped W8 BB #7:
+  // apps/app/src/components/thread/terminal/terminal-file-links.ts:29)
+  // Flags `line.getCell(col)` called with 1 argument inside a loop instead
+  // of passing a reusable `buffer.getNullCell()` second argument.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".getCell(")) {
+    const scanXtermGetCell = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForStatement(node) || ts.isWhileStatement(node) || ts.isForOfStatement(node);
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "getCell" &&
+        node.arguments.length === 1
+      ) {
+        push(
+          "xterm-getcell-without-reusable-cell",
+          "high",
+          node,
+          "`line.getCell(col)` without a reusable `IBufferCell` second argument allocates a new wrapper object for every terminal column on every scan.",
+          "Allocate `const cell = buffer.getNullCell()` once before the loop and pass `line.getCell(col, cell)`.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanXtermGetCell(c, nextInLoop));
+    };
+    scanXtermGetCell(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 399: infinite-raf-interleaved-layout-read-write (Unscoped W8 BB #9:
+  // plugins/agent-annotations/page-script.ts:308-338)
+  // Flags a loop inside a `requestAnimationFrame`-driven module that reads
+  // `getBoundingClientRect()` and mutates `.style.* =` in the same iteration.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("requestAnimationFrame(") &&
+    sourceText.includes("getBoundingClientRect(") &&
+    sourceText.includes(".style.")
+  ) {
+    const scanRafInterleavedLayout = (node) => {
+      if (ts.isForOfStatement(node) || ts.isForStatement(node)) {
+        const bodyText = node.statement.getText(sf);
+        const readIdx = bodyText.indexOf("getBoundingClientRect(");
+        const writeMatch = bodyText.match(/\.style\.[A-Za-z_$][\w$]*\s*=/);
+        if (
+          readIdx >= 0 &&
+          writeMatch &&
+          writeMatch.index !== undefined &&
+          writeMatch.index > readIdx
+        ) {
+          push(
+            "infinite-raf-interleaved-layout-read-write",
+            "high",
+            node,
+            "Loop interleaves `getBoundingClientRect()` reads with `.style.*` writes in the same iteration inside an rAF-driven module, forcing N synchronous layout reflows per frame.",
+            "Batch all `getBoundingClientRect()` reads into an array in Phase 1, then apply style/transform writes in Phase 2 (and schedule on events rather than an infinite rAF loop).",
+          );
+        }
+      }
+      ts.forEachChild(node, scanRafInterleavedLayout);
+    };
+    scanRafInterleavedLayout(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 400: sort-to-pick-first-element (Unscoped W8 Kinloom #2:
+  // packages/ui/src/lib/onboardingModel.ts:86-101)
+  // Flags `.toSorted(...)[0]` / `.sort(...)[0]` / `.toSorted(...).at(0)`
+  // performing an O(N log N) full sort just to select the single top element.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".toSorted(") || sourceText.includes(".sort(")) {
+    const scanSortPickFirst = (node) => {
+      if (
+        ts.isElementAccessExpression(node) &&
+        ts.isNumericLiteral(node.argumentExpression) &&
+        node.argumentExpression.text === "0" &&
+        ts.isCallExpression(node.expression) &&
+        ts.isPropertyAccessExpression(node.expression.expression) &&
+        (node.expression.expression.name.text === "toSorted" ||
+          node.expression.expression.name.text === "sort")
+      ) {
+        push(
+          "sort-to-pick-first-element",
+          "medium",
+          node,
+          "`.toSorted(...)[0]` / `.sort(...)[0]` runs a full O(N log N) sort and array allocation solely to pick the first/best element.",
+          "Replace with a single O(N) linear min/max scan loop with zero intermediate array allocation.",
+        );
+      }
+      ts.forEachChild(node, scanSortPickFirst);
+    };
+    scanSortPickFirst(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 401: media-session-position-state-in-timeupdate-effect (Unscoped W8
+  // Kinloom #5: packages/ui/src/hooks/useMediaSession.ts:185-218)
+  // Flags `setPositionState(...)` inside a `useEffect` whose dependency array
+  // includes `position`, `currentTime`, or `elapsedMs`.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("setPositionState(") && sourceText.includes("useEffect(")) {
+    const scanMediaSessionPosEffect = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "useEffect" &&
+        node.arguments.length >= 2 &&
+        node.arguments[0].getText(sf).includes("setPositionState(") &&
+        /\b(?:position|currentTime|elapsedMs)\b/.test(node.arguments[1].getText(sf))
+      ) {
+        push(
+          "media-session-position-state-in-timeupdate-effect",
+          "high",
+          node,
+          "`mediaSession.setPositionState(...)` runs inside a `useEffect` depending on `position`/`currentTime`, spamming OS MediaSession IPC 4–15x/sec on every `timeupdate`.",
+          "Only call `setPositionState` on discrete state transitions (play/pause/seek/rate/track change); the OS extrapolates playback position automatically from `playbackRate`.",
+        );
+      }
+      ts.forEachChild(node, scanMediaSessionPosEffect);
+    };
+    scanMediaSessionPosEffect(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 402: unfiltered-list-all-then-js-filter (Unscoped W8 Kinloom #8:
+  // packages/server/src/services/adminService.ts:666-674)
+  // Flags `const all = await *.listInvites()` (0 args) immediately followed
+  // by `all.filter(...)` in JS instead of pushing the `WHERE` predicate to SQL.
+  // -------------------------------------------------------------------------
+  if (/\.list[A-Z]\w*\s*\(\s*\)/.test(sourceText) && sourceText.includes(".filter(")) {
+    const scanListAllThenFilter = (node) => {
+      if (ts.isBlock(node)) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const text = stmts[i].getText(sf);
+          const m = text.match(
+            /^const\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+[^;]*\.list(?:Invites|Users|Tokens|Sessions|Deliveries|Runs|AuditLogs)\s*\(\s*\)/,
+          );
+          if (m && new RegExp(`\\b${m[1]}\\.filter\\s*\\(`).test(stmts[i + 1].getText(sf))) {
+            push(
+              "unfiltered-list-all-then-js-filter",
+              "high",
+              stmts[i],
+              "Loads the entire table via unfiltered `list*()` and filters rows in JavaScript (`" +
+                m[1] +
+                ".filter(...)`), causing full-table scans and per-row Zod validation.",
+              "Push the filter predicates (`WHERE ...`) and `LIMIT` into a targeted indexed SQL query.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanListAllThenFilter);
+    };
+    scanListAllThenFilter(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 403: static-route-import-in-lazy-router (Unscoped W8 Kinloom #4:
+  // packages/ui/src/KinloomApp.tsx:52)
+  // Flags a router file with >= 5 lazy-loaded routes that still statically
+  // imports a `*Page` component from `./pages/...`.
+  // -------------------------------------------------------------------------
+  if ((sourceText.match(/\b(?:lazyImport|React\.lazy|lazy)\s*\(/g) ?? []).length >= 5) {
+    for (const st of sf.statements) {
+      if (
+        ts.isImportDeclaration(st) &&
+        !st.importClause?.isTypeOnly &&
+        ts.isStringLiteral(st.moduleSpecifier) &&
+        /\/pages\/.*Page(?:\.js)?$/.test(st.moduleSpecifier.text)
+      ) {
+        push(
+          "static-route-import-in-lazy-router",
+          "high",
+          st,
+          "Static route import `" +
+            st.moduleSpecifier.text +
+            "` inside a lazy-loaded router pulls that page's entire dependency tree into the initial render-blocking bundle on every deep-linked route.",
+          "Convert this route to `lazyImport` / `React.lazy` and preload it via route preload hints.",
+        );
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 404: full-doc-lowercase-in-html-rewriter (Unscoped W8 Kinloom #1:
+  // packages/server/src/http/ogHeadRewrite.ts:104, 243)
+  // Flags HTML head rewriting helpers calling `html.toLowerCase()` /
+  // `innerHead.toLowerCase()` on every request over large HTML documents.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".toLowerCase()") && /head|html/i.test(relPath)) {
+    const scanFullHtmlLowercase = (node) => {
+      if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === "lower" &&
+        node.initializer &&
+        /^(?:html|innerHead|documentHtml)\.toLowerCase\(\)$/.test(node.initializer.getText(sf))
+      ) {
+        push(
+          "full-doc-lowercase-in-html-rewriter",
+          "medium",
+          node,
+          "`" +
+            node.initializer.getText(sf) +
+            "` duplicates and lowercases the entire HTML document/head (including inline CSS) on every request.",
+          "Use Cloudflare's streaming `HTMLRewriter` or cache compiled head-split offsets per HTML template ETag/hash.",
+        );
+      }
+      ts.forEachChild(node, scanFullHtmlLowercase);
+    };
+    scanFullHtmlLowercase(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 405: sync-busy-wait-date-now-spinlock (Unscoped W8 Pi #3:
+  // packages/coding-agent/src/core/settings-manager.ts:216-220)
+  // Flags `while (Date.now() - start < delay)` / `performance.now()` spinlocks
+  // with an empty body blocking Node's event loop at 100% CPU.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Date.now()") || sourceText.includes("performance.now()")) {
+    const scanBusyWaitSpinlock = (node) => {
+      if (
+        ts.isWhileStatement(node) &&
+        /(?:Date|performance)\.now\s*\(\s*\)\s*-/.test(node.expression.getText(sf)) &&
+        ((ts.isBlock(node.statement) && node.statement.statements.length === 0) ||
+          ts.isEmptyStatement(node.statement))
+      ) {
+        push(
+          "sync-busy-wait-date-now-spinlock",
+          "high",
+          node,
+          "Synchronous `while (Date.now() - start < ...)` spinlock burns 100% CPU and completely freezes the event loop.",
+          "Use async timer backoff (`await setTimeout(delayMs)`) or `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs)` when synchronous sleep is unavoidable.",
+        );
+      }
+      ts.forEachChild(node, scanBusyWaitSpinlock);
+    };
+    scanBusyWaitSpinlock(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 406: write-syscall-per-line-in-loop (Unscoped W8 Pi #10:
+  // packages/coding-agent/src/core/session-manager.ts:1151-1155, 1210, 1910)
+  // Flags `writeFileSync(...)` / `appendFileSync(...)` directly inside a
+  // `for`/`while` loop writing one JSONL/text line per syscall.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("writeFileSync(") || sourceText.includes("appendFileSync(")) {
+    const scanWriteSyncPerLine = (node, inLoop) => {
+      const nextInLoop =
+        inLoop || ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node);
+      if (
+        nextInLoop &&
+        ts.isCallExpression(node) &&
+        /^(?:fs\.)?(?:writeFileSync|appendFileSync)$/.test(node.expression.getText(sf)) &&
+        node.arguments.length >= 2 &&
+        (node.arguments[1].getText(sf).includes("JSON.stringify") ||
+          node.arguments[1].getText(sf).includes("\\n"))
+      ) {
+        push(
+          "write-syscall-per-line-in-loop",
+          "high",
+          node,
+          "`" +
+            node.expression.getText(sf) +
+            "(...)` inside a loop issues one blocking OS `write(2)` syscall per entry/line.",
+          "Join lines into buffered chunks (e.g., 256 KiB–1 MiB) and write once per chunk instead of once per line.",
+        );
+      }
+      ts.forEachChild(node, (c) => scanWriteSyncPerLine(c, nextInLoop));
+    };
+    scanWriteSyncPerLine(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 407: sync-zlib-raw-in-transport (Unscoped W8 Pi #5:
+  // packages/chord/src/node/compression.ts:13-19)
+  // Flags `deflateRawSync(` / `inflateRawSync(` / `deflateSync(` blocking
+  // Node's main event loop on arbitrary multi-MB payloads.
+  // -------------------------------------------------------------------------
+  if (/\b(?:deflateRawSync|inflateRawSync|deflateSync)\s*\(/.test(sourceText)) {
+    const scanSyncZlib = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        /^(?:zlib\.)?(?:deflateRawSync|inflateRawSync|deflateSync)$/.test(
+          node.expression.getText(sf),
+        )
+      ) {
+        push(
+          "sync-zlib-raw-in-transport",
+          "high",
+          node,
+          "`" +
+            node.expression.getText(sf) +
+            "(...)` runs zlib compression/decompression synchronously on Node's main event loop, freezing all concurrent requests/sockets on multi-MB payloads.",
+          "Use async `zlib.deflateRaw` / `zlib.inflateRaw` / `zlib.deflate` (which run on libuv's worker pool) for payloads above ~64 KiB.",
+        );
+      }
+      ts.forEachChild(node, scanSyncZlib);
+    };
+    scanSyncZlib(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 408: queryselector-in-subtree-mutation-observer (Unscoped W8 Pi #6:
+  // apps/roam/plugins/layout/pane-commands.tsx:160-171)
+  // Flags `new MutationObserver(cb)` observing `{ subtree: true, childList: true }`
+  // where `cb` runs `el.querySelector(...)` over the entire observed subtree.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("MutationObserver") && sourceText.includes(".querySelector(")) {
+    const scanSubtreeMoQuerySelector = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "observe" &&
+        node.arguments.length >= 2 &&
+        /\bsubtree\s*:\s*true\b/.test(node.arguments[1].getText(sf)) &&
+        /\bchildList\s*:\s*true\b/.test(node.arguments[1].getText(sf))
+      ) {
+        let cur = node.parent;
+        while (cur && !ts.isBlock(cur) && !ts.isSourceFile(cur)) cur = cur.parent;
+        const scopeText = cur ? cur.getText(sf) : "";
+        if (
+          scopeText.includes(".querySelector(") &&
+          !scopeText.includes("records") &&
+          !scopeText.includes("mutations")
+        ) {
+          push(
+            "queryselector-in-subtree-mutation-observer",
+            "high",
+            node,
+            "`MutationObserver({ subtree: true, childList: true })` runs a full-subtree `.querySelector(...)` walk on every DOM mutation without inspecting mutation records.",
+            "Track presence via a React context counter on mount/unmount (O(0) per mutation) instead of re-querying the entire subtree.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSubtreeMoQuerySelector);
+    };
+    scanSubtreeMoQuerySelector(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 409: interleaved-toggle-attr-and-layout-read (Unscoped W8 Pi #8:
+  // apps/roam/plugins/coding/session-strip-view.tsx:111-118)
+  // Flags a function/handler calling `.toggleAttribute(...)` followed by
+  // `.clientWidth` / `.scrollWidth` / `.getBoundingClientRect()` (forced reflow).
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".toggleAttribute(")) {
+    const scanToggleAttrLayoutRead = (node) => {
+      if (
+        (ts.isArrowFunction(node) ||
+          ts.isFunctionDeclaration(node) ||
+          ts.isFunctionExpression(node)) &&
+        node.body &&
+        ts.isBlock(node.body)
+      ) {
+        const bodyText = node.body.getText(sf);
+        const writeIdx = bodyText.indexOf(".toggleAttribute(");
+        if (writeIdx >= 0) {
+          const afterWrite = bodyText.slice(writeIdx + 17);
+          if (
+            /\.(?:clientWidth|scrollWidth|offsetWidth|getBoundingClientRect\()/.test(afterWrite)
+          ) {
+            push(
+              "interleaved-toggle-attr-and-layout-read",
+              "high",
+              node,
+              "Calling `.toggleAttribute(...)` followed by `.clientWidth`/`.scrollWidth`/`.getBoundingClientRect()` in the same synchronous handler forces a browser layout reflow.",
+              "Batch all DOM geometry reads before any `.toggleAttribute()` writes, and coalesce scroll updates inside `requestAnimationFrame`.",
+            );
+          }
+        }
+      }
+      ts.forEachChild(node, scanToggleAttrLayoutRead);
+    };
+    scanToggleAttrLayoutRead(sf);
+  }
+
   return findings;
 }
 

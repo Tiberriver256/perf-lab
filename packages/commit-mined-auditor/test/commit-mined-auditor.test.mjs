@@ -8148,3 +8148,173 @@ export function buildBundleIndexesGood(bundle: any) {
     },
   );
 });
+
+test("Unscoped Wave 8 rules (395-409): 15 cross-repo rules across bb, kinloom, and pi", () => {
+  withTempRepo(
+    {
+      "w8-bad.ts": `
+export function startCost() {
+  return { cpu: process.threadCpuUsage(), usage: process.resourceUsage() };
+}
+
+export async function unpackCatalog(bytes: Uint8Array, boundedBytes: any, unpackTar: any) {
+  const stream = new Response(bytes).body!.pipeThrough(new DecompressionStream("gzip"));
+  const tar = await boundedBytes(new Response(stream), 24 * 1024 * 1024);
+  return unpackTar(tar);
+}
+
+export async function readSliceLines(fs: any, p: string, start: number, end: number) {
+  const content = await fs.readFile(p, "utf8");
+  return content.split("\\n").slice(start, end).join("\\n");
+}
+
+export function scanTermLine(line: any) {
+  let s = "";
+  for (let col = 0; col < line.length; col++) {
+    const cell = line.getCell(col);
+    if (cell) s += cell.getChars();
+  }
+  return s;
+}
+
+export function repositionAnnotations(annotations: any[]) {
+  const tick = () => {
+    for (const a of annotations) {
+      const rect = a.el.getBoundingClientRect();
+      a.pin.style.left = rect.left + "px";
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+
+export function pickFeatured(people: Array<{ score: number }>) {
+  return people.toSorted((a, b) => b.score - a.score)[0] ?? null;
+}
+
+export function useMediaPos(useEffect: any, mediaSession: any, position: number) {
+  useEffect(() => {
+    mediaSession.setPositionState({ duration: 100, playbackRate: 1, position });
+  }, [position]);
+}
+
+export async function findInvites(repo: any, creator: string) {
+  const allInvites = await repo.listInvites();
+  return allInvites.filter((inv: any) => inv.created_by === creator);
+}
+
+export function spinWait(delayMs: number) {
+  const start = Date.now();
+  while (Date.now() - start < delayMs) {
+    // busy wait
+  }
+}
+
+export function rewriteSession(fs: any, fd: number, entries: unknown[]) {
+  for (const entry of entries) {
+    fs.writeFileSync(fd, \`\${JSON.stringify(entry)}\\n\`);
+  }
+}
+
+export function compressPart(zlib: any, bytes: Uint8Array) {
+  return zlib.deflateRawSync(bytes, { level: 1 });
+}
+
+export function watchPane(pane: HTMLElement, setSelectable: (b: boolean) => void) {
+  const check = () => setSelectable(pane.querySelector("[data-selectable]") !== null);
+  const observer = new MutationObserver(check);
+  observer.observe(pane, { childList: true, subtree: true });
+}
+
+export function markScroll(list: HTMLElement) {
+  const mark = () => {
+    list.toggleAttribute("data-fade-start", list.scrollLeft > 1);
+    list.toggleAttribute("data-fade-end", list.scrollLeft + list.clientWidth < list.scrollWidth - 1);
+  };
+  list.addEventListener("scroll", mark);
+}
+`,
+      "ogHeadRewrite.ts": `
+export function findHead(html: string) {
+  const lower = html.toLowerCase();
+  return lower.indexOf("<head");
+}
+`,
+      "AppRouter.tsx": `
+import { IndexPage } from "./pages/IndexPage.js";
+const A = lazy(() => import("./pages/A.js"));
+const B = lazy(() => import("./pages/B.js"));
+const C = lazy(() => import("./pages/C.js"));
+const D = lazy(() => import("./pages/D.js"));
+const E = lazy(() => import("./pages/E.js"));
+export const routes = [IndexPage, A, B, C, D, E];
+`,
+      "w8-good.ts": `
+export function scanTermLineGood(buffer: any, line: any) {
+  const reusable = buffer.getNullCell();
+  let s = "";
+  for (let col = 0; col < line.length; col++) {
+    const cell = line.getCell(col, reusable);
+    if (cell) s += cell.getChars();
+  }
+  return s;
+}
+
+export function pickFeaturedGood(people: Array<{ score: number }>) {
+  let best = people[0] ?? null;
+  for (const p of people) {
+    if (best && p.score > best.score) best = p;
+  }
+  return best;
+}
+
+export function rewriteSessionGood(fs: any, fd: number, entries: unknown[]) {
+  const payload = entries.map((e) => JSON.stringify(e)).join("\\n") + "\\n";
+  fs.writeFileSync(fd, payload);
+}
+
+export function markScrollGood(list: HTMLElement) {
+  const mark = () => {
+    const left = list.scrollLeft;
+    const cw = list.clientWidth;
+    const sw = list.scrollWidth;
+    list.toggleAttribute("data-fade-start", left > 1);
+    list.toggleAttribute("data-fade-end", left + cw < sw - 1);
+  };
+  list.addEventListener("scroll", mark);
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badRules = new Set(
+        res.findings.filter((f) => !f.file.includes("w8-good.")).map((f) => f.rule),
+      );
+      const goodFindings = res.findings.filter((f) => f.file.includes("w8-good."));
+      for (const expected of [
+        "unconditional-rusage-in-fast-wrapper",
+        "buffered-gunzip-before-tar-unpack",
+        "readfile-split-newline-for-line-slice",
+        "xterm-getcell-without-reusable-cell",
+        "infinite-raf-interleaved-layout-read-write",
+        "sort-to-pick-first-element",
+        "media-session-position-state-in-timeupdate-effect",
+        "unfiltered-list-all-then-js-filter",
+        "static-route-import-in-lazy-router",
+        "full-doc-lowercase-in-html-rewriter",
+        "sync-busy-wait-date-now-spinlock",
+        "write-syscall-per-line-in-loop",
+        "sync-zlib-raw-in-transport",
+        "queryselector-in-subtree-mutation-observer",
+        "interleaved-toggle-attr-and-layout-read",
+      ]) {
+        assert.equal(badRules.has(expected), true, `Expected rule ${expected} to fire`);
+      }
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed w8-good.ts, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
