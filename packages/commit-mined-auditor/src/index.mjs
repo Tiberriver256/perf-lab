@@ -11377,6 +11377,594 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanAsyncResource(sf);
   }
 
+  // Rule 127: array-entries-destructure-in-for-of (drizzle-orm utils.ts, relations.ts, sql.ts, dialect.ts)
+  // `for (const [i, item] of arr.entries())` allocates an ArrayIterator + a 2-element `[i, item]`
+  // tuple per iteration on hot row-mapping and query-building paths. Use an indexed `for` loop.
+  if (sourceText.includes(".entries()")) {
+    const NON_ARRAY_RECV_RE =
+      /(?:^|_)(?:map|set|cache|headers|params|form|dict|store|registry|lookup|entries|buckets|counts|byId|byKey|byName)(?:$|_)/i;
+    const INDEX_VAR_RE = /^(?:i|j|k|idx|index|[a-z][a-zA-Z0-9]*Index)$/;
+    const NON_ARRAY_TYPES = new Set([
+      "Map",
+      "ReadonlyMap",
+      "Set",
+      "ReadonlySet",
+      "Headers",
+      "URLSearchParams",
+      "FormData",
+    ]);
+    const ARRAY_RETURNING_METHODS = new Set([
+      "filter",
+      "map",
+      "slice",
+      "split",
+      "concat",
+      "flat",
+      "flatMap",
+    ]);
+
+    const isProvablyArrayExpr = (expr, knownArrays, knownNonArrays) => {
+      if (!expr) return false;
+      if (ts.isArrayLiteralExpression(expr)) return true;
+      if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
+        const m = expr.expression.name.text;
+        if (ARRAY_RETURNING_METHODS.has(m)) return true;
+        if (
+          ts.isIdentifier(expr.expression.expression) &&
+          expr.expression.expression.text === "Object" &&
+          (m === "keys" || m === "values")
+        ) {
+          return true;
+        }
+        if (
+          ts.isIdentifier(expr.expression.expression) &&
+          expr.expression.expression.text === "Array" &&
+          m === "from"
+        ) {
+          return true;
+        }
+      }
+      if (ts.isIdentifier(expr)) {
+        if (knownNonArrays.has(expr.text)) return false;
+        if (knownArrays.has(expr.text)) return true;
+      }
+      return false;
+    };
+
+    const classifyTypeNode = (t) => {
+      if (!t) return "unknown";
+      if (ts.isArrayTypeNode(t) || ts.isTupleTypeNode(t)) return "array";
+      if (ts.isTypeOperatorNode(t) && t.operator === ts.SyntaxKind.ReadonlyKeyword) {
+        return classifyTypeNode(t.type);
+      }
+      if (ts.isTypeReferenceNode(t) && ts.isIdentifier(t.typeName)) {
+        const name = t.typeName.text;
+        if (name === "Array" || name === "ReadonlyArray") return "array";
+        if (NON_ARRAY_TYPES.has(name)) return "non-array";
+      }
+      return "unknown";
+    };
+
+    const classifyInitExpr = (init) => {
+      if (!init) return "unknown";
+      if (ts.isArrayLiteralExpression(init)) return "array";
+      if (ts.isNewExpression(init) && ts.isIdentifier(init.expression)) {
+        if (NON_ARRAY_TYPES.has(init.expression.text)) return "non-array";
+        if (init.expression.text === "Array") return "array";
+      }
+      if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression)) {
+        const m = init.expression.name.text;
+        if (ARRAY_RETURNING_METHODS.has(m)) return "array";
+        if (
+          ts.isIdentifier(init.expression.expression) &&
+          init.expression.expression.text === "Object" &&
+          (m === "keys" || m === "values" || m === "entries")
+        ) {
+          return "array";
+        }
+      }
+      return "unknown";
+    };
+
+    const scanArrayEntriesForOf = (node, knownArrays, knownNonArrays) => {
+      if (!node) return;
+      let nextArrays = knownArrays;
+      let nextNonArrays = knownNonArrays;
+
+      if (ts.isFunctionLike(node) && Array.isArray(node.parameters) && node.parameters.length > 0) {
+        nextArrays = new Set(knownArrays);
+        nextNonArrays = new Set(knownNonArrays);
+        for (const p of node.parameters) {
+          if (ts.isIdentifier(p.name)) {
+            const k = classifyTypeNode(p.type);
+            if (k === "array") {
+              nextArrays.add(p.name.text);
+              nextNonArrays.delete(p.name.text);
+            } else if (k === "non-array") {
+              nextNonArrays.add(p.name.text);
+              nextArrays.delete(p.name.text);
+            }
+          }
+        }
+      }
+
+      if (ts.isBlock(node)) {
+        nextArrays = new Set(nextArrays);
+        nextNonArrays = new Set(nextNonArrays);
+        for (const stmt of node.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(d.name)) {
+                const tk = classifyTypeNode(d.type);
+                const ik = tk === "unknown" ? classifyInitExpr(d.initializer) : tk;
+                if (ik === "array") {
+                  nextArrays.add(d.name.text);
+                  nextNonArrays.delete(d.name.text);
+                } else if (ik === "non-array") {
+                  nextNonArrays.add(d.name.text);
+                  nextArrays.delete(d.name.text);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        ts.isIfStatement(node) &&
+        ts.isCallExpression(node.expression) &&
+        ts.isPropertyAccessExpression(node.expression.expression) &&
+        ts.isIdentifier(node.expression.expression.expression) &&
+        node.expression.expression.expression.text === "Array" &&
+        node.expression.expression.name.text === "isArray" &&
+        node.expression.arguments.length === 1 &&
+        ts.isIdentifier(node.expression.arguments[0])
+      ) {
+        const guarded = new Set(nextArrays);
+        guarded.add(node.expression.arguments[0].text);
+        scanArrayEntriesForOf(node.thenStatement, guarded, nextNonArrays);
+        if (node.elseStatement) {
+          scanArrayEntriesForOf(node.elseStatement, nextArrays, nextNonArrays);
+        }
+        return;
+      }
+
+      if (
+        ts.isForOfStatement(node) &&
+        ts.isVariableDeclarationList(node.initializer) &&
+        node.initializer.declarations.length === 1 &&
+        ts.isArrayBindingPattern(node.initializer.declarations[0].name) &&
+        node.initializer.declarations[0].name.elements.length === 2 &&
+        ts.isCallExpression(node.expression) &&
+        node.expression.arguments.length === 0 &&
+        ts.isPropertyAccessExpression(node.expression.expression) &&
+        node.expression.expression.name.text === "entries"
+      ) {
+        const idxEl = node.initializer.declarations[0].name.elements[0];
+        const recv = node.expression.expression.expression;
+        if (ts.isBindingElement(idxEl) && ts.isIdentifier(idxEl.name)) {
+          const idxName = idxEl.name.text;
+          const recvText = recv.getText(sf);
+          const isExplicitArray = isProvablyArrayExpr(recv, nextArrays, nextNonArrays);
+          const isKnownNonArray = ts.isIdentifier(recv) && nextNonArrays.has(recv.text);
+          const isIndexNamedArray =
+            !isKnownNonArray && INDEX_VAR_RE.test(idxName) && !NON_ARRAY_RECV_RE.test(recvText);
+          if (isExplicitArray || isIndexNamedArray) {
+            push(
+              "array-entries-destructure-in-for-of",
+              "medium",
+              node,
+              `\`for (const [${idxName}, ...] of ${recvText}.entries())\` allocates an iterator and a 2-element tuple per element.`,
+              `Use an indexed \`for (let ${idxName} = 0; ${idxName} < ${recvText}.length; ${idxName}++)\` loop to avoid per-iteration iterator and tuple allocations.`,
+            );
+          }
+        }
+      }
+
+      ts.forEachChild(node, (c) => scanArrayEntriesForOf(c, nextArrays, nextNonArrays));
+    };
+    scanArrayEntriesForOf(sf, new Set(), new Set());
+  }
+
+  // Rule 128: object-keys-length-before-entries (drizzle-orm utils.ts mapResultRow)
+  // `if (Object.keys(obj).length > 0) { for (const [k, v] of Object.entries(obj)) ... }` allocates
+  // a throwaway keys array just to guard a loop that already no-ops on empty objects.
+  if (sourceText.includes("Object.keys(") && sourceText.includes("Object.entries(")) {
+    const extractKeysLengthTarget = (expr) => {
+      if (!expr) return null;
+      if (ts.isParenthesizedExpression(expr)) return extractKeysLengthTarget(expr.expression);
+      if (ts.isBinaryExpression(expr)) {
+        if (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+          return extractKeysLengthTarget(expr.left) || extractKeysLengthTarget(expr.right);
+        }
+        const op = expr.operatorToken.kind;
+        const isPositiveCheck =
+          (op === ts.SyntaxKind.GreaterThanToken &&
+            ts.isNumericLiteral(expr.right) &&
+            expr.right.text === "0") ||
+          (op === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+            ts.isNumericLiteral(expr.right) &&
+            expr.right.text === "0") ||
+          (op === ts.SyntaxKind.GreaterThanEqualsToken &&
+            ts.isNumericLiteral(expr.right) &&
+            expr.right.text === "1");
+        if (
+          isPositiveCheck &&
+          ts.isPropertyAccessExpression(expr.left) &&
+          expr.left.name.text === "length" &&
+          ts.isCallExpression(expr.left.expression) &&
+          ts.isPropertyAccessExpression(expr.left.expression.expression) &&
+          ts.isIdentifier(expr.left.expression.expression.expression) &&
+          expr.left.expression.expression.expression.text === "Object" &&
+          expr.left.expression.expression.name.text === "keys" &&
+          expr.left.expression.arguments.length === 1
+        ) {
+          return expr.left.expression.arguments[0].getText(sf);
+        }
+      }
+      return null;
+    };
+
+    const getFirstStatement = (stmt) => {
+      if (!stmt) return null;
+      if (ts.isBlock(stmt)) return stmt.statements.length === 1 ? stmt.statements[0] : null;
+      return stmt;
+    };
+
+    const scanKeysBeforeEntries = (node) => {
+      if (!node) return;
+      if (ts.isIfStatement(node) && !node.elseStatement) {
+        const targetText = extractKeysLengthTarget(node.expression);
+        const firstStmt = getFirstStatement(node.thenStatement);
+        if (
+          targetText &&
+          firstStmt &&
+          ts.isForOfStatement(firstStmt) &&
+          ts.isCallExpression(firstStmt.expression) &&
+          ts.isPropertyAccessExpression(firstStmt.expression.expression) &&
+          ts.isIdentifier(firstStmt.expression.expression.expression) &&
+          firstStmt.expression.expression.expression.text === "Object" &&
+          (firstStmt.expression.expression.name.text === "entries" ||
+            firstStmt.expression.expression.name.text === "values" ||
+            firstStmt.expression.expression.name.text === "keys") &&
+          firstStmt.expression.arguments.length === 1 &&
+          firstStmt.expression.arguments[0].getText(sf) === targetText
+        ) {
+          push(
+            "object-keys-length-before-entries",
+            "medium",
+            node,
+            `\`if (Object.keys(${targetText}).length > 0)\` allocates a redundant keys array immediately before iterating \`Object.${firstStmt.expression.expression.name.text}(${targetText})\`.`,
+            `Iterate \`for (const key in ${targetText})\` directly (or remove the redundant \`Object.keys(...).length > 0\` guard) so empty objects perform zero allocations.`,
+          );
+        }
+      }
+      ts.forEachChild(node, scanKeysBeforeEntries);
+    };
+    scanKeysBeforeEntries(sf);
+  }
+
+  // Rule 129: filter-map-object-from-entries (drizzle-orm utils.ts mapUpdateSet)
+  // `Object.fromEntries(Object.entries(obj).filter(...).map(...))` allocates 3+ intermediate
+  // arrays and per-entry tuples inside a function just to build one plain object.
+  if (sourceText.includes("Object.fromEntries(") && sourceText.includes("Object.entries(")) {
+    const isObjectEntriesFilterMapChain = (expr) => {
+      if (!expr || !ts.isCallExpression(expr)) return false;
+      let hasFilter = false;
+      let hasMap = false;
+      let cur = expr;
+      while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+        const method = cur.expression.name.text;
+        if (method === "filter") hasFilter = true;
+        else if (method === "map") hasMap = true;
+        else if (
+          method === "entries" &&
+          ts.isIdentifier(cur.expression.expression) &&
+          cur.expression.expression.text === "Object" &&
+          cur.arguments.length === 1
+        ) {
+          return hasFilter && hasMap;
+        } else {
+          return false;
+        }
+        cur = cur.expression.expression;
+      }
+      return false;
+    };
+
+    const scanFromEntriesChain = (node, inFunction) => {
+      if (!node) return;
+      const nextInFn = inFunction || ts.isFunctionLike(node);
+      if (nextInFn && ts.isBlock(node)) {
+        const chainVars = new Set();
+        for (const stmt of node.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(d.name) && isObjectEntriesFilterMapChain(d.initializer)) {
+                chainVars.add(d.name.text);
+              }
+            }
+          }
+        }
+        const checkCall = (n) => {
+          if (!n) return;
+          if (
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            ts.isIdentifier(n.expression.expression) &&
+            n.expression.expression.text === "Object" &&
+            n.expression.name.text === "fromEntries" &&
+            n.arguments.length === 1
+          ) {
+            const arg = n.arguments[0];
+            if (
+              isObjectEntriesFilterMapChain(arg) ||
+              (ts.isIdentifier(arg) && chainVars.has(arg.text))
+            ) {
+              push(
+                "filter-map-object-from-entries",
+                "medium",
+                n,
+                `\`Object.fromEntries(Object.entries(...).filter(...).map(...))\` allocates 3 intermediate arrays and per-entry tuples to construct one object.`,
+                `Build the target object directly in a single \`for (const key in obj)\` loop with zero intermediate arrays.`,
+              );
+            }
+          }
+          if (n !== node && ts.isBlock(n)) return;
+          ts.forEachChild(n, checkCall);
+        };
+        checkCall(node);
+      }
+      ts.forEachChild(node, (c) => scanFromEntriesChain(c, nextInFn));
+    };
+    scanFromEntriesChain(sf, false);
+  }
+
+  // Rule 130: eager-call-before-nullish-coalesce (drizzle-orm pg/mysql/sqlite/gel/singlestore dialect.ts buildUpdateSet)
+  // `const fallback = compute(); const value = primary ?? fallback;` invokes `compute()`
+  // unconditionally even when `primary` is already defined, wasting work and triggering side effects.
+  if (sourceText.includes("??")) {
+    const TRIVIAL_COERCIONS = new Set(["Number", "Boolean", "String", "BigInt", "Symbol"]);
+    const EXPENSIVE_FALLBACK_METHODS = new Set([
+      "filter",
+      "map",
+      "reduce",
+      "flatMap",
+      "sort",
+      "slice",
+      "split",
+      "parse",
+      "stringify",
+      "keys",
+      "entries",
+      "values",
+      "from",
+    ]);
+    const LOOP_HOFS = new Set(["map", "flatMap", "filter", "forEach", "reduce"]);
+
+    const getCalleeName = (callExpr) => {
+      if (ts.isIdentifier(callExpr.expression)) return callExpr.expression.text;
+      if (ts.isPropertyAccessExpression(callExpr.expression)) return callExpr.expression.name.text;
+      return null;
+    };
+
+    const isReactHookCall = (callExpr) => {
+      const name = getCalleeName(callExpr);
+      return Boolean(name && /^use[A-Z]/.test(name));
+    };
+
+    const isNonTrivialFallbackCall = (callExpr, inLoop) => {
+      if (isReactHookCall(callExpr)) return false;
+      const name = getCalleeName(callExpr);
+      if (name && TRIVIAL_COERCIONS.has(name)) return false;
+      if (inLoop) return true;
+      if (callExpr.questionDotToken) return true;
+      if (
+        ts.isPropertyAccessExpression(callExpr.expression) &&
+        callExpr.expression.questionDotToken
+      ) {
+        return true;
+      }
+      if (name === "structuredClone") return true;
+      if (ts.isPropertyAccessExpression(callExpr.expression)) {
+        return EXPENSIVE_FALLBACK_METHODS.has(callExpr.expression.name.text);
+      }
+      return false;
+    };
+
+    const countIdentifierRefs = (node, name) => {
+      let count = 0;
+      const walk = (n) => {
+        if (!n) return;
+        if (ts.isIdentifier(n) && n.text === name) {
+          const p = n.parent;
+          if (!(
+            (ts.isPropertyAccessExpression(p) && p.name === n) ||
+            (ts.isPropertyAssignment(p) && p.name === n)
+          )) {
+            count++;
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(node);
+      return count;
+    };
+
+    const isUsedOnlyOnNullishRhs = (stmt, varName) => {
+      const totalRefs = countIdentifierRefs(stmt, varName);
+      if (totalRefs === 0) return false;
+      let rhsRefs = 0;
+      const walk = (n) => {
+        if (!n) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+        ) {
+          const leftRefs = countIdentifierRefs(n.left, varName);
+          const rightRefs = countIdentifierRefs(n.right, varName);
+          if (leftRefs === 0 && rightRefs > 0) {
+            rhsRefs += rightRefs;
+            return;
+          }
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(stmt);
+      return rhsRefs === totalRefs;
+    };
+
+    const isInsideLoopHofCallback = (node) => {
+      if (!ts.isArrowFunction(node) && !ts.isFunctionExpression(node)) return false;
+      const p = node.parent;
+      return Boolean(
+        p &&
+        ts.isCallExpression(p) &&
+        ts.isPropertyAccessExpression(p.expression) &&
+        LOOP_HOFS.has(p.expression.name.text),
+      );
+    };
+
+    const scanEagerFallback = (node, inLoop) => {
+      if (!node) return;
+      const nextInLoop =
+        inLoop ||
+        ts.isForStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node) ||
+        isInsideLoopHofCallback(node);
+      if (ts.isBlock(node) && node.statements.length >= 2) {
+        const stmts = node.statements;
+        for (let i = 0; i < stmts.length - 1; i++) {
+          const s1 = stmts[i];
+          if (
+            !ts.isVariableStatement(s1) ||
+            s1.declarationList.declarations.length !== 1 ||
+            !(s1.declarationList.flags & ts.NodeFlags.Const)
+          ) {
+            continue;
+          }
+          const decl = s1.declarationList.declarations[0];
+          if (
+            !ts.isIdentifier(decl.name) ||
+            !decl.initializer ||
+            !ts.isCallExpression(decl.initializer)
+          ) {
+            continue;
+          }
+          if (!isNonTrivialFallbackCall(decl.initializer, nextInLoop)) continue;
+          const varName = decl.name.text;
+          const s2 = stmts[i + 1];
+          if (!isUsedOnlyOnNullishRhs(s2, varName)) continue;
+          let usedLater = false;
+          for (let j = i + 2; j < stmts.length; j++) {
+            if (countIdentifierRefs(stmts[j], varName) > 0) {
+              usedLater = true;
+              break;
+            }
+          }
+          if (usedLater) continue;
+          push(
+            "eager-call-before-nullish-coalesce",
+            "high",
+            s1,
+            `\`${varName}\` is computed eagerly via \`${decl.initializer.getText(sf)}\` before checking the primary value in \`??\`, running even when the primary value is already defined.`,
+            `Move the fallback call inside an \`if (primary === undefined)\` branch or directly into the right-hand side of \`??\` so it only executes on fallback.`,
+          );
+        }
+      }
+      ts.forEachChild(node, (c) => scanEagerFallback(c, nextInLoop));
+    };
+    scanEagerFallback(sf, false);
+  }
+
+  // Rule 131: spread-typed-array-to-hex (drizzle-orm cache/core/cache.ts hashQuery)
+  // `[...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')` boxes every
+  // byte into a JS array and allocates 2 strings per byte. Use `Buffer.from(buf).toString('hex')`
+  // or a 256-entry lookup table.
+  if (sourceText.includes("Uint8Array") && sourceText.includes("padStart")) {
+    const isUint8ArrayBox = (expr) => {
+      if (!expr) return false;
+      if (
+        ts.isArrayLiteralExpression(expr) &&
+        expr.elements.length === 1 &&
+        ts.isSpreadElement(expr.elements[0]) &&
+        ts.isNewExpression(expr.elements[0].expression) &&
+        ts.isIdentifier(expr.elements[0].expression.expression) &&
+        expr.elements[0].expression.expression.text === "Uint8Array"
+      ) {
+        return true;
+      }
+      if (
+        ts.isCallExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        ts.isIdentifier(expr.expression.expression) &&
+        expr.expression.expression.text === "Array" &&
+        expr.expression.name.text === "from" &&
+        expr.arguments.length >= 1 &&
+        ts.isNewExpression(expr.arguments[0]) &&
+        ts.isIdentifier(expr.arguments[0].expression) &&
+        expr.arguments[0].expression.text === "Uint8Array"
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const isHexMapCallback = (cb) => {
+      if (!cb || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb))) return false;
+      const bodyText = cb.body.getText(sf);
+      return bodyText.includes(".toString(16)") && bodyText.includes(".padStart(2");
+    };
+
+    const scanSpreadToHex = (node, boxedVars) => {
+      if (!node) return;
+      let curBoxed = boxedVars;
+      if (ts.isBlock(node)) {
+        curBoxed = new Set(boxedVars);
+        for (const stmt of node.statements) {
+          if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(d.name) && isUint8ArrayBox(d.initializer)) {
+                curBoxed.add(d.name.text);
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "join" &&
+        node.arguments.length === 1 &&
+        ts.isStringLiteral(node.arguments[0]) &&
+        node.arguments[0].text === "" &&
+        ts.isCallExpression(node.expression.expression) &&
+        ts.isPropertyAccessExpression(node.expression.expression.expression) &&
+        node.expression.expression.expression.name.text === "map" &&
+        node.expression.expression.arguments.length >= 1 &&
+        isHexMapCallback(node.expression.expression.arguments[0])
+      ) {
+        const recv = node.expression.expression.expression.expression;
+        if (isUint8ArrayBox(recv) || (ts.isIdentifier(recv) && curBoxed.has(recv.text))) {
+          push(
+            "spread-typed-array-to-hex",
+            "medium",
+            node,
+            `Converting \`Uint8Array\` to hex via \`[...new Uint8Array(...)].map(b => b.toString(16).padStart(2, '0')).join('')\` boxes every byte and allocates 2 strings per byte.`,
+            `Use \`Buffer.from(buf).toString('hex')\` (Node/Bun/Workers) or a precomputed 256-entry hex lookup table over the \`Uint8Array\` directly.`,
+          );
+        }
+      }
+
+      ts.forEachChild(node, (c) => scanSpreadToHex(c, curBoxed));
+    };
+    scanSpreadToHex(sf, new Set());
+  }
+
   return findings;
 }
 

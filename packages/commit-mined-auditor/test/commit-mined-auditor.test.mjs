@@ -3379,3 +3379,110 @@ export function bindParserGood(fn: () => void) {
     },
   );
 });
+
+test("detects Drizzle-mined anti-patterns (Rules 127-131) with zero FPs on fixed code", () => {
+  withTempRepo(
+    {
+      "src/drizzle-bad.ts": `
+export function mapRowBad(path: string[], row: unknown[], nullifyMap: Record<string, string>) {
+  for (const [pathIndex, chunk] of path.entries()) {
+    void pathIndex;
+    void chunk;
+  }
+  if (Object.keys(nullifyMap).length > 0) {
+    for (const [k, v] of Object.entries(nullifyMap)) {
+      void k;
+      void v;
+    }
+  }
+  return row;
+}
+
+export function mapUpdateSetBad(values: Record<string, unknown>) {
+  const entries = Object.entries(values)
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => [key, value]);
+  return Object.fromEntries(entries);
+}
+
+export function buildUpdateSetBad(
+  col: { onUpdateFn?: () => unknown },
+  set: Record<string, unknown>,
+  colName: string,
+) {
+  const onUpdateFnResult = col.onUpdateFn?.();
+  const value = set[colName] ?? onUpdateFnResult;
+  return value;
+}
+
+export function hashQueryBad(hashBuffer: ArrayBuffer) {
+  const hashArray = [...new Uint8Array(hashBuffer)];
+  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+`,
+      "src/drizzle-good.ts": `
+export function mapRowGood(path: string[], row: unknown[], nullifyMap: Record<string, string>, map: Map<string, number>) {
+  for (let i = 0; i < path.length; i++) {
+    void path[i];
+  }
+  for (const [k, v] of map.entries()) {
+    void k;
+    void v;
+  }
+  for (const k in nullifyMap) {
+    void nullifyMap[k];
+  }
+  return row;
+}
+
+export function mapUpdateSetGood(values: Record<string, unknown>) {
+  const out: Record<string, unknown> = {};
+  for (const key in values) {
+    if (values[key] !== undefined) out[key] = values[key];
+  }
+  return out;
+}
+
+export function buildUpdateSetGood(
+  col: { onUpdateFn?: () => unknown },
+  set: Record<string, unknown>,
+  colName: string,
+) {
+  const value = set[colName] ?? col.onUpdateFn?.();
+  return value;
+}
+
+export function reactHookFallbackGood(propValue: string | undefined, useDefaultValue: () => string) {
+  const fallback = useDefaultValue();
+  const value = propValue ?? fallback;
+  return value;
+}
+
+export function hashQueryGood(hashBuffer: ArrayBuffer) {
+  const bytes = new Uint8Array(hashBuffer);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("drizzle-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("drizzle-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("array-entries-destructure-in-for-of"), true);
+      assert.equal(rules.has("object-keys-length-before-entries"), true);
+      assert.equal(rules.has("filter-map-object-from-entries"), true);
+      assert.equal(rules.has("eager-call-before-nullish-coalesce"), true);
+      assert.equal(rules.has("spread-typed-array-to-hex"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});
