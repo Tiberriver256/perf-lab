@@ -2536,7 +2536,15 @@ function makeBuiltinExternalValue(typeName, index = 0, ioBoundary = null) {
           removeProperty() {},
           getPropertyValue: () => "",
         },
-        dataset: {},
+        dataset: new Proxy(
+          {},
+          {
+            get(target, key) {
+              if (typeof key !== "string") return undefined;
+              return Object.prototype.hasOwnProperty.call(target, key) ? target[key] : "";
+            },
+          },
+        ),
         classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
         textContent: "",
         innerHTML: "",
@@ -2592,7 +2600,15 @@ function makeBuiltinExternalValue(typeName, index = 0, ioBoundary = null) {
             removeProperty() {},
             getPropertyValue: () => "",
           },
-          dataset: {},
+          dataset: new Proxy(
+            {},
+            {
+              get(target, key) {
+                if (typeof key !== "string") return undefined;
+                return Object.prototype.hasOwnProperty.call(target, key) ? target[key] : "";
+              },
+            },
+          ),
           classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
           textContent: "",
           innerHTML: "",

@@ -165,14 +165,11 @@ export function measureParametricScaling({
         if (res && typeof res.then === "function") await res;
       } catch (err) {
         const msg = String(err?.message ?? err);
-        if (msg.includes("SYM_LOOP_LIMIT")) {
+        if (msg.includes("SYM_LOOP_LIMIT") || msg.includes("SYM_UNSETTLED_PROMISE")) {
           hitLoopLimit = true;
           return;
         }
-        if (!msg.includes("SYM_UNSETTLED_PROMISE")) {
-          continue;
-        }
-        throw err;
+        continue;
       }
     }
   }
@@ -283,7 +280,10 @@ export function measureParametricScaling({
         try {
           await awaitWithSettleCap(ret);
         } catch (err) {
-          if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+          if (
+            String(err?.message ?? err).includes("SYM_LOOP_LIMIT") ||
+            String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")
+          ) {
             hitLoopLimit = true;
             snapshotScalingStep(inst, n, symPoints, perFnUnits, perFnCalls, ioPoints);
             lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
@@ -297,9 +297,6 @@ export function measureParametricScaling({
               hitLoopLimit,
               lastSafeN,
             );
-          }
-          if (String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")) {
-            throw err;
           }
           fallbackToBatch = true;
           inst.resetTrace();
@@ -321,14 +318,14 @@ export function measureParametricScaling({
               await awaitWithSettleCap(Promise.resolve(invoke(instFn, scaledJ)));
             }
           } catch (err) {
-            if (String(err?.message ?? err).includes("SYM_LOOP_LIMIT")) {
+            if (
+              String(err?.message ?? err).includes("SYM_LOOP_LIMIT") ||
+              String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")
+            ) {
               hitLoopLimit = true;
               snapshotScalingStep(inst, nj, symPoints, perFnUnits, perFnCalls, ioPoints);
               lastFnSelfUnits = new Map(inst.trace.fnSelfUnits);
               break;
-            }
-            if (String(err?.message ?? err).includes("SYM_UNSETTLED_PROMISE")) {
-              throw err;
             }
             fallbackToBatch = true;
             inst.resetTrace();

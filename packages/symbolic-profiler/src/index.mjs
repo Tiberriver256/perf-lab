@@ -663,6 +663,7 @@ async function prepareAndSearchTarget({
   instrumentWorkspace = true,
   reuseFileBundle = false,
   fastSweep = false,
+  allowConstructorFallback = true,
   repoRoot,
   platform = "node",
   external = [],
@@ -1024,6 +1025,47 @@ async function prepareAndSearchTarget({
               }
             }
           }
+          if (allowConstructorFallback) {
+            // Last-resort fallback: construct a prototype-backed instance with safe symbolic
+            // defaults when the constructor validates external config/DB clients (e.g. OAuth
+            // providers, Knex services) so we can still profile the target method body.
+            const makeFallbackInstance = (Ctor, ioBoundary) => {
+              const base = Object.create(Ctor.prototype);
+              const fallbackProps = {
+                knex: ioBoundary?.createFluentDbProxy?.() ?? createConfigProxy(),
+                schema: { collections: {}, relations: [] },
+                accountability: null,
+                config: createConfigProxy(),
+                logger: createLoggerProxy(),
+                collection: "items",
+              };
+              return new Proxy(base, {
+                get(target, prop, receiver) {
+                  if (prop in target) return Reflect.get(target, prop, receiver);
+                  if (
+                    typeof prop === "string" &&
+                    Object.prototype.hasOwnProperty.call(fallbackProps, prop)
+                  ) {
+                    return fallbackProps[prop];
+                  }
+                  if (typeof prop === "symbol" || prop === "then") return undefined;
+                  return createConfigProxy();
+                },
+                set(target, prop, value) {
+                  target[prop] = value;
+                  return true;
+                },
+              });
+            };
+            const instFallback = makeFallbackInstance(InstClass, instIoBoundary);
+            const rawFallback = makeFallbackInstance(RawClass, rawIoBoundary);
+            if (
+              typeof instFallback[methodName] === "function" &&
+              typeof rawFallback[methodName] === "function"
+            ) {
+              return [instFallback, rawFallback];
+            }
+          }
           throw ctorErr;
         }
       };
@@ -1186,7 +1228,10 @@ async function prepareAndSearchTarget({
       }
       if (fastSweep) {
         if (ok) hasSeenOkEval = true;
-        if (error && error.includes("SYM_LOOP_LIMIT")) {
+        if (
+          error &&
+          (error.includes("SYM_LOOP_LIMIT") || error.includes("SYM_UNSETTLED_PROMISE"))
+        ) {
           earlyStopped = true;
         }
         const tr = inst.trace;
@@ -1327,19 +1372,24 @@ async function quickMeasurePerCallMs(fn, minDurationMs = 5, { allowThrow = false
         await Promise.race([ret, cap]);
       } catch (err) {
         const msg = String(err?.message ?? err);
-        if (allowThrow && !msg.includes("SYM_UNSETTLED_PROMISE")) return;
+        if (msg.includes("SYM_UNSETTLED_PROMISE")) return "unsettled";
+        if (allowThrow || !msg.includes("SYM_LOOP_LIMIT")) return;
         throw err;
       } finally {
         clearTimeout(timer);
       }
     }
   };
-  await runOnce("SYM_UNSETTLED_PROMISE: warmup call awaited external event");
+  const warmupStatus = await runOnce("SYM_UNSETTLED_PROMISE: warmup call awaited external event");
+  if (warmupStatus === "unsettled") return { perCallMs: 0, iters: 0 };
   let iters = 0;
   const start = performance.now();
   let elapsed = 0;
   while (elapsed < minDurationMs && iters < 2000) {
-    await runOnce("SYM_UNSETTLED_PROMISE: calibration call awaited external event");
+    const stepStatus = await runOnce(
+      "SYM_UNSETTLED_PROMISE: calibration call awaited external event",
+    );
+    if (stepStatus === "unsettled") break;
     iters++;
     elapsed = performance.now() - start;
   }
@@ -1354,6 +1404,7 @@ async function projectSinglePath({
   calibrationDurationMs,
   samplingIntervalUs,
   fastSweep = false,
+  allowConstructorFallback = true,
 }) {
   const {
     inst,
@@ -1407,7 +1458,9 @@ async function projectSinglePath({
     instIoBoundary.attachClockBridge(null);
   }
   const templateHitLoopLimit = Boolean(
-    prepared.search?.best?.error && String(prepared.search.best.error).includes("SYM_LOOP_LIMIT"),
+    prepared.search?.best?.error &&
+    (String(prepared.search.best.error).includes("SYM_LOOP_LIMIT") ||
+      String(prepared.search.best.error).includes("SYM_UNSETTLED_PROMISE")),
   );
   const calN = scaling.hitLoopLimit
     ? (scaling.lastSafeN ?? smallNs[0])
@@ -1590,6 +1643,7 @@ export async function profileTarget({
   instrumentWorkspace = true,
   reuseFileBundle = false,
   fastSweep = false,
+  allowConstructorFallback = true,
   repoRoot,
   platform = "node",
   external = [],
@@ -1622,6 +1676,7 @@ export async function profileTarget({
     instrumentWorkspace,
     reuseFileBundle,
     fastSweep,
+    allowConstructorFallback,
     repoRoot,
     platform,
     external,

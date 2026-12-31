@@ -172,7 +172,13 @@ let astCacheTotalMisses = 0;
 const SYM_ID_RE = /__SYM__\.(branch|loop|awaitEnter|awaitExit)\((\d+)/g;
 
 function hashSourceContent(relFile, raw) {
-  return crypto.createHash("sha256").update(relFile).update("\0").update(raw).digest("hex");
+  return crypto
+    .createHash("sha256")
+    .update("v3\0")
+    .update(relFile)
+    .update("\0")
+    .update(raw)
+    .digest("hex");
 }
 
 function rebaseInstrumentedEntry(entry, idState) {
@@ -567,9 +573,13 @@ function resolveDistToSrc(pkgDir, relTarget) {
   const normalized = relTarget.replace(/^\.\//, "");
   // Prefer TypeScript source in src/ when exports points to dist/
   if (normalized.startsWith("dist/")) {
-    const srcRel = "src/" + normalized.slice("dist/".length);
+    const withoutDist = normalized.slice("dist/".length);
+    const srcRel = "src/" + withoutDist;
     const srcResolved = resolveFileWithTsExtensions(path.join(pkgDir, srcRel));
     if (srcResolved) return srcResolved;
+    // Also check root-level source directory (e.g. dist/shared/index.js -> shared/index.ts)
+    const rootResolved = resolveFileWithTsExtensions(path.join(pkgDir, withoutDist));
+    if (rootResolved) return rootResolved;
   }
   const direct = resolveFileWithTsExtensions(path.join(pkgDir, normalized));
   if (direct) return direct;
@@ -1679,6 +1689,148 @@ const FLUENT_COLOR_HELPERS = new Set([
   "opacify",
 ]);
 
+function parseYamlScalar(raw) {
+  const s = raw.trim();
+  if (s === "" || s === "null" || s === "~") return null;
+  if (s === "true") return true;
+  if (s === "false") return false;
+  if (s === "[]") return [];
+  if (s === "{}") return {};
+  if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
+    return s.slice(1, -1);
+  }
+  if (s.startsWith("[") && s.endsWith("]")) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner.split(",").map((part) => parseYamlScalar(part));
+  }
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) return Number(s);
+  return s;
+}
+
+function stripYamlComment(line) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle && line[i - 1] !== "\\") inDouble = !inDouble;
+    else if (ch === "#" && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line.trimEnd();
+}
+
+function parseSimpleYaml(text) {
+  try {
+    const rawLines = String(text ?? "").split(/\r?\n/);
+    const lines = [];
+    for (const raw of rawLines) {
+      const cleaned = stripYamlComment(raw);
+      if (!cleaned.trim() || cleaned.trim() === "---" || cleaned.trim() === "...") continue;
+      const indent = cleaned.length - cleaned.trimStart().length;
+      lines.push({ indent, text: cleaned.trimStart() });
+    }
+    if (lines.length === 0) return {};
+
+    let idx = 0;
+    const parseBlock = (minIndent) => {
+      if (idx >= lines.length || lines[idx].indent < minIndent) return {};
+      const blockIndent = lines[idx].indent;
+      const isSeq = lines[idx].text.startsWith("- ") || lines[idx].text === "-";
+      if (isSeq) {
+        const arr = [];
+        while (idx < lines.length && lines[idx].indent === blockIndent) {
+          const t = lines[idx].text;
+          if (!t.startsWith("- ") && t !== "-") break;
+          const rest = t === "-" ? "" : t.slice(2).trim();
+          idx++;
+          if (!rest) {
+            if (idx < lines.length && lines[idx].indent > blockIndent) {
+              arr.push(parseBlock(blockIndent + 1));
+            } else {
+              arr.push(null);
+            }
+          } else {
+            const colonIdx = rest.indexOf(":");
+            const isInlineMap =
+              colonIdx > 0 &&
+              !rest.startsWith("'") &&
+              !rest.startsWith('"') &&
+              (colonIdx === rest.length - 1 || rest[colonIdx + 1] === " ");
+            if (isInlineMap) {
+              const obj = {};
+              const k = rest.slice(0, colonIdx).trim();
+              const v = rest.slice(colonIdx + 1).trim();
+              if (v === "") {
+                if (idx < lines.length && lines[idx].indent > blockIndent + 2) {
+                  obj[k] = parseBlock(blockIndent + 3);
+                } else {
+                  obj[k] = null;
+                }
+              } else {
+                obj[k] = parseYamlScalar(v);
+              }
+              if (idx < lines.length && lines[idx].indent > blockIndent) {
+                const subIndent = lines[idx].indent;
+                const extra = parseBlock(subIndent);
+                if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+                  Object.assign(obj, extra);
+                }
+              }
+              arr.push(obj);
+            } else {
+              arr.push(parseYamlScalar(rest));
+            }
+          }
+        }
+        return arr;
+      }
+
+      const obj = {};
+      while (idx < lines.length && lines[idx].indent === blockIndent) {
+        const t = lines[idx].text;
+        const colonIdx = t.indexOf(":");
+        if (colonIdx <= 0) {
+          idx++;
+          continue;
+        }
+        const k = t
+          .slice(0, colonIdx)
+          .trim()
+          .replace(/^['"]|['"]$/g, "");
+        const v = t.slice(colonIdx + 1).trim();
+        idx++;
+        if (v === "" || v === "|" || v === ">" || v === "|-" || v === ">-") {
+          if (idx < lines.length && lines[idx].indent > blockIndent) {
+            if (v.startsWith("|") || v.startsWith(">")) {
+              const parts = [];
+              const blockStartIndent = lines[idx].indent;
+              while (idx < lines.length && lines[idx].indent >= blockStartIndent) {
+                parts.push(lines[idx].text);
+                idx++;
+              }
+              obj[k] = parts.join("\n");
+            } else {
+              obj[k] = parseBlock(blockIndent + 1);
+            }
+          } else {
+            obj[k] = null;
+          }
+        } else {
+          obj[k] = parseYamlScalar(v);
+        }
+      }
+      return obj;
+    };
+
+    return parseBlock(0);
+  } catch {
+    return {};
+  }
+}
+
 function createMacroStubObject() {
   const makeStub = (propName = "", depth = 0) => {
     const fn = function () {
@@ -1701,6 +1853,7 @@ function createMacroStubObject() {
         }
         if (prop === Symbol.toPrimitive) return () => "";
         if (prop === Symbol.iterator) return function* () {};
+        if (prop === "toString") return () => "";
         if (
           typeof prop === "string" &&
           Object.prototype.hasOwnProperty.call(UNINSTALLED_TYPE_GUARDS, prop)
@@ -1712,7 +1865,7 @@ function createMacroStubObject() {
           }
           return UNINSTALLED_TYPE_GUARDS[prop];
         }
-        if (prop === "files" || prop === "docs" || prop === "meta" || prop === "toc") return [];
+        if (prop === "files" || prop === "docs" || prop === "toc") return [];
         if (prop === "flatMap" || prop === "map" || prop === "filter") return () => [];
         if (prop === "scan") {
           return (input = "") => ({
@@ -2056,6 +2209,9 @@ export function createWorkspaceModuleLoader({
       const isTs = loader === "ts" || loader === "tsx";
       const isJsx = loader === "tsx" || loader === "jsx";
       let inputCode = code;
+      if (inputCode.startsWith("#!")) {
+        inputCode = inputCode.replace(/^#![^\r\n]*/, "");
+      }
       if (inputCode.includes("import.meta")) {
         const metaUrl = JSON.stringify(pathToFileURL(absFile).href);
         const metaDir = JSON.stringify(path.dirname(absFile));
@@ -2095,6 +2251,17 @@ export function createWorkspaceModuleLoader({
         },
       });
       cjsCode = out.code;
+      // Guard SWC's generated `Object.defineProperty(exports, "...", { get: function() { return X; } })`
+      // getters against circular-dependency TDZ ReferenceErrors during module evaluation.
+      cjsCode = cjsCode.replace(
+        /get:\s*function\(\)\s*\{\s*return\s+([A-Za-z0-9_$]+);\s*\}/g,
+        "get: function() { try { return $1; } catch { return undefined; } }",
+      );
+      // Strip top-level (column-0) `await` statements left in CJS-transpiled ESM files (e.g. `const x = await fn();`)
+      cjsCode = cjsCode.replace(
+        /^((?:const|let|var)\s+[A-Za-z0-9_${},\s]+\s*=\s*)await\s+/gm,
+        "$1",
+      );
       // Make SWC's top-level `const _foo = require("...");` re-export bindings lazy via a Proxy
       // so giant barrel files (e.g. `api/v1/index.ts`) don't eagerly trigger circular-dependency
       // TDZ errors or load 150 unused submodules when only one export is accessed.
@@ -2210,7 +2377,13 @@ export function createWorkspaceModuleLoader({
     let m;
     while ((m = importRe.exec(raw)) !== null) {
       const dep = resolveCached(m[1], dir, root);
-      if (dep && !dep.endsWith(".json") && usesIoBuiltinsTransitive(dep, root, visiting)) {
+      if (
+        dep &&
+        !dep.endsWith(".json") &&
+        !dep.endsWith(".yaml") &&
+        !dep.endsWith(".yml") &&
+        usesIoBuiltinsTransitive(dep, root, visiting)
+      ) {
         transitiveIoCache.set(absFile, true);
         return true;
       }
@@ -2350,7 +2523,6 @@ export function createWorkspaceModuleLoader({
         tagName: String(tag).toUpperCase(),
         nodeName: String(tag).toUpperCase(),
         style: {},
-        dataset: {},
         classList: {
           add() {},
           remove() {},
@@ -2364,6 +2536,15 @@ export function createWorkspaceModuleLoader({
         children,
         childNodes: children,
         parentNode: null,
+        dataset: new Proxy(
+          {},
+          {
+            get(target, key) {
+              if (typeof key !== "string") return undefined;
+              return Object.prototype.hasOwnProperty.call(target, key) ? target[key] : "";
+            },
+          },
+        ),
         setAttribute(k, v) {
           attrs.set(k, String(v));
         },
@@ -2381,6 +2562,11 @@ export function createWorkspaceModuleLoader({
           children.push(c);
           return c;
         },
+        insertAdjacentElement(_pos, c) {
+          return el.appendChild(c);
+        },
+        insertAdjacentHTML() {},
+        insertAdjacentText() {},
         removeChild(c) {
           const i = children.indexOf(c);
           if (i >= 0) children.splice(i, 1);
@@ -2668,6 +2854,16 @@ export function createWorkspaceModuleLoader({
       return parsed;
     }
 
+    if (absFile.endsWith(".yaml") || absFile.endsWith(".yml")) {
+      let parsed = jsonCache.get(absFile);
+      if (parsed === undefined) {
+        parsed = parseSimpleYaml(readSourceCached(absFile));
+        jsonCache.set(absFile, parsed);
+      }
+      sharedRawModules.set(absFile, { exports: parsed });
+      return parsed;
+    }
+
     stats.sharedModuleEvals++;
     const mod = { exports: {} };
     sharedRawModules.set(absFile, mod);
@@ -2907,6 +3103,17 @@ export function createWorkspaceModuleLoader({
         let parsed = jsonCache.get(absFile);
         if (parsed === undefined) {
           parsed = JSON.parse(readSourceCached(absFile));
+          jsonCache.set(absFile, parsed);
+        }
+        sandboxModules.set(absFile, { exports: parsed });
+        loadedFiles.push(path.relative(root, absFile).replaceAll("\\", "/"));
+        return parsed;
+      }
+
+      if (absFile.endsWith(".yaml") || absFile.endsWith(".yml")) {
+        let parsed = jsonCache.get(absFile);
+        if (parsed === undefined) {
+          parsed = parseSimpleYaml(readSourceCached(absFile));
           jsonCache.set(absFile, parsed);
         }
         sandboxModules.set(absFile, { exports: parsed });

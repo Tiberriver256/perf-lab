@@ -1144,6 +1144,7 @@ export async function scanDirectory({
                 bundle,
                 reuseFileBundle: true,
                 fastSweep,
+                allowConstructorFallback: !seedFromTests,
                 external,
                 smallNs: effectiveSmallNs,
                 largeN,

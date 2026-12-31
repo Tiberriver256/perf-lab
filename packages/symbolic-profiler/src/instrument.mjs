@@ -47,9 +47,13 @@ function detectParallelCombinator(expr) {
  */
 export function instrumentSource(sourceText, filename = "target.ts", options = {}) {
   const { transpile = true, idState = null } = options;
+  const cleanSource =
+    typeof sourceText === "string" && sourceText.startsWith("#!")
+      ? sourceText.replace(/^#![^\r\n]*/, "")
+      : sourceText;
   const sf = ts.createSourceFile(
     filename,
-    sourceText,
+    cleanSource,
     ts.ScriptTarget.ES2022,
     true,
     filename.endsWith(".tsx")
@@ -275,6 +279,12 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
       }
 
       if (ts.isAwaitExpression(node)) {
+        const visitedExpr = ts.visitNode(node.expression, visit);
+        // Top-level `await` is invalid inside CJS-transpiled modules; strip the `await` keyword
+        // while keeping the expression evaluation so the module still loads cleanly.
+        if (fnStack.length === 0) {
+          return visitedExpr;
+        }
         const id = ids.nextAwaitId++;
         const fnName = fnStack[fnStack.length - 1] ?? "<top>";
         const combinatorName = detectParallelCombinator(node.expression);
@@ -285,7 +295,6 @@ export function instrumentSource(sourceText, filename = "target.ts", options = {
           isParallelCombinator: combinatorName !== null,
           combinatorName,
         });
-        const visitedExpr = ts.visitNode(node.expression, visit);
         const awaitEnterCall = f.createCallExpression(
           f.createPropertyAccessExpression(f.createIdentifier("__SYM__"), "awaitEnter"),
           undefined,

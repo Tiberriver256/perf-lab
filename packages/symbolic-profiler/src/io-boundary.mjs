@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { EventEmitter } from "node:events";
+import {
+  BlockList as RealBlockList,
+  isIP as realIsIP,
+  isIPv4 as realIsIPv4,
+  isIPv6 as realIsIPv6,
+} from "node:net";
 
 let cachedNodeSqlite = undefined;
 function getRealNodeSqlite() {
@@ -1539,7 +1545,69 @@ export function createIoBoundary(options = {}) {
       }
     : null;
 
+  class SymbolicNetSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.destroyed = false;
+      this.connecting = false;
+      this.remoteAddress = "127.0.0.1";
+      this.remotePort = 80;
+    }
+    connect(_port, _host, cb) {
+      const callback = typeof _host === "function" ? _host : cb;
+      queueMicrotask(() => {
+        this.emit("connect");
+        if (typeof callback === "function") callback();
+      });
+      return this;
+    }
+    write(_data, _enc, cb) {
+      const callback = typeof _enc === "function" ? _enc : cb;
+      if (typeof callback === "function") queueMicrotask(callback);
+      return true;
+    }
+    end(_data, _enc, cb) {
+      const callback = typeof _enc === "function" ? _enc : cb;
+      queueMicrotask(() => {
+        this.emit("end");
+        this.emit("close", false);
+        if (typeof callback === "function") callback();
+      });
+      return this;
+    }
+    destroy() {
+      this.destroyed = true;
+      return this;
+    }
+    setTimeout() {
+      return this;
+    }
+    setNoDelay() {
+      return this;
+    }
+    setKeepAlive() {
+      return this;
+    }
+    unref() {
+      return this;
+    }
+    ref() {
+      return this;
+    }
+  }
+
   const netMock = {
+    BlockList: RealBlockList,
+    isIP: realIsIP,
+    isIPv4: realIsIPv4,
+    isIPv6: realIsIPv6,
+    Socket: SymbolicNetSocket,
+    connect(...args) {
+      return new SymbolicNetSocket().connect(...args);
+    },
+    createConnection(...args) {
+      return new SymbolicNetSocket().connect(...args);
+    },
     createServer() {
       const server = new EventEmitter();
       let boundPort = 3000;
@@ -1570,7 +1638,24 @@ export function createIoBoundary(options = {}) {
     },
   };
 
+  class SymbolicHttpAgent {
+    constructor(options = {}) {
+      this.options = options;
+      this.keepAlive = Boolean(options?.keepAlive);
+      this.maxSockets = options?.maxSockets ?? Infinity;
+      this.sockets = {};
+      this.freeSockets = {};
+      this.requests = {};
+    }
+    destroy() {}
+    getName() {
+      return "localhost:80:";
+    }
+  }
+
   const httpMock = {
+    Agent: SymbolicHttpAgent,
+    globalAgent: new SymbolicHttpAgent(),
     createServer: netMock.createServer,
     Server: class SymbolicHttpServer {
       constructor() {
