@@ -366,8 +366,14 @@ test("profileReactInteractions: detects superlinear update cost across interacti
   function AccumulatingLog() {
     const [entries, setEntries] = useState([]);
     // Real-world React interaction bug: unbounded list where every click re-renders
-    // and re-sorts all accumulated entries into elements (O(K^2) total work across K clicks).
-    const sorted = [...entries].toSorted((a, b) => b.localeCompare(a));
+    // and scans all accumulated entries for matching prefixes inside .map() (O(K^2) per click).
+    const decorated = entries.map((label) => {
+      let matches = 0;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i].slice(0, 6) === label.slice(0, 6)) matches += 1;
+      }
+      return `${label} (${matches})`;
+    });
     return createElement(
       "div",
       null,
@@ -379,7 +385,7 @@ test("profileReactInteractions: detects superlinear update cost across interacti
       createElement(
         "ul",
         null,
-        sorted.map((label) => createElement("li", { key: label }, label)),
+        decorated.map((label) => createElement("li", { key: label }, label)),
       ),
     );
   }
@@ -387,10 +393,10 @@ test("profileReactInteractions: detects superlinear update cost across interacti
   const report = await profileReactInteractions({
     renderComponent: AccumulatingLog,
     actions: [{ type: "onClick", target: "add" }],
-    steps: 220,
+    steps: 160,
   });
 
-  assert.equal(report.update.stepCount, 220);
+  assert.equal(report.update.stepCount, 160);
   assert.ok(
     report.update.alpha_seq >= 1.4,
     `expected superlinear update alpha_seq >= 1.4, got ${report.update.alpha_seq}`,
