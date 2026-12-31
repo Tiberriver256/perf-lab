@@ -20,9 +20,9 @@ from perf_lab_python.rule_catalog import ALL_RULES, AST_TOOL, BYTECODE_TOOL, RUL
 
 class TestArchitecture(unittest.TestCase):
     def test_rule_catalog_counts_and_uniqueness(self) -> None:
-        self.assertEqual(len(ALL_RULES), 110)
-        self.assertEqual(len(RULES_BY_ID), 110)
-        self.assertEqual(sum(1 for r in ALL_RULES if r.tool == AST_TOOL), 88)
+        self.assertEqual(len(ALL_RULES), 116)
+        self.assertEqual(len(RULES_BY_ID), 116)
+        self.assertEqual(sum(1 for r in ALL_RULES if r.tool == AST_TOOL), 94)
         self.assertEqual(sum(1 for r in ALL_RULES if r.tool == BYTECODE_TOOL), 20)
         self.assertEqual(sum(1 for r in ALL_RULES if r.tool == SYMBOLIC_TOOL), 2)
 
@@ -68,7 +68,7 @@ def sample(items):
             check=True,
         )
         rules = json.loads(res.stdout)
-        self.assertEqual(len(rules), 110)
+        self.assertEqual(len(rules), 116)
 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "app.py"

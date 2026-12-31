@@ -105,6 +105,13 @@ ALL_RULES: tuple[RuleDescriptor, ...] = (
     RuleDescriptor("py-redundant-list-around-generator-in-for", AST_TOOL, "allocations", "medium", "Wrapping lazy iterator (rglob/glob/map/filter/zip) in list(...) inside a for header materializes needlessly"),
     RuleDescriptor("py-path-resolve-in-walk-loop", AST_TOOL, "io", "medium", "Calling path.resolve() on every entry inside rglob/glob/iterdir issues O(depth) lstat syscalls per file"),
     RuleDescriptor("py-list-concat-in-for-iter", AST_TOOL, "collections", "medium", "Concatenating sequences (a + b) inside a nested for header copies a temporary list per outer iteration; use itertools.chain"),
+    # Waves 7-9 Deep Flywheel AST rules (6) — AIOHTTP, HTTPX, FastAPI, Pydantic, SQLAlchemy, Django
+    RuleDescriptor("py-membership-on-listcomp", AST_TOOL, "allocations", "high", "Membership test 'x in [...]' over a list comprehension allocates the entire list and defeats short-circuiting; use any()"),
+    RuleDescriptor("py-nested-def-in-loop", AST_TOOL, "allocations", "high", "Defining nested 'def helper(...)' inside a loop allocates a fresh function/closure object every iteration"),
+    RuleDescriptor("py-re-call-in-comprehension", AST_TOOL, "regex", "high", "Uncompiled re.sub/match/search inside a comprehension repeats regex lookup per element; hoist re.compile()"),
+    RuleDescriptor("py-bfs-visited-list-append", AST_TOOL, "algorithms", "critical", "Graph/BFS 'visited'/'seen' tracker declared as a list with 'in' + '.append()' causes O(N^2) traversal; use a set"),
+    RuleDescriptor("py-loop-invariant-str-case-in-compare", AST_TOOL, "strings", "medium", "Calling .lower()/.upper()/.casefold() on an outer invariant string inside a loop comparison allocates per iteration"),
+    RuleDescriptor("py-regex-compile-dynamic-in-loop", AST_TOOL, "regex", "high", "Calling re.compile(<dynamic>) inside a loop repeatedly parses regexes; pre-compile or lru_cache"),
     # CPython Bytecode CFG Natural-Loop rules (20)
     RuleDescriptor("pybc-closure-or-func-alloc-in-loop", BYTECODE_TOOL, "bytecode", "high", "CPython MAKE_FUNCTION inside a natural loop allocates a function/closure object per iteration"),
     RuleDescriptor("pybc-class-def-in-loop", BYTECODE_TOOL, "bytecode", "critical", "CPython LOAD_BUILD_CLASS inside a natural loop dynamically creates a class per iteration"),

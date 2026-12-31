@@ -34,8 +34,10 @@ def _dedupe_findings(findings: list[Finding]) -> list[Finding]:
 def _canonical_bucket(rule: str) -> str:
     if rule in {"py-string-concat-in-loop", "pybc-string-concat-in-loop"}:
         return "string-concat-in-loop"
-    if rule in {"py-regex-compile-in-loop", "pybc-regex-compile-in-loop"}:
+    if rule in {"py-regex-compile-in-loop", "py-regex-compile-dynamic-in-loop", "py-re-call-in-comprehension", "pybc-regex-compile-in-loop"}:
         return "regex-in-loop"
+    if rule in {"py-nested-def-in-loop", "pybc-closure-or-func-alloc-in-loop"}:
+        return "closure-in-loop"
     if rule in {"py-global-import-in-loop", "pybc-import-in-loop"}:
         return "import-in-loop"
     if rule in {"py-deepcopy-in-loop", "pybc-deepcopy-in-loop"}:

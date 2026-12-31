@@ -635,6 +635,62 @@ def good_waves4_6(text: str, reload_dir: Path, a: list[int], b: list[int]):
         good_rules = {f.rule for f in analyze_source(good, "good_w46.py")}
         self.assertEqual(good_rules & (expected | {"py-re-catastrophic-backtracking"}), set())
 
+    def test_waves7_9_rules_detect_and_clean(self) -> None:
+        bad = """
+import re
+
+def bad_waves7_9(items: list[tuple[str, str]], patterns: list[str], target: str):
+    has_key = target in [k for k, _ in items]
+    cleaned = [re.sub(r"\\d+", "", k) for k, _ in items]
+    visited: list[str] = []
+    for k, v in items:
+        def helper():
+            return len(v)
+        if k in visited:
+            continue
+        visited.append(k)
+        if k == target.lower():
+            _ = helper()
+    for pat in patterns:
+        _ = re.compile(pat)
+    return has_key, cleaned
+"""
+        rules = {f.rule for f in analyze_source(bad, "bad_w79.py")}
+        expected = {
+            "py-membership-on-listcomp",
+            "py-nested-def-in-loop",
+            "py-re-call-in-comprehension",
+            "py-bfs-visited-list-append",
+            "py-loop-invariant-str-case-in-compare",
+            "py-regex-compile-dynamic-in-loop",
+        }
+        for rid in expected:
+            self.assertIn(rid, rules, f"Missing Waves 7-9 rule: {rid}")
+
+        good = """
+import re
+
+DIGITS_RE = re.compile(r"\\d+")
+
+def _helper(v: str) -> int:
+    return len(v)
+
+def good_waves7_9(items: list[tuple[str, str]], target: str):
+    has_key = any(k == target for k, _ in items)
+    cleaned = [DIGITS_RE.sub("", k) for k, _ in items]
+    visited: set[str] = set()
+    target_low = target.lower()
+    for k, v in items:
+        if k in visited:
+            continue
+        visited.add(k)
+        if k == target_low:
+            _ = _helper(v)
+    return has_key, cleaned
+"""
+        good_rules = {f.rule for f in analyze_source(good, "good_w79.py")}
+        self.assertEqual(good_rules & expected, set())
+
 
 if __name__ == "__main__":
     unittest.main()
