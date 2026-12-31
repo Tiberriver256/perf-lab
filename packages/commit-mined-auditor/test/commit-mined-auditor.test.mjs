@@ -1759,3 +1759,169 @@ export function createCachedPlugin() {
     },
   );
 });
+
+test("Rules 76-80: backstage-mined interval leaks, Knex N+1, single-read tx, and late SSE close listener", () => {
+  withTempRepo(
+    {
+      "backstage-bad.ts": `
+export async function buildDocsBad(runBuild: () => Promise<boolean>, log: (msg: string) => void) {
+  const interval = setInterval(() => {
+    log("still building...");
+  }, 10000);
+  const updated = await runBuild();
+  clearInterval(interval);
+  return updated;
+}
+
+export function waitForBad(fn: () => boolean, maxTicks: number) {
+  return new Promise<void>((resolve, reject) => {
+    let count = 0;
+    const handle = setInterval(() => {
+      if (count++ > maxTicks) {
+        reject(new Error("Timed out"));
+        return;
+      }
+      if (fn()) {
+        clearInterval(handle);
+        resolve();
+      }
+    }, 100);
+  });
+}
+
+export async function updateChildrenBad(tx: any, items: { ref: string; hash: string }[]) {
+  for (const item of items) {
+    await tx("refresh_state")
+      .where("entity_ref", item.ref)
+      .update({ unprocessed_hash: item.hash });
+  }
+}
+
+export async function listParentsBad(db: any, refs: string[]) {
+  return await db.transaction(async (tx: any) => {
+    return tx("refresh_state_references")
+      .whereIn("target_entity_ref", refs)
+      .select();
+  });
+}
+
+export function registerEventsRouteBad(router: any, authorize: (req: any) => Promise<void>, observe: () => { unsubscribe(): void }) {
+  router.get("/events", async (req: any, res: any) => {
+    await authorize(req);
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const sub = observe();
+    req.on("close", () => {
+      sub.unsubscribe();
+    });
+  });
+}
+`,
+      "backstage-good.ts": `
+export async function buildDocsGood(runBuild: () => Promise<boolean>, log: (msg: string) => void) {
+  const interval = setInterval(() => {
+    log("still building...");
+  }, 10000);
+  try {
+    return await runBuild();
+  } finally {
+    clearInterval(interval);
+  }
+}
+
+export function waitForGood(fn: () => boolean, maxTicks: number) {
+  return new Promise<void>((resolve, reject) => {
+    let count = 0;
+    const handle = setInterval(() => {
+      if (count++ > maxTicks) {
+        clearInterval(handle);
+        reject(new Error("Timed out"));
+        return;
+      }
+      if (fn()) {
+        clearInterval(handle);
+        resolve();
+      }
+    }, 100);
+  });
+}
+
+export function waitForGoodHelper(popup: { closed: boolean }) {
+  return new Promise<void>((_resolve, reject) => {
+    const intervalId = setInterval(() => {
+      if (popup.closed) {
+        reject(new Error("Popup closed"));
+        done();
+      }
+    }, 100);
+    function done() {
+      clearInterval(intervalId);
+    }
+  });
+}
+
+export async function startDiagnosticsGood(startWorker: () => Promise<void>) {
+  const summaryTimer = setInterval(() => {}, 5000);
+  await startWorker();
+  return {
+    stop() {
+      clearInterval(summaryTimer);
+    },
+  };
+}
+
+export async function updateChildrenGood(tx: any, chunks: string[][]) {
+  for (const chunk of chunks) {
+    await tx("refresh_state").whereIn("entity_ref", chunk).select();
+  }
+}
+
+export async function listParentsGood(db: any, refs: string[]) {
+  return await db("refresh_state_references")
+    .whereIn("target_entity_ref", refs)
+    .select();
+}
+
+export async function lockAndReadGood(db: any, refs: string[]) {
+  return await db.transaction(async (tx: any) => {
+    return tx("refresh_state_references")
+      .whereIn("target_entity_ref", refs)
+      .select()
+      .forUpdate();
+  });
+}
+
+export function registerEventsRouteGood(router: any, authorize: (req: any) => Promise<void>, observe: () => { unsubscribe(): void }) {
+  router.get("/events", async (req: any, res: any) => {
+    let closed = false;
+    req.on("close", () => {
+      closed = true;
+    });
+    await authorize(req);
+    if (closed || req.destroyed || res.writableEnded) return;
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const sub = observe();
+    req.on("close", () => {
+      sub.unsubscribe();
+    });
+  });
+}
+`,
+    },
+    (dir) => {
+      const res = analyzeCommitMinedPatterns({ rootDir: dir });
+      const badFindings = res.findings.filter((f) => f.file.endsWith("backstage-bad.ts"));
+      const goodFindings = res.findings.filter((f) => f.file.endsWith("backstage-good.ts"));
+      const rules = new Set(badFindings.map((f) => f.rule));
+      assert.equal(rules.has("setinterval-cleared-outside-finally"), true);
+      assert.equal(rules.has("promise-interval-leak-on-settle"), true);
+      assert.equal(rules.has("knex-n-plus-one-in-loop"), true);
+      assert.equal(rules.has("knex-single-read-transaction"), true);
+      assert.equal(rules.has("sse-close-listener-after-await"), true);
+      assert.equal(
+        goodFindings.length,
+        0,
+        `Expected 0 findings on fixed code, got: ${JSON.stringify(goodFindings)}`,
+      );
+    },
+  );
+});

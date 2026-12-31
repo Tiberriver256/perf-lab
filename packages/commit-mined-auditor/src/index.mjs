@@ -5480,6 +5480,663 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     scanUnmountedCreateRoot(sf, false);
   }
 
+  // -------------------------------------------------------------------------
+  // Rule 76: setinterval-cleared-outside-finally (backstage/backstage #37716 4018b1ed19)
+  // Flags `const id = setInterval(...); await ...; clearInterval(id);` in the
+  // same block without a `try { ... } finally { clearInterval(id); }` guard,
+  // which leaks the interval permanently whenever the awaited call rejects.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("setInterval") &&
+    sourceText.includes("clearInterval") &&
+    sourceText.includes("await")
+  ) {
+    const containsAwaitSameFn = (node) => {
+      let found = false;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (ts.isAwaitExpression(n)) {
+          found = true;
+          return;
+        }
+        if (
+          ts.isFunctionDeclaration(n) ||
+          ts.isFunctionExpression(n) ||
+          ts.isArrowFunction(n) ||
+          ts.isMethodDeclaration(n)
+        ) {
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(node);
+      return found;
+    };
+    const containsClearInterval = (node, idName) => {
+      let found = false;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (
+          ts.isFunctionDeclaration(n) ||
+          ts.isFunctionExpression(n) ||
+          ts.isArrowFunction(n) ||
+          ts.isMethodDeclaration(n)
+        ) {
+          return;
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ((ts.isIdentifier(n.expression) && n.expression.text === "clearInterval") ||
+            (ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "clearInterval")) &&
+          n.arguments.length >= 1 &&
+          ts.isIdentifier(n.arguments[0]) &&
+          n.arguments[0].text === idName
+        ) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(node);
+      return found;
+    };
+    const extractSetIntervalVar = (stmt) => {
+      if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (
+            ts.isIdentifier(decl.name) &&
+            decl.initializer &&
+            ts.isCallExpression(decl.initializer) &&
+            ((ts.isIdentifier(decl.initializer.expression) &&
+              decl.initializer.expression.text === "setInterval") ||
+              (ts.isPropertyAccessExpression(decl.initializer.expression) &&
+                decl.initializer.expression.name.text === "setInterval"))
+          ) {
+            return { name: decl.name.text, node: decl.initializer };
+          }
+        }
+      }
+      return null;
+    };
+    const scanIntervalBlocks = (n, outerFinallyCleared) => {
+      if (!n) return;
+      if (ts.isTryStatement(n) && n.finallyBlock) {
+        const nextCleared = new Set(outerFinallyCleared);
+        const collectClears = (c) => {
+          if (!c) return;
+          if (
+            ts.isCallExpression(c) &&
+            ((ts.isIdentifier(c.expression) && c.expression.text === "clearInterval") ||
+              (ts.isPropertyAccessExpression(c.expression) &&
+                c.expression.name.text === "clearInterval")) &&
+            c.arguments.length >= 1 &&
+            ts.isIdentifier(c.arguments[0])
+          ) {
+            nextCleared.add(c.arguments[0].text);
+          }
+          ts.forEachChild(c, collectClears);
+        };
+        collectClears(n.finallyBlock);
+        scanIntervalBlocks(n.tryBlock, nextCleared);
+        if (n.catchClause) scanIntervalBlocks(n.catchClause, outerFinallyCleared);
+        scanIntervalBlocks(n.finallyBlock, outerFinallyCleared);
+        return;
+      }
+      if (ts.isBlock(n)) {
+        const stmts = n.statements;
+        for (let i = 0; i < stmts.length; i++) {
+          const info = extractSetIntervalVar(stmts[i]);
+          if (!info || outerFinallyCleared.has(info.name)) continue;
+          let sawUnprotectedAwait = false;
+          for (let j = i + 1; j < stmts.length; j++) {
+            const s = stmts[j];
+            if (containsClearInterval(s, info.name)) {
+              // If clearInterval is in a try..finally statement's finallyBlock, it's safe.
+              if (
+                ts.isTryStatement(s) &&
+                s.finallyBlock &&
+                containsClearInterval(s.finallyBlock, info.name)
+              ) {
+                break;
+              }
+              if (sawUnprotectedAwait) {
+                push(
+                  "setinterval-cleared-outside-finally",
+                  "high",
+                  s,
+                  `\`clearInterval(${info.name})\` runs after an \`await\` without a \`try { ... } finally { clearInterval(${info.name}); }\` guard; if the awaited operation throws or rejects, the interval leaks forever.`,
+                  `Wrap the awaited work in \`try { ... } finally { clearInterval(${info.name}); }\` so the timer is always stopped on both success and failure.`,
+                );
+              }
+              break;
+            }
+            if (ts.isTryStatement(s)) {
+              const safeCatch = s.catchClause && containsClearInterval(s.catchClause, info.name);
+              const safeFinally =
+                s.finallyBlock && containsClearInterval(s.finallyBlock, info.name);
+              if (!safeCatch && !safeFinally && containsAwaitSameFn(s)) {
+                sawUnprotectedAwait = true;
+              }
+            } else if (containsAwaitSameFn(s)) {
+              sawUnprotectedAwait = true;
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => scanIntervalBlocks(c, outerFinallyCleared));
+    };
+    scanIntervalBlocks(sf, new Set());
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 77: promise-interval-leak-on-settle (backstage/backstage #37961 673fd0e61e)
+  // Flags `new Promise((resolve, reject) => { const h = setInterval(() => { ... resolve/reject() }) })`
+  // where a branch inside the interval callback settles the Promise without
+  // calling `clearInterval(h)`, leaving the timer running after settlement.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("new Promise") && sourceText.includes("setInterval")) {
+    const blockClearsInterval = (node, idName) => {
+      let found = false;
+      const walk = (n) => {
+        if (!n || found) return;
+        if (
+          ts.isCallExpression(n) &&
+          ((ts.isIdentifier(n.expression) && n.expression.text === "clearInterval") ||
+            (ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "clearInterval")) &&
+          n.arguments.length >= 1 &&
+          ts.isIdentifier(n.arguments[0]) &&
+          n.arguments[0].text === idName
+        ) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, walk);
+      };
+      walk(node);
+      return found;
+    };
+    const scanPromiseIntervals = (n) => {
+      if (!n) return;
+      if (
+        ts.isNewExpression(n) &&
+        ts.isIdentifier(n.expression) &&
+        n.expression.text === "Promise" &&
+        n.arguments &&
+        n.arguments.length >= 1
+      ) {
+        const exec = n.arguments[0];
+        if (
+          (ts.isArrowFunction(exec) || ts.isFunctionExpression(exec)) &&
+          exec.parameters.length >= 1 &&
+          ts.isBlock(exec.body)
+        ) {
+          const settleNames = new Set();
+          for (const p of exec.parameters.slice(0, 2)) {
+            if (ts.isIdentifier(p.name)) settleNames.add(p.name.text);
+          }
+          if (settleNames.size > 0) {
+            for (const stmt of exec.body.statements) {
+              if (!ts.isVariableStatement(stmt)) continue;
+              for (const decl of stmt.declarationList.declarations) {
+                if (
+                  !ts.isIdentifier(decl.name) ||
+                  !decl.initializer ||
+                  !ts.isCallExpression(decl.initializer)
+                ) {
+                  continue;
+                }
+                const init = decl.initializer;
+                const isSetInterval =
+                  (ts.isIdentifier(init.expression) && init.expression.text === "setInterval") ||
+                  (ts.isPropertyAccessExpression(init.expression) &&
+                    init.expression.name.text === "setInterval");
+                if (!isSetInterval || init.arguments.length < 1) continue;
+                const cb = init.arguments[0];
+                if (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb)) continue;
+                const handleName = decl.name.text;
+                // Collect local helper functions in the Promise executor that clear `handleName`
+                const clearHelperNames = new Set();
+                for (const s2 of exec.body.statements) {
+                  if (
+                    ts.isFunctionDeclaration(s2) &&
+                    s2.name &&
+                    s2.body &&
+                    blockClearsInterval(s2.body, handleName)
+                  ) {
+                    clearHelperNames.add(s2.name.text);
+                  } else if (ts.isVariableStatement(s2)) {
+                    for (const d2 of s2.declarationList.declarations) {
+                      if (
+                        ts.isIdentifier(d2.name) &&
+                        d2.initializer &&
+                        (ts.isArrowFunction(d2.initializer) ||
+                          ts.isFunctionExpression(d2.initializer)) &&
+                        blockClearsInterval(d2.initializer.body, handleName)
+                      ) {
+                        clearHelperNames.add(d2.name.text);
+                      }
+                    }
+                  }
+                }
+                const blockClearsOrCallsHelper = (node) => {
+                  if (blockClearsInterval(node, handleName)) return true;
+                  if (clearHelperNames.size === 0) return false;
+                  let hit = false;
+                  const walkH = (h) => {
+                    if (!h || hit) return;
+                    if (
+                      ts.isCallExpression(h) &&
+                      ts.isIdentifier(h.expression) &&
+                      clearHelperNames.has(h.expression.text)
+                    ) {
+                      hit = true;
+                      return;
+                    }
+                    ts.forEachChild(h, walkH);
+                  };
+                  walkH(node);
+                  return hit;
+                };
+                // Check every direct settle call inside `cb`
+                const checkSettles = (cur, enclosingBlockHasClear) => {
+                  if (!cur) return;
+                  if (
+                    cur !== cb &&
+                    (ts.isFunctionDeclaration(cur) ||
+                      ts.isFunctionExpression(cur) ||
+                      ts.isArrowFunction(cur))
+                  ) {
+                    return;
+                  }
+                  if (
+                    ts.isTryStatement(cur) &&
+                    cur.finallyBlock &&
+                    blockClearsOrCallsHelper(cur.finallyBlock)
+                  ) {
+                    return;
+                  }
+                  if (ts.isBlock(cur)) {
+                    const directClear = cur.statements.some((s) => {
+                      if (ts.isIfStatement(s) || ts.isSwitchStatement(s)) return false;
+                      return blockClearsOrCallsHelper(s);
+                    });
+                    const hasClear = enclosingBlockHasClear || directClear;
+                    for (const s of cur.statements) {
+                      checkSettles(s, hasClear);
+                    }
+                    return;
+                  }
+                  if (
+                    ts.isCallExpression(cur) &&
+                    ts.isIdentifier(cur.expression) &&
+                    settleNames.has(cur.expression.text) &&
+                    !enclosingBlockHasClear
+                  ) {
+                    push(
+                      "promise-interval-leak-on-settle",
+                      "high",
+                      cur,
+                      `\`${cur.expression.text}(...)\` settles the Promise inside \`setInterval\` without calling \`clearInterval(${handleName})\`, leaving the polling timer alive after settlement.`,
+                      `Call \`clearInterval(${handleName})\` before \`${cur.expression.text}(...)\` (or in a shared settle helper).`,
+                    );
+                  }
+                  ts.forEachChild(cur, (c) => checkSettles(c, enclosingBlockHasClear));
+                };
+                checkSettles(cb.body, false);
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, scanPromiseIntervals);
+    };
+    scanPromiseIntervals(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 78: knex-n-plus-one-in-loop (backstage/backstage #38008 5efe8fe730)
+  // Flags awaiting a single-row Knex table query (`db('table').where(...).update(...)`)
+  // inside a non-batched loop, which causes N sequential DB round trips instead
+  // of a batched `whereIn` / `updateFrom` / `batchInsert` query.
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("await") &&
+    !/(?:^|\/)migrations?\//i.test(relPath) &&
+    /\b(?:knex|db|tx|trx|database|client)\s*(?:<[^>]+>)?\s*\(\s*['"`][a-z_][a-z0-9_]*['"`]\s*\)/i.test(
+      sourceText,
+    )
+  ) {
+    const KNEX_RECEIVER_RE =
+      /^(?:knex|db|tx|trx|database|client|#?db|#?knex|#?client|#?database)$/i;
+    const KNEX_QUERY_METHODS = new Set([
+      "select",
+      "first",
+      "where",
+      "andWhere",
+      "update",
+      "insert",
+      "del",
+      "delete",
+      "count",
+      "increment",
+      "decrement",
+    ]);
+    const KNEX_BATCH_OR_PAGE_METHODS = new Set([
+      "whereIn",
+      "whereNotIn",
+      "updateFrom",
+      "batchInsert",
+      "onConflict",
+      "offset",
+    ]);
+    const CHUNK_ITER_RE =
+      /\b(?:chunk|chunks|batch|batches|page|pages|slice|slices|table|tables)\b/i;
+    const RETRY_VAR_RE = /^(?:attempt|attempts|retry|retries|tries|tryCount)$/i;
+
+    const extractKnexChain = (expr) => {
+      const methods = [];
+      let cur = expr;
+      while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+        methods.push(cur.expression.name.text);
+        cur = cur.expression.expression;
+      }
+      if (!ts.isCallExpression(cur) || cur.arguments.length < 1) return null;
+      const firstArg = cur.arguments[0];
+      if (!ts.isStringLiteral(firstArg) && !ts.isNoSubstitutionTemplateLiteral(firstArg)) {
+        return null;
+      }
+      let receiverOk = false;
+      if (ts.isIdentifier(cur.expression) && KNEX_RECEIVER_RE.test(cur.expression.text)) {
+        receiverOk = true;
+      } else if (
+        ts.isPropertyAccessExpression(cur.expression) &&
+        KNEX_RECEIVER_RE.test(cur.expression.name.text)
+      ) {
+        receiverOk = true;
+      }
+      if (!receiverOk) return null;
+      return { table: firstArg.text, methods };
+    };
+
+    const isChunkOrRetryLoop = (loopNode) => {
+      if (ts.isForOfStatement(loopNode) || ts.isForInStatement(loopNode)) {
+        const exprText = loopNode.expression.getText(sf);
+        const initText = loopNode.initializer.getText(sf);
+        if (CHUNK_ITER_RE.test(exprText) || CHUNK_ITER_RE.test(initText)) return true;
+      }
+      if (ts.isForStatement(loopNode)) {
+        const initText = loopNode.initializer?.getText(sf) ?? "";
+        const incText = loopNode.incrementor?.getText(sf) ?? "";
+        if (/\+=/.test(incText) || CHUNK_ITER_RE.test(initText)) return true;
+        if (
+          loopNode.initializer &&
+          ts.isVariableDeclarationList(loopNode.initializer) &&
+          loopNode.initializer.declarations.some(
+            (d) => ts.isIdentifier(d.name) && RETRY_VAR_RE.test(d.name.text),
+          )
+        ) {
+          return true;
+        }
+      }
+      // Skip `while (true)` pagination/drain loops (they usually break on empty batch)
+      if (ts.isWhileStatement(loopNode) || ts.isDoStatement(loopNode)) {
+        return true;
+      }
+      return false;
+    };
+
+    const scanKnexLoops = (n, inItemLoop) => {
+      if (!n) return;
+      if (
+        ts.isFunctionDeclaration(n) ||
+        ts.isFunctionExpression(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isMethodDeclaration(n)
+      ) {
+        ts.forEachChild(n, (c) => scanKnexLoops(c, false));
+        return;
+      }
+      if (
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n)
+      ) {
+        const nextInLoop = !isChunkOrRetryLoop(n);
+        scanKnexLoops(n.statement, nextInLoop);
+        return;
+      }
+      if (inItemLoop && ts.isAwaitExpression(n)) {
+        const chain = extractKnexChain(n.expression);
+        if (
+          chain &&
+          chain.methods.some((m) => KNEX_QUERY_METHODS.has(m)) &&
+          !chain.methods.some((m) => KNEX_BATCH_OR_PAGE_METHODS.has(m))
+        ) {
+          push(
+            "knex-n-plus-one-in-loop",
+            "high",
+            n,
+            `Awaiting Knex query on table \`${chain.table}\` inside a loop executes N sequential database round trips.`,
+            `Batch the query outside the loop using \`.whereIn(...)\`, \`knex.batchInsert(...)\`, or PostgreSQL \`unnest\` / \`.updateFrom(...)\` over chunked arrays.`,
+          );
+          return;
+        }
+      }
+      ts.forEachChild(n, (c) => scanKnexLoops(c, inItemLoop));
+    };
+    scanKnexLoops(sf, false);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 79: knex-single-read-transaction (backstage/backstage 83b1f851d6)
+  // Flags `db.transaction(async tx => tx('table').select(...))` wrapping a
+  // single read-only Knex SELECT query with no writes, no row locks, and no
+  // other uses of `tx`, adding unnecessary BEGIN/COMMIT round trips.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes(".transaction(")) {
+    const KNEX_READ_METHODS = new Set([
+      "select",
+      "first",
+      "count",
+      "pluck",
+      "max",
+      "min",
+      "sum",
+      "avg",
+    ]);
+    const KNEX_WRITE_OR_LOCK_METHODS = new Set([
+      "insert",
+      "update",
+      "del",
+      "delete",
+      "truncate",
+      "forUpdate",
+      "forShare",
+      "forNoKeyUpdate",
+      "forKeyShare",
+      "skipLocked",
+      "noWait",
+      "raw",
+      "increment",
+      "decrement",
+      "onConflict",
+      "merge",
+      "ignore",
+      "updateFrom",
+      "returning",
+      "modify",
+      "transacting",
+    ]);
+
+    const scanSingleReadTx = (n) => {
+      if (!n) return;
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        n.expression.name.text === "transaction" &&
+        n.arguments.length >= 1
+      ) {
+        const cb = n.arguments[0];
+        if (
+          (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) &&
+          cb.parameters.length >= 1 &&
+          ts.isIdentifier(cb.parameters[0].name)
+        ) {
+          const txName = cb.parameters[0].name.text;
+          let txRefs = 0;
+          let hasLoop = false;
+          let singleQueryRoot = null;
+          const walkBody = (cur) => {
+            if (!cur) return;
+            if (
+              ts.isForStatement(cur) ||
+              ts.isForOfStatement(cur) ||
+              ts.isForInStatement(cur) ||
+              ts.isWhileStatement(cur) ||
+              ts.isDoStatement(cur)
+            ) {
+              hasLoop = true;
+            }
+            if (ts.isIdentifier(cur) && cur.text === txName) {
+              // Ignore property name in `obj.tx`
+              if (!(ts.isPropertyAccessExpression(cur.parent) && cur.parent.name === cur)) {
+                txRefs++;
+                if (
+                  ts.isCallExpression(cur.parent) &&
+                  cur.parent.expression === cur &&
+                  cur.parent.arguments.length >= 1 &&
+                  (ts.isStringLiteral(cur.parent.arguments[0]) ||
+                    ts.isNoSubstitutionTemplateLiteral(cur.parent.arguments[0]))
+                ) {
+                  singleQueryRoot = cur.parent;
+                }
+              }
+            }
+            ts.forEachChild(cur, walkBody);
+          };
+          walkBody(cb.body);
+          if (!hasLoop && txRefs === 1 && singleQueryRoot) {
+            const methods = [];
+            let cur = singleQueryRoot;
+            while (
+              cur.parent &&
+              ts.isPropertyAccessExpression(cur.parent) &&
+              cur.parent.expression === cur &&
+              cur.parent.parent &&
+              ts.isCallExpression(cur.parent.parent) &&
+              cur.parent.parent.expression === cur.parent
+            ) {
+              methods.push(cur.parent.name.text);
+              cur = cur.parent.parent;
+            }
+            if (
+              methods.some((m) => KNEX_READ_METHODS.has(m)) &&
+              !methods.some((m) => KNEX_WRITE_OR_LOCK_METHODS.has(m))
+            ) {
+              push(
+                "knex-single-read-transaction",
+                "medium",
+                n,
+                `\`transaction(...)\` wraps a single read-only Knex query on \`${singleQueryRoot.arguments[0].text}\` with no writes or row locks, adding unnecessary BEGIN/COMMIT round trips.`,
+                "Query the Knex database instance directly without opening a transaction.",
+              );
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, scanSingleReadTx);
+    };
+    scanSingleReadTx(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 80: sse-close-listener-after-await (backstage/backstage #37125 c85c174e33)
+  // Flags async HTTP route handlers `(req, res) => { await ...; req.on('close', cleanup); }`
+  // that register their `'close'` cleanup listener only after awaiting async work
+  // without checking `req.destroyed`/`res.destroyed`/`res.writableEnded`/`req.aborted`,
+  // leaking subscriptions/timers if the client disconnects during the await.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("await") && /\.(?:on|once)\s*\(\s*['"]close['"]/.test(sourceText)) {
+    const CLEANUP_RE =
+      /\b(?:unsubscribe|clearInterval|clearTimeout|destroy|close|abort|off|removeListener|end|stop)\b/;
+    const DISCONNECT_CHECK_RE =
+      /\b(?:req|request|res|response)\.(?:destroyed|writableEnded|closed|aborted)\b|\bsocket\??\.destroyed\b/;
+
+    const isHttpHandler = (fn) => {
+      if (!fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return false;
+      if (fn.parameters.length < 2) return false;
+      const p0 = ts.isIdentifier(fn.parameters[0].name) ? fn.parameters[0].name.text : "";
+      const p1 = ts.isIdentifier(fn.parameters[1].name) ? fn.parameters[1].name.text : "";
+      return /^(?:req|request)$/i.test(p0) && /^(?:res|response)$/i.test(p1);
+    };
+
+    const scanSseCloseListeners = (n) => {
+      if (!n) return;
+      if (
+        (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n)) &&
+        isHttpHandler(n) &&
+        n.body &&
+        ts.isBlock(n.body)
+      ) {
+        const p0 = n.parameters[0].name.text;
+        const p1 = n.parameters[1].name.text;
+        const bodyText = n.body.getText(sf);
+        if (!DISCONNECT_CHECK_RE.test(bodyText)) {
+          let firstAwaitPos = Infinity;
+          let firstClosePos = Infinity;
+          let firstCleanupCloseNode = null;
+          const walkHandler = (cur) => {
+            if (!cur) return;
+            if (
+              cur !== n &&
+              (ts.isFunctionDeclaration(cur) ||
+                ts.isFunctionExpression(cur) ||
+                ts.isArrowFunction(cur))
+            ) {
+              return;
+            }
+            if (ts.isAwaitExpression(cur)) {
+              if (cur.getStart(sf) < firstAwaitPos) firstAwaitPos = cur.getStart(sf);
+            }
+            if (
+              ts.isCallExpression(cur) &&
+              ts.isPropertyAccessExpression(cur.expression) &&
+              (cur.expression.name.text === "on" || cur.expression.name.text === "once") &&
+              ts.isIdentifier(cur.expression.expression) &&
+              (cur.expression.expression.text === p0 || cur.expression.expression.text === p1) &&
+              cur.arguments.length >= 2 &&
+              ts.isStringLiteral(cur.arguments[0]) &&
+              cur.arguments[0].text === "close"
+            ) {
+              const pos = cur.getStart(sf);
+              if (pos < firstClosePos) firstClosePos = pos;
+              if (!firstCleanupCloseNode && CLEANUP_RE.test(cur.arguments[1].getText(sf))) {
+                firstCleanupCloseNode = cur;
+              }
+            }
+            ts.forEachChild(cur, walkHandler);
+          };
+          walkHandler(n.body);
+          if (firstCleanupCloseNode && firstAwaitPos < Infinity && firstClosePos > firstAwaitPos) {
+            push(
+              "sse-close-listener-after-await",
+              "high",
+              firstCleanupCloseNode,
+              "Registering `'close'` cleanup listener only after an `await` misses clients that disconnect while the awaited work is in flight, leaking subscriptions or timers.",
+              `Register \`${p0}.on('close', ...)\` before the first \`await\` and guard post-await setup with \`if (${p0}.destroyed || ${p1}.destroyed || ${p1}.writableEnded) return;\`.`,
+            );
+          }
+        }
+      }
+      ts.forEachChild(n, scanSseCloseListeners);
+    };
+    scanSseCloseListeners(sf);
+  }
+
   return findings;
 }
 
