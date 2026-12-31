@@ -26,7 +26,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
 ]);
 
 const LOCK_CALL_RE =
-  /^(with\w*Lock|acquire\w*Lock|serialize\w*|serialized|transaction|runInTransaction|withMutex|withSemaphore)$/i;
+  /^(with\w*Lock|acquire\w*Lock|serialize(?:Work|Task|Access|Mutation|Write|Op|Lock|Turn|Run|Execution|Calls?)|serialized|transaction|runInTransaction|withMutex|withSemaphore)$/i;
 const SINGLETON_LOCK_RE = /acquire(Daemon|Process|Instance|Server|App)Lock/i;
 
 function collectFiles(dir, ignoreDirs, out = []) {
@@ -93,8 +93,13 @@ function classifyCrossing(sf, node, isSqliteTx) {
     return { kind: "async-fs-in-lock", severity: 65, detail: exprText.slice(0, 80) };
   }
 
-  // Nested lock
-  if (LOCK_CALL_RE.test(prop) && !SINGLETON_LOCK_RE.test(prop)) {
+  // Nested lock — skip serializer helpers (`serializeLazy`) and bare calls to a callback param (`transaction(tx)`)
+  if (
+    LOCK_CALL_RE.test(prop) &&
+    !SINGLETON_LOCK_RE.test(prop) &&
+    prop !== "serializeLazy" &&
+    !(ts.isIdentifier(node.expression) && prop === "transaction")
+  ) {
     return { kind: "nested-lock", severity: 70, detail: exprText.slice(0, 80) };
   }
 

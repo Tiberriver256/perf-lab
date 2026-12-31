@@ -592,6 +592,8 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
 
   function flushFunctionSelects(frame) {
     for (const [table, hits] of frame.selects.entries()) {
+      // Skip dynamic template-expression placeholders (`SELECT ... FROM ${tableName}`)
+      if (table === "__expr__") continue;
       if (hits.length >= 3) {
         findings.push({
           rule: "repeated-same-table-select",

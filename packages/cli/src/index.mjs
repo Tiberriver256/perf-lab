@@ -800,7 +800,10 @@ function runPerfLabScanImpl(options) {
       tool: toolId,
       rule: f.rule,
       severity: normalizeSeverity(f.severity, f.score),
-      score: Math.min(95, f.score),
+      score: Math.min(
+        95,
+        f.score ?? (f.severity === "high" ? 85 : f.severity === "medium" ? 70 : 50),
+      ),
       file: f.file,
       line: f.line,
       fn: f.fn,
@@ -1192,7 +1195,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)(?:__tests__|tests?|testassets|e2e|fixtures|benchmarks?|microbenchmarks)\/)/i.test(
+    /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)(?:__tests__|tests?|type-tests|testassets|e2e|fixtures|benchmarks?|microbenchmarks)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -1608,7 +1611,11 @@ export async function runFullPerfLabScan(options) {
 
   const minSevRank = SEVERITY_RANK[options.minSeverity ?? "low"] ?? 0;
   const baselineSet = new Set(options.baselineFingerprints ?? []);
-  const actionableSymbolic = symResult.ranked.filter((r) => r.isSuperlinear || r.isSerialWaterfall);
+  const actionableSymbolic = symResult.ranked.filter(
+    (r) =>
+      (r.isSuperlinear && (r.globalR2 ?? 0) >= 0.85 && (r.predictedCpuMs ?? 0) >= 5) ||
+      r.isSerialWaterfall,
+  );
 
   let symAdded = 0;
   let symBaselined = 0;

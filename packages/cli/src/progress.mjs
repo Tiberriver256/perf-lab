@@ -132,7 +132,7 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
         } else if (ev.count > 0 && (ev.ms >= 1500 || now - lastNonTtyLogMs >= 4000)) {
           lastNonTtyLogMs = now;
           writeLine(
-            `  [${ev.completed}/${ev.total}] ${ev.id}: ${ev.count} findings (${formatDuration(ev.ms)})`,
+            `  [${ev.completed}/${ev.total}] ${ev.id}: ${ev.count} ${ev.count === 1 ? "finding" : "findings"} (${formatDuration(ev.ms)})`,
           );
         }
       }

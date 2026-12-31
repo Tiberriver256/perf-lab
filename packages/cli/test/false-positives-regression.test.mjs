@@ -930,3 +930,106 @@ export function parseAngular(parseMethod, text) {
     },
   );
 });
+
+test("0.73.0 Blind Batch 2 FPs (Webpack, Drizzle, Fastify, Angular)", () => {
+  withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "blind-batch2-fp-repro" }),
+      // Fastify sticky /yu regex
+      "src/fastify.js": `export const kvRe = /[ \\t]*(?:([\\w!#$%&'*+.^\`|~-]+)=("(?:[\\t\\u0020\\u0021\\u0023-\\u005b\\u005d-\\u007e\\u0080-\\u00ff]|\\\\[\\t\\u0020-\\u00ff])*"|[\\w!#$%&'*+.^\`|~-]+)[ \\t]*)?(?:;|$)/yu;
+`,
+      // Webpack: Float32Array.copyWithin, length truncation, serializeLazy, string name.includes
+      "src/webpack.js": `export function svgCopy() {
+  const svgPathOrigins = new Float32Array(12);
+  svgPathOrigins.copyWithin(0, 4, 8);
+  return svgPathOrigins;
+}
+export function truncateChildren(children, bodyIndex) {
+  children.length = bodyIndex + 1;
+}
+export function lazySer(SerializerMiddleware, item, context) {
+  return SerializerMiddleware.serializeLazy(item, (data) => context.serialize([data]));
+}
+export function hasHash(hashes, name) {
+  for (const hash of hashes) {
+    if (hash && name.includes(hash)) return true;
+  }
+  return false;
+}
+`,
+      // Drizzle: bigint Buffer.from, callback param transaction(tx), dynamic __expr__ SQL, NOT LIKE
+      "src/drizzle.ts": `export function mapBigInt(value: bigint): Buffer {
+  return Buffer.from(value.toString());
+}
+export function runTx(client: any, transaction: (tx: any) => unknown) {
+  return client.transaction(() => transaction(client));
+}
+export function pushTables(conn: any, stmts: Array<{ t: string }>) {
+  for (const s of stmts) {
+    conn.query(\`select count(*) from \${s.t}\`);
+    conn.query(\`select count(*) from \${s.t}\`);
+    conn.query(\`select count(*) from \${s.t}\`);
+  }
+}
+export const SQL_FILTER = "AND il.name NOT LIKE 'sqlite\\\\_autoindex\\\\_%' ESCAPE '\\\\'";
+`,
+      // Angular: chunk-array Buffer.concat, injector.get, module-level RegExp.source, tail negative splice, karma conf
+      "src/angular.ts": `export function readLines(stdout: any, handleMessage: (m: string) => void) {
+  let partial: Buffer[] = [];
+  stdout.on("data", (chunk: Buffer) => {
+    let start = 0;
+    let nl = 0;
+    while ((nl = chunk.indexOf(0x0a, start)) !== -1) {
+      partial.push(chunk.subarray(start, nl));
+      handleMessage(Buffer.concat(partial).toString("utf8"));
+      partial = [];
+      start = nl + 1;
+    }
+  });
+}
+export function replay(injector: any, KEY: string, TOKEN: any) {
+  const jsActionMap = injector.get(TOKEN);
+  jsActionMap.delete(KEY);
+}
+const _deep = /(?:>>>)|(?:\\/deep\\/)/g;
+export const _deepNonGlobal = new RegExp(_deep.source);
+export function formatGroups(digits: string[], gSize: number) {
+  const groups: string[] = [];
+  while (digits.length > gSize) {
+    groups.push(digits.splice(-gSize, digits.length).join(""));
+  }
+  return groups;
+}
+`,
+      "src/karma-build.conf.js": `module.exports = function (config) {
+  config.plugins.push("karma-jasmine");
+};
+`,
+      "type-tests/select.ts": `export async function t(db: any) {
+  await db.select().from("a");
+  await db.select().from("b");
+  await db.select().from("c");
+}
+`,
+    },
+    (dir) => {
+      const report = runPerfLabScan({
+        rootDir: dir,
+        only: [
+          "regex-redos",
+          "io-sizing",
+          "lock-scope",
+          "sql-schema",
+          "quadratic-scans",
+          "waterfalls",
+          "commit-mined",
+        ],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}`),
+        [],
+        `Expected 0 false positives across Blind Batch 2 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

@@ -57,7 +57,8 @@ function extractRegexesFromFile(filePath, rootDir) {
       if (seen.has(key)) continue;
       seen.add(key);
       try {
-        const cleanFlags = flags.replace(/[gy]/g, "");
+        // Preserve sticky `y` flag (it anchors matching at lastIndex=0 and prevents O(N^2) retries!)
+        const cleanFlags = flags.replace(/g/g, "");
         const re = new RegExp(pattern, cleanFlags);
         results.push({ file: path.relative(rootDir, filePath), line: i + 1, pattern, flags, re });
       } catch {
@@ -103,6 +104,7 @@ function buildProbes(pattern, n) {
 function measureMinMs(re, str, runs = 3, abortBelowMs = 0) {
   let minMs = Infinity;
   for (let i = 0; i < runs; i++) {
+    re.lastIndex = 0;
     const t0 = performance.now();
     re.exec(str);
     const ms = performance.now() - t0;
@@ -178,6 +180,7 @@ export function scanRegexRedos(rootDir, options = {}) {
       const probes = buildProbes(c.pattern, n);
       let tripped = false;
       for (const p of probes) {
+        c.re.lastIndex = 0;
         const t0 = performance.now();
         c.re.exec(p.str);
         const ms = performance.now() - t0;

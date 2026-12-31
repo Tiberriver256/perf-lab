@@ -961,7 +961,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       node.expression.name.text === "copyWithin"
     ) {
       const recvText = node.expression.expression.getText(sf);
+      const escapedRecv = recvText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const declaredAsTypedArray = new RegExp(
+        `\\b${escapedRecv}\\s*(?::[^=]+)?=\\s*new\\s+(?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array\\b`,
+      ).test(sourceText);
       const looksLikeTypedArray =
+        declaredAsTypedArray ||
         /(?:buf|buffer|bytes|u8|u16|u32|i8|i16|i32|f32|f64|uint|int|float|view|typed|ring|data|slab|mem|pcm|audio|pixel|rgba)/i.test(
           recvText,
         );
@@ -3160,9 +3165,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isPropertyAccessExpression(n.arguments[1]) &&
           n.arguments[1].name.text === "length" &&
           n.arguments[1].expression.getText(sf) === recv.getText(sf);
-        // Skip O(1) tail splices: `splice(-1, ...)` or `splice(arr.length - 1, ...)`
+        // Skip O(1) tail splices: `splice(-1, ...)`, `splice(-k, arr.length)`, or `splice(arr.length - 1, ...)`
         const idxArgText = n.arguments[0].getText(sf).trim();
-        const isTailSplice = idxArgText === "-1" || idxArgText === `${recv.getText(sf)}.length - 1`;
+        const isTailSplice =
+          idxArgText === "-1" ||
+          idxArgText === `${recv.getText(sf)}.length - 1` ||
+          (idxArgText.startsWith("-") && n.arguments.length === 2);
         if (!isDeclaredInsideLoop && !isFullClear && !isTailSplice && !hasExitInSameBlock(n)) {
           push(
             "array-splice-in-loop",
@@ -15603,6 +15611,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                   // For splice, ensure it is a removal (2-arg splice(idx, 1) without replacement args)
                   if (method === "splice" && n.arguments.length > 2) return;
                   const escaped = mapExpr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                  // Skip DI containers like Angular `injector.get(TOKEN)` which are not Map/Set
+                  if (/\binjector\b/i.test(mapExpr)) return;
                   const outerCleanupInFnRe = new RegExp(
                     `${escaped}\\??\\.(?:delete|clear|set)\\s*\\(`,
                   );
@@ -19321,7 +19331,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           /\boffset\s*\+=/i.test(bodyText) &&
           /\bawait\b[\s\S]*\boffset\b/.test(bodyText) &&
-          /(?:\bSELECT\s|\bLIMIT\b|\b(?:db|sql|prisma|drizzle|knex|query|findMany|fetchPage|listPage|paginate)\b)/i.test(
+          /(?:\bSELECT\s|\bLIMIT\b|\b(?:db|sql|prisma|drizzle|knex|repo|query|findMany|fetchPage|listPage|paginate)\b)/i.test(
             bodyText,
           ) &&
           !/\bcursor\b/i.test(bodyText)
@@ -20001,13 +20011,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         (node.arguments.length === 1 ||
           (ts.isStringLiteral(node.arguments[1]) && /^utf-?8$/i.test(node.arguments[1].text)))
       ) {
-        push(
-          "ws-relay-redundant-buffer-transcode",
-          "high",
-          node,
-          "`Buffer.from(x.toString())` decodes UTF-8 into a UTF-16 JS string and immediately re-encodes it back to UTF-8, wasting CPU and allocating extra copies on every message.",
-          "Forward the `Buffer` / `Uint8Array` bytes directly (or create a zero-copy `Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)` view).",
-        );
+        // Skip non-Buffer primitives like `bigint` / `number` (e.g. `Buffer.from(value.toString())`)
+        const innerRecv = node.arguments[0].expression.expression.getText(sf);
+        const isNonBufferPrimitive = new RegExp(
+          `\\b${innerRecv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*:\\s*(?:bigint|number|boolean)\\b`,
+        ).test(sourceText);
+        if (!isNonBufferPrimitive) {
+          push(
+            "ws-relay-redundant-buffer-transcode",
+            "high",
+            node,
+            "`Buffer.from(x.toString())` decodes UTF-8 into a UTF-16 JS string and immediately re-encodes it back to UTF-8, wasting CPU and allocating extra copies on every message.",
+            "Forward the `Buffer` / `Uint8Array` bytes directly (or create a zero-copy `Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)` view).",
+          );
+        }
       }
       ts.forEachChild(node, scanRedundantTranscode);
     };
@@ -21710,13 +21727,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isBinaryExpression(node.right) &&
         node.right.operatorToken.kind === ts.SyntaxKind.PlusToken
       ) {
-        push(
-          "v8-array-length-grow-holey-elements",
-          "high",
-          node,
-          "Growing an array via `arr.length = oldLength + delta` permanently transitions it to V8 `HOLEY_ELEMENTS` (one-way lattice transition even after filling all slots).",
-          "Push elements or construct a packed array of the new size with `Array.from` / loop `push()` to preserve `PACKED_ELEMENTS`.",
-        );
+        // Only flag provable growth (`arr.length = arr.length + delta` / `oldLength + delta`),
+        // not truncation like `children.length = bodyIndex + 1`.
+        const rhsText = node.right.getText(sf);
+        const arrText = node.left.expression.getText(sf);
+        if (
+          rhsText.includes(`${arrText}.length`) ||
+          /\b(?:old|prev|cur|current)Len/i.test(rhsText)
+        ) {
+          push(
+            "v8-array-length-grow-holey-elements",
+            "high",
+            node,
+            "Growing an array via `arr.length = oldLength + delta` permanently transitions it to V8 `HOLEY_ELEMENTS` (one-way lattice transition even after filling all slots).",
+            "Push elements or construct a packed array of the new size with `Array.from` / loop `push()` to preserve `PACKED_ELEMENTS`.",
+          );
+        }
       }
       ts.forEachChild(node, scanLengthGrow);
     };
@@ -21772,15 +21798,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // recompiling large regexes per call and breaking WeakMap<RegExp, ...> prefilters.
   // -------------------------------------------------------------------------
   if (sourceText.includes("new RegExp(") && sourceText.includes(".source")) {
-    const scanRegExpSourceClone = (node, hasWeakMap) => {
-      const nextHasWeakMap =
-        hasWeakMap ||
-        ((ts.isFunctionDeclaration(node) ||
-          ts.isArrowFunction(node) ||
-          ts.isFunctionExpression(node) ||
-          ts.isMethodDeclaration(node)) &&
-          node.getText(sf).includes("WeakMap"));
+    const scanRegExpSourceClone = (node, hasWeakMap, inFn) => {
+      const isFn =
+        ts.isFunctionDeclaration(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isMethodDeclaration(node);
+      const nextHasWeakMap = hasWeakMap || (isFn && node.getText(sf).includes("WeakMap"));
+      const nextInFn = inFn || isFn;
       if (
+        nextInFn &&
         !nextHasWeakMap &&
         ts.isNewExpression(node) &&
         ts.isIdentifier(node.expression) &&
@@ -21798,9 +21825,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           "Memoize derived flag variants in a `WeakMap<RegExp, RegExp>` (or construct the needed flags once when compiling the base pattern).",
         );
       }
-      ts.forEachChild(node, (child) => scanRegExpSourceClone(child, nextHasWeakMap));
+      ts.forEachChild(node, (child) => scanRegExpSourceClone(child, nextHasWeakMap, nextInFn));
     };
-    scanRegExpSourceClone(sf, sourceText.includes("new WeakMap"));
+    scanRegExpSourceClone(sf, sourceText.includes("new WeakMap"), false);
   }
 
   // -------------------------------------------------------------------------
@@ -24034,7 +24061,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isTemplateExpression(node)
       ) {
         const raw = node.getText(sf);
-        if (/\bLIKE\b[\s\S]{1,80}\bESCAPE\s*['"]\\+['"]/i.test(raw)) {
+        if (
+          /\bLIKE\b[\s\S]{1,80}\bESCAPE\s*['"]\\+['"]/i.test(raw) &&
+          !/\bNOT\s+LIKE\b/i.test(raw)
+        ) {
           push(
             "sqlite-like-escape-prefix-scan",
             "medium",

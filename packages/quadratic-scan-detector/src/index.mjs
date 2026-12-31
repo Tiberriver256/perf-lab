@@ -465,7 +465,7 @@ function analyzeFile(relFile, sf, findings) {
             (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query)$/i.test(
               recvText,
             ) ||
-              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output)$/i.test(
+              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName)$/i.test(
                 recvText,
               ) ||
               ((methodName === "indexOf" || methodName === "lastIndexOf") &&

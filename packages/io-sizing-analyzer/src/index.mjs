@@ -80,12 +80,14 @@ export function analyzeIoSizing(options) {
       const takesTxParam = paramNames.some((n) => /^(tx|transaction)$/i.test(n));
 
       // 1. Quadratic Buffer.concat inside socket/stream "data" handler
+      // Only flag `buf = Buffer.concat([buf, chunk])` (re-copying the growing buffer every chunk),
+      // NOT the good chunk-array pattern `chunks.push(chunk); Buffer.concat(chunks); chunks = [];`.
       if (
         ts.isCallExpression(fnNode.parent) &&
         ts.isPropertyAccessExpression(fnNode.parent.expression) &&
         fnNode.parent.expression.name.text === "on" &&
         fnNode.parent.arguments[0]?.getText(sf).includes("data") &&
-        /Buffer\.concat\s*\(/.test(fnText)
+        /([A-Za-z_$][\w$.]*)\s*=\s*Buffer\.concat\s*\(\s*\[\s*\1\s*,/.test(fnText)
       ) {
         findings.push({
           kind: "quadratic-buffer-concat",
@@ -101,7 +103,7 @@ export function analyzeIoSizing(options) {
       // Skip /proc/ reads and tiny thumbnail helpers; require slice/length check on the SAME read variable.
       if (!/\/proc\/|qlmanage|thumbnail/i.test(fnText)) {
         const readAssign = fnText.match(
-          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:[A-Za-z_$][\w$.]*\.)?(?:readFile|readFileSync|text)\s*\(/,
+          /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:(?:[A-Za-z_$][\w$.]*\.)?(?:readFile|readFileSync)|response\.text)\s*\(/,
         );
         const hasUnboundedRead = /\b(readFile|readFileSync)\s*\(|\bresponse\.text\s*\(/.test(
           fnText,
