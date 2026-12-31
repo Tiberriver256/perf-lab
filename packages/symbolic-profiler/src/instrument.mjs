@@ -732,6 +732,57 @@ export function createSandboxContext(
   });
 }
 
+const activeSandboxTimeouts = new Set();
+const activeSandboxIntervals = new Set();
+const activeSandboxImmediates = new Set();
+
+export function clearSandboxTimers() {
+  for (const h of activeSandboxTimeouts) clearTimeout(h);
+  activeSandboxTimeouts.clear();
+  for (const h of activeSandboxIntervals) clearInterval(h);
+  activeSandboxIntervals.clear();
+  for (const h of activeSandboxImmediates) {
+    if (typeof clearImmediate === "function") clearImmediate(h);
+  }
+  activeSandboxImmediates.clear();
+}
+
+export function trackSandboxTimeout(fn, delay, ...args) {
+  if (typeof fn !== "function") return undefined;
+  const numDelay = Number(delay);
+  const safeDelay = Number.isFinite(numDelay) && numDelay >= 0 ? numDelay : 0;
+  let handle;
+  handle = globalThis.setTimeout(() => {
+    activeSandboxTimeouts.delete(handle);
+    try {
+      const ret = fn(...args);
+      if (ret && typeof ret.catch === "function") ret.catch(() => {});
+    } catch {
+      // Swallow uncaught errors from sandbox timers.
+    }
+  }, safeDelay);
+  activeSandboxTimeouts.add(handle);
+  if (handle && typeof handle.unref === "function") handle.unref();
+  return handle;
+}
+
+export function trackSandboxInterval(fn, delay, ...args) {
+  if (typeof fn !== "function") return undefined;
+  const numDelay = Number(delay);
+  const safeDelay = Number.isFinite(numDelay) && numDelay >= 1 ? numDelay : 1;
+  const handle = globalThis.setInterval(() => {
+    try {
+      const ret = fn(...args);
+      if (ret && typeof ret.catch === "function") ret.catch(() => {});
+    } catch {
+      // Swallow uncaught errors from sandbox timers.
+    }
+  }, safeDelay);
+  activeSandboxIntervals.add(handle);
+  if (handle && typeof handle.unref === "function") handle.unref();
+  return handle;
+}
+
 function makeSandboxGlobals(
   mocks = {},
   extraGlobals = {},
@@ -762,19 +813,32 @@ function makeSandboxGlobals(
   };
   const safeSetTimeout = (fn, delay, ...args) => {
     const cappedDelay = Math.min(Math.max(0, Number(delay) || 0), 5);
-    const handle = setTimeout(wrapSafeCallback(fn, args), cappedDelay);
+    let handle;
+    handle = setTimeout(() => {
+      activeSandboxTimeouts.delete(handle);
+      wrapSafeCallback(fn, args)();
+    }, cappedDelay);
+    activeSandboxTimeouts.add(handle);
     if (handle && typeof handle.unref === "function") handle.unref();
     return handle;
   };
   const safeSetInterval = (fn, delay, ...args) => {
-    const handle = setInterval(wrapSafeCallback(fn, args), delay);
+    const numDelay = Number(delay);
+    const safeDelay = Number.isFinite(numDelay) && numDelay >= 1 ? numDelay : 1;
+    const handle = setInterval(wrapSafeCallback(fn, args), safeDelay);
+    activeSandboxIntervals.add(handle);
     if (handle && typeof handle.unref === "function") handle.unref();
     return handle;
   };
   const safeSetImmediate =
     typeof setImmediate === "function"
       ? (fn, ...args) => {
-          const handle = setImmediate(wrapSafeCallback(fn, args));
+          let handle;
+          handle = setImmediate(() => {
+            activeSandboxImmediates.delete(handle);
+            wrapSafeCallback(fn, args)();
+          });
+          activeSandboxImmediates.add(handle);
           if (handle && typeof handle.unref === "function") handle.unref();
           return handle;
         }

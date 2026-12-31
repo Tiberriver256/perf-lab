@@ -14,6 +14,8 @@ import {
   createSymTracer,
   instrumentSource,
   runPromiseCombinatorPatch,
+  trackSandboxInterval,
+  trackSandboxTimeout,
 } from "./instrument.mjs";
 import {
   createJsxRuntimeMock,
@@ -1703,15 +1705,9 @@ function ensureReflectMetadataPolyfill() {
 
 const SAFE_UNREF_SET_TIMEOUT = (fn, ms, ...args) => {
   const cappedDelay = Math.min(Math.max(0, Number(ms) || 0), 5);
-  const h = globalThis.setTimeout(fn, cappedDelay, ...args);
-  if (h && typeof h.unref === "function") h.unref();
-  return h;
+  return trackSandboxTimeout(fn, cappedDelay, ...args);
 };
-const SAFE_UNREF_SET_INTERVAL = (fn, ms, ...args) => {
-  const h = globalThis.setInterval(fn, ms, ...args);
-  if (h && typeof h.unref === "function") h.unref();
-  return h;
-};
+const SAFE_UNREF_SET_INTERVAL = (fn, ms, ...args) => trackSandboxInterval(fn, ms, ...args);
 
 const SAFE_HOST_PROCESS = new Proxy(globalThis.process, {
   get(target, prop) {

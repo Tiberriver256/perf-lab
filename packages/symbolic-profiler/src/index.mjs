@@ -980,8 +980,11 @@ async function prepareAndSearchTarget({
     const dotIdx = exportName.indexOf(".");
     const className = exportName.slice(0, dotIdx);
     const methodName = exportName.slice(dotIdx + 1);
-    const InstClass = inst.exports[className];
-    const RawClass = raw[className];
+    const InstClass =
+      className === "default" && typeof inst.exports === "function"
+        ? inst.exports
+        : inst.exports?.[className];
+    const RawClass = className === "default" && typeof raw === "function" ? raw : raw?.[className];
     if (typeof InstClass !== "function" || typeof RawClass !== "function") {
       throw new Error(`Exported class "${className}" not found in ${resolvedFilename}`);
     }
@@ -1058,6 +1061,15 @@ async function prepareAndSearchTarget({
             // providers, Knex services) so we can still profile the target method body.
             const makeFallbackInstance = (Ctor, ioBoundary) => {
               const base = Object.create(Ctor.prototype);
+              // Node's AsyncResource.prototype.runInAsyncScope reads internal async-id symbols
+              // set only by `super()`. Calling it on an Object.create() fallback pushes NaN onto
+              // the native async hook stack and aborts Node with FailWithCorruptedAsyncStack.
+              if (typeof base.runInAsyncScope === "function") {
+                base.runInAsyncScope = (fn, thisArg, ...args) => fn.apply(thisArg, args);
+                base.asyncId = () => 1;
+                base.triggerAsyncId = () => 1;
+                base.emitDestroy = () => base;
+              }
               const fallbackProps = {
                 knex: ioBoundary?.createFluentDbProxy?.() ?? createConfigProxy(),
                 schema: { collections: {}, relations: [] },
@@ -1136,8 +1148,11 @@ async function prepareAndSearchTarget({
       rawFn = rawInstance[methodName].bind(rawInstance);
     }
   } else {
-    instFn = inst.exports[exportName];
-    rawFn = raw[exportName];
+    instFn =
+      exportName === "default" && typeof inst.exports === "function"
+        ? inst.exports
+        : inst.exports?.[exportName];
+    rawFn = exportName === "default" && typeof raw === "function" ? raw : raw?.[exportName];
   }
   if (typeof instFn !== "function" || typeof rawFn !== "function") {
     throw new Error(`Export "${exportName}" not found or not a function in ${resolvedFilename}`);

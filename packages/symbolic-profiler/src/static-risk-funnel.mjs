@@ -346,6 +346,66 @@ function indexFileFunctionNodes(sourceText, filePath) {
           if (mName) nodesByName.set(`${clsName}.${mName}`, member);
         }
       }
+    } else if (
+      ts.isExpressionStatement(stmt) &&
+      ts.isBinaryExpression(stmt.expression) &&
+      stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const lhs = stmt.expression.left;
+      let rhs = stmt.expression.right;
+      while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
+      const isModuleExports =
+        ts.isPropertyAccessExpression(lhs) &&
+        ts.isIdentifier(lhs.expression) &&
+        lhs.expression.text === "module" &&
+        lhs.name.text === "exports";
+      const registerExport = (name, val) => {
+        if (!val) return;
+        if (ts.isArrowFunction(val) || ts.isFunctionExpression(val)) {
+          nodesByName.set(name, val);
+        } else if (ts.isClassExpression(val)) {
+          for (const member of val.members) {
+            if (ts.isMethodDeclaration(member) && member.body) {
+              const mName = getPropertyNameText(member.name);
+              if (mName) nodesByName.set(`${name}.${mName}`, member);
+            }
+          }
+        } else if (ts.isIdentifier(val)) {
+          if (nodesByName.has(val.text)) {
+            nodesByName.set(name, nodesByName.get(val.text));
+          }
+          const prefix = `${val.text}.`;
+          for (const [k, v] of nodesByName.entries()) {
+            if (k.startsWith(prefix)) {
+              nodesByName.set(`${name}.${k.slice(prefix.length)}`, v);
+            }
+          }
+        }
+      };
+      if (isModuleExports) {
+        if (ts.isObjectLiteralExpression(rhs)) {
+          for (const prop of rhs.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              const key = getPropertyNameText(prop.name);
+              if (key) registerExport(key, prop.initializer);
+            } else if (ts.isMethodDeclaration(prop) && prop.body) {
+              const key = getPropertyNameText(prop.name);
+              if (key) nodesByName.set(key, prop);
+            }
+          }
+        } else {
+          registerExport("default", rhs);
+        }
+      } else if (
+        ts.isPropertyAccessExpression(lhs) &&
+        ((ts.isIdentifier(lhs.expression) && lhs.expression.text === "exports") ||
+          (ts.isPropertyAccessExpression(lhs.expression) &&
+            ts.isIdentifier(lhs.expression.expression) &&
+            lhs.expression.expression.text === "module" &&
+            lhs.expression.name.text === "exports"))
+      ) {
+        registerExport(lhs.name.text, rhs);
+      }
     }
   }
   return nodesByName;

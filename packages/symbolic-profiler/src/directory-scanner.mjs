@@ -17,6 +17,7 @@ function safeErrorMessage(err) {
 }
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { clearSandboxTimers } from "./instrument.mjs";
 import { profileTarget } from "./index.mjs";
 import { detectRepoRoot } from "./slice-bundler.mjs";
 import { buildStaticRiskFunnel } from "./static-risk-funnel.mjs";
@@ -305,7 +306,7 @@ export function scoreExportComplexity(node, exportName) {
  */
 export function discoverExportedFunctions(file, sourceText) {
   const code = sourceText !== undefined ? sourceText : fs.readFileSync(file, "utf8");
-  if (!/\bexport\b/.test(code)) return [];
+  if (!/\b(?:export|exports)\b/.test(code)) return [];
   const scriptKind = file.endsWith(".tsx")
     ? ts.ScriptKind.TSX
     : file.endsWith(".ts")
@@ -430,6 +431,93 @@ export function discoverExportedFunctions(file, sourceText) {
             addExport(m.exportName, m.node, m.isAsync);
           }
         }
+      }
+      continue;
+    }
+
+    // CommonJS exports: `module.exports = ...`, `module.exports.foo = ...`, `exports.foo = ...`
+    if (
+      ts.isExpressionStatement(stmt) &&
+      ts.isBinaryExpression(stmt.expression) &&
+      stmt.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const lhs = stmt.expression.left;
+      const rhs = unwrapInitializer(stmt.expression.right);
+      if (!rhs) continue;
+
+      const exportValueAs = (exportedName, valNode) => {
+        if (!valNode) return;
+        if (ts.isIdentifier(valNode)) {
+          const local = localFunctions.get(valNode.text);
+          if (local) {
+            addExport(exportedName, local.node, local.isAsync, valNode.text);
+            return;
+          }
+          const localClass = localClasses.get(valNode.text);
+          if (localClass) {
+            for (const m of collectPublicClassMethods(localClass, exportedName, sf)) {
+              addExport(m.exportName, m.node, m.isAsync);
+            }
+          }
+          return;
+        }
+        if (ts.isArrowFunction(valNode) || ts.isFunctionExpression(valNode)) {
+          const isAsync = hasModifier(valNode, ts.SyntaxKind.AsyncKeyword);
+          addExport(exportedName, valNode, isAsync, valNode.name?.text ?? exportedName);
+          return;
+        }
+        if (ts.isClassExpression(valNode)) {
+          for (const m of collectPublicClassMethods(valNode, exportedName, sf)) {
+            addExport(m.exportName, m.node, m.isAsync);
+          }
+        }
+      };
+
+      const isModuleExports =
+        ts.isPropertyAccessExpression(lhs) &&
+        ts.isIdentifier(lhs.expression) &&
+        lhs.expression.text === "module" &&
+        lhs.name.text === "exports";
+
+      if (isModuleExports) {
+        if (ts.isObjectLiteralExpression(rhs)) {
+          for (const prop of rhs.properties) {
+            if (ts.isShorthandPropertyAssignment(prop)) {
+              exportValueAs(prop.name.text, prop.name);
+            } else if (ts.isPropertyAssignment(prop)) {
+              const key = ts.isIdentifier(prop.name)
+                ? prop.name.text
+                : ts.isStringLiteral(prop.name)
+                  ? prop.name.text
+                  : null;
+              if (key) exportValueAs(key, unwrapInitializer(prop.initializer));
+            } else if (ts.isMethodDeclaration(prop) && prop.body) {
+              const key = ts.isIdentifier(prop.name)
+                ? prop.name.text
+                : ts.isStringLiteral(prop.name)
+                  ? prop.name.text
+                  : null;
+              if (key) {
+                addExport(key, prop, hasModifier(prop, ts.SyntaxKind.AsyncKeyword));
+              }
+            }
+          }
+        } else {
+          exportValueAs("default", rhs);
+        }
+        continue;
+      }
+
+      const isNamedCjsExport =
+        ts.isPropertyAccessExpression(lhs) &&
+        ((ts.isIdentifier(lhs.expression) && lhs.expression.text === "exports") ||
+          (ts.isPropertyAccessExpression(lhs.expression) &&
+            ts.isIdentifier(lhs.expression.expression) &&
+            lhs.expression.expression.text === "module" &&
+            lhs.expression.name.text === "exports"));
+
+      if (isNamedCjsExport) {
+        exportValueAs(lhs.name.text, rhs);
       }
     }
   }
@@ -1263,6 +1351,8 @@ export async function scanDirectory({
         }
       }
     } finally {
+      clearSandboxTimers();
+      await new Promise((resolve) => setTimeout(resolve, 0));
       process.off("unhandledRejection", swallowSweepAsyncError);
       process.off("uncaughtException", swallowSweepAsyncError);
     }
