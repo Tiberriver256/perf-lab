@@ -21,6 +21,11 @@ const opts = {
   only: [],
   skip: [],
   group: null,
+  lang: "auto",
+  dotnetBin: null,
+  dotnetIl: true,
+  dotnetAssemblies: [],
+  dotnetSymbolic: false,
   format: "text",
   outFile: null,
   limit: 25,
@@ -53,8 +58,17 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--entry" && argv[i + 1]) opts.entry = argv[++i];
   else if (a === "--only" && argv[i + 1]) opts.only.push(...argv[++i].split(",").filter(Boolean));
   else if (a === "--skip" && argv[i + 1]) opts.skip.push(...argv[++i].split(",").filter(Boolean));
+  else if (a === "--lang" && argv[i + 1]) opts.lang = argv[++i].toLowerCase();
   else if (a === "--react-only") opts.group = "react";
   else if (a === "--context-only") opts.group = "context";
+  else if (a === "--dotnet-only") {
+    opts.lang = "dotnet";
+    opts.group = "dotnet";
+  } else if (a === "--dotnet-bin" && argv[i + 1]) opts.dotnetBin = argv[++i];
+  else if (a === "--dotnet-assembly" && argv[i + 1]) opts.dotnetAssemblies.push(argv[++i]);
+  else if (a === "--no-dotnet-il") opts.dotnetIl = false;
+  else if (a === "--dotnet-il") opts.dotnetIl = true;
+  else if (a === "--dotnet-symbolic") opts.dotnetSymbolic = true;
   else if (a === "--no-symbolic" || a === "--fast") opts.symbolic = false;
   else if (a === "--symbolic") opts.symbolic = true;
   else if (a === "--symbolic-only") {
@@ -84,18 +98,25 @@ for (let i = 0; i < argv.length; i++) {
 if (opts.help) {
   console.log(`Usage: perf-lab [rootDir] [options]
 
-Runs all static + V8-bytecode analyzers and hotspot-prioritized symbolic profiling
-in one command, with live progress on stderr and clean report output on stdout.
+Runs all static + bytecode analyzers (TS/JS and on-demand .NET/C# sidecar) and
+hotspot-prioritized symbolic profiling in one command, with live progress on stderr
+and clean report output on stdout.
 
 Options:
   --root <dir>              Repository root to scan (default: cwd)
   --include <a,b,c>         Subdirectories to scan (auto-detected if omitted)
   --entry <relPath>         App entrypoint for bundle-leak graph (auto-detected if omitted)
+  --lang <mode>             Language ecosystem: auto | ts | dotnet | all (default: auto)
   --only <id1,id2>          Run only specific analyzers (see --list)
   --skip <id1,id2>          Skip specific analyzers
   --react-only              Run only React analyzers
   --context-only            Run only context-switch / backend analyzers
-  --no-symbolic, --fast     Skip symbolic profiling (static + V8 bytecode only)
+  --dotnet-only             Run only .NET/C# analyzers via the optional sidecar
+  --dotnet-bin <path>       Path to perf-lab-dotnet binary or .dll (or PERF_LAB_DOTNET_BIN)
+  --dotnet-assembly <path>  Explicit compiled .dll assembly for IL / symbolic passes (repeatable)
+  --no-dotnet-il            Skip .NET IL bytecode analysis
+  --dotnet-symbolic         Enable .NET reflection CPU & GC allocation scaling profiler
+  --no-symbolic, --fast     Skip JS/TS symbolic profiling (static + bytecode only)
   --symbolic-only           Run only symbolic profiling (skip static analyzers)
   --symbolic-max <n>        Max candidate exports to symbolically profile (default: 0 = all)
   --symbolic-all            Profile all non-trivial candidate exports (default; same as --symbolic-max 0)
@@ -135,9 +156,14 @@ const profile = detectRepoProfile(resolvedRoot);
 const resolvedInclude = opts.include.length > 0 ? opts.include : profile.include;
 const onlySet = opts.only.length > 0 ? new Set(opts.only) : null;
 const skipSet = new Set(opts.skip);
+const enableJsTs =
+  opts.lang === "ts" ||
+  opts.lang === "all" ||
+  (opts.lang === "auto" && (profile.hasJsTs || !profile.hasDotnet));
 const willRunStatic =
   !opts.symbolicOnly && !(onlySet && onlySet.size === 1 && onlySet.has("symbolic-profiler"));
 const willRunSymbolic =
+  enableJsTs &&
   opts.symbolic !== false &&
   !skipSet.has("symbolic-profiler") &&
   (!opts.group || opts.group === "symbolic") &&
@@ -162,6 +188,7 @@ progress.startScan({
   rootDir: resolvedRoot,
   include: resolvedInclude,
   hasReact: profile.hasReact,
+  hasDotnet: profile.hasDotnet,
   runStatic: willRunStatic,
   runSymbolic: willRunSymbolic,
 });
@@ -172,9 +199,14 @@ try {
     rootDir: resolvedRoot,
     include: opts.include,
     entry: opts.entry,
+    lang: opts.lang,
     only: opts.only,
     skip: opts.skip,
     group: opts.group,
+    dotnetBin: opts.dotnetBin,
+    dotnetIl: opts.dotnetIl,
+    dotnetAssemblies: opts.dotnetAssemblies,
+    dotnetSymbolic: opts.dotnetSymbolic,
     minSeverity: opts.minSeverity,
     baselineFingerprints,
     includeTests: opts.includeTests,

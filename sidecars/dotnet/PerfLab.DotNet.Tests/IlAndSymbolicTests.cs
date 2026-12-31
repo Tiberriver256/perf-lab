@@ -1,0 +1,120 @@
+using PerfLab.DotNet.IlAnalyzers;
+using PerfLab.DotNet.Symbolic;
+using Xunit;
+
+namespace PerfLab.DotNet.Tests;
+
+public sealed class IlAndSymbolicTests
+{
+    [Fact]
+    public void IlAnalyzer_Detects_LoopBoxing_LoopClosure_And_LoopParamsArray_WithPdbLineNumbers()
+    {
+        var src = """
+        using System;
+        using System.Collections.Generic;
+        public static class HotIl {
+            public static int BoxInLoop(int n) {
+                var list = new List<object>();
+                for (int i = 0; i < n; i++) {
+                    object boxed = i;
+                    list.Add(boxed);
+                }
+                return list.Count;
+            }
+
+            public static int ClosureInLoop(int[] items) {
+                int sum = 0;
+                for (int i = 0; i < items.Length; i++) {
+                    int local = items[i];
+                    Func<int> fn = () => local + 1;
+                    sum += fn();
+                }
+                return sum;
+            }
+
+            public static int ParamsInLoop(int n) {
+                int acc = 0;
+                for (int i = 0; i < n; i++) {
+                    acc += TakeParams("a", "b", "c", "d", "e");
+                }
+                return acc;
+            }
+
+            private static int TakeParams(params string[] values) => values.Length;
+
+            public static int CleanLoop(int[] items) {
+                int sum = 0;
+                for (int i = 0; i < items.Length; i++) {
+                    sum += items[i];
+                }
+                return sum;
+            }
+        }
+        """;
+
+        var tempDir = Path.Combine(Path.GetTempPath(), $"perflab-il-test-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var csPath = Path.Combine(tempDir, "HotIl.cs");
+            File.WriteAllText(csPath, src);
+
+            var (_, _, peBytes, pdbBytes) = DotNetSymbolicProfiler.CompileAndProfileSource(src, csPath, maxTargets: 0);
+            Assert.NotNull(peBytes);
+            Assert.NotNull(pdbBytes);
+
+            var dllPath = Path.Combine(tempDir, "HotIl.dll");
+            var pdbPath = Path.Combine(tempDir, "HotIl.pdb");
+            File.WriteAllBytes(dllPath, peBytes!);
+            File.WriteAllBytes(pdbPath, pdbBytes!);
+
+            var findings = IlBytecodeAnalyzer.AnalyzeAssembly(dllPath, tempDir);
+
+            Assert.Contains(findings, f => f.Rule == "il-boxing-in-loop" && f.Fn.Contains("BoxInLoop") && f.File == "HotIl.cs" && f.Line > 1);
+            Assert.Contains(findings, f => f.Rule == "il-closure-alloc-in-loop" && f.Fn.Contains("ClosureInLoop"));
+            Assert.Contains(findings, f => f.Rule == "il-params-array-in-loop" && f.Fn.Contains("ParamsInLoop"));
+            Assert.DoesNotContain(findings, f => f.Fn.Contains("CleanLoop"));
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SymbolicProfiler_Detects_QuadraticAlloc_And_Allows_LinearStringBuilder()
+    {
+        var src = """
+        using System.Text;
+        public static class ScalingSample {
+            public static string QuadraticConcat(int n) {
+                string s = "";
+                for (int i = 0; i < n; i++) {
+                    s += "abcd";
+                }
+                return s;
+            }
+
+            public static string LinearBuilder(int n) {
+                var sb = new StringBuilder(n * 4);
+                for (int i = 0; i < n; i++) {
+                    sb.Append("abcd");
+                }
+                return sb.ToString();
+            }
+        }
+        """;
+
+        var (findings, targets, _, _) = DotNetSymbolicProfiler.CompileAndProfileSource(src, "ScalingSample.cs");
+
+        Assert.Equal(2, targets.Count);
+        var quad = targets.Single(t => t.Fn.EndsWith("QuadraticConcat"));
+        var lin = targets.Single(t => t.Fn.EndsWith("LinearBuilder"));
+
+        Assert.True(quad.AllocAlpha >= 1.7, $"Expected quadratic alloc alpha >= 1.7, got {quad.AllocAlpha}");
+        Assert.True(lin.AllocAlpha <= 1.25, $"Expected linear alloc alpha <= 1.25, got {lin.AllocAlpha}");
+
+        Assert.Contains(findings, f => f.Rule == "dotnet-symbolic-superlinear-alloc" && f.Fn.EndsWith("QuadraticConcat"));
+        Assert.DoesNotContain(findings, f => f.Fn.EndsWith("LinearBuilder"));
+    }
+}

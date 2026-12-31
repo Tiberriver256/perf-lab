@@ -63,6 +63,16 @@ Each package targets a **disjoint class of performance bugs** — spanning core 
 | [`@perf-lab/v8-bytecode-scanner`](./packages/v8-bytecode-scanner) | **Zero-execution static** (`vm.Script` + `--no-lazy --print-bytecode`)  | `pnpm v8-bytecode-scan` | Compiles JS/TS/TSX directly to V8 Ignition bytecode without running target code; detects `CreateRegExpLiteral`, `CreateClosure`+`CreateBlockContext`, `CallRuntime`, `eval`/`with`, and dense literal allocations inside real `JumpLoop` back-edges |
 | [`@perf-lab/v8-deopt-miner`](./packages/v8-deopt-miner)           | **Test-suite-driven VM** (`--trace-deopt` + `--log-ic` + `--log-deopt`) | `pnpm v8-deopt-mine`    | Runs any repo's existing test suite or benchmark under V8 IC/deopt logging and ranks `MEGAMORPHIC`/`GENERIC` IC sites, `wrong map`/`not a Smi` deopt loops, and `KeyedLoadIC` elements-kind downgrades with `file:line` attribution                 |
 
+### 6. .NET / C# Sidecar — Zero-Bloat Roslyn AST, IL Bytecode & Scaling Profiler
+
+To keep the `@tiberriver256/perf-lab` npm package lean for TypeScript/JavaScript users, .NET/C# analysis lives in an optional sidecar under [`sidecars/dotnet/PerfLab.DotNet`](./sidecars/dotnet/PerfLab.DotNet) (excluded from the npm tarball) invoked on demand by the thin bridge in [`packages/cli/src/dotnet-bridge.mjs`](./packages/cli/src/dotnet-bridge.mjs) whenever `.sln`/`.slnx`/`.csproj`/`.cs` files are detected.
+
+| Analyzer          | Technique                                                                        | What It Flushes Out                                                                                                                                                                                                                                                                  |
+| ----------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `dotnet-roslyn`   | **Zero-build Roslyn `CSharpSyntaxTree`** (parallel across CPU cores)             | `GetCustomAttributes().Any()` over-instantiation, `string` `+=` in loops, `new Regex` in loops, `ArrayPool.Rent` leaks, `.ToLower()` comparisons, sync-over-async (`.Result`/`.Wait()`), `GetOrAdd` closure captures, `.ToList().Where()`, `new HttpClient()`, `new byte[]` in loops |
+| `dotnet-il`       | **Zero-exec `System.Reflection.Metadata` + `PEReader`** + Portable PDB mapping   | Real ECMA-335 IL loop back-edges containing `box` value-type/enumerator boxing, `<>c__DisplayClass` closure allocations, hidden `params` `newarr` allocations, and `Enumerable.*` loop calls                                                                                         |
+| `dotnet-symbolic` | **Compiled reflection + `GC.GetAllocatedBytesForCurrentThread()`** scaling sweep | Measures both wall-clock CPU scaling ($\alpha_{\text{cpu}}$) and exact managed heap allocation scaling ($\alpha_{\text{alloc}}$) across scaled inputs to catch $O(N^2)$ CPU and GC churn                                                                                             |
+
 ---
 
 ## Quick Start (Single-Package CLI)
@@ -77,6 +87,10 @@ perf-lab /path/to/your-repo
 
 # Fast static + V8 bytecode scan (skip symbolic profiling)
 perf-lab /path/to/your-repo --fast
+
+# Scan a .NET/C# repository (auto-detected, or explicitly scoped)
+perf-lab /path/to/dotnet-repo --dotnet-only
+perf-lab /path/to/dotnet-repo --dotnet-only --dotnet-assembly path/to/App.dll --dotnet-symbolic
 
 # Generate a GitHub-ready Markdown audit report
 perf-lab /path/to/your-repo --format markdown --out perf-report.md

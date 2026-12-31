@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="PerfLab.DotNet/PerfLab.DotNet.csproj" />
+  <Project Path="PerfLab.DotNet.Tests/PerfLab.DotNet.Tests.csproj" />
+</Solution>

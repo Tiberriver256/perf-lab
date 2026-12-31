@@ -5,3 +5,5 @@ coverage/
 .DS_Store
 results.json
 dist-pack/
+sidecars/dotnet/**/bin/
+sidecars/dotnet/**/obj/

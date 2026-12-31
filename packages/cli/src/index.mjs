@@ -28,6 +28,7 @@ import { scanDirectory } from "../../symbolic-profiler/src/index.mjs";
 import { analyzeTanstackQueries } from "../../tanstack-query-auditor/src/index.mjs";
 import { analyzeUiMountAndMotion } from "../../ui-mount-and-motion/src/index.mjs";
 import { analyzeV8Bytecode } from "../../v8-bytecode-scanner/src/index.mjs";
+import { detectLanguageEcosystems, runDotnetSidecarScan } from "./dotnet-bridge.mjs";
 
 const SEVERITY_RANK = { critical: 3, high: 2, medium: 1, low: 0 };
 
@@ -278,7 +279,9 @@ export function detectRepoProfile(rootDir) {
   const detectedEntry =
     entryCandidates.find((rel) => fs.existsSync(path.join(absRoot, rel))) ?? null;
 
-  return { include, hasReact, hasTanstackQuery, detectedEntry };
+  const { hasDotnet, hasJsTs } = detectLanguageEcosystems(absRoot);
+
+  return { include, hasReact, hasTanstackQuery, hasDotnet, hasJsTs, detectedEntry };
 }
 
 function normalizeSeverity(sev, score) {
@@ -413,6 +416,21 @@ export const ANALYZER_REGISTRY = [
     description: "Commit-mined real-world perf & leak anti-patterns",
   },
   {
+    id: "dotnet-roslyn",
+    group: "dotnet",
+    description: "Zero-build Roslyn C# AST perf & allocation analyzer (on-demand sidecar)",
+  },
+  {
+    id: "dotnet-il",
+    group: "dotnet",
+    description: "Zero-exec ECMA-335 IL bytecode loop boxing, closure & params array scanner",
+  },
+  {
+    id: "dotnet-symbolic",
+    group: "dotnet",
+    description: "Compiled .NET reflection CPU (α) & GC allocation (α_alloc) scaling profiler",
+  },
+  {
     id: "symbolic-profiler",
     group: "symbolic",
     description: "Concolic + V8-calibrated scaling exponent (α) & serial I/O waterfall profiler",
@@ -432,13 +450,32 @@ export function runPerfLabScan(options) {
   const only = options.only && options.only.length > 0 ? new Set(options.only) : null;
   const skip = new Set(options.skip ?? []);
   const groupFilter = options.group ?? null;
+  const lang = options.lang ?? "auto";
   const minSeverity = options.minSeverity ?? "low";
   const minSevRank = SEVERITY_RANK[minSeverity] ?? 0;
+
+  const enableJsTs =
+    lang === "ts" || lang === "all" || (lang === "auto" && (profile.hasJsTs || !profile.hasDotnet));
+  const enableDotnet =
+    lang === "dotnet" ||
+    lang === "all" ||
+    groupFilter === "dotnet" ||
+    Boolean(only && [...only].some((id) => id.startsWith("dotnet-"))) ||
+    (lang === "auto" && profile.hasDotnet);
 
   const shouldRun = (id, group) => {
     if (only && !only.has(id)) return false;
     if (skip.has(id)) return false;
     if (groupFilter && group !== groupFilter) return false;
+    if (group === "dotnet") {
+      if (!enableDotnet) return false;
+      if (id === "dotnet-symbolic" && !options.dotnetSymbolic && !only?.has("dotnet-symbolic")) {
+        return false;
+      }
+      if (id === "dotnet-il" && options.dotnetIl === false) return false;
+      return true;
+    }
+    if (!enableJsTs && !only) return false;
     if (group === "react" && !only && !profile.hasReact && groupFilter !== "react") return false;
     if (id === "react-bundle-leaks" && !entry) return false;
     return true;
@@ -788,8 +825,102 @@ export function runPerfLabScan(options) {
     mapStandard("commit-mined", analyzeCommitMinedPatterns({ rootDir, include })),
   );
 
+  const wantDotnetRoslyn = shouldRun("dotnet-roslyn", "dotnet");
+  const wantDotnetIl = shouldRun("dotnet-il", "dotnet");
+  const wantDotnetSymbolic = shouldRun("dotnet-symbolic", "dotnet");
+  let dotnetMeta = null;
+
+  if (wantDotnetRoslyn || wantDotnetIl || wantDotnetSymbolic) {
+    const requestedDotnetIds = [
+      ...(wantDotnetRoslyn ? ["dotnet-roslyn"] : []),
+      ...(wantDotnetIl ? ["dotnet-il"] : []),
+      ...(wantDotnetSymbolic ? ["dotnet-symbolic"] : []),
+    ];
+    onProgress?.({
+      phase: "tool:start",
+      id: requestedDotnetIds[0],
+      group: "dotnet",
+      completed: completedCount,
+      total: plannedCount,
+    });
+    const t0 = performance.now();
+    try {
+      const dotnetOnly = requestedDotnetIds;
+      const sidecar = runDotnetSidecarScan({
+        rootDir,
+        include,
+        only: dotnetOnly,
+        skip: options.skip ?? [],
+        dotnetBin: options.dotnetBin ?? null,
+        dotnetIl: wantDotnetIl,
+        dotnetAssemblies: options.dotnetAssemblies ?? [],
+        dotnetSymbolic: wantDotnetSymbolic,
+        includeTests: Boolean(options.includeTests),
+        testsOnly: Boolean(options.testsOnly),
+      });
+      dotnetMeta = {
+        available: sidecar.available,
+        source: sidecar.source ?? null,
+        dotnetVersion: sidecar.dotnetVersion ?? null,
+        filesScanned: sidecar.filesScanned,
+        assembliesScanned: sidecar.assembliesScanned,
+        reason: sidecar.reason ?? null,
+      };
+      for (const r of sidecar.runs) {
+        runs.push(r);
+        if (requestedDotnetIds.includes(r.id)) {
+          completedCount++;
+          onProgress?.({
+            phase: "tool:done",
+            id: r.id,
+            group: "dotnet",
+            completed: completedCount,
+            total: plannedCount,
+            count: r.count ?? 0,
+            ms: r.ms ?? 0,
+            error: r.error,
+          });
+        }
+      }
+      for (const f of sidecar.findings) {
+        rawFindings.push({
+          tool: f.tool,
+          rule: f.rule,
+          severity: normalizeSeverity(f.severity, f.score),
+          score: Math.min(98, f.score ?? 75),
+          file: f.file,
+          line: f.line ?? 1,
+          fn: f.fn ?? "<module>",
+          message: f.message,
+          fix: f.fix,
+        });
+      }
+    } catch (err) {
+      const ms = +(performance.now() - t0).toFixed(0);
+      const errMsg = String(err?.message ?? err);
+      for (const id of requestedDotnetIds) {
+        completedCount++;
+        runs.push({ id, group: "dotnet", status: "error", ms, count: 0, error: errMsg });
+        onProgress?.({
+          phase: "tool:done",
+          id,
+          group: "dotnet",
+          completed: completedCount,
+          total: plannedCount,
+          count: 0,
+          ms,
+          error: errMsg,
+        });
+      }
+    }
+  } else {
+    for (const id of ["dotnet-roslyn", "dotnet-il", "dotnet-symbolic"]) {
+      runs.push({ id, group: "dotnet", status: "skipped", ms: 0, count: 0 });
+    }
+  }
+
   const isTestFile = (relFile) =>
-    /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e|fixtures)\/)/i.test(
+    /(?:\.(?:test|spec|e2e)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)(?:__tests__|tests?|testassets|e2e|fixtures|benchmarks?|microbenchmarks)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -817,7 +948,7 @@ export function runPerfLabScan(options) {
       ...f,
       fingerprint: fp,
       codeLine: readSourceLine(rootDir, f.file, f.line),
-      fix: getFixHint(f.tool, f.rule),
+      fix: f.fix || getFixHint(f.tool, f.rule),
     });
   }
 
@@ -860,6 +991,7 @@ export function runPerfLabScan(options) {
   return {
     rootDir,
     profile: { ...profile, include, entry },
+    ...(dotnetMeta ? { dotnet: dotnetMeta } : {}),
     runs,
     hotspots,
     summary: {
@@ -924,10 +1056,15 @@ export async function runFullPerfLabScan(options) {
   const only = options.only && options.only.length > 0 ? new Set(options.only) : null;
   const skip = new Set(options.skip ?? []);
   const groupFilter = options.group ?? null;
+  const lang = options.lang ?? "auto";
+
+  const enableJsTs =
+    lang === "ts" || lang === "all" || (lang === "auto" && (profile.hasJsTs || !profile.hasDotnet));
 
   const symbolicOnly = Boolean(options.symbolicOnly);
   const runStatic = !symbolicOnly && !(only && only.size === 1 && only.has("symbolic-profiler"));
   const runSymbolic =
+    enableJsTs &&
     options.symbolic !== false &&
     !skip.has("symbolic-profiler") &&
     (!groupFilter || groupFilter === "symbolic") &&
@@ -1159,7 +1296,7 @@ export function formatMarkdown(report, limit = 30) {
     `# perf-lab Audit Report`,
     ``,
     `- **Root:** \`${report.rootDir}\``,
-    `- **Stack:** include=\`${report.profile.include.join(",")}\` | React=\`${report.profile.hasReact}\` | TanStack Query=\`${report.profile.hasTanstackQuery}\`${report.profile.entry ? ` | entry=\`${report.profile.entry}\`` : ""}`,
+    `- **Stack:** include=\`${report.profile.include.join(",")}\` | React=\`${report.profile.hasReact}\` | TanStack Query=\`${report.profile.hasTanstackQuery}\`${report.profile.hasDotnet ? ` | .NET=\`true\`` : ""}${report.profile.entry ? ` | entry=\`${report.profile.entry}\`` : ""}`,
     `- **Findings:** **${totalFindings}** (\`${bySeverity.critical}\` critical, \`${bySeverity.high}\` high, \`${bySeverity.medium}\` medium, \`${bySeverity.low}\` low)${baselinedCount ? ` — ${baselinedCount} baselined` : ""} in \`${totalMs} ms\``,
     ``,
   ];
@@ -1245,7 +1382,7 @@ export function formatText(report, limit = 25) {
   const activeRuns = report.runs.filter((r) => r.status === "ok" && r.count > 0);
   const lines = [
     `perf-lab scan: ${report.rootDir}`,
-    `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
+    `  stack: include=[${report.profile.include.join(", ")}] react=${report.profile.hasReact} tanstackQuery=${report.profile.hasTanstackQuery}${report.profile.hasDotnet ? ` dotnet=true` : ""}${report.profile.entry ? ` entry=${report.profile.entry}` : ""}`,
     `  findings: ${totalFindings} (critical=${bySeverity.critical}, high=${bySeverity.high}, medium=${bySeverity.medium}, low=${bySeverity.low})${baselinedCount ? ` | baselined=${baselinedCount}` : ""} | ${totalMs}ms`,
   ];
 
