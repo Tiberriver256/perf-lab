@@ -1136,7 +1136,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ).test(sourceText);
       const looksLikeTypedArray =
         declaredAsTypedArray ||
-        /(?:buf|buffer|bytes|u8|u16|u32|i8|i16|i32|f32|f64|uint|int|float|view|typed|ring|data|slab|mem|pcm|audio|pixel|rgba)/i.test(
+        /\b(?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array\s*\[\s*\]/.test(
+          sourceText,
+        ) ||
+        /(?:buf|buffer|bytes|u8|u16|u32|i8|i16|i32|f32|f64|uint|int|float|view|typed|ring|data|slab|mem|pcm|audio|pixel|rgba|samples|channel)/i.test(
           recvText,
         );
       if (!looksLikeTypedArray) {
@@ -1888,8 +1891,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
           curDom = curDom.parent;
         }
-        const isDetachedCloneCopy =
-          layoutRead === "getComputedStyle" && /\bcloneNode\s*\(/.test(enclosingFnText);
+        const isDetachedCloneCopy = /\bcloneNode\s*\(/.test(enclosingFnText);
         if (layoutRead && domWrite && !isDetachedCloneCopy) {
           push(
             "dom-read-write-in-loop",
@@ -1933,7 +1935,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const isFreshEmptyInit =
         (ts.isObjectLiteralExpression(initVal) && initVal.properties.length === 0) ||
         (ts.isArrayLiteralExpression(initVal) && initVal.elements.length === 0);
-      if (isFreshEmptyInit && cb.parameters.length >= 1 && ts.isIdentifier(cb.parameters[0].name)) {
+      // Skip `.reduce(...)` on tiny constant array literals (inline or `const FOO = ['a', 'b', ...] as const` with <= 12 elements)
+      let isTinyConstReduceInput = false;
+      const reduceRecv = node.expression.expression;
+      if (ts.isArrayLiteralExpression(reduceRecv) && reduceRecv.elements.length <= 12) {
+        isTinyConstReduceInput = true;
+      } else if (ts.isIdentifier(reduceRecv)) {
+        const escRecv = reduceRecv.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const arrMatch = sourceText.match(
+          new RegExp(`\\bconst\\s+${escRecv}\\b[^=]*=\\s*\\[([^\\]]*)\\]`),
+        );
+        if (arrMatch && arrMatch[1].split(",").filter((s) => s.trim().length > 0).length <= 12) {
+          isTinyConstReduceInput = true;
+        }
+      }
+      if (
+        isFreshEmptyInit &&
+        !isTinyConstReduceInput &&
+        cb.parameters.length >= 1 &&
+        ts.isIdentifier(cb.parameters[0].name)
+      ) {
         const accName = cb.parameters[0].name.text;
         let spreadHit = null;
         const scanAccSpread = (n) => {
@@ -18521,13 +18542,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // -------------------------------------------------------------------------
   if (sourceText.includes(".includes(") && sourceText.includes(".push(")) {
     const scanDedupPush = (node, inLoop) => {
-      const nextInLoop =
-        inLoop ||
-        ts.isForStatement(node) ||
-        ts.isForOfStatement(node) ||
-        ts.isForInStatement(node) ||
-        ts.isWhileStatement(node) ||
-        ts.isDoStatement(node);
+      // Do NOT inherit `inLoop` across nested function/closure boundaries (a closure defined in a loop does not run on every iteration)
+      const isFnBoundary = ts.isFunctionLike(node);
+      const nextInLoop = isFnBoundary
+        ? false
+        : inLoop ||
+          ts.isForStatement(node) ||
+          ts.isForOfStatement(node) ||
+          ts.isForInStatement(node) ||
+          ts.isWhileStatement(node) ||
+          ts.isDoStatement(node);
       if (inLoop && ts.isIfStatement(node)) {
         const condText = node.expression.getText(sf);
         const thenText = node.thenStatement.getText(sf);
@@ -21069,8 +21093,21 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const bodyText = ts.isCallExpression(node)
           ? node.arguments[0].getText(sf)
           : node.statement.getText(sf);
-        // Skip loops that only register event listeners (DOM read/write runs on user events, not per loop iteration)
-        if (/\.addEventListener\s*\(/.test(bodyText)) {
+        // Skip loops that only register event listeners or write to detached `cloneNode(...)` copies
+        if (/\.addEventListener\s*\(/.test(bodyText) || /\bcloneNode\s*\(/.test(bodyText)) {
+          ts.forEachChild(node, scanComputedLoop);
+          return;
+        }
+        let enclosingFnHasClone = false;
+        let curFn = node.parent;
+        while (curFn && !ts.isSourceFile(curFn)) {
+          if (ts.isFunctionLike(curFn)) {
+            enclosingFnHasClone = /\bcloneNode\s*\(/.test(curFn.getText(sf));
+            break;
+          }
+          curFn = curFn.parent;
+        }
+        if (enclosingFnHasClone) {
           ts.forEachChild(node, scanComputedLoop);
           return;
         }
@@ -21079,10 +21116,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const afterWrite = bodyText
             .slice(writeMatch.index + writeMatch[0].length)
             .replace(/^[^;\n]*/, "");
+          // Skip loops that immediately `return` after the style write (cannot execute a second iteration)
+          if (/^\s*(?:[^;\n]*\.style\.[^;\n]*;\s*)*return\b/.test(afterWrite.trimStart())) {
+            ts.forEachChild(node, scanComputedLoop);
+            return;
+          }
           let hasComputedReadAfterWrite = /\bgetComputedStyle\s*\(/.test(afterWrite);
           if (!hasComputedReadAfterWrite && computedVars.size > 0) {
             for (const v of computedVars) {
-              if (new RegExp(`\\b${v}\\.[A-Za-z_$]`).test(afterWrite)) {
+              if (new RegExp(`(?<!\\.)\\b${v}\\.[A-Za-z_$]`).test(afterWrite)) {
                 hasComputedReadAfterWrite = true;
                 break;
               }
@@ -22473,13 +22515,27 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const descText = node.arguments[2].getText(sf);
         const parentText =
           node.parent?.parent?.parent?.getText(sf) ?? node.parent?.parent?.getText(sf) ?? "";
+        // Skip prototype-pollution-safe `Object.defineProperty(out, key, ...)` copying dynamic keys from `Object.entries(...)` onto a plain `{}`
+        let inObjectEntriesLoop = false;
+        let curLoop = node.parent;
+        while (curLoop && !ts.isFunctionLike(curLoop)) {
+          if (
+            ts.isForOfStatement(curLoop) &&
+            /\bObject\.entries\s*\(/.test(curLoop.expression.getText(sf))
+          ) {
+            inObjectEntriesLoop = true;
+            break;
+          }
+          curLoop = curLoop.parent;
+        }
         if (
           /\bconfigurable\s*:\s*true\b/.test(descText) &&
           /\benumerable\s*:\s*true\b/.test(descText) &&
           /\bwritable\s*:\s*true\b/.test(descText) &&
           /\bvalue\b/.test(descText) &&
           !/\b(?:get|set)\b/.test(descText) &&
-          !/__proto__/i.test(parentText)
+          !/__proto__/i.test(parentText) &&
+          !inObjectEntriesLoop
         ) {
           push(
             "v8-define-property-plain-data-in-loop",

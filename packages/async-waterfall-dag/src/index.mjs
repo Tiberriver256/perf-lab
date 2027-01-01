@@ -595,7 +595,13 @@ export function analyzeAsyncWaterfalls(options) {
       }
 
       // 2. Independent for-of { await ... } loops
-      if (ts.isForOfStatement(node) && !isTinyStaticIterable(node.expression)) {
+      if (
+        ts.isForOfStatement(node) &&
+        !isTinyStaticIterable(node.expression) &&
+        !/\b(?:hash|hasher|hmac|sha\d*|md5|cipher|decipher)\s*\.\s*update\s*\(/.test(
+          node.statement.getText(sf),
+        )
+      ) {
         const awaits = [];
         findAwaitExpressions(node.statement, awaits);
         if (awaits.length > 0) {

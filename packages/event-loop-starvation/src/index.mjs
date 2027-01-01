@@ -285,16 +285,32 @@ export function analyzeStarvationSpans(options) {
             n.expression.expression.getText(sf) === "JSON" &&
             (prop === "parse" || prop === "stringify")
           ) {
-            const w = 25 * loopDepth;
-            score += w;
-            sinks.push({
-              sink: `JSON.${prop}`,
-              line: getLine(sf, n),
-              loopDepth,
-              weight: w,
-            });
+            // Skip `JSON.stringify` used solely to quote/escape short primitive strings during codegen
+            const arg0 = n.arguments[0];
+            const isPrimitiveStringQuote =
+              prop === "stringify" &&
+              n.arguments.length === 1 &&
+              arg0 &&
+              (ts.isStringLiteral(arg0) ||
+                ts.isTemplateExpression(arg0) ||
+                ts.isNoSubstitutionTemplateLiteral(arg0) ||
+                (n.parent &&
+                  ts.isTemplateSpan(n.parent) &&
+                  /(?:Name|Path|Id|Key|Title|Label|Url|Tag|Type|Kind|Slug|Prefix|Suffix)$/i.test(
+                    arg0.getText(sf),
+                  )));
+            if (!isPrimitiveStringQuote) {
+              const w = 25 * loopDepth;
+              score += w;
+              sinks.push({
+                sink: `JSON.${prop}`,
+                line: getLine(sf, n),
+                loopDepth,
+                weight: w,
+              });
+            }
           } else if (prop === "getBoundingClientRect" || prop === "getComputedStyle") {
-            if (loopDepth >= 1 && hasDomWrite) {
+            if (loopDepth >= 1 && hasDomWrite && !/\bcloneNode\s*\(/.test(bodyText)) {
               const w = 80 * loopDepth;
               score += w;
               sinks.push({

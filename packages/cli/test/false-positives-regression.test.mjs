@@ -2520,3 +2520,132 @@ export function scanDirs(dirs: Promise<string[]>[], current: string) {
     },
   );
 });
+
+test("Blind Batch 10 Pass 4 FPs (LangChain, Storybook, Remotion)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "batch10-p4-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/langchain-p4.ts": `
+export function prepareObject(value: Record<string, unknown>) {
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    Object.defineProperty(out, key, {
+      value: item,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return out;
+}
+export function composeMiddleware(middlewares: ((req: any) => any)[]) {
+  const collectedCommands: any[] = [];
+  let handler = async (req: any) => req;
+  for (const mw of middlewares) {
+    const prev = handler;
+    handler = async (req: any) => {
+      const res = await mw(req);
+      if (!collectedCommands.includes(res)) {
+        collectedCommands.push(res);
+      }
+      return prev(req);
+    };
+  }
+  return handler;
+}
+`,
+      "src/storybook-p4.tsx": `
+export function componentTransform(components: { exportedName: string; fileName: string }[]) {
+  const out: string[] = [];
+  for (const c of components) {
+    out.push(
+      \`exportName: \${JSON.stringify(c.exportedName)}\`,
+      \`storyId: \${JSON.stringify(\`generated-\${c.exportedName}\`)}\`,
+      \`componentPath: \${JSON.stringify(c.fileName)}\`,
+      \`meta: \${JSON.stringify(\`generated/tests/\${c.exportedName}\`)}\`,
+    );
+  }
+  return out;
+}
+const SUPPORTED_MDX_HEADERS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
+export const OcticonHeaders = SUPPORTED_MDX_HEADERS.reduce(
+  (acc, headerType) => ({ ...acc, [headerType]: headerType }),
+  {} as Record<string, string>,
+);
+`,
+      "src/remotion-p4.tsx": `
+import { stat, readFile } from "node:fs/promises";
+import { ZodDiscriminatedUnionEditor } from "./ZodDiscriminatedUnionEditor";
+import { ZodObjectEditor } from "./ZodObjectEditor";
+type PlanarAudio = Float32Array[];
+export class PitchShifter {
+  source: PlanarAudio = [];
+  shift(audio: PlanarAudio, consumed: number, retained: number) {
+    for (let channel = 0; channel < audio.length; channel++) {
+      this.source[channel].copyWithin(0, consumed, consumed + retained);
+    }
+  }
+}
+export function copySvgStyles(inner: SVGElement) {
+  const copy = inner.cloneNode(true) as SVGElement;
+  for (let i = 0; i < inner.children.length; i++) {
+    const shape = inner.children[i] as SVGElement;
+    const copied = copy.children[i] as SVGElement;
+    const computed = getComputedStyle(shape);
+    copied.style.clipRule = computed.clipRule;
+  }
+  return copy;
+}
+export function measureFont(node: HTMLElement, fonts: { family: string }[]) {
+  const style = window.getComputedStyle(node);
+  for (const face of fonts) {
+    if (face.family !== style.fontFamily) continue;
+    node.style.font = face.family;
+    return node.style.font;
+  }
+  return "";
+}
+export function SchemaEditor({ typeName }: { typeName: string }) {
+  return typeName === "discriminatedUnion" ? (
+    <ZodDiscriminatedUnionEditor />
+  ) : (
+    <ZodObjectEditor />
+  );
+}
+export async function hashDir(files: string[], hash: { update(x: string): void }) {
+  for (const file of files) {
+    const s = await stat(file);
+    if (!s.isFile()) continue;
+    hash.update(file);
+    hash.update((await readFile(file)).toString("base64"));
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["starvation", "ui-mount-motion", "waterfalls", "commit-mined"],
+      });
+      // Allow ZodDiscriminatedUnionEditor (whenTrue branch) if flagged, assert 0 other FPs
+      const unexpected = report.findings
+        .filter(
+          (f) =>
+            !(
+              f.rule === "static-import-gated-modal" &&
+              f.message.includes("ZodDiscriminatedUnionEditor")
+            ),
+        )
+        .map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`);
+      assert.deepEqual(
+        unexpected,
+        [],
+        `Expected 0 false positives across Blind Batch 10 Pass 4 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
