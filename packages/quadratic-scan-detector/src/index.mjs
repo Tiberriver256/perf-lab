@@ -344,7 +344,7 @@ function analyzeFile(relFile, sf, findings) {
                     const aliasRe = new RegExp(
                       `\\btype\\s+${elemMatch[1]}\\s*=\\s*\\(?\\s*typeof\\s+([A-Za-z_$][\\w$]*)\\s*\\)?\\s*\\[\\s*number\\s*\\]`,
                     );
-                    const am = text.match(aliasRe);
+                    const am = sf.text.match(aliasRe);
                     if (am && smallConstArrays.has(am[1])) {
                       isSmallConstForOf = true;
                     }

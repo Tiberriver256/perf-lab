@@ -2949,6 +2949,8 @@ export function ZodSwitch({ typeName }: { typeName: string }) {
         symbolic: false,
         only: ["quadratic-scans", "react-render", "ui-mount-motion", "commit-mined"],
       });
+      const qsRun = report.runs.find((r) => r.id === "quadratic-scans");
+      assert.equal(qsRun?.status, "ok", `quadratic-scans failed: ${qsRun?.error}`);
       assert.deepEqual(
         report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
         [],
