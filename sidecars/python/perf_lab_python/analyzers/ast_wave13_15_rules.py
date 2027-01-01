@@ -146,6 +146,7 @@ def check_wave13_15_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
         and node.args[0].id not in v.active_loop_vars
         and node.args[0].id in v.current_scope.var_decl_loop_depth
         and v.current_scope.var_decl_loop_depth[node.args[0].id] < v.loop_depth
+        and not v.is_known_bytearray_or_mutated(node.args[0].id)
     ):
         v.add(
             rule="py-loop-invariant-json-loads",

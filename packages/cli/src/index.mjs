@@ -607,7 +607,11 @@ function runPerfLabScanImpl(options) {
     } catch (err) {
       const ms = +(performance.now() - t0).toFixed(0);
       completedCount++;
-      runs.push({ id, group, status: "error", ms, count: 0, error: String(err?.message ?? err) });
+      const errMsg = String(err?.message ?? err);
+      runs.push({ id, group, status: "error", ms, count: 0, error: errMsg });
+      if (!options.quiet) {
+        process.stderr.write(`  ! [${id}] analyzer error: ${errMsg}\n`);
+      }
       onProgress?.({
         phase: "tool:done",
         id,
@@ -1273,7 +1277,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:\.(?:test|spec|tst|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
+    /(?:\.(?:test|spec|tst|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);

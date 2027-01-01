@@ -2477,6 +2477,33 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
 
   if (abortAdds.length > 0 && !hasAbortRemove) {
     for (const addNode of abortAdds) {
+      // Skip registration/subscription APIs (`registerTool`, `addListener`, `subscribe`) whose abort listener
+      // IS the unregister hook (`tools.delete(...)` / `map.delete(...)` / `set.delete(...)`)
+      const cbText = addNode.arguments?.[1]?.getText(sf) ?? "";
+      let isRegisterUnregisterHook = false;
+      if (/\.delete\s*\(/.test(cbText)) {
+        let curFn = addNode.parent;
+        while (curFn && !ts.isSourceFile(curFn)) {
+          if (ts.isFunctionLike(curFn)) {
+            let fnName = "";
+            if ((ts.isFunctionDeclaration(curFn) || ts.isMethodDeclaration(curFn)) && curFn.name) {
+              fnName = curFn.name.getText(sf);
+            } else if (
+              curFn.parent &&
+              (ts.isPropertyAssignment(curFn.parent) || ts.isVariableDeclaration(curFn.parent)) &&
+              curFn.parent.name
+            ) {
+              fnName = curFn.parent.name.getText(sf);
+            }
+            if (/^(?:register|subscribe|add|mount|attach|bind)/i.test(fnName)) {
+              isRegisterUnregisterHook = true;
+            }
+            break;
+          }
+          curFn = curFn.parent;
+        }
+      }
+      if (isRegisterUnregisterHook) continue;
       push(
         "abort-signal-listener-leak",
         "high",
@@ -2916,7 +2943,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   if (/\bJSON\.stringify\s*\(/.test(sourceText) && /\.(?:trace|debug)\s*\(/.test(sourceText)) {
     const LOG_RECV_RE = /(?:^|[._])(?:log|logger|logService|console)$/i;
     const LEVEL_GUARD_RE =
-      /\b(?:getLevel|logLevel|LogLevel|isTrace|isDebug|isLevelEnabled|traceEnabled|debugEnabled|verbose|DEBUG)\b/;
+      /\b(?:getLevel|logLevel|LogLevel|isTrace|isDebug|isLevelEnabled|traceEnabled|debugEnabled|debugging|verbose|DEBUG)\b/;
 
     const isInsideLevelGuard = (node) => {
       let cur = node.parent;
@@ -3286,7 +3313,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const varName = n.left.text;
         const isDeclaredInsideLoop = loopLocalsStack.some((set) => set.has(varName));
         const enclosingStmt = ts.isExpressionStatement(n.parent) ? n.parent : null;
-        if (!isDeclaredInsideLoop && !(enclosingStmt && isImmediateExitAfter(enclosingStmt))) {
+        // Skip non-Array receivers that also implement `.concat(...)` (strings `""`, LangChain `*Chunk`, `RunLog`, Buffers, etc.)
+        const escVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const isNonArrayReceiver =
+          new RegExp(
+            `\\b(?:let|var)\\s+${escVar}\\s*(?::\\s*(?:string|[^=;]*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b)[^=]*)?(?:=\\s*(?:["'\`]|new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b|RunLog\\.))?`,
+          ).test(sourceText) &&
+          (new RegExp(
+            `\\b(?:let|var)\\s+${escVar}\\s*:\\s*(?:string|[^=;]*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b)`,
+          ).test(sourceText) ||
+            new RegExp(
+              `\\b(?:let|var)\\s+${escVar}\\s*=\\s*(?:["'\`]|new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b)`,
+            ).test(sourceText) ||
+            new RegExp(
+              `\\b${escVar}\\s*=\\s*(?:new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b|RunLog\\.)`,
+            ).test(sourceText));
+        if (
+          !isDeclaredInsideLoop &&
+          !isNonArrayReceiver &&
+          !(enclosingStmt && isImmediateExitAfter(enclosingStmt))
+        ) {
           push(
             "array-concat-in-loop",
             "high",
@@ -5995,7 +6041,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   if (
     sourceText.includes("createRoot") &&
     sourceText.includes(".render(") &&
-    !/(?:^|\/)(?:main|index|entry|client)\.[jt]sx?$/i.test(relPath)
+    !/(?:^|\/)(?:main|index|entry|client|frontend|bootstrap|mount)\.[jt]sx?$/i.test(relPath) &&
+    !/\bDOMContentLoaded\b|\bhydrateRoot\s*\(/.test(sourceText)
   ) {
     const isDomRootLookup = (arg) => {
       if (!arg) return false;
@@ -11783,6 +11830,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           // Track emitterText -> Set<eventName> attached via .once() inside raced promises
           const onceByEmitter = new Map();
           for (const el of elements) {
+            // Skip shared outer-scope lifecycle promises (e.g. `const disconnected = new Promise(...)` created once per child process)
+            if (
+              ts.isIdentifier(el) &&
+              /^(?:disconnected|closed|exited|aborted|shutdown|terminated|ended)$/i.test(el.text)
+            ) {
+              continue;
+            }
             const targetExpr = ts.isIdentifier(el) ? promiseInits.get(el.text) : el;
             if (!targetExpr) continue;
             const findOnce = (node) => {
@@ -16843,6 +16897,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         loopDepth > 0 &&
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
+        !node.expression.questionDotToken &&
         node.expression.name.text === "match" &&
         node.arguments.length === 1
       ) {
@@ -21345,6 +21400,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               ts.isObjectLiteralExpression(attr.initializer.expression) &&
               attr.initializer.expression.properties.length >= 2
             ) {
+              // Skip imperative top-level `root.render(<Provider value={{ ... }}>)` / `hydrateRoot(...)` calls where `useMemo` is invalid
+              let insideImperativeRender = false;
+              let curP = node.parent;
+              while (curP && !ts.isSourceFile(curP)) {
+                if (
+                  ts.isCallExpression(curP) &&
+                  ((ts.isPropertyAccessExpression(curP.expression) &&
+                    curP.expression.name.text === "render") ||
+                    (ts.isIdentifier(curP.expression) && curP.expression.text === "hydrateRoot"))
+                ) {
+                  insideImperativeRender = true;
+                  break;
+                }
+                curP = curP.parent;
+              }
+              if (insideImperativeRender) continue;
               push(
                 "unmemoized-context-provider-object-literal",
                 "high",
@@ -22089,7 +22160,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             : ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)
               ? node.name.text
               : "";
-        if (!/pool|shutdown|dispose|cleanup/i.test(fnName)) {
+        if (!/pool|shutdown|dispose|cleanup|create/i.test(fnName)) {
+          // Also check variable-assigned arrow factory names (`export const createBrowserBundler = (...) => { ... return { ..., dispose }; }`)
+          const assignedName =
+            node.parent &&
+            ts.isVariableDeclaration(node.parent) &&
+            ts.isIdentifier(node.parent.name)
+              ? node.parent.name.text
+              : "";
+          if (/^(?:create|make|init|start|spawn|open)/i.test(assignedName)) {
+            ts.forEachChild(node, scanColdWorkerPerCall);
+            return;
+          }
           const bodyText = node.body.getText(sf);
           if (bodyText.includes("new Worker(") && bodyText.includes(".terminate(")) {
             push(
@@ -22982,9 +23064,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         !ts.isFunctionLike(node.arguments[0])
       ) {
         const recvText = node.expression.expression.getText(sf);
-        // Skip UI notification schedulers (e.g. `notifyManager.batch(...)`)
-        if (/(?:notify|manager|scheduler|queue|store|state|signal)/i.test(recvText)) return;
+        // Require a DB/D1/SQLite-like receiver or `.prepare(` inside the `.map()` callback so RPC/UI `.batch(...)` helpers (e.g. `this.typescript.batch(...)`, `notifyManager.batch(...)`) are skipped
         const argText = node.arguments[0].getText(sf);
+        const looksLikeDbBatch =
+          /(?:^|[._])(?:db|d1|database|sqlite|sql|conn|client|tx|trx|store|env\.\w*db)$/i.test(
+            recvText,
+          ) || /\.prepare\s*\(/.test(argText);
+        if (!looksLikeDbBatch) return;
         const parentText =
           node.parent?.parent?.parent?.getText(sf) ?? node.parent?.parent?.getText(sf) ?? "";
         const isInlineMap = /\.map\s*\(/.test(argText);
@@ -23545,7 +23631,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 if (
                   !/^\d+(?:_\d+)*$/.test(valText) &&
                   !/\bMath\.min\s*\(/.test(valText) &&
-                  !/^[A-Z0-9_]+$/.test(valText)
+                  !/^[A-Z0-9_]+$/.test(valText) &&
+                  // Skip when the file validates/caps the length against a limit/max constant (`limit: maxMessageBytes` or `> max...`)
+                  !/\b(?:limit|maxMessageBytes|maxOutput|maxBytes|MAX_)\b/.test(sourceText)
                 ) {
                   push(
                     "unbounded-zstd-decompress-length",
@@ -23683,7 +23771,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "send" &&
-        /^(?:socket|ws|client|peer|conn)$/i.test(node.expression.expression.getText(sf))
+        /^(?:socket|ws|client|peer|conn)$/i.test(node.expression.expression.getText(sf)) &&
+        // Skip AWS SDK v3 `client.send(new ...Command(...))` and awaited RPC `await client.send(...)`
+        !(node.parent && ts.isAwaitExpression(node.parent)) &&
+        !(
+          node.arguments.length >= 1 &&
+          ts.isNewExpression(node.arguments[0]) &&
+          node.arguments[0].expression.getText(sf).endsWith("Command")
+        )
       ) {
         push(
           "ws-broadcast-without-backpressure",
@@ -25464,12 +25559,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const bodyText = node.body.getText(sf);
         if (
           /\b(?:spawnSync|execFileSync)\s*\([^)]*\[[^\]]*["']--version["']/.test(bodyText) &&
-          !/cache|memo/i.test(bodyText)
+          !/cache|memo/i.test(bodyText) &&
+          // Skip version-switcher tools (`n`, `nvm`, `fnm`) where the active binary changes in place
+          !/\bspawnSync\s*\(\s*["'](?:n|nvm|fnm|volta|asdf)["']/.test(sourceText)
         ) {
+          // Point at the actual spawnSync/execFileSync call site instead of the enclosing function
+          let callSite = node;
+          const findCall = (c) => {
+            if (!c || callSite !== node) return;
+            if (
+              ts.isCallExpression(c) &&
+              /^(?:spawnSync|execFileSync)$/.test(c.expression.getText(sf)) &&
+              /["']--version["']/.test(c.getText(sf))
+            ) {
+              callSite = c;
+              return;
+            }
+            ts.forEachChild(c, findCall);
+          };
+          findCall(node.body);
           push(
             "uncached-spawnsync-version-probe",
             "high",
-            node,
+            callSite,
             "Uncached `spawnSync(..., ['--version'])` blocks the event loop with a full fork+exec subprocess on every tool/command invocation.",
             "Memoize resolved binary availability in a module-level `Map` keyed by `(cmd, process.env.PATH)` (or use async `fs.access(X_OK)`).",
           );
@@ -27023,8 +27135,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (isLoop) {
         const lvars = new Set();
         if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
+          const collectBindingIds = (nameNode) => {
+            if (ts.isIdentifier(nameNode)) lvars.add(nameNode.text);
+            else if (ts.isArrayBindingPattern(nameNode) || ts.isObjectBindingPattern(nameNode)) {
+              for (const el of nameNode.elements) {
+                if (ts.isBindingElement(el)) collectBindingIds(el.name);
+              }
+            }
+          };
           for (const d of node.initializer.declarations) {
-            if (ts.isIdentifier(d.name)) lvars.add(d.name.text);
+            collectBindingIds(d.name);
           }
         } else if (
           ts.isForStatement(node) &&
@@ -27059,7 +27179,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           (nextStack.some((set) =>
             [...set].some((v) => new RegExp(`\\b${v}\\b`).test(pathArgText)),
           ) ||
-            /path\.join\s*\(/.test(pathArgText));
+            /\b(?:path\.)?join\s*\(/.test(pathArgText));
         if (!isDistinctFilePerIter) {
           push(
             "write-syscall-per-line-in-loop",

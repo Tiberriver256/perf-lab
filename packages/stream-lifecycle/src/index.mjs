@@ -342,7 +342,9 @@ function checkR2GetForMetadata(decl, fnBody, fnName, relFile, sf, findings) {
       }
       if (
         (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) &&
-        p.left === ref
+        p.left === ref &&
+        !ts.isReturnStatement(p.parent) &&
+        !ts.isVariableDeclaration(p.parent)
       ) {
         hasMetadataOrExistence = true;
         continue;
@@ -354,7 +356,13 @@ function checkR2GetForMetadata(decl, fnBody, fnName, relFile, sf, findings) {
     break;
   }
 
-  if (hasMetadataOrExistence && !hasBodyReadOrEscape) {
+  // R2 bucket.get() is always async (awaited); skip synchronous storage.get() wrappers like browser store2
+  const isAwaitedGet =
+    callExpr.parent &&
+    (ts.isAwaitExpression(callExpr.parent) ||
+      (ts.isParenthesizedExpression(callExpr.parent) &&
+        ts.isAwaitExpression(callExpr.parent.parent)));
+  if (hasMetadataOrExistence && !hasBodyReadOrEscape && isAwaitedGet) {
     findings.push({
       rule: "r2-get-for-metadata",
       severity: "high",

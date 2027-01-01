@@ -247,8 +247,10 @@ export function analyzeBoundaryClones(options) {
             node.parent.parent &&
             ts.isTemplateExpression(node.parent.parent) &&
             /data:[^;]*;base64,/i.test(node.parent.parent.getText(sf));
-          const isCryptoDigest = /\.digest\s*\([^)]*\)\s*\.toString\s*\(/.test(callText);
-          // Skip upstream HTTP/LLM JSON API payloads that mandate base64-encoded strings (Anthropic, OpenAI, Bedrock, Google, Ollama)
+          const isCryptoDigest =
+            /\.digest\s*\([^)]*\)\s*\.toString\s*\(/.test(callText) ||
+            /\b(?:digest|hash|checksum|hmac|sig|signature)\b/i.test(callText);
+          // Skip upstream HTTP/LLM JSON API payloads that mandate base64-encoded strings (Anthropic, OpenAI, Bedrock, Google, Ollama, AWS S3 ChecksumSHA256)
           let enclosingStmtText = "";
           let curStmt = node.parent;
           while (curStmt && !ts.isBlock(curStmt) && !ts.isSourceFile(curStmt)) {
@@ -259,13 +261,12 @@ export function analyzeBoundaryClones(options) {
             curStmt = curStmt.parent;
           }
           const isApiBase64Payload =
-            !inLoop &&
-            (/(?:media_type|mimeType|mime_type|inlineData|image_url|type:\s*["']base64["'])/i.test(
+            /(?:media_type|mimeType|mime_type|inlineData|image_url|ChecksumSHA256|type:\s*["']base64["'])/i.test(
               enclosingStmtText,
             ) ||
-              /(?:anthropic|openai|bedrock|ollama|gemini|google|vertex|mistral|xai|cohere|groq|content_?part|message_?input)/i.test(
-                relFile,
-              ));
+            /(?:anthropic|openai|bedrock|ollama|gemini|google|vertex|mistral|xai|cohere|groq|content_?part|message_?input)/i.test(
+              relFile,
+            );
           if (
             !isDataUriTemplate &&
             !isCryptoDigest &&

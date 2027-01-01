@@ -767,22 +767,20 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
             ts.isPropertyAssignment(p) &&
             /^(?:input|question|prompt|example|answer|expected)$/i.test(p.name.getText(sf)),
         );
-      if (isExampleDataProp) {
-        ts.forEachChild(node, visit);
-        return;
-      }
-      const text = extractStringFromNode(node);
-      if (text && looksLikeSqlStatement(text)) {
-        visitedSqlLiterals.add(node);
-        auditSqlQuery(
-          text,
-          relFile,
-          getLine(sf, node),
-          currentFrame().name,
-          schemaMap,
-          findings,
-          currentFrame().selects,
-        );
+      if (!isExampleDataProp) {
+        const text = extractStringFromNode(node);
+        if (text && looksLikeSqlStatement(text)) {
+          visitedSqlLiterals.add(node);
+          auditSqlQuery(
+            text,
+            relFile,
+            getLine(sf, node),
+            currentFrame().name,
+            schemaMap,
+            findings,
+            currentFrame().selects,
+          );
+        }
       }
     }
 

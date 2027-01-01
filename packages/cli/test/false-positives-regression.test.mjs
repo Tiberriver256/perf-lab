@@ -2244,3 +2244,142 @@ export function MediaPlayer({ videoSourceUrl }: { videoSourceUrl?: string }) {
     },
   );
 });
+
+test("Blind Batch 10 Pass 2 FPs (LangChain, Storybook, Remotion, sql-schema no-crash)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "batch10-p2-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/langchain-p2.ts": `
+export class AIMessageChunk {
+  concat(_other: AIMessageChunk): AIMessageChunk { return this; }
+}
+export function mergeChunks(chunks: AIMessageChunk[]) {
+  let finalChunks: AIMessageChunk | undefined;
+  let globalString = "";
+  for (const chunk of chunks) {
+    finalChunks = finalChunks ? finalChunks.concat(chunk) : chunk;
+    globalString = globalString.concat("x");
+  }
+  return { finalChunks, globalString };
+}
+export function scanOptionalMatch(source: string) {
+  let count = 0;
+  for (let i = 0; i < source.length; i++) {
+    if (source[i + 1] === "-" && source[i + 2]?.match(/[a-z]/)) count++;
+  }
+  return count;
+}
+`,
+      "src/anthropic/loop_payload.ts": `
+export function encodeParts(parts: Buffer[]) {
+  const out = [];
+  for (const part of parts) {
+    out.push({ type: "base64", media_type: "image/png", data: part.toString("base64") });
+  }
+  return out;
+}
+`,
+      "src/storybook-p2.ts": `
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+export function getStore(storage: { get(k: string): any }) {
+  const data = storage.get("key");
+  return data || {};
+}
+export class NativeFacade {
+  typescript: any;
+  getTypes(symbols: any[]) {
+    return this.typescript.batch(symbols.map((s) => s.id));
+  }
+}
+export function raceDisconnected(child: any, pending: Map<string, any>) {
+  const disconnected = new Promise<never>((_, reject) => {
+    child.once("exit", () => reject(new Error("exit")));
+    child.once("error", (e: Error) => reject(e));
+  });
+  return () =>
+    Promise.race([
+      new Promise((resolve) => pending.set("1", resolve)),
+      disconnected,
+    ]);
+}
+export class DebugLogger {
+  debugging = false;
+  debug(msg: string, data: any) {
+    if (this.debugging) {
+      console.debug(msg, JSON.stringify(data));
+    }
+  }
+}
+export function writeBaselines(stagingDir: string, baselines: Record<string, any>) {
+  for (const [component, payload] of Object.entries(baselines)) {
+    writeFileSync(join(stagingDir, \`\${component}.json\`), \`\${JSON.stringify(payload)}\\n\`);
+  }
+}
+`,
+      "src/remotion-p2.ts": `
+declare const zstdDecompressSync: any;
+declare class PutObjectCommand { constructor(x: any); }
+export async function uploadAssets(client: any, assets: any[]) {
+  for (const asset of assets) {
+    await client.send(new PutObjectCommand({ Key: asset.key }));
+  }
+}
+export function decompressBounded(compressed: Uint8Array, maxMessageBytes: number) {
+  const expectedBytes = Math.min(compressed.length * 2, maxMessageBytes);
+  return zstdDecompressSync(compressed, { maxOutputLength: expectedBytes });
+}
+export const createBrowserBundler = () => {
+  const worker = new Worker("bundler.js");
+  return {
+    bundle: () => worker.postMessage("go"),
+    dispose: () => worker.terminate(),
+  };
+};
+export function registerTool(tools: Map<string, any>, tool: any, signal: AbortSignal) {
+  tools.set(tool.name, tool);
+  signal.addEventListener("abort", () => {
+    if (tools.get(tool.name) === tool) tools.delete(tool.name);
+  });
+}
+export function publishChecksum(digest: Buffer) {
+  return { ChecksumAlgorithm: "SHA256", ChecksumSHA256: digest.toString("base64") };
+}
+`,
+      "src/frontend.tsx": `
+declare const createRoot: any;
+declare const hydrateRoot: any;
+export function start(rootElement: HTMLElement) {
+  if (rootElement.hasChildNodes()) {
+    hydrateRoot(rootElement, <div />);
+    return;
+  }
+  createRoot(rootElement).render(
+    <Ctx.Provider value={{ a: 1, b: 2 }}>
+      <div />
+    </Ctx.Provider>,
+  );
+}
+declare const Ctx: any;
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["sql-schema", "stream-lifecycle", "boundary-clones", "commit-mined"],
+      });
+      // Ensure sql-schema ran with status "ok" (no crash!)
+      const sqlRun = report.runs.find((r) => r.id === "sql-schema");
+      assert.equal(sqlRun?.status, "ok", `sql-schema failed: ${sqlRun?.error}`);
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 10 Pass 2 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

@@ -313,6 +313,12 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
                 return True
         return False
 
+    def is_known_bytearray_or_mutated(self, name: str) -> bool:
+        for sc in reversed(self.scope_stack):
+            if name in sc.bytearray_vars or name in sc.list_vars:
+                return True
+        return False
+
     def is_known_bytes(self, name: str) -> bool:
         for sc in reversed(self.scope_stack):
             if name in sc.bytes_vars:
