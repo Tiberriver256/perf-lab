@@ -49,6 +49,7 @@ internal sealed class MethodMetadataInfo
     public required bool IsAsyncStateMachineMoveNext { get; init; }
     public required bool IsCompilerGenerated { get; init; }
     public required bool IsPublic { get; init; }
+    public bool IsVirtual { get; init; }
     public required int ParameterCount { get; init; }
     public required bool ReturnsVoid { get; init; }
     public List<ConcurrencyIlInstruction>? Instructions { get; set; }

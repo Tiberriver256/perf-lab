@@ -137,6 +137,15 @@ public static class IlConcurrencyAnalyzer
             // they are executed in context when reached from their enclosing method.
             if (method.IsCompilerGenerated && IsClosureOrDisplayType(method.DeclaringType)) continue;
 
+            // Non-public, non-virtual helper methods with intra-assembly callers are analyzed
+            // inside their callers' real lock/heap context rather than as unconstrained entrypoints.
+            if (!method.IsPublic && !method.IsVirtual
+                && index.CallersByCallee.TryGetValue(method.Token, out var callers)
+                && callers.Any(c => c != method.Token))
+            {
+                continue;
+            }
+
             ctx.AnalyzeEntrypoint(method);
         }
 
@@ -243,6 +252,7 @@ public static class IlConcurrencyAnalyzer
                 var isSync = (mdef.ImplAttributes & MethodImplAttributes.Synchronized) != 0;
                 var isCtor = mName is ".ctor" or ".cctor";
                 var isPublic = (mdef.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public;
+                var isVirtual = (mdef.Attributes & MethodAttributes.Virtual) != 0;
                 var isMoveNext = isAsyncSmType && mName == "MoveNext";
                 var isCompilerGen = isTypeCompilerGen
                     || mName.StartsWith('<')
@@ -292,6 +302,7 @@ public static class IlConcurrencyAnalyzer
                     IsAsyncStateMachineMoveNext = isMoveNext,
                     IsCompilerGenerated = isCompilerGen,
                     IsPublic = isPublic,
+                    IsVirtual = isVirtual,
                     ParameterCount = paramCount,
                     ReturnsVoid = returnsVoid,
                     Instructions = insns,
@@ -478,6 +489,7 @@ public static class IlConcurrencyAnalyzer
         public HashSet<string> LoopAllocatedAllocs { get; } = new(StringComparer.Ordinal);
         public HashSet<string> RootsWithUnmodeledSignaling { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> UnitToEntryRoot { get; } = new(StringComparer.Ordinal);
+        public Dictionary<(string UnitId, string FieldFullName), int> EarliestCasStep { get; } = [];
         public int TotalRemainingSteps { get; private set; } = MaxTotalStepsPerAssembly;
 
         private int _nextAllocId;
@@ -589,6 +601,7 @@ public static class IlConcurrencyAnalyzer
         {
             public int RemainingSteps = maxSteps;
             public int RemainingBranches = maxBranches;
+            public int NextBranchSplitId;
         }
 
         private sealed class ExecState(
@@ -1107,6 +1120,16 @@ public static class IlConcurrencyAnalyzer
                         // Fork both branches within budget so cold paths (e.g., `if (rareError)`) are explored
                         if (targetIdx >= 0 && curState.Budget.RemainingBranches > 0 && targetIdx != fallIdx)
                         {
+                            // For acyclic uninterpreted branches (e.g., `if (!vt.IsCompletedSuccessfully) return Awaited(...);`),
+                            // synthesize a fresh symbolic predicate `br_k` so GuardRefuter proves the taken and fallthrough
+                            // paths (and any tasks/continuations spawned solely on one side) are mutually exclusive.
+                            if (!takenGuard.HasValue && !fallGuard.HasValue && !loopOffsets.Contains(ins.Offset))
+                            {
+                                var brVar = $"br_{++curState.Budget.NextBranchSplitId}";
+                                takenGuard = new GuardAtom(brVar, GuardOp.Eq, string.Empty, 1);
+                                fallGuard = new GuardAtom(brVar, GuardOp.Eq, string.Empty, 0);
+                            }
+
                             curState.Budget.RemainingBranches--;
                             var takenState = curState.ForkBranch(takenGuard);
                             if (GuardRefuter.AreJointlySatisfiable(takenState.Guards))
@@ -1450,6 +1473,15 @@ public static class IlConcurrencyAnalyzer
             if (decl == "System.Threading.Interlocked" && callArgs.Length >= 1)
             {
                 RecordByRefAtomicAccess(callArgs[0], name == "Read" ? FieldAccessMode.AtomicRead : FieldAccessMode.AtomicRmw, caller, ins.Offset, isInLoop, state);
+                if (name is "CompareExchange" or "Exchange" && callArgs[0].Kind == SymValKind.ByRefField && !string.IsNullOrEmpty(callArgs[0].Id))
+                {
+                    var key = (state.UnitId, callArgs[0].Id);
+                    var step = state.StepCounter.Value;
+                    if (!EarliestCasStep.TryGetValue(key, out var existing) || step < existing)
+                    {
+                        EarliestCasStep[key] = step;
+                    }
+                }
                 if (!sigReturnsVoid) eval.Push(SymVal.UnknownVal);
                 return false;
             }
@@ -2362,6 +2394,16 @@ public static class IlConcurrencyAnalyzer
         {
             if (acc.Mode is not (FieldAccessMode.PlainWrite or FieldAccessMode.CollectionMutate)) continue;
             if (acc.HeldReadLocks.Count == 0 || acc.HeldExclusiveLocks.Count > 0) continue;
+
+            // A static ReaderWriterLockSlim read lock (e.g., Process.s_processStartLock) coordinates
+            // process-wide events across distinct `this` instances — mutating an instance field on `this`
+            // under only static read locks is thread-confined to that instance, not shared static state.
+            if (acc.TargetKey.StartsWith("this:", StringComparison.Ordinal)
+                && acc.HeldReadLocks.All(l => l.StartsWith("static:", StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
             if (!GuardRefuter.AreJointlySatisfiable(acc.PathGuards)) continue;
 
             var (file, line) = ctx.ResolveLoc(acc.MethodHandle, acc.IlOffset);
@@ -2402,7 +2444,11 @@ public static class IlConcurrencyAnalyzer
 
             var accesses = group.ToList();
             var atomics = accesses.Where(a => a.Mode is FieldAccessMode.AtomicRmw or FieldAccessMode.AtomicWrite).ToList();
-            var plainWrites = accesses.Where(a => a.Mode == FieldAccessMode.PlainWrite && a.HeldExclusiveLocks.Count == 0).ToList();
+            var plainWrites = accesses
+                .Where(a => a.Mode == FieldAccessMode.PlainWrite
+                    && a.HeldExclusiveLocks.Count == 0
+                    && !(ctx.EarliestCasStep.TryGetValue((a.UnitId, group.Key), out var casStep) && casStep < a.StepIndex))
+                .ToList();
             if (atomics.Count == 0 || plainWrites.Count == 0) continue;
 
             var pairBudget = MaxPairChecksPerGroup;

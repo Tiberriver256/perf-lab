@@ -465,6 +465,133 @@ public sealed class IlConcurrencyAnalyzerTests
                 }
             }
         }
+
+        // FP18: Internal helper called solely under lock(this) (TraceSource.Initialize -> OnInitializing pattern)
+        public sealed class FP18_InternalHelperUnderOuterLock
+        {
+            private static readonly object s_global = new();
+            private bool _init;
+
+            public void EnsureInit()
+            {
+                if (!_init)
+                {
+                    lock (this)
+                    {
+                        if (_init) return;
+                        OnInitInternal();
+                        _init = true;
+                    }
+                }
+            }
+
+            internal void OnInitInternal()
+            {
+                lock (s_global)
+                {
+                    EnsureInit();
+                }
+            }
+        }
+
+        // FP19: Static process-wide RWLock read lock while mutating thread-confined instance fields (Process.ForkAndExecProcess)
+        public sealed class FP19_StaticRwLockWithInstanceField
+        {
+            private static readonly ReaderWriterLockSlim s_forkLock = new();
+            private int _pid;
+
+            public void StartInstance()
+            {
+                s_forkLock.EnterReadLock();
+                try
+                {
+                    _pid = 1234;
+                }
+                finally
+                {
+                    s_forkLock.ExitReadLock();
+                }
+            }
+        }
+
+        // FP20: ValueTask fast-path vs async slow-path mutually exclusive branches (RequestServicesFeature.DisposeAsync)
+        public sealed class FP20_FastPathVsAsyncSlowPath
+        {
+            private object? _scope;
+            private object? _services;
+
+            public ValueTask DisposeAsync(IAsyncDisposable? inner)
+            {
+                if (inner != null)
+                {
+                    var vt = inner.DisposeAsync();
+                    if (!vt.IsCompletedSuccessfully)
+                    {
+                        return Awaited(this, vt);
+                    }
+                    vt.GetAwaiter().GetResult();
+                }
+                _scope = null;
+                _services = null;
+                return default;
+
+                static async ValueTask Awaited(FP20_FastPathVsAsyncSlowPath self, ValueTask vt)
+                {
+                    await vt;
+                    self._scope = null;
+                    self._services = null;
+                }
+            }
+        }
+
+        // FP21: Lock-free CAS-winner plain write (EndpointRoutingMiddleware._initializationTask / SslStream._nestedRead)
+        public sealed class FP21_CasWinnerPlainWrite
+        {
+            private Task<int>? _initTask;
+
+            public Task<int> InitializeAsync()
+            {
+                var existing = _initTask;
+                if (existing != null) return existing;
+
+                var tcs = new TaskCompletionSource<int>();
+                var raced = Interlocked.CompareExchange(ref _initTask, tcs.Task, null);
+                if (raced != null) return raced;
+
+                var done = Task.FromResult(42);
+                _initTask = done;
+                tcs.SetResult(42);
+                return done;
+            }
+        }
+
+        // FP22: C# field-like event cleared in Dispose (DbContext.SavingChanges)
+        public sealed class FP22_EventBackingFieldDispose : IDisposable
+        {
+            public event EventHandler? Changed;
+            public void Trigger() => Changed?.Invoke(this, EventArgs.Empty);
+            public void Dispose() => Changed = null;
+        }
+
+        // FP23: Plain write fenced by Thread.MemoryBarrier() (Kestrel IOQueue._doingWork)
+        public sealed class FP23_MemoryBarrierFencedWrite
+        {
+            private int _doingWork;
+
+            public void Schedule()
+            {
+                if (Interlocked.CompareExchange(ref _doingWork, 1, 0) == 0)
+                {
+                    Execute();
+                }
+            }
+
+            public void Execute()
+            {
+                _doingWork = 0;
+                Thread.MemoryBarrier();
+            }
+        }
         """;
 
         var findings = CompileAndAnalyze(src, optLevel);
