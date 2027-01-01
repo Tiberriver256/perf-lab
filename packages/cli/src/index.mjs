@@ -1757,22 +1757,38 @@ export async function runFullPerfLabScan(options) {
     (r.globalAlpha ?? 0) < 2.2;
   const isExplicitlySequential = (r) =>
     /^(?:synchronously|create\w*Router$)/i.test(String(r.exportName ?? "")) ||
-    /(?:middleware|guard|interceptor|lifecycle|chain|activity|pipeline)/i.test(
+    /(?:middleware|guard|interceptor|lifecycle|chain|activity|pipeline|codemod|migrations?|transforms?)/i.test(
       `${r.exportName ?? ""} ${r.relPath ?? ""}`,
     );
+  const isStubbedDependencyNoise = (r) => {
+    if (!r.isSuperlinear || r.isAsync !== false || (r.totalIoOps ?? 0) === 0) return false;
+    try {
+      const fullPath = path.join(rootDir, r.relPath);
+      const fileText = fs.readFileSync(fullPath, "utf8");
+      return !/(?:from|require\s*\()\s*["'](?:node:)?(?:fs|child_process|http|https|net|dgram|dns|tls|sqlite|better-sqlite3|pg|mysql|ioredis|redis)/i.test(
+        fileText,
+      );
+    } catch {
+      return false;
+    }
+  };
   const isMultiDimOutputBound = (r) => {
     if ((r.globalAlpha ?? 0) >= 2.1 || (r.predictedCpuMs ?? 0) >= 25) return false;
     try {
       const fullPath = path.join(rootDir, r.relPath);
       const lines = fs.readFileSync(fullPath, "utf8").split("\n");
       const start = Math.max(0, (r.line ?? 1) - 1);
-      const fnSnippet = lines.slice(start, Math.min(lines.length, start + 35)).join("\n");
+      const fnSnippet = lines.slice(start, Math.min(lines.length, start + 100)).join("\n");
+      if (/\.[jt]sx$/i.test(r.relPath) && /<tr\b/.test(fnSnippet) && /<td\b/.test(fnSnippet)) {
+        return true;
+      }
+      const headSnippet = lines.slice(start, Math.min(lines.length, start + 35)).join("\n");
       const arrayParamCount = (
-        fnSnippet.match(/:\s*(?:readonly\s+)?[A-Za-z_$][\w$.<>]*\[\]/g) ?? []
+        headSnippet.match(/:\s*(?:readonly\s+)?[A-Za-z_$][\w$.<>]*\[\]/g) ?? []
       ).length;
       if (arrayParamCount < 2) return false;
       return !/\.(?:find|findIndex|includes|indexOf|some|filter|splice|shift|unshift)\s*\(|\bwhile\s*\(/.test(
-        fnSnippet,
+        headSnippet,
       );
     } catch {
       return false;
@@ -1785,6 +1801,7 @@ export async function runFullPerfLabScan(options) {
         (r.predictedCpuMs ?? 0) >= 1 &&
         (r.globalAlpha ?? 0) >= 1.65 &&
         !isProxyOverheadDominated(r) &&
+        !isStubbedDependencyNoise(r) &&
         !isBoundedCurveMath(r) &&
         !isMultiDimOutputBound(r)) ||
       (r.isSerialWaterfall && r.isAsync !== false && !isExplicitlySequential(r)),
@@ -1857,6 +1874,8 @@ export async function runFullPerfLabScan(options) {
     .filter(
       (r) =>
         !isProxyOverheadDominated(r) &&
+        !isStubbedDependencyNoise(r) &&
+        !(r.isSuperlinear && isMultiDimOutputBound(r)) &&
         !(r.isSerialWaterfall && isExplicitlySequential(r)) &&
         !((r.serialAwaitDepth ?? 0) >= 2000 && (r.globalAlpha ?? 0) === 0) &&
         !(
@@ -1866,7 +1885,8 @@ export async function runFullPerfLabScan(options) {
           r.reasons.some((rs) => /unstable-external-store-snapshot/i.test(String(rs)))
         ),
     )
-    .slice(0, 10);
+    .slice(0, 10)
+    .map((r, idx) => ({ ...r, rank: idx + 1 }));
 
   report.symbolic = {
     filesScanned: symResult.filesScanned,

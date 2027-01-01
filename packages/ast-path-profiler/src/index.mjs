@@ -502,6 +502,12 @@ function detectSink(sf, node) {
       return { category: "CPU", sinkName: name, snippet: node.getText(sf).slice(0, 100) };
     }
     if (FS_SINKS.has(name)) {
+      // Bare-identifier `access(...)` / `stat(...)` / `open(...)` is only `IO_FS` if this file actually imports `fs`
+      if (
+        !/(?:from|require\s*\()\s*["'](?:node:)?fs(?:\/promises|-extra)?["']/.test(sf.getText())
+      ) {
+        return null;
+      }
       // Skip async fs calls already batched inside `Promise.all(...)`
       if (!name.endsWith("Sync")) {
         let cur = node.parent;

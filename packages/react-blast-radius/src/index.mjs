@@ -285,7 +285,16 @@ export function analyzeReactBlastRadius(options) {
                       : "",
                   )
                   .filter(Boolean);
-                const highFreq = propNames.filter((k) => HIGH_FREQ_FIELD_RE.test(k));
+                const isPaginationContext = propNames.some((k) =>
+                  /^(?:limit|page|pageSize|totalCount|paginationMode|setLimit|setOffset|setCursor|setPage)$/i.test(
+                    k,
+                  ),
+                );
+                const highFreq = propNames.filter(
+                  (k) =>
+                    HIGH_FREQ_FIELD_RE.test(k) &&
+                    !(isPaginationContext && /^(?:offset|cursor)$/i.test(k)),
+                );
                 const actions = propNames.filter((k) => ACTION_FIELD_RE.test(k));
                 if (highFreq.length > 0 && actions.length >= 2) {
                   seenMixedCtx.add(ctxName);

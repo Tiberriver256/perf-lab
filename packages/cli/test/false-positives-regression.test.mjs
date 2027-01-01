@@ -6570,3 +6570,276 @@ export async function runDriverTests(reader: any) {
     },
   );
 });
+
+test("Blind Wave 38 FPs (Backstage, Strapi, Payload)", async () => {
+  await withTempRepo(
+    {
+      "src/backstage-w38.tsx": `
+import React, { createContext, useContext, useState } from "react";
+
+const EntityListContext = createContext<any>(null);
+export function useEntityList1() { return useContext(EntityListContext); }
+export function useEntityList2() { return useContext(EntityListContext); }
+export function useEntityList3() { return useContext(EntityListContext); }
+export function useEntityList4() { return useContext(EntityListContext); }
+export function useEntityList5() { return useContext(EntityListContext); }
+
+// 1. mixed-high-freq-and-actions-context: pagination offset alongside limit/cursor
+export function EntityListProvider({ children }: { children: React.ReactNode }) {
+  const [offset, setOffset] = useState(0);
+  const [limit, setLimit] = useState(20);
+  const value = React.useMemo(() => ({ offset, limit, setOffset, setLimit }), [offset, limit]);
+  return <EntityListContext.Provider value={value}>{children}</EntityListContext.Provider>;
+}
+
+// 2. abort-without-reason-in-loop: single outer AbortController parameter
+export function watchEvents(events: Array<{ type: string }>, abortController: AbortController) {
+  for (const event of events) {
+    if (event.type === "cancelled") {
+      abortController.abort();
+    }
+  }
+}
+`,
+      "src/strapi-w38.ts": `
+import fs from "node:fs/promises";
+import path from "node:path";
+
+// 3. discarded-dirent-with-file-types: filter(isDirectory) helper
+const isDirectory = (fd: any) => fd.isDirectory();
+export async function loadAPIs(dir: string) {
+  return (await fs.readdir(dir, { withFileTypes: true })).filter(isDirectory);
+}
+
+// 4. redundant-read-after-write-in-loop: mutually exclusive if (action.type === 'add') vs 'modify'
+export async function executeActions(actions: Array<{ type: string; file: string; template: string }>) {
+  for (const action of actions) {
+    if (action.type === "add" && action.template) {
+      const tpl = await fs.readFile(action.template, "utf8");
+      await fs.writeFile(action.file, tpl);
+    }
+    if (action.type === "modify") {
+      const content = await fs.readFile(action.file, "utf8");
+      await fs.writeFile(action.file, content.trim());
+    }
+  }
+}
+
+// 5. ttl-map-no-global-eviction: static originConfigs Map<string, Config>
+export class SessionManager {
+  private originConfigs: Map<string, { ttlMs: number }> = new Map();
+  private expiresAt = 0;
+  defineOrigin(origin: string, cfg: { ttlMs: number }) {
+    this.originConfigs.set(origin, cfg);
+    this.expiresAt = Date.now() + cfg.ttlMs;
+  }
+}
+
+// 6. v8-define-property-plain-data-in-loop: prototype-pollution guard
+export function setSortMapValue(current: Record<string, any>, keys: string[], order: string) {
+  for (const key of keys) {
+    if (key === "prototype" || (key in current && !Object.prototype.hasOwnProperty.call(current, key))) {
+      throw new Error("Invalid sort query");
+    }
+    Object.defineProperty(current, key, {
+      configurable: true,
+      enumerable: true,
+      value: order,
+      writable: true,
+    });
+  }
+}
+
+// 7. sqlite-like-escape-prefix-scan: leading wildcard %...% substring search
+export function applySearch(knex: any, col: string, query: string) {
+  return knex.orWhereRaw(\`?? LIKE ? ESCAPE '\\\\'\`, [col, \`%\${query}%\`]);
+}
+
+// 8. base64-over-boundary: RFC 2047 email header encoding
+export function encodeRfc2047Base64(bytes: Buffer, offsets: number[]) {
+  const parts: string[] = [];
+  for (const offset of offsets) {
+    const chunk = bytes.subarray(offset, offset + 12);
+    parts.push(\`=?UTF-8?B?\${chunk.toString("base64")}?=\`);
+  }
+  return parts.join(" ");
+}
+
+// 9. serial-await-loop: for await (... of asyncIterable) streaming archive
+export async function validateArchive(archiveFiles: AsyncIterable<any>, readEntryBuffer: (e: any) => Promise<Buffer>) {
+  const out: Buffer[] = [];
+  for await (const entry of archiveFiles) {
+    const content = await readEntryBuffer(entry);
+    out.push(content);
+  }
+  return out;
+}
+`,
+      "src/strapi-sections-w38.ts": `
+// 10. serial-fs-loop: in-memory section.build(actions) with no fs/bundler import
+export async function buildSections(sectionsMap: Map<string, { build: (a: any[]) => Promise<any> }>, actions: any[]) {
+  const sections: Record<string, any> = {};
+  for (const [name, section] of sectionsMap.entries()) {
+    sections[name] = await section.build(actions);
+  }
+  return sections;
+}
+`,
+      "src/strapi-modal-w38.tsx": `
+import React from "react";
+import { SortPicker } from "./SortPicker";
+import { ConfirmDialog } from "@strapi/admin/strapi-admin";
+
+export function MediaLibrary({ canRead, isGridView, open }: { canRead: boolean; isGridView: boolean; open: boolean }) {
+  return (
+    <div>
+      {canRead && isGridView && <SortPicker />}
+      {open && <ConfirmDialog />}
+    </div>
+  );
+}
+`,
+      "src/payload-w38.ts": `
+import fs from "node:fs/promises";
+import path from "node:path";
+
+// 11. unbounded-session-cache: module-level static lookup populated ONLY at top-level init
+const clientKeysByNamespace = new Map<string, Set<string>>();
+for (const clientKey of ["a:1", "b:2"]) {
+  const idx = clientKey.indexOf(":");
+  const ns = clientKey.slice(0, idx);
+  const k = clientKey.slice(idx + 1);
+  const keys = clientKeysByNamespace.get(ns) ?? new Set<string>();
+  clientKeysByNamespace.set(ns, keys.add(k));
+}
+export function getClientKeys(ns: string) {
+  return clientKeysByNamespace.get(ns);
+}
+
+// 12. hot-structured-clone + set-from-array-in-loop
+export function sanitizeSchema(objects: any[], discriminators: string[]) {
+  for (const discriminator of discriminators) {
+    const fingerprint = (m: any) => JSON.stringify(m[discriminator]);
+    if (new Set(objects.map(fingerprint)).size !== 1) {
+      continue;
+    }
+    const merged = structuredClone(objects[0]);
+    merged.enum = discriminators;
+    return merged;
+  }
+  return null;
+}
+
+// 13. v8-megamorphic-in-chain-entries-fallback: unrelated variables & no Object.entries on them
+export function findDistinct(id: any, field: any, resolvedField: any, each: any, sortAgg: any[]) {
+  if ("a" in id && "b" in field && "c" in resolvedField && "d" in each && "e" in sortAgg[0]) {
+    const keys = Object.keys(sortAgg);
+    return keys.length;
+  }
+  return null;
+}
+
+// 14. stream-buffer-concat-in-pull-loop: bounded <= 4 byte BOM prefix check
+export function decodeChunks(chunks: Buffer[], getDecoder: (b: Buffer) => any) {
+  let decoder: any = null;
+  let prefix = Buffer.alloc(0);
+  for (let content of chunks) {
+    if (!decoder) {
+      prefix = Buffer.concat([prefix, content]);
+      if (prefix.length < 4) {
+        continue;
+      }
+      decoder = getDecoder(prefix);
+      content = prefix;
+    }
+    decoder.decode(content);
+  }
+}
+
+// 15. sqlite-like-escape-prefix-scan: Postgres-only ternary branch
+export function buildJoinCond(isPostgres: boolean, sql: any, pat: string) {
+  return isPostgres ? sql\`path like \${pat} escape '\\\\'\` : sql\`path glob \${pat}\`;
+}
+
+// 16. unsorted-concurrent-push: semicolonless TS where deletable is NOT returned
+export async function deleteInBulk(docs: any[], runBefore: any, runAfter: any) {
+  const results: any[] = new Array(docs.length).fill(null)
+  if (docs.length === 0) return results
+  const deletable: Array<{ doc: any; index: number }> = []
+  await Promise.all(
+    docs.map(async (doc, index) => {
+      await runBefore(doc)
+      deletable.push({ doc, index })
+    }),
+  )
+  await Promise.all(
+    deletable.map(async (entry) => {
+      results[entry.index] = await runAfter(entry.doc)
+    }),
+  )
+  return results
+}
+
+// 17. readdir-without-filetypes-then-stat: stat() required for stats.mtimeMs
+export async function cleanStaged(directory: string, expiresBefore: number) {
+  for (const filename of await fs.readdir(directory)) {
+    const filePath = path.join(directory, filename);
+    const stats = await fs.stat(filePath).catch(() => null);
+    if (stats && stats.mtimeMs < expiresBefore) {
+      await fs.rm(filePath, { force: true });
+    }
+  }
+}
+`,
+      "src/codemod/upgrade/index.ts": `
+import { spawnSync } from "node:child_process";
+export function isGitTreeDirty(projectPath: string): boolean {
+  const res = spawnSync("git", ["status", "--porcelain"], { cwd: projectPath, encoding: "utf8" });
+  return !res.error && res.status === 0 && res.stdout.trim().length > 0;
+}
+`,
+      "src/payload-access-w38.ts": `
+// 18. io_fs-access: bare access() permission helper with no fs import
+function access(req: any) { return Boolean(req.user); }
+export function sanitizeJoinQuery(items: any[], req: any) {
+  return items.filter(() => access(req));
+}
+`,
+      "src/payload-rsc-w38.tsx": `
+import React from "react";
+type WidgetServerProps<T> = { widgetData?: T };
+export function UploadDropzoneWidget({ widgetData }: WidgetServerProps<{ excluded?: string[] }>) {
+  const excluded = new Set(widgetData?.excluded ?? []);
+  return <div>{excluded.size}</div>;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "react-blast-radius",
+          "subprocess-redundancy",
+          "ast-paths",
+          "waterfalls",
+          "boundary-clones",
+          "ui-mount-motion",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 38 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

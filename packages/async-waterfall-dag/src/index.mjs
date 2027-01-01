@@ -683,7 +683,10 @@ export function analyzeAsyncWaterfalls(options) {
             }
             txCur = txCur.parent;
           }
+          // Skip `for await (... of asyncIterable)` streaming iterators (each chunk must be drained sequentially)
+          const isForAwait = ts.isForOfStatement(node) && Boolean(node.awaitModifier);
           if (
+            !isForAwait &&
             ioAwaits.length > 0 &&
             !hasEarlyExit &&
             !carriesState &&

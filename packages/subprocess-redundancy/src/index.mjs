@@ -241,11 +241,13 @@ function matchGitArgs(args) {
     if (GIT_META_SUBCMDS.has(tok)) {
       return {
         command: `git ${tok}`,
-        kind: "git-meta",
+        kind: tok === "status" ? "git-status" : "git-meta",
         suggestion:
           tok === "ls-files"
             ? "direct .git/index parsing or cached file walk"
-            : "direct .git/HEAD / .git/refs read",
+            : tok === "status"
+              ? "async execFile('git', ['status', ...]) with caching"
+              : "direct .git/HEAD / .git/refs read",
       };
     }
     if (tok === "branch") hasBranch = true;
@@ -770,7 +772,12 @@ function scanCodeFile(file, relFile, text, findings) {
           const isSync = SYNC_SPAWN_FNS.has(spawnFn);
           const inLoop = nextCtx.loopDepth > 0;
           const inHandler = nextCtx.isHandler;
-          const inHotPath = nextCtx.inFn && !nextCtx.isCold && isSync;
+          const inHotPath =
+            nextCtx.inFn &&
+            !nextCtx.isCold &&
+            isSync &&
+            meta.kind !== "git-status" &&
+            !/(?:^|\/)(?:codemod|migrations?|cli|upgrade)\//i.test(relFile);
 
           if (inLoop || inHandler || inHotPath) {
             const where = inLoop

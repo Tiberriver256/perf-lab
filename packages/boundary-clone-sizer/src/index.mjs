@@ -330,6 +330,9 @@ export function analyzeBoundaryClones(options) {
             ts.isCallExpression(node.parent) &&
             ts.isPropertyAccessExpression(node.parent.expression) &&
             /^(?:set|get|has|add|delete)$/.test(node.parent.expression.name.text);
+          const isRfc2047EmailHeader =
+            /=\?UTF-8\?B\?/i.test(enclosingStmtText) ||
+            /rfc2047|email-?address|mime-?header/i.test(currentFn + " " + relFile);
           if (
             !isDataUriTemplate &&
             !isCryptoDigest &&
@@ -337,6 +340,7 @@ export function analyzeBoundaryClones(options) {
             !isApiBase64Payload &&
             !isBase64UrlOrDataUrlValidation &&
             !isInMemoryMapKey &&
+            !isRfc2047EmailHeader &&
             (inLoop ||
               /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(
                 callText + " " + currentFn,
@@ -367,7 +371,19 @@ export function analyzeBoundaryClones(options) {
           /cache|render|projection|tree|ast|status|state|snapshot|rows|messages/i.test(
             currentFn + " " + argText,
           );
-        if (isHot) {
+        // Skip `structuredClone` inside a loop branch that unconditionally exits (`return`/`throw`) after cloning
+        let exitsImmediatelyAfterClone = false;
+        if (inLoop) {
+          let curBlk = node.parent;
+          while (curBlk && !ts.isBlock(curBlk) && !ts.isSourceFile(curBlk)) curBlk = curBlk.parent;
+          if (curBlk && ts.isBlock(curBlk) && curBlk.statements.length > 0) {
+            const lastStmt = curBlk.statements[curBlk.statements.length - 1];
+            if (ts.isReturnStatement(lastStmt) || ts.isThrowStatement(lastStmt)) {
+              exitsImmediatelyAfterClone = true;
+            }
+          }
+        }
+        if (isHot && !exitsImmediatelyAfterClone) {
           const isConstructor = currentFn === "constructor" || currentFn.endsWith(".constructor");
           const isOneShotSetup =
             !inLoop && /^(?:init|setup|configure|bootstrap|register|create)\b/i.test(currentFn);

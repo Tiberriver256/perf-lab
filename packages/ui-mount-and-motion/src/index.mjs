@@ -25,7 +25,7 @@ const JSX_EXT_RE = /\.(tsx|jsx)$/;
 const STYLE_EXT_RE = /\.(css|scss)$/;
 const SKIP_FILE_RE = /(\.test\.|\.spec\.|\.d\.ts$)/;
 
-const MODAL_COMPONENT_RE = /(?<!OpenIn)(Modal|Dialog|Drawer|Lightbox|Sheet|Popover|Editor|Picker)$/;
+const MODAL_COMPONENT_RE = /(?<!OpenIn)(Modal|Dialog|Drawer|Lightbox|Sheet|Popover|Editor)$/;
 const PRIMITIVE_IMPORT_RE =
   /^(?:@radix-ui\/|@base-ui\/|lucide-react(?:\/|$)|@headlessui\/|@floating-ui\/)/;
 const UI_PRIMITIVE_PATH_RE =
@@ -492,7 +492,7 @@ function scanCodeFile(file, relFile, text, findings) {
         }
       }
       const nb = stmt.importClause.namedBindings;
-      if (nb && ts.isNamedImports(nb)) {
+      if (nb && ts.isNamedImports(nb) && spec.startsWith(".")) {
         // If this import statement also imports non-modal symbols from the same module
         // (e.g. `import { Modal, useStyles2, useTheme2 } from '@grafana/ui'`), React.lazy()
         // cannot split that module out of the initial bundle.
