@@ -111,16 +111,64 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Linux NativeAOT linker prerequisites
+      - name: Build stripped .NET NativeAOT binary inside AlmaLinux 8 (glibc 2.28 portability)
         if: matrix.platform == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/work" -w /work almalinux:8 bash -euo pipefail -c '
+            dnf install -q -y clang curl gzip tar zlib-devel binutils
+            export DOTNET_ROOT=/usr/share/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+            curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0 --install-dir "$DOTNET_ROOT"
+            export PATH="$DOTNET_ROOT:$PATH"
+            dotnet publish sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj \
+              -c Release -r linux-${{ matrix.arch }} -o /tmp/dotnet-aot \
+              -p:PublishAot=true -p:StripSymbols=true -p:CopyOutputSymbolsToPublishDirectory=false \
+              -p:OptimizationPreference=Size -p:InvariantGlobalization=true -p:IlcFoldIdenticalMethodBodies=true \
+              -p:DebuggerSupport=false -p:StackTraceSupport=false -p:EventSourceSupport=false \
+              -p:HttpActivityPropagationSupport=false -p:MetadataUpdaterSupport=false \
+              -p:TreatWarningsAsErrors=false --nologo -v minimal
+            strip --strip-all /tmp/dotnet-aot/perf-lab-dotnet || true
+            /tmp/dotnet-aot/perf-lab-dotnet --version
+            mkdir -p dist-sidecars /tmp/stage
+            cp /tmp/dotnet-aot/perf-lab-dotnet /tmp/stage/perf-lab-dotnet
+            chmod 755 /tmp/stage/perf-lab-dotnet
+            tar --format=ustar -czf dist-sidecars/perf-lab-dotnet-linux-${{ matrix.arch }}.tar.gz -C /tmp/stage perf-lab-dotnet
+          '
+          sha256sum dist-sidecars/perf-lab-dotnet-linux-${{ matrix.arch }}.tar.gz \
+            | sed 's|dist-sidecars/||' > dist-sidecars/sidecar-checksums-linux-${{ matrix.arch }}.sha256
+
+      - name: Build stripped .NET NativeAOT binary for Alpine Linux (musl)
+        if: matrix.platform == 'linux'
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/work" -w /work mcr.microsoft.com/dotnet/sdk:8.0-alpine sh -eu -c '
+            apk add --no-cache clang build-base zlib-dev binutils
+            dotnet publish sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj \
+              -c Release -r linux-musl-${{ matrix.arch }} -o /tmp/dotnet-aot \
+              -p:PublishAot=true -p:StripSymbols=true -p:CopyOutputSymbolsToPublishDirectory=false \
+              -p:OptimizationPreference=Size -p:InvariantGlobalization=true -p:IlcFoldIdenticalMethodBodies=true \
+              -p:DebuggerSupport=false -p:StackTraceSupport=false -p:EventSourceSupport=false \
+              -p:HttpActivityPropagationSupport=false -p:MetadataUpdaterSupport=false \
+              -p:TreatWarningsAsErrors=false --nologo -v minimal
+            strip --strip-all /tmp/dotnet-aot/perf-lab-dotnet || true
+            /tmp/dotnet-aot/perf-lab-dotnet --version
+            mkdir -p dist-sidecars /tmp/stage
+            cp /tmp/dotnet-aot/perf-lab-dotnet /tmp/stage/perf-lab-dotnet
+            chmod 755 /tmp/stage/perf-lab-dotnet
+            tar -czf dist-sidecars/perf-lab-dotnet-linux-musl-${{ matrix.arch }}.tar.gz -C /tmp/stage perf-lab-dotnet
+          '
+          sha256sum dist-sidecars/perf-lab-dotnet-linux-musl-${{ matrix.arch }}.tar.gz \
+            | sed 's|dist-sidecars/||' > dist-sidecars/sidecar-checksums-linux-musl-${{ matrix.arch }}.sha256
 
       - name: Install Rust sidecar & PyInstaller build dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install pyinstaller ./sidecars/rust
 
-      - name: Build stripped NativeAOT (.NET) and standalone (Rust) sidecar binaries
+      - name: Build stripped standalone Rust sidecar binary (Linux)
+        if: matrix.platform == 'linux'
+        run: node scripts/package-sidecars.mjs --mode=native-rust --platform=${{ matrix.platform }} --arch=${{ matrix.arch }}
+
+      - name: Build stripped NativeAOT (.NET) and standalone (Rust) sidecar binaries (macOS / Windows)
+        if: matrix.platform != 'linux'
         run: node scripts/package-sidecars.mjs --mode=native --platform=${{ matrix.platform }} --arch=${{ matrix.arch }}
 
       - name: Upload native sidecar archives to GitHub Release
@@ -128,8 +176,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
-          gh release upload "${{ needs.release.outputs.tag }}" \
-            dist-sidecars/perf-lab-dotnet-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz \
-            dist-sidecars/perf-lab-rust-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz \
-            dist-sidecars/sidecar-checksums-${{ matrix.platform }}-${{ matrix.arch }}.sha256 \
-            --clobber
+          ASSETS=(
+            "dist-sidecars/perf-lab-dotnet-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz"
+            "dist-sidecars/perf-lab-rust-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz"
+            "dist-sidecars/sidecar-checksums-${{ matrix.platform }}-${{ matrix.arch }}.sha256"
+          )
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            ASSETS+=(
+              "dist-sidecars/perf-lab-dotnet-linux-musl-${{ matrix.arch }}.tar.gz"
+              "dist-sidecars/sidecar-checksums-linux-musl-${{ matrix.arch }}.sha256"
+            )
+          fi
+          gh release upload "${{ needs.release.outputs.tag }}" "${ASSETS[@]}" --clobber

@@ -221,11 +221,17 @@ export function resolveDotnetSidecar({
 
   // 4. On-demand stripped NativeAOT binary from GitHub Releases (no .NET runtime needed)
   const ext = process.platform === "win32" ? ".exe" : "";
-  const nativeAsset = `perf-lab-dotnet-${process.platform}-${process.arch}.tar.gz`;
-  const nativeChecksums = `sidecar-checksums-${process.platform}-${process.arch}.sha256`;
+  const isMusl =
+    process.platform === "linux" &&
+    (fs.existsSync("/etc/alpine-release") ||
+      (typeof process.report?.getReport === "function" &&
+        !process.report.getReport()?.header?.glibcVersionRuntime));
+  const nativePlatform = isMusl ? "linux-musl" : process.platform;
+  const nativeAsset = `perf-lab-dotnet-${nativePlatform}-${process.arch}.tar.gz`;
+  const nativeChecksums = `sidecar-checksums-${nativePlatform}-${process.arch}.sha256`;
   const nativeDl = ensureSidecarAsset({
     sidecar: "dotnet",
-    cacheKey: `dotnet-${process.platform}-${process.arch}`,
+    cacheKey: `dotnet-${nativePlatform}-${process.arch}`,
     assetName: nativeAsset,
     checksumAssetName: nativeChecksums,
     markerRelPath: `perf-lab-dotnet${ext}`,

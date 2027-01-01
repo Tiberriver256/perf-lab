@@ -36,6 +36,8 @@ function getArgValue(prefix, fallback) {
 function getDotnetRid(platform, arch) {
   if (platform === "linux" && arch === "x64") return "linux-x64";
   if (platform === "linux" && arch === "arm64") return "linux-arm64";
+  if (platform === "linux-musl" && arch === "x64") return "linux-musl-x64";
+  if (platform === "linux-musl" && arch === "arm64") return "linux-musl-arm64";
   if (platform === "darwin" && arch === "arm64") return "osx-arm64";
   if (platform === "darwin" && arch === "x64") return "osx-x64";
   if (platform === "win32" && arch === "x64") return "win-x64";
@@ -253,8 +255,10 @@ function packageNativeDotnet(tmpRoot, checksums, platform, arch) {
       aotOut,
       "-p:PublishAot=true",
       "-p:StripSymbols=true",
+      "-p:CopyOutputSymbolsToPublishDirectory=false",
       "-p:OptimizationPreference=Size",
       "-p:InvariantGlobalization=true",
+      "-p:IlcFoldIdenticalMethodBodies=true",
       "-p:DebuggerSupport=false",
       "-p:StackTraceSupport=false",
       "-p:EventSourceSupport=false",
@@ -432,8 +436,20 @@ function main() {
         ? "sidecar-checksums.sha256"
         : `sidecar-checksums-${platform}-${arch}.sha256`;
     const checksumPath = path.join(OUT_DIR, checksumFile);
-    fs.writeFileSync(checksumPath, `${checksums.join("\n")}\n`, "utf8");
-    console.log(`Wrote ${checksumPath} (${checksums.length} entries)`);
+    const merged = new Map();
+    if (mode !== "portable" && mode !== "all" && fs.existsSync(checksumPath)) {
+      for (const line of fs.readFileSync(checksumPath, "utf8").split(/\r?\n/)) {
+        const m = line.trim().match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
+        if (m) merged.set(m[2].trim(), `${m[1].toLowerCase()}  ${m[2].trim()}`);
+      }
+    }
+    for (const line of checksums) {
+      const m = line.trim().match(/^([a-f0-9]{64})\s+\*?(.+)$/i);
+      if (m) merged.set(m[2].trim(), `${m[1].toLowerCase()}  ${m[2].trim()}`);
+    }
+    const finalEntries = [...merged.values()].sort();
+    fs.writeFileSync(checksumPath, `${finalEntries.join("\n")}\n`, "utf8");
+    console.log(`Wrote ${checksumPath} (${finalEntries.length} entries)`);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -14,6 +14,15 @@
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
     <NoWarn>$(NoWarn);CA1848;CA1303;CA2007</NoWarn>
+    <!-- NativeAOT size optimizations & RID-specific NuGet tool prep (inspired by davidfowl/rill tools/race) -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>perf-lab-dotnet</ToolCommandName>
+    <PackageId>PerfLab.DotNet</PackageId>
+    <RuntimeIdentifiers Condition="'$(PackNativeTool)' == 'true'">linux-x64;linux-arm64;linux-musl-x64;linux-musl-arm64;osx-x64;osx-arm64;win-x64;win-arm64</RuntimeIdentifiers>
   </PropertyGroup>
 
   <ItemGroup>
