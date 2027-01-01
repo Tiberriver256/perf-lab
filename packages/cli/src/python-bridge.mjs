@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureSidecarAsset } from "./sidecar-downloader.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PERF_LAB_ROOT = path.resolve(__dirname, "../../..");
@@ -26,8 +27,9 @@ function findPythonExecutable() {
  *   1. Explicit `--python-bin` or `PERF_LAB_PYTHON_BIN`
  *   2. Local perf-lab checkout under `<perf-lab>/sidecars/python` via `python3 -m perf_lab_python`
  *   3. Global `perf-lab-python` executable on PATH (e.g. `pipx install` / `uv tool install`)
+ *   4. Auto-downloaded pure-stdlib archive from GitHub Releases (`perf-lab-python.tar.gz`, ~90 KiB)
  */
-export function resolvePythonSidecar({ pythonBin = null } = {}) {
+export function resolvePythonSidecar({ pythonBin = null, allowDownload = true } = {}) {
   const explicit = pythonBin || process.env.PERF_LAB_PYTHON_BIN || null;
   if (explicit) {
     const absExplicit = path.resolve(explicit);
@@ -93,12 +95,43 @@ export function resolvePythonSidecar({ pythonBin = null } = {}) {
     };
   }
 
+  // 4. On-demand pure-stdlib archive from GitHub Releases (~90 KiB, zero pip deps)
+  const py = findPythonExecutable();
+  if (py) {
+    const dl = ensureSidecarAsset({
+      sidecar: "python",
+      cacheKey: "python",
+      assetName: "perf-lab-python.tar.gz",
+      checksumAssetName: "sidecar-checksums.sha256",
+      markerRelPath: path.join("perf_lab_python", "__main__.py"),
+      allowDownload,
+    });
+    if (dl.available) {
+      return {
+        available: true,
+        cmd: py,
+        prefixArgs: ["-m", "perf_lab_python"],
+        env: {
+          PYTHONPATH: process.env.PYTHONPATH
+            ? `${dl.dir}${path.delimiter}${process.env.PYTHONPATH}`
+            : dl.dir,
+        },
+        source: dl.source === "cache" ? "release-cache" : "release-downloaded",
+      };
+    }
+    return {
+      available: false,
+      reason:
+        `The Python sidecar (\`perf-lab-python\`) could not be resolved or downloaded (${dl.reason || "unavailable"}). ` +
+        "Check network access to GitHub Releases or set `PERF_LAB_PYTHON_BIN`.",
+    };
+  }
+
   return {
     available: false,
     reason:
-      "The optional Python sidecar (`perf-lab-python`) is not installed. " +
-      "Install Python 3.10+ with `sidecars/python` available, place `perf-lab-python` on PATH, " +
-      "or set `PERF_LAB_PYTHON_BIN`.",
+      "Python 3.10+ is required to run the Python sidecar (`perf-lab-python`). " +
+      "Install Python 3.10+ or set `PERF_LAB_PYTHON_BIN`.",
   };
 }
 
@@ -109,6 +142,7 @@ export function resolvePythonSidecar({ pythonBin = null } = {}) {
 export function runPythonSidecarScan(options) {
   const resolved = resolvePythonSidecar({
     pythonBin: options.pythonBin ?? null,
+    allowDownload: options.allowDownload !== false,
   });
 
   if (!resolved.available) {

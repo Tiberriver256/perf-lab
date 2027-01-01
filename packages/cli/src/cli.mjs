@@ -27,6 +27,7 @@ const opts = {
   failOn: null,
   baseline: null,
   writeBaseline: null,
+  allowDownload: true,
   listTools: false,
   version: false,
   help: false,
@@ -37,6 +38,7 @@ for (let i = 0; i < argv.length; i++) {
   if (a === "-h" || a === "--help") opts.help = true;
   else if (a === "-v" || a === "--version") opts.version = true;
   else if (a === "--list") opts.listTools = true;
+  else if (a === "--no-download" || a === "--offline") opts.allowDownload = false;
   else if (a === "--include" && argv[i + 1])
     opts.include.push(...argv[++i].split(",").filter(Boolean));
   else if (a.startsWith("--include="))
@@ -66,7 +68,8 @@ if (opts.help) {
   console.log(`Usage: perf-lab [dir] [options]
 
 Auto-detects TS/JS, React, .NET/C#, Python, and Cargo/Rust in [dir] (default: cwd) and runs the
-full performance audit (static + bytecode + symbolic + Cargo build profiling).
+full performance audit (static + bytecode + symbolic). Language sidecars are downloaded on demand
+from GitHub Releases and cached locally.
 
 Options:
   --include <dir,...>       Scan specific directories relative to [dir] (e.g. --include src,tools or --include .)
@@ -76,6 +79,7 @@ Options:
   --fail-on <sev>           Exit 1 if any finding >= severity (critical | high | medium | low)
   --baseline <file>         Ignore findings present in a saved baseline JSON file
   --write-baseline <file>   Save current finding fingerprints to a baseline JSON file
+  --no-download, --offline  Disable on-demand sidecar downloads from GitHub Releases
   --list                    List all available analyzers
   -v, --version             Show version
   -h, --help                Show help`);
@@ -183,6 +187,7 @@ try {
     baselineFingerprints,
     symbolic: runSymbolic,
     symbolicOnly: isSymbolicOnly,
+    allowDownload: opts.allowDownload,
     signal: controller.signal,
     onStaticProgress: (ev) => progress.onStaticProgress(ev),
     onStaticDone: (r) => progress.endStatic(r),

@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureSidecarAsset } from "./sidecar-downloader.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PERF_LAB_ROOT = path.resolve(__dirname, "../../..");
@@ -20,8 +21,9 @@ function commandExists(cmd, args = ["--help"]) {
  *   1. Explicit `--cargo-bin` or `PERF_LAB_CARGO_BIN`
  *   2. Local perf-lab checkout binary at `<perf-lab>/sidecars/cargo/perf-lab-cargo`
  *   3. Global `perf-lab-cargo` executable on PATH
+ *   4. Auto-downloaded native binary from GitHub Releases (`perf-lab-cargo-<os>-<arch>.tar.gz`, when published)
  */
-export function resolveCargoSidecar({ cargoBin = null } = {}) {
+export function resolveCargoSidecar({ cargoBin = null, allowDownload = true } = {}) {
   const explicit = cargoBin || process.env.PERF_LAB_CARGO_BIN || null;
   if (explicit) {
     const absExplicit = path.resolve(explicit);
@@ -58,12 +60,31 @@ export function resolveCargoSidecar({ cargoBin = null } = {}) {
     };
   }
 
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const nativeAsset = `perf-lab-cargo-${process.platform}-${process.arch}.tar.gz`;
+  const nativeChecksums = `sidecar-checksums-${process.platform}-${process.arch}.sha256`;
+  const dl = ensureSidecarAsset({
+    sidecar: "cargo",
+    cacheKey: `cargo-${process.platform}-${process.arch}`,
+    assetName: nativeAsset,
+    checksumAssetName: nativeChecksums,
+    markerRelPath: `perf-lab-cargo${ext}`,
+    allowDownload,
+  });
+  if (dl.available) {
+    return {
+      available: true,
+      cmd: dl.entryPath,
+      prefixArgs: [],
+      source: dl.source === "cache" ? "release-cache" : "release-downloaded",
+    };
+  }
+
   return {
     available: false,
     reason:
-      "The optional Cargo build-profiling sidecar (`perf-lab-cargo`) is not installed. " +
-      "Build `sidecars/cargo/perf-lab-cargo`, place `perf-lab-cargo` on PATH, " +
-      "or set `PERF_LAB_CARGO_BIN=/path/to/perf-lab-cargo`.",
+      "The optional Cargo build-profiling sidecar (`perf-lab-cargo`) is not installed for this platform. " +
+      "Place `perf-lab-cargo` on PATH or set `PERF_LAB_CARGO_BIN=/path/to/perf-lab-cargo`.",
   };
 }
 
@@ -138,6 +159,7 @@ function buildFixText(check) {
 export function runCargoSidecarScan(options) {
   const resolved = resolveCargoSidecar({
     cargoBin: options.cargoBin ?? null,
+    allowDownload: options.allowDownload !== false,
   });
 
   const requestedIds =

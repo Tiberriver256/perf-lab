@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureSidecarAsset } from "./sidecar-downloader.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PERF_LAB_ROOT = path.resolve(__dirname, "../../..");
@@ -145,10 +146,15 @@ function getCacheBinaryPath() {
  * Resolution order:
  *   1. Explicit `--dotnet-bin` or `PERF_LAB_DOTNET_BIN`
  *   2. Local source checkout under `<perf-lab>/sidecars/dotnet/PerfLab.DotNet` (auto-built once)
- *   3. Cached sidecar binary in `~/.cache/perf-lab/dotnet/perf-lab-dotnet`
- *   4. Global `perf-lab-dotnet` executable on PATH (e.g. `dotnet tool install -g`)
+ *   3. Global `perf-lab-dotnet` executable on PATH (or legacy cache binary)
+ *   4. Auto-downloaded stripped NativeAOT binary from GitHub Releases (`perf-lab-dotnet-<os>-<arch>.tar.gz`, zero .NET SDK required)
+ *   5. Auto-downloaded portable `net8.0` fallback from GitHub Releases (`perf-lab-dotnet-portable.tar.gz`, requires `dotnet`)
  */
-export function resolveDotnetSidecar({ dotnetBin = null, allowBuild = true } = {}) {
+export function resolveDotnetSidecar({
+  dotnetBin = null,
+  allowBuild = true,
+  allowDownload = true,
+} = {}) {
   const explicit = dotnetBin || process.env.PERF_LAB_DOTNET_BIN || null;
   if (explicit) {
     const absExplicit = path.resolve(explicit);
@@ -203,23 +209,63 @@ export function resolveDotnetSidecar({ dotnetBin = null, allowBuild = true } = {
     }
   }
 
-  // 3. Cached sidecar binary
+  // 3. Legacy cached binary or globally installed `perf-lab-dotnet` on PATH
   const cachedBin = getCacheBinaryPath();
   if (fs.existsSync(cachedBin)) {
     return { available: true, cmd: cachedBin, prefixArgs: [], source: "cache" };
   }
 
-  // 4. Globally installed `perf-lab-dotnet` on PATH
   if (commandExists("perf-lab-dotnet")) {
     return { available: true, cmd: "perf-lab-dotnet", prefixArgs: [], source: "path" };
+  }
+
+  // 4. On-demand stripped NativeAOT binary from GitHub Releases (no .NET runtime needed)
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const nativeAsset = `perf-lab-dotnet-${process.platform}-${process.arch}.tar.gz`;
+  const nativeChecksums = `sidecar-checksums-${process.platform}-${process.arch}.sha256`;
+  const nativeDl = ensureSidecarAsset({
+    sidecar: "dotnet",
+    cacheKey: `dotnet-${process.platform}-${process.arch}`,
+    assetName: nativeAsset,
+    checksumAssetName: nativeChecksums,
+    markerRelPath: `perf-lab-dotnet${ext}`,
+    allowDownload,
+  });
+  if (nativeDl.available) {
+    return {
+      available: true,
+      cmd: nativeDl.entryPath,
+      prefixArgs: [],
+      source: nativeDl.source === "cache" ? "release-cache" : "release-downloaded",
+    };
+  }
+
+  // 5. Cross-platform portable fallback from GitHub Releases (runs via `dotnet perf-lab-dotnet.dll`)
+  if (commandExists("dotnet")) {
+    const portableDl = ensureSidecarAsset({
+      sidecar: "dotnet",
+      cacheKey: "dotnet-portable",
+      assetName: "perf-lab-dotnet-portable.tar.gz",
+      checksumAssetName: "sidecar-checksums.sha256",
+      markerRelPath: "perf-lab-dotnet.dll",
+      allowDownload,
+    });
+    if (portableDl.available) {
+      return {
+        available: true,
+        cmd: "dotnet",
+        prefixArgs: [portableDl.entryPath],
+        source:
+          portableDl.source === "cache" ? "release-portable-cache" : "release-portable-downloaded",
+      };
+    }
   }
 
   return {
     available: false,
     reason:
-      "The optional .NET sidecar (`perf-lab-dotnet`) is not installed. " +
-      "Install the .NET 8+ SDK and build `sidecars/dotnet/PerfLab.DotNet`, place `perf-lab-dotnet` on PATH, " +
-      "or pass `--dotnet-bin <path>` / `PERF_LAB_DOTNET_BIN`.",
+      `The .NET sidecar (\`perf-lab-dotnet\`) could not be resolved or downloaded (${nativeDl.reason || "unavailable"}). ` +
+      "Check network access to GitHub Releases, set `PERF_LAB_DOTNET_BIN`, or pass `--dotnet-bin <path>`.",
   };
 }
 
@@ -231,6 +277,7 @@ export function runDotnetSidecarScan(options) {
   const resolved = resolveDotnetSidecar({
     dotnetBin: options.dotnetBin ?? null,
     allowBuild: options.allowBuild !== false,
+    allowDownload: options.allowDownload !== false,
   });
 
   if (!resolved.available) {

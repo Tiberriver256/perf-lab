@@ -874,6 +874,7 @@ function runPerfLabScanImpl(options) {
         dotnetSymbolic: wantDotnetSymbolic,
         includeTests: Boolean(options.includeTests),
         testsOnly: Boolean(options.testsOnly),
+        allowDownload: options.allowDownload !== false,
       });
       dotnetMeta = {
         available: sidecar.available,
@@ -966,6 +967,7 @@ function runPerfLabScanImpl(options) {
         pythonSymbolic: wantPythonSymbolic,
         includeTests: Boolean(options.includeTests),
         testsOnly: Boolean(options.testsOnly),
+        allowDownload: options.allowDownload !== false,
       });
       pythonMeta = {
         available: sidecar.available,
@@ -1051,6 +1053,7 @@ function runPerfLabScanImpl(options) {
         rootDir,
         only: requestedCargoIds,
         cargoBin: options.cargoBin ?? null,
+        allowDownload: options.allowDownload !== false,
       });
       cargoMeta = {
         available: sidecar.available,
@@ -1134,6 +1137,7 @@ function runPerfLabScanImpl(options) {
         rustSymbolic: requestedRustIds.includes("rust-symbolic"),
         includeTests: Boolean(options.includeTests),
         testsOnly: Boolean(options.testsOnly),
+        allowDownload: options.allowDownload !== false,
       });
       rustMeta = {
         available: sidecar.available,

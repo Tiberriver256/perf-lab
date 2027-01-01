@@ -5,6 +5,7 @@ coverage/
 .DS_Store
 results.json
 dist-pack/
+dist-sidecars/
 sidecars/dotnet/**/bin/
 sidecars/dotnet/**/obj/
 sidecars/cargo/perf-lab-cargo

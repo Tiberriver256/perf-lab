@@ -4,18 +4,16 @@
 [![npm version](https://img.shields.io/npm/v/@tiberriver256/perf-lab.svg)](https://www.npmjs.com/package/@tiberriver256/perf-lab)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**Polyglot performance engineering CLI for TypeScript, JavaScript, .NET/C#, Python, and Cargo/Rust codebases.**
+**Polyglot performance engineering CLI for TypeScript, JavaScript, .NET/C#, Python, and Rust codebases.**
 
-`@tiberriver256/perf-lab` bundles **30 specialized performance analyzers** into a single zero-config CLI — combining static AST/dataflow analysis, **176 commit-mined TS/JS rules**, **V8 Ignition bytecode & runtime IC/deopt mining**, **concolic `.cpuprofile` scaling projection**, and an **optional zero-bloat .NET/C# sidecar** (**155 Roslyn AST, ECMA-335 IL bytecode, and GC-allocation scaling rules** plus a **66-rule semantic Roslyn IDE analyzer `PLAB001`–`PLAB066`**).
+`@tiberriver256/perf-lab` unifies **38 specialized performance analyzers** behind a single zero-config CLI — combining static AST/dataflow analysis, **176 commit-mined TS/JS rules**, **V8 Ignition bytecode & runtime IC/deopt mining**, **concolic `.cpuprofile` scaling projection**, plus **on-demand zero-npm-bloat native sidecars** for **.NET/C#** (**200 Roslyn AST / ECMA-335 IL / GC-scaling rules** + **100 IDE rules `PLAB001`–`PLAB100`**), **Python** (**197 AST / CPython bytecode / `tracemalloc` rules**), and **Rust** (**68 Tree-sitter AST + Z3 SMT symbolic rules**).
 
 ```bash
-# Zero-install scan on any TypeScript or JavaScript repository
+# Zero-config scan on any TS/JS, .NET/C#, Python, Rust, or polyglot repository
 npx @tiberriver256/perf-lab /path/to/your-repo
 ```
 
-> **.NET / C# note:** To keep the npm tarball lean, the optional `perf-lab-dotnet` sidecar lives in [`sidecars/dotnet/`](./sidecars/dotnet) and is not bundled in the npm package. Build it once with `dotnet build sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj -c Release` and set `PERF_LAB_DOTNET_BIN`. See **[docs/dotnet.md](./docs/dotnet.md)**.
->
-> **Rust / Cargo note:** Two optional zero-npm-bloat sidecars cover Rust repositories: **`perf-lab-rust`** in [`sidecars/rust/`](./sidecars/rust) (**68 Tree-sitter AST + Z3 SMT symbolic rules**, accessible via `--only rust`, see **[docs/rust.md](./docs/rust.md)**) and **`perf-lab-cargo`** in [`sidecars/cargo/`](./sidecars/cargo) (`cargo-build`, `cargo-deps`, `cargo-ci-cache`, accessible via `--only cargo`, see **[docs/cargo.md](./docs/cargo.md)**).
+> **Zero npm bloat, zero manual builds:** The npm package ships only the lean TS/JS engine. When you scan a `.NET/C#`, `Python`, or `Rust` repository, `perf-lab` automatically downloads the matching stripped per-platform native binary (Linux x64/arm64, macOS arm64/x64, Windows x64 — e.g. a ~4.8 MiB NativeAOT `.NET` binary requiring no .NET SDK, and a standalone `perf-lab-rust` binary requiring no Python/pip) from **GitHub Releases**, verifies its SHA-256 checksum, and caches it locally. Pass `--no-download` / `PERF_LAB_OFFLINE=1` for air-gapped CI.
 
 ---
 
@@ -23,9 +21,9 @@ npx @tiberriver256/perf-lab /path/to/your-repo
 
 Most linters catch syntax nits; most profilers only show what happened on one tiny local test input. `perf-lab` bridges both worlds:
 
-- **Disjoint, high-signal analyzers:** Every package targets a distinct failure mode — context-switch waterfalls, React render/effect storms, SQL/ORM N+1s, V8 hidden-class/bytecode traps, ECMA-335 IL boxing, and superlinear $O(N^2)$ scaling.
-- **Hardened for high precision on real-world repositories:** The **176 commit-mined TS/JS rules**, **155 .NET sidecar rules**, and the **symbolic profiler** were regression-tested and tuned for low noise across **32 open-source TS/JS repos** (React, Next.js, VS Code, Angular, Svelte 5, Solid, MUI, React Spectrum, Vite, Rollup, Webpack, Prettier, Undici, Hono, Fastify, Drizzle ORM, Kysely, Prisma, tRPC, Valibot, Excalidraw, tldraw, Grafana, Directus, Cal.com, Outline, Backstage, TanStack Table) and **134+ .NET repositories** (EF Core, ASP.NET Core, .NET Runtime, Roslyn, Dapper, Npgsql, Orleans, Avalonia, Jellyfin, OrchardCore, and more). Static analysis cannot prove hotness or runtime input size on every codebase, so pair findings with profiles or baselines (`--write-baseline`) on large repos.
-- **Polyglot without npm bloat:** TypeScript/JavaScript users get a lean single-package npm CLI; when `.sln`, `.slnx`, `.csproj`, or `.cs` files are present, `perf-lab` automatically invokes the optional `.NET` sidecar (`PerfLab.DotNet`) on demand.
+- **Disjoint, high-signal analyzers:** Every package targets a distinct failure mode — context-switch waterfalls, React render/effect storms, SQL/ORM N+1s, V8 hidden-class/bytecode traps, ECMA-335 IL boxing, CPython bytecode loop traps, Z3-proven Rust hot-path bugs, and superlinear $O(N^2)$ scaling.
+- **Hardened for high precision on real-world repositories:** Tuned and regression-tested across **32 open-source TS/JS repos** (React, Next.js, VS Code, Angular, Svelte 5, Solid, MUI, Vite, Rollup, Webpack, Prettier, Undici, Hono, Fastify, Drizzle, Kysely, Prisma, tRPC, Excalidraw, tldraw, Grafana, Directus, Cal.com, Backstage, TanStack Table), **210+ .NET repos** (EF Core, ASP.NET Core, .NET Runtime, Roslyn, Dapper, Npgsql, Orleans, Avalonia, Jellyfin, OrchardCore), **40 flagship Python repos** (Django, SQLAlchemy, Mypy, Pandas, NumPy, PyTorch, Polars, FastAPI), and major Rust codebases (`openai/codex`, `fframes`).
+- **Polyglot without npm bloat:** TS/JS users download zero extra bytes; `.NET`, `Python`, and `Rust` sidecars are fetched on demand from GitHub Releases and cached per version in `~/.cache/perf-lab/sidecars/` (or `~/Library/Caches` / `%LOCALAPPDATA%`).
 - **CI-native outputs:** Human-readable terminal reports, GitHub-ready Markdown, JSON, **SARIF 2.1.0** for GitHub Code Scanning, and fingerprint **baselines** (`--write-baseline` / `--baseline` / `--fail-on`).
 
 ---
@@ -34,76 +32,65 @@ Most linters catch syntax nits; most profilers only show what happened on one ti
 
 ```mermaid
 flowchart LR
-    CLI["perf-lab CLI<br/>(auto-detects TS/JS & .NET)"]
+    CLI["perf-lab CLI<br/>(auto-detects TS/JS, .NET, Python & Rust)"]
 
-    subgraph TS["TypeScript / JavaScript Engine (27 analyzers)"]
-        CTX["Context-Switch & Dataflow<br/>(15 analyzers)"]
+    subgraph TS["TypeScript / JavaScript Engine (27 analyzers, bundled)"]
+        CTX["Context-Switch & Dataflow<br/>(17 analyzers)"]
         RCT["React & node_modules<br/>(7 analyzers)"]
         CMA["Commit-Mined Auditor<br/>(176 high-precision rules)"]
         V8["V8 Bytecode & Deopt<br/>(Ignition + IC/Deopt)"]
         SYM["Symbolic Profiler<br/>(Concolic + V8 .cpuprofile)"]
     end
 
-    subgraph NET[".NET / C# Sidecar (3 analyzers, on-demand)"]
-        ROS["dotnet-roslyn<br/>(137 zero-build AST rules)"]
-        IL["dotnet-il<br/>(16 ECMA-335 IL rules)"]
-        NSYM["dotnet-symbolic<br/>(CPU α & GC α_alloc)"]
+    subgraph SIDECARS["On-Demand Sidecars (auto-downloaded from GitHub Releases)"]
+        NET[".NET / C# NativeAOT<br/>(200 Roslyn · IL · Symbolic rules)"]
+        PY["Python Pure-Stdlib<br/>(197 AST · Bytecode · Symbolic rules)"]
+        RS["Rust Standalone + Z3<br/>(68 Tree-sitter AST · Z3 SMT rules)"]
     end
 
     OUT["Reports & CI Gates<br/>Text · Markdown · JSON · SARIF 2.1.0 · Baselines"]
 
     CLI --> TS
-    CLI --> NET
+    CLI --> SIDECARS
     TS --> OUT
-    NET --> OUT
+    SIDECARS --> OUT
 ```
 
 ---
 
 ## Quick Start
 
-### TypeScript & JavaScript
-
 ```bash
-# Run full scan (static + V8 bytecode + hotspot-prioritized symbolic profiling)
+# Auto-detect and scan any TS/JS, .NET/C#, Python, Rust, or polyglot repository
 npx @tiberriver256/perf-lab /path/to/repo
 
-# Focus on a single group or analyzer
+# Focus on a single language or analyzer group
 npx @tiberriver256/perf-lab /path/to/repo --only react
-npx @tiberriver256/perf-lab /path/to/repo --only context
-npx @tiberriver256/perf-lab /path/to/repo --only commit-mined
+npx @tiberriver256/perf-lab /path/to/repo --only dotnet
+npx @tiberriver256/perf-lab /path/to/repo --only python
+npx @tiberriver256/perf-lab /path/to/repo --only rust
 
-# List all 30 registered analyzers
+# List all 38 registered analyzers
 npx @tiberriver256/perf-lab --list
 ```
-
-### .NET / C# & Polyglot Repositories
-
-```bash
-# Auto-detects both TS/JS and .NET/C# in polyglot repos
-perf-lab /path/to/polyglot-repo
-
-# Scan only .NET/C# (zero-build Roslyn AST + IL bytecode if compiled DLLs exist)
-perf-lab /path/to/dotnet-repo --only dotnet
-```
-
-> See **[docs/dotnet.md](./docs/dotnet.md)** for building the optional `perf-lab-dotnet` sidecar, all **155 .NET rules**, and the **66-rule semantic Roslyn IDE DiagnosticAnalyzer (`PLAB001`–`PLAB066`)**.
 
 ### CI Gating, Baselines & SARIF
 
 ```bash
 # 1. Snapshot existing findings once
-perf-lab . --write-baseline .perf-lab-baseline.json
+npx @tiberriver256/perf-lab . --write-baseline .perf-lab-baseline.json
 
 # 2. Fail CI only on NEW high/critical regressions
-perf-lab . --baseline .perf-lab-baseline.json --fail-on high
+npx @tiberriver256/perf-lab . --baseline .perf-lab-baseline.json --fail-on high
 
 # 3. Export SARIF 2.1.0 for GitHub Code Scanning
-perf-lab . --format sarif --out perf-lab.sarif
+npx @tiberriver256/perf-lab . --format sarif --out perf-lab.sarif
 
 # 4. Generate a GitHub-ready Markdown audit report
-perf-lab . --format markdown --out perf-report.md
+npx @tiberriver256/perf-lab . --format markdown --out perf-report.md
 ```
+
+> **Air-gapped / custom binary overrides:** Pass `--no-download` (or `PERF_LAB_OFFLINE=1`) to disable automatic sidecar downloads, or override paths explicitly with `PERF_LAB_DOTNET_BIN`, `PERF_LAB_PYTHON_BIN`, `PERF_LAB_RUST_BIN`, `PERF_LAB_CARGO_BIN`, or `PERF_LAB_RELEASE_BASE_URL`.
 
 ---
 
@@ -111,15 +98,17 @@ perf-lab . --format markdown --out perf-report.md
 
 | Guide                                                               | Contents                                                                                                           |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| **[CLI Reference](./docs/cli-reference.md)**                        | Every CLI flag, all 30 analyzer IDs, exit codes, baselines, GitHub Actions SARIF workflow, and per-package scripts |
-| **[Cargo / Rust Guide](./docs/cargo.md)**                           | Cargo build-profiling sidecar (`cargo-build`, `cargo-deps`, `cargo-ci-cache`), trace profiling & CI cache audit    |
-| **[.NET / C# Guide](./docs/dotnet.md)**                             | Sidecar architecture, all 155 Roslyn/IL/Symbolic rules, Roslyn IDE Analyzer (`PLAB001`–`PLAB066`), and local build |
+| **[CLI Reference](./docs/cli-reference.md)**                        | Every CLI flag, all 38 analyzer IDs, exit codes, baselines, GitHub Actions SARIF workflow, and per-package scripts |
+| **[.NET / C# Guide](./docs/dotnet.md)**                             | NativeAOT sidecar architecture, all 200 Roslyn/IL/Symbolic rules, and Roslyn IDE Analyzer (`PLAB001`–`PLAB100`)    |
+| **[Python Guide](./docs/python.md)**                                | Zero-dependency Python sidecar, all 197 AST/Bytecode/Symbolic rules, and CPython 3.12 empirical benchmarks         |
+| **[Rust Guide](./docs/rust.md)**                                    | Standalone Tree-sitter AST + Z3 SMT Rust sidecar, all 68 rules, and escalating benchmark audit notes               |
+| **[Cargo Guide](./docs/cargo.md)**                                  | Optional Cargo build-profiling sidecar (`cargo-build`, `cargo-deps`, `cargo-ci-cache`)                             |
 | **[Symbolic & V8 Guide](./docs/symbolic-and-v8.md)**                | Concolic `.cpuprofile` projection, Flow/CJS/ESM/React hardening, V8 Ignition bytecode scanning, and deopt mining   |
-| **[Flywheel Skill](./skills/perf-lab-ecosystem-flywheel/SKILL.md)** | The 4-round ecosystem hardening & commit-mining methodology + 28 TS/JS & 15 .NET target ecosystems                 |
+| **[Flywheel Skill](./skills/perf-lab-ecosystem-flywheel/SKILL.md)** | The 4-round ecosystem hardening & commit-mining methodology across TS/JS, .NET, Python, and Rust                   |
 
 ---
 
-## Analyzer Suite (30 Registered Analyzers)
+## Analyzer Suite (38 Registered Analyzers)
 
 ### 1. Core Profiling & Commit-Mined Suite (5 packages)
 
@@ -200,6 +189,17 @@ Python analysis lives in [`sidecars/python/`](./sidecars/python) (`perf_lab_pyth
 
 Full Python setup, CPython 3.12 empirical benchmarks, and rule catalog live in **[docs/python.md](./docs/python.md)**.
 
+### 8. Rust Sidecar (68 CLI Rules — Tree-sitter AST + Z3 SMT Symbolic Prover)
+
+Rust analysis is auto-downloaded on demand from GitHub Releases as a stripped standalone binary (`perf-lab-rust-<os>-<arch>.tar.gz`, zero Python/pip/z3 setup required) via [`packages/cli/src/rust-bridge.mjs`](./packages/cli/src/rust-bridge.mjs) whenever `Cargo.toml` or `.rs` files are detected.
+
+| Component       | Engine                                                    | Coverage                                                                                                                                                                                                                               |
+| --------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rust-ast`      | **Parallel Tree-sitter Rust AST analyzer** (**60 rules**) | Rayon `par_for_each` allocs, $O(N^2)$ `Vec::remove(0)` / `retain` / fixpoint / linear scans, GPU `PollType::Wait` & staging buffer allocs, lock-held I/O, unbounded `static Mutex` leaks, `format!` / `char.to_string()` hot allocs    |
+| `rust-symbolic` | **Z3 SMT formal solver** (**8 rules**)                    | Bounded-length stack-array proofs, cubic $O(N^3)$ loop-degree proofs, AB-BA static lock-order deadlock cycles, redundant FIR bounds checks, `rem_euclid` wrap-mod elimination, `FlatMap::size_hint` loss, conjunctive filter dominance |
+
+Full Rust rule catalog and benchmark notes live in **[docs/rust.md](./docs/rust.md)**.
+
 ---
 
 ## Development
@@ -214,16 +214,20 @@ pnpm check
 # Run full JS/TS test suite (serialized workspaces, 0 skips)
 pnpm test
 
-# Build & test the optional .NET sidecar and Roslyn IDE analyzer
+# Build & test the .NET sidecar and Roslyn IDE analyzer
 dotnet test sidecars/dotnet/PerfLab.DotNet.slnx
 
-# Test the optional zero-dependency Python sidecar
+# Test the Python and Rust sidecars
 python3 -m unittest discover -s sidecars/python/tests -v
+python3 -m unittest discover -s sidecars/rust/tests -v
+
+# Package sidecar release archives locally (portable + stripped NativeAOT/standalone)
+node scripts/package-sidecars.mjs --mode=all
 ```
 
 ### Trunk-Based Automated Releases
 
-`perf-lab` ships directly from `main` via `semantic-release` and **npm Trusted Publishing (OIDC)** with Sigstore provenance (zero long-lived `NPM_TOKEN` secrets). Conventional commits (`feat:`, `fix:`, `perf:`) automatically publish new versions to npm and attach packed tarballs to GitHub Releases.
+`perf-lab` ships directly from `main` via `semantic-release` and **npm Trusted Publishing (OIDC)** with Sigstore provenance (zero long-lived `NPM_TOKEN` secrets). Conventional commits (`feat:`, `fix:`, `perf:`) automatically publish the lean npm CLI and build + attach stripped per-platform sidecar archives (Linux x64/arm64, macOS arm64/x64, Windows x64) with SHA-256 checksums to the matching GitHub Release.
 
 ## License
 

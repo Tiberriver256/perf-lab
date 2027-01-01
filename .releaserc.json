@@ -32,6 +32,22 @@
           {
             "path": "dist-pack/*.tgz",
             "label": "npm tarball (.tgz)"
+          },
+          {
+            "path": "dist-sidecars/perf-lab-python.tar.gz",
+            "label": "Python sidecar (pure stdlib, cross-platform)"
+          },
+          {
+            "path": "dist-sidecars/perf-lab-rust.tar.gz",
+            "label": "Rust sidecar (portable source fallback)"
+          },
+          {
+            "path": "dist-sidecars/perf-lab-dotnet-portable.tar.gz",
+            "label": ".NET sidecar (portable net8.0 fallback)"
+          },
+          {
+            "path": "dist-sidecars/sidecar-checksums.sha256",
+            "label": "Portable sidecar SHA-256 checksums"
           }
         ]
       }

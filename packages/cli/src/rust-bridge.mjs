@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureSidecarAsset } from "./sidecar-downloader.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PERF_LAB_ROOT = path.resolve(__dirname, "../../..");
@@ -32,8 +33,10 @@ function findPythonExecutable() {
  *   1. Explicit `--rust-bin` or `PERF_LAB_RUST_BIN`
  *   2. Local perf-lab checkout under `<perf-lab>/sidecars/rust` via `python3 -m perf_lab_rust`
  *   3. Global `perf-lab-rust` executable on PATH
+ *   4. Auto-downloaded stripped standalone binary from GitHub Releases (`perf-lab-rust-<os>-<arch>.tar.gz`, zero Python/pip required)
+ *   5. Auto-downloaded portable source fallback from GitHub Releases (`perf-lab-rust.tar.gz`)
  */
-export function resolveRustSidecar({ rustBin = null } = {}) {
+export function resolveRustSidecar({ rustBin = null, allowDownload = true } = {}) {
   const explicit = rustBin || process.env.PERF_LAB_RUST_BIN || null;
   if (explicit) {
     const absExplicit = path.resolve(explicit);
@@ -97,12 +100,60 @@ export function resolveRustSidecar({ rustBin = null } = {}) {
     };
   }
 
+  // 4. On-demand stripped standalone binary from GitHub Releases (no Python/pip/z3 needed)
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const nativeAsset = `perf-lab-rust-${process.platform}-${process.arch}.tar.gz`;
+  const nativeChecksums = `sidecar-checksums-${process.platform}-${process.arch}.sha256`;
+  const nativeDl = ensureSidecarAsset({
+    sidecar: "rust",
+    cacheKey: `rust-${process.platform}-${process.arch}`,
+    assetName: nativeAsset,
+    checksumAssetName: nativeChecksums,
+    markerRelPath: `perf-lab-rust${ext}`,
+    allowDownload,
+  });
+  if (nativeDl.available) {
+    return {
+      available: true,
+      cmd: nativeDl.entryPath,
+      prefixArgs: [],
+      env: {},
+      source: nativeDl.source === "cache" ? "release-cache" : "release-downloaded",
+    };
+  }
+
+  // 5. Portable Python source fallback if system Python has tree-sitter-rust installed
+  const py = findPythonExecutable();
+  if (py) {
+    const portableDl = ensureSidecarAsset({
+      sidecar: "rust",
+      cacheKey: "rust-portable",
+      assetName: "perf-lab-rust.tar.gz",
+      checksumAssetName: "sidecar-checksums.sha256",
+      markerRelPath: path.join("perf_lab_rust", "__main__.py"),
+      allowDownload,
+    });
+    if (portableDl.available) {
+      return {
+        available: true,
+        cmd: py,
+        prefixArgs: ["-m", "perf_lab_rust"],
+        env: {
+          PYTHONPATH: process.env.PYTHONPATH
+            ? `${portableDl.dir}${path.delimiter}${process.env.PYTHONPATH}`
+            : portableDl.dir,
+        },
+        source:
+          portableDl.source === "cache" ? "release-portable-cache" : "release-portable-downloaded",
+      };
+    }
+  }
+
   return {
     available: false,
     reason:
-      "The optional Rust AST + Z3 symbolic sidecar (`perf-lab-rust`) is not installed. " +
-      "Ensure `sidecars/rust` and Python 3.10+ (`tree-sitter-rust`, `z3-solver`) are available, " +
-      "place `perf-lab-rust` on PATH, or pass `--rust-bin <path>` / `PERF_LAB_RUST_BIN`.",
+      `The Rust sidecar (\`perf-lab-rust\`) could not be resolved or downloaded (${nativeDl.reason || "unavailable"}). ` +
+      "Check network access to GitHub Releases, pass `--rust-bin <path>`, or set `PERF_LAB_RUST_BIN`.",
   };
 }
 
@@ -113,6 +164,7 @@ export function resolveRustSidecar({ rustBin = null } = {}) {
 export function runRustSidecarScan(options) {
   const resolved = resolveRustSidecar({
     rustBin: options.rustBin ?? null,
+    allowDownload: options.allowDownload !== false,
   });
 
   if (!resolved.available) {
