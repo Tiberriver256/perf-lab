@@ -25,6 +25,8 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "generators",
   "codegen",
   "codemods",
+  "__fixtures__",
+  "eslint-plugin",
   "test",
   "tests",
   "bench",

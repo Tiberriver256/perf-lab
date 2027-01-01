@@ -1900,9 +1900,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const isBuildEnvironmentsLoop =
         /\.environments\b/.test(iterText) && /\bbuilder\.build\s*\(/.test(bodyText);
       const hasSerialReadOrBuild =
-        /\bawait\s+(?:[\w$.]+\.)?(?:readFile|esbuildBuild|build|transform|bundle)\s*\(/.test(
-          bodyText,
-        );
+        /\bawait\s+(?:[\w$.]+\.)?(?:readFile|esbuildBuild|build|bundle)\s*\(/.test(bodyText) ||
+        /\bawait\s+[\w$.]+\.transform\s*\(/.test(bodyText);
       const alreadyBatched = /\bPromise\.all(?:Settled)?\s*\(/.test(bodyText);
       const hasEarlyExit = /\b(?:break|return)\b/.test(bodyText);
       const hasWriteOrMutate =
@@ -1989,7 +1988,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           directIntervalNode.parent &&
           ts.isPropertyAccessExpression(directIntervalNode.parent) &&
           directIntervalNode.parent.name.text === "unref";
-        if (!hasCloseGuard && lifecycleAlreadyReachable && !isUnrefd) {
+        // Skip standalone CLI commands that register SIGINT/SIGTERM cleanup handlers right after setInterval
+        const isCliSignalCleanup =
+          !ts.isMethodDeclaration(node) &&
+          /\bprocess\.on\s*\(\s*["']SIGINT["']/.test(node.body.getText(sf));
+        if (!hasCloseGuard && lifecycleAlreadyReachable && !isUnrefd && !isCliSignalCleanup) {
           push(
             "async-start-timer-leak",
             "high",
@@ -12815,7 +12818,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               anc = anc.parent;
             }
           }
+          // Skip module top-level one-shot `export const isNode = ...` initializers (evaluated once at import, not in a function)
+          let inAnyFn = false;
+          let fnAnc125 = n.parent;
+          while (fnAnc125 && !ts.isSourceFile(fnAnc125)) {
+            if (ts.isFunctionLike(fnAnc125)) {
+              inAnyFn = true;
+              break;
+            }
+            fnAnc125 = fnAnc125.parent;
+          }
           if (
+            inAnyFn &&
             !isExpressionArrowBody &&
             !hasTypeGuardHelper &&
             !isGuardedByEnclosingScope(n, targetText)
@@ -13408,8 +13422,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             continue;
           }
           if (!isNonTrivialFallbackCall(decl.initializer, nextInLoop)) continue;
-          // Skip lazy Effect combinator constructors (`Effect.flatMap(...)`, `Effect.map(...)`)
-          if (decl.initializer.expression.getText(sf).startsWith("Effect.")) continue;
+          // Skip lazy Effect combinator constructors (`Effect.flatMap(...)`) and O(1) config readers/validators (`c.getString('token')`)
+          const initCalleeText = decl.initializer.expression.getText(sf);
+          if (
+            initCalleeText.startsWith("Effect.") ||
+            /\.(?:getString|getOptionalString|getNumber|getOptionalNumber|getBoolean|getOptionalBoolean|getConfig|getOptionalConfig)$/.test(
+              initCalleeText,
+            )
+          ) {
+            continue;
+          }
           const varName = decl.name.text;
           const s2 = stmts[i + 1];
           // Skip hoisted multi-use variables (referenced > 1 time inside s2, e.g. both `name ?? ...` and `description ?? ...`)
@@ -16812,8 +16834,39 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const sliceCall = node.expression.expression;
         const sliceReceiver = sliceCall.expression.expression;
         const isFullCopy = sliceCall.arguments.length === 0;
+        // Skip one-shot latch guards (`if (pattern === "") { ... segments.slice(i).some(...); } ... pattern += ...`)
+        let isOneShotEmptyLatch = false;
+        if (inLoop && !isFullCopy) {
+          let anc = node.parent;
+          while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+            if (
+              ts.isIfStatement(anc) &&
+              ts.isBinaryExpression(anc.expression) &&
+              (anc.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                anc.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) &&
+              ts.isIdentifier(anc.expression.left) &&
+              ts.isStringLiteral(anc.expression.right) &&
+              anc.expression.right.text === ""
+            ) {
+              const latchVar = anc.expression.left.text;
+              let lpAnc = anc.parent;
+              while (lpAnc && !isLoopStatement(lpAnc) && !ts.isSourceFile(lpAnc))
+                lpAnc = lpAnc.parent;
+              if (
+                lpAnc &&
+                isLoopStatement(lpAnc) &&
+                new RegExp(`\\b${latchVar}\\s*\\+=`).test(lpAnc.statement.getText(sf))
+              ) {
+                isOneShotEmptyLatch = true;
+              }
+              break;
+            }
+            anc = anc.parent;
+          }
+        }
         if (
           (isFullCopy || inLoop) &&
+          !isOneShotEmptyLatch &&
           !isBoundedSmallArrayExpr(sliceReceiver, smallConstArrays, 8)
         ) {
           const method = node.expression.name.text;
@@ -20844,9 +20897,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               const esc = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               const isLiveSocketRegistry =
                 /\bWebSocket\b/.test(memberText) ||
-                /Map\s*<[^,>]+,\s*\w*Client\b/.test(memberText) ||
+                /Map\s*<[^,>]+,\s*(?:\w*Client|Promise\s*<)\b/.test(memberText) ||
                 /(?:ToWs|Sockets?)$/i.test(propName) ||
-                (/^_?pending/i.test(propName) &&
+                (/^(?:_?pending|.*Inflight)/i.test(propName) &&
                   new RegExp(`this\\.${esc}\\.delete\\s*\\(`).test(classText));
               if (
                 !isLiveSocketRegistry &&
@@ -22967,9 +23020,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 if (
                   ts.isCallExpression(curP) &&
                   ((ts.isPropertyAccessExpression(curP.expression) &&
-                    curP.expression.name.text === "render") ||
+                    (curP.expression.name.text === "render" ||
+                      curP.expression.name.text === "useMemo")) ||
                     (ts.isIdentifier(curP.expression) &&
-                      /^(?:hydrateRoot|renderToDOM|renderToString|renderToStaticMarkup)$/.test(
+                      /^(?:useMemo|hydrateRoot|renderToDOM|renderToString|renderToStaticMarkup)$/.test(
                         curP.expression.text,
                       )))
                 ) {
@@ -23131,10 +23185,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         /^Object\.keys\s*\(/.test(node.expression.expression.getText(sf)) &&
         node.arguments[0].getText(sf).includes("localeCompare(")
       ) {
-        // Skip cold error-formatting blocks (`if (!def) { const available = Object.keys(...).sort(...); throw new Error(...); }`)
-        let isColdErrorFormat = false;
+        // Skip cold error-formatting blocks and UI display sorting in `.tsx`/`.jsx` components
+        let isColdErrorFormat = /\.[jt]sx$/i.test(relPath);
         let blk = node.parent;
-        while (blk && !ts.isBlock(blk) && !ts.isSourceFile(blk)) blk = blk.parent;
+        while (!isColdErrorFormat && blk && !ts.isBlock(blk) && !ts.isSourceFile(blk))
+          blk = blk.parent;
         if (blk && ts.isBlock(blk) && blk.statements.some((s) => ts.isThrowStatement(s))) {
           isColdErrorFormat = true;
         }
@@ -23568,7 +23623,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (
         ts.isForOfStatement(node) &&
         node.expression.getText(sf).includes("Object.entries(") &&
-        !/^(?:init|boot|load\w*Env|setup|configure|buildStart|configResolved)/i.test(nextFnName) &&
+        !/^(?:init|boot|load\w*Env|setup|configure|buildStart|configResolved|setProcessEnvFromBindings)/i.test(
+          nextFnName,
+        ) &&
+        !/(?:config|cli|build)\.[cm]?[jt]s$/i.test(relPath) &&
+        !/\breadFileSync\s*\(/.test(sourceText) &&
         /process\.env\[[^\]]+\]\s*=/.test(node.statement.getText(sf))
       ) {
         push(
@@ -26656,10 +26715,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isIdentifier(expr.expression) &&
           expr.expression.text === "fetch"
         ) {
-          // Skip browser React `.tsx`/`.jsx` components calling relative `/api/...` endpoints
+          // Skip browser React `.tsx`/`.jsx` components or browser client dev-toolbar files calling relative endpoints
           const firstArgText = expr.arguments[0]?.getText(sf) ?? "";
           const isBrowserClientRelativeFetch =
-            /\.[jt]sx$/i.test(relPath) && /^["'`]\/api\//.test(firstArgText);
+            (/\.[jt]sx$/i.test(relPath) && /^["'`]\/api\//.test(firstArgText)) ||
+            /\/client\//i.test(relPath) ||
+            /^["'`]\/__open-in-editor/.test(firstArgText);
           if (!isBrowserClientRelativeFetch) {
             push(
               "unconsumed-fetch-response-body",

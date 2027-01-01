@@ -170,7 +170,7 @@ function isGatedByOpenState(node, detailsNode, sf) {
 }
 
 const RESPONSIVE_GATE_RE =
-  /\b(?:isMobile|isDesktop|isTablet|isTouch|isSmallScreen|isCompact|isSSR)\b/i;
+  /\b(?:isMobile|isDesktop|isTablet|isTouch|isSmallScreen|isCompact|isSSR|Breakpoint|MediaQuery)\b/i;
 
 function isBooleanGatedJsx(jsxNode, sf) {
   let cur = jsxNode;
@@ -592,8 +592,8 @@ function scanCodeFile(file, relFile, text, findings) {
         const entry = modalImports.get(node.tagName.text);
         if (entry) {
           const jsxNode = ts.isJsxOpeningElement(node) ? node.parent : node;
-          // Skip render-prop trigger wrappers (`<SeriesColorPicker>{({ ref, showColorPicker }) => <SeriesIcon />}</SeriesColorPicker>`)
-          // because their children function renders the visible trigger on initial mount.
+          // Skip render-prop trigger wrappers (`<SeriesColorPicker>{({ ref, showColorPicker }) => ...}</SeriesColorPicker>`),
+          // `keepMounted` drawers (always mounted in DOM), and data-presence inline trigger drawers (`{hpa && <HpaDrawer hpa={hpa}>...</HpaDrawer>}`).
           const isRenderPropTrigger =
             ts.isJsxElement(jsxNode) &&
             jsxNode.children.some(
@@ -602,7 +602,19 @@ function scanCodeFile(file, relFile, text, findings) {
                 Boolean(ch.expression) &&
                 ts.isFunctionLike(ch.expression),
             );
-          if (!isRenderPropTrigger && isBooleanGatedJsx(jsxNode, sf)) {
+          const hasKeepMountedProp = node.attributes.properties.some(
+            (attr) => ts.isJsxAttribute(attr) && attr.name.getText(sf) === "keepMounted",
+          );
+          const isInlineTriggerDrawer =
+            ts.isJsxElement(jsxNode) &&
+            entry.localName.endsWith("Drawer") &&
+            jsxNode.children.some((ch) => ts.isJsxElement(ch) || ts.isJsxSelfClosingElement(ch));
+          if (
+            !isRenderPropTrigger &&
+            !hasKeepMountedProp &&
+            !isInlineTriggerDrawer &&
+            isBooleanGatedJsx(jsxNode, sf)
+          ) {
             entry.gatedUsages.push({ line: getLine(sf, node), fn: getEnclosingFnName(node, sf) });
           } else {
             entry.ungatedUsages.push({ line: getLine(sf, node) });

@@ -6268,3 +6268,199 @@ export function DefaultErrorComponent({ error }: { error: unknown }) {
     },
   );
 });
+
+test("Blind Wave 36 FPs (react-spectrum, react-router, astro, backstage)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave36-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/react-spectrum-w36.tsx": `
+import React, { useMemo } from "react";
+const GroupContext = React.createContext<any>(null);
+
+// 1. unmemoized-context-provider-object-literal wrapped inside useMemo()
+export function ImageCoordinator({ revealAll, register, children }: any) {
+  return useMemo(
+    () => <GroupContext.Provider value={{ revealAll, register }}>{children}</GroupContext.Provider>,
+    [revealAll, register, children],
+  );
+}
+`,
+      "src/react-router-w36.ts": `
+// 2. nested-linear-scan in local arrow helper called only with string / 2-elem array literals
+export function validatePluginOrder(viteConfig: { plugins: { name: string }[] }) {
+  const pluginIndex = (pluginName: string | string[]) => {
+    const names = Array.isArray(pluginName) ? pluginName : [pluginName];
+    return viteConfig.plugins.findIndex((p) => names.includes(p.name));
+  };
+  return [pluginIndex("rsc"), pluginIndex(["react-router", "react-router/rsc"])];
+}
+
+// 3. slice-before-predicate-search inside one-shot if (pattern === "") latch
+export function buildPattern(segments: string[]) {
+  let pattern = "";
+  for (let i = 0; i < segments.length; i++) {
+    if (pattern === "") {
+      const hasMore = segments.slice(i).some((s) => s !== "");
+      pattern += hasMore ? "/" : "";
+    }
+    pattern += segments[i];
+  }
+  return pattern;
+}
+`,
+      "src/astro-w36.ts": `
+import { readFile } from "node:fs/promises";
+import toml from "smol-toml";
+
+// 4. clone-of-fresh-parse on smol-toml null-prototype object normalization
+export function parseFrontmatter(str: string) {
+  return structuredClone(toml.parse(str));
+}
+
+// 5. async-start-timer-leak in standalone CLI command with SIGINT cleanup
+export async function logs(checkExistingServer: () => Promise<boolean>) {
+  await checkExistingServer();
+  const aliveCheck = setInterval(() => {}, 1000);
+  const cleanup = () => {
+    clearInterval(aliveCheck);
+    process.exit(0);
+  };
+  process.on("SIGINT", cleanup);
+  await new Promise(() => {});
+}
+
+// 6. loop-invariant-call inside try block ending with unconditional return
+function manifestRegistryKey(src: { id: string }) {
+  return "key:" + src.id;
+}
+export async function loadManifest(src: { id: string; dirs: string[] }) {
+  for (const dir of src.dirs) {
+    try {
+      const raw = await readFile(dir + "/manifest.json", "utf8");
+      (globalThis as any)[Symbol.for(manifestRegistryKey(src))] = JSON.parse(raw);
+      return;
+    } catch {}
+  }
+}
+
+// 7. object-tostring-call-without-typeof-guard on top-level module const
+export const isNode =
+  typeof process !== "undefined" && Object.prototype.toString.call(process) === "[object process]";
+`,
+      "src/cloudflare-config.ts": `
+import { readFileSync } from "node:fs";
+// 8. per-request-env-mutation-in-worker in Node build config helper
+export function setProcessEnvFromBindings(config: { env: Record<string, string> }) {
+  const raw = readFileSync(".dev.vars", "utf8");
+  for (const [k, v] of Object.entries(config.env)) {
+    process.env[k] = v + raw.length;
+  }
+}
+`,
+      "src/runtime/client/dev-toolbar/audit-ui.ts": `
+// 9. unconsumed-fetch-response-body in browser client dev-toolbar
+export async function openEditor(file: string) {
+  await fetch("/__open-in-editor?file=" + encodeURIComponent(file));
+}
+`,
+      "src/backstage-w36.tsx": `
+import React from "react";
+import { Drawer } from "./Drawer";
+import { HorizontalPodAutoscalerDrawer } from "./HpaDrawer";
+
+// 10. ttl-map-no-global-eviction on Map<string, Promise<boolean>> inflight dedup map
+export class TokenHandler {
+  private targetPluginInflightChecks = new Map<string, Promise<boolean>>();
+  check(id: string, expiresAt: number) {
+    const p = Promise.resolve(expiresAt > 0).finally(() => {
+      this.targetPluginInflightChecks.delete(id);
+    });
+    this.targetPluginInflightChecks.set(id, p);
+    return p;
+  }
+}
+
+// 11. serial-fs-loop on in-memory recursive transform() config walker
+export async function applyTransform(obj: Record<string, unknown>, transform: (v: unknown) => Promise<unknown>) {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    out[k] = await transform(v);
+  }
+  return out;
+}
+
+// 12. static-import-gated-modal on keepMounted responsive Drawer & inline trigger Drawer
+export function FilterLayout({ isScreenSmallerThanBreakpoint, hpa }: any) {
+  return (
+    <div>
+      {isScreenSmallerThanBreakpoint && <Drawer keepMounted />}
+      {hpa && (
+        <HorizontalPodAutoscalerDrawer hpa={hpa}>
+          <span>Summary</span>
+        </HorizontalPodAutoscalerDrawer>
+      )}
+    </div>
+  );
+}
+
+// 13. eager-call-before-nullish-coalesce on O(1) config reader c.getString('token')
+export function createSlack(c: { getString(k: string): string }, options: { slack?: any }) {
+  const token = c.getString("token");
+  const slack = options.slack ?? { token };
+  return slack;
+}
+
+// 14. locale-compare-on-object-keys in TSX UI autocomplete picker
+export function EntityTagsPicker({ tagFacets, setTagOptions }: any) {
+  const sort = () => setTagOptions(Object.keys(tagFacets).sort((a, b) => a.localeCompare(b)));
+  return <button onClick={sort}>Sort</button>;
+}
+`,
+      "src/eslint-plugin/rules/no-undeclared.js": `
+import { execFileSync } from "node:child_process";
+export function runFix(names) {
+  for (const n of names) execFileSync("yarn", ["add", n]);
+}
+`,
+      "src/__fixtures__/embeddedDbBackend.cjs": `
+const fs = require("node:fs");
+async function slowHook(client) {
+  fs.readFileSync("a");
+  await new Promise((r) => setTimeout(r, 10));
+  await client.query("SELECT 1");
+}
+module.exports = { slowHook };
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "redundant-clone",
+          "loop-hoist",
+          "quadratic-scans",
+          "ui-mount-motion",
+          "starvation",
+          "waterfalls",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 36 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

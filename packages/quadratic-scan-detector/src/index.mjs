@@ -882,13 +882,29 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
           // Skip string-literal union params (`bracket: "}" | "{" | "{}"`) and async `.then((files) => ...)` callback params
           let isStringUnionOrAsyncThenParam = false;
           if (ts.isIdentifier(receiver)) {
-            const rName = receiver.text;
+            let rName = receiver.text;
             let curFn = node.parent;
             while (curFn && !ts.isSourceFile(curFn)) {
               if (ts.isFunctionLike(curFn)) {
-                const param = curFn.parameters.find(
+                let param = curFn.parameters.find(
                   (p) => ts.isIdentifier(p.name) && p.name.text === rName,
                 );
+                // Also resolve `const names = Array.isArray(pluginName) ? pluginName : [pluginName]` aliases to the param
+                if (!param && curFn.body && ts.isBlock(curFn.body)) {
+                  const escR = rName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                  const aliasM = curFn.body
+                    .getText(sf)
+                    .match(
+                      new RegExp(
+                        `\\b(?:const|let|var)\\s+${escR}\\s*=\\s*Array\\.isArray\\s*\\(\\s*([A-Za-z_$][\\w$]*)\\s*\\)`,
+                      ),
+                    );
+                  if (aliasM) {
+                    param = curFn.parameters.find(
+                      (p) => ts.isIdentifier(p.name) && p.name.text === aliasM[1],
+                    );
+                  }
+                }
                 if (param) {
                   if (
                     param.type &&
@@ -907,14 +923,27 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
                   ) {
                     isStringUnionOrAsyncThenParam = true;
                   }
-                  // Skip non-exported same-file helper params whose call sites in this file all pass a small array literal (<= 8 items)
-                  if (
-                    !isStringUnionOrAsyncThenParam &&
+                  // Skip non-exported same-file helper params whose call sites in this file all pass a string literal or small array literal (<= 8 items)
+                  const helperDeclName =
                     ts.isFunctionDeclaration(curFn) &&
                     curFn.name &&
                     !curFn.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
-                  ) {
-                    const helperName = curFn.name.text;
+                      ? curFn.name.text
+                      : (ts.isArrowFunction(curFn) || ts.isFunctionExpression(curFn)) &&
+                          curFn.parent &&
+                          ts.isVariableDeclaration(curFn.parent) &&
+                          ts.isIdentifier(curFn.parent.name) &&
+                          !(
+                            curFn.parent.parent?.parent &&
+                            ts.isVariableStatement(curFn.parent.parent.parent) &&
+                            curFn.parent.parent.parent.modifiers?.some(
+                              (m) => m.kind === ts.SyntaxKind.ExportKeyword,
+                            )
+                          )
+                        ? curFn.parent.name.text
+                        : null;
+                  if (!isStringUnionOrAsyncThenParam && helperDeclName) {
+                    const helperName = helperDeclName;
                     const paramIdx = curFn.parameters.indexOf(param);
                     const callMatches = [];
                     const findCalls = (x) => {
@@ -935,6 +964,7 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
                         if (!a) return false;
                         const u = unwrapExpr(a);
                         return (
+                          ts.isStringLiteral(u) ||
                           (ts.isArrayLiteralExpression(u) && u.elements.length <= 8) ||
                           (ts.isIdentifier(u) && smallConstArrays.has(u.text))
                         );

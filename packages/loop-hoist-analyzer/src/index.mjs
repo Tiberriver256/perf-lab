@@ -996,11 +996,20 @@ function checkInvariantCallExpr(
   }
 
   // Skip calls inside a throwing/error-formatting call (`throw new Error(...)`, `invalid(\`...\`)`, `fail(...)`)
-  // because hoisting them out of a loop would execute error formatting unconditionally on every valid iteration.
+  // or inside a block ending with an unconditional `return;` (executes at most once per loop).
   {
     let errAnc = callExpr.parent;
     while (errAnc && errAnc !== loopNode && !ts.isSourceFile(errAnc)) {
       if (ts.isThrowStatement(errAnc)) return;
+      if (
+        ts.isBlock(errAnc) &&
+        errAnc.parent &&
+        ts.isTryStatement(errAnc.parent) &&
+        errAnc.statements.length > 0 &&
+        ts.isReturnStatement(errAnc.statements[errAnc.statements.length - 1])
+      ) {
+        return;
+      }
       if (
         ts.isCallExpression(errAnc) &&
         /(?:^|\.)(?:invalid|fail|error|throwError|reportError|formatError|assert|invariant)$/i.test(

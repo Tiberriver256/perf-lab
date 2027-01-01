@@ -716,11 +716,20 @@ export function analyzeRedundantClones(options = {}) {
 
           // Rule 1: clone-of-fresh-parse (inline fresh expression or exclusive fresh local variable)
           // Skip `Object.getPrototypeOf(structuredClone({}))` cross-realm prototype probes
+          // and `structuredClone(toml.parse(...))` (smol-toml returns null-prototype objects).
           const isPrototypeProbe =
             cloneInfo.callNode.parent &&
             ts.isCallExpression(cloneInfo.callNode.parent) &&
             cloneInfo.callNode.parent.expression.getText(sf) === "Object.getPrototypeOf";
-          const inlineFresh = isPrototypeProbe ? null : classifyFreshExpression(cloneInfo.arg, sf);
+          const isNullProtoTomlParse =
+            ts.isCallExpression(cloneInfo.arg) &&
+            ts.isPropertyAccessExpression(cloneInfo.arg.expression) &&
+            cloneInfo.arg.expression.name.text === "parse" &&
+            /\btoml\b/i.test(cloneInfo.arg.expression.expression.getText(sf));
+          const inlineFresh =
+            isPrototypeProbe || isNullProtoTomlParse
+              ? null
+              : classifyFreshExpression(cloneInfo.arg, sf);
           if (inlineFresh) {
             flaggedFresh = true;
             findings.push({
