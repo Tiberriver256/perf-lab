@@ -8974,3 +8974,145 @@ export async function steerTimeline(
     },
   );
 });
+
+test("Blind Wave 49 FPs (MCP TS SDK, n8n, Mermaid): live stream/queue/tracked Maps, timingSafeEqualString, intentional-order await comment, 2-elem as-const splice, 2-elem tuple & filtered-pair includes, 4-elem as-const filter.sort, squared-distance guarded Math.hypot, constructor exact-fit subarray, fault/diagnostic JSON.stringify", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-49-repro",
+        private: true,
+      }),
+      "src/mcp-w49.ts": `
+export class Client {
+  private _streamState = new Map<string, { onNotification(n: unknown): void; end(): void }>();
+  private _expiresAt = 0;
+  open(id: string) {
+    this._streamState.set(id, { onNotification() {}, end() {} });
+  }
+  close(id: string) {
+    this._streamState.delete(id);
+  }
+}
+
+export class WebhookEngine {
+  readonly #tracked = new Map<string, { expiresAt: number }>();
+  track(id: string, expiresAt: number) {
+    this.#tracked.set(id, { expiresAt });
+  }
+  drop(id: string) {
+    this.#tracked.delete(id);
+  }
+}
+
+export class WebhookSubscriptions {
+  readonly #types = new Map<string, { expiresAt: number }>();
+  enqueue(name: string, expiresAt: number) {
+    this.#types.set(name, { expiresAt });
+  }
+  finish(name: string) {
+    this.#types.delete(name);
+  }
+}
+
+function timingSafeEqualString(a: string, b: string) {
+  return a === b;
+}
+export function verifySignatures(received: string[], expected: string[]) {
+  return received.some((signature) =>
+    expected.some((candidate) => timingSafeEqualString(signature, candidate)),
+  );
+}
+`,
+      "src/n8n-w49.ts": `
+export async function readCursorAndPayload(
+  eventLog: { getNextEventId: (id: string) => Promise<number>; getLastAppliedPreferences: (id: string) => Promise<unknown> },
+  threadId: string,
+) {
+  // Cursor first, payload second, on purpose.
+  const nextEventId = await eventLog.getNextEventId(threadId);
+  const appliedPreferences = await eventLog.getLastAppliedPreferences(threadId);
+  return { nextEventId, appliedPreferences };
+}
+`,
+      "src/mermaid-w49.ts": `
+export function addStubs(q: number[], stub: number) {
+  for (const [i, j] of [
+    [q.length - 2, q.length - 4],
+    [0, 2],
+  ] as const) {
+    if (Math.abs(q[j] - q[i]) <= stub) continue;
+    q.splice(Math.max(i, j), 0, 1, 2, 3, 4);
+  }
+}
+
+export function steersClear(ends: readonly [string, string], others: readonly string[]) {
+  return others.filter((o) => !ends.includes(o));
+}
+
+export function filterEndpoints(edge: { start?: string; end?: string }, rects: { id: string }[]) {
+  const endpointIds = [edge.start, edge.end].filter((id): id is string => Boolean(id));
+  return rects.filter((entry) => !endpointIds.includes(entry.id));
+}
+
+const endpointIdsFor = (edge: { start?: string; end?: string }): string[] =>
+  [edge.start, edge.end].filter((id): id is string => Boolean(id));
+export function pathEntersEnds(edge: { start?: string; end?: string }, rects: { id: string }[]) {
+  const ends = endpointIdsFor(edge);
+  return rects.filter((entry) => ends.includes(entry.id));
+}
+
+export function pickSides(title: string | undefined, low: boolean, load: (s: string) => number) {
+  return (["left", "right", "top", "bottom"] as const)
+    .filter((side) => !title || side !== (low ? "bottom" : "top"))
+    .sort((a, b) => load(a) - load(b));
+}
+
+export function nearEdge(pts: { ex: number; ey: number }[], limit: number) {
+  const bound = limit * limit * (1 + 1e-9);
+  for (const { ex, ey } of pts) {
+    if (ex * ex + ey * ey < bound && Math.hypot(ex, ey) < limit) return true;
+  }
+  return false;
+}
+
+export class StateLexerCtor {
+  at: Uint32Array | null = null;
+  constructor(text: string) {
+    const at = new Uint32Array(text.length + 1);
+    const folded = text.replaceAll("\\r\\n", "\\n");
+    this.at = at.subarray(0, folded.length + 1);
+  }
+}
+
+export function checkBoxes(rows: string[], lines: string[], fault: (m: string) => void) {
+  for (const line of lines) {
+    for (const got of rows) {
+      if (got !== line) {
+        fault(\`line reads \${JSON.stringify(got)}, not \${JSON.stringify(line)}\`);
+      }
+    }
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["quadratic-scans", "starvation", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 49 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

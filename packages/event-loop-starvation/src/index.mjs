@@ -437,14 +437,14 @@ export function analyzeStarvationSpans(options) {
                 ts.isTemplateExpression(arg0) ||
                 ts.isNoSubstitutionTemplateLiteral(arg0) ||
                 ((isStringConcatContext || isCodegenMethod) &&
-                  (/(?:^|[._])(?:name|names|usedName|url|path|id|key|title|label|tag|type|kind|slug|prefix|suffix|file|src|href|module|specifier|export|value|range|entry|localIdentName)$/i.test(
+                  (/(?:^|[._])(?:name|names|usedName|url|path|id|key|title|label|tag|type|kind|slug|prefix|suffix|file|src|href|module|specifier|export|value|range|entry|localIdentName|glyph|line|word|got|expected|actual|char|token|text)$/i.test(
                     arg0.getText(sf),
                   ) ||
                     (ts.isCallExpression(arg0) &&
-                      /(?:unescape|escape|quote|format|normalize|toString|toLowerCase|toUpperCase|trim|getModuleId)/i.test(
+                      /(?:unescape|escape|quote|format|normalize|toString|toLowerCase|toUpperCase|trim|getModuleId|lineText)/i.test(
                         arg0.expression.getText(sf),
                       )))));
-            // Skip `JSON.stringify` inside throw statements or throw-only error helpers (`refuseDeclaration(...)`, `invariant(...)`)
+            // Skip `JSON.stringify` inside throw statements or throw-only/diagnostic error helpers (`refuseDeclaration(...)`, `invariant(...)`, `fault(...)`)
             let inErrorThrowPath = false;
             {
               let errAnc = n.parent;
@@ -455,7 +455,7 @@ export function analyzeStarvationSpans(options) {
                 }
                 if (
                   ts.isCallExpression(errAnc) &&
-                  /(?:^|\.)(?:refuse|fail|invariant|assert|throw|invalid|raise)[A-Z]?\w*$/i.test(
+                  /(?:^|\.)(?:refuse|fail|fault|invariant|assert|throw|invalid|raise)[A-Z]?\w*$/i.test(
                     errAnc.expression.getText(sf),
                   )
                 ) {

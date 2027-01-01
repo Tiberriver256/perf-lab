@@ -278,12 +278,58 @@ function collectLocalConstTables(sf) {
   const smallConstObjects = new Set();
   const smallTableProps = new Set();
   const stringVars = new Set();
+  const smallArrayReturningFns = new Set();
+
+  const isSmallTupleType = (t) => {
+    if (!t) return false;
+    const inner = ts.isTypeOperatorNode(t) ? t.type : t;
+    return ts.isTupleTypeNode(inner) && inner.elements.length <= SMALL_ARRAY_LIMIT;
+  };
+  const isSmallLitOrFiltered = (expr) => {
+    const u = unwrapExpr(expr);
+    if (
+      ts.isArrayLiteralExpression(u) &&
+      u.elements.length <= SMALL_ARRAY_LIMIT &&
+      !u.elements.some((e) => ts.isSpreadElement(e))
+    ) {
+      return true;
+    }
+    if (
+      ts.isCallExpression(u) &&
+      ts.isPropertyAccessExpression(u.expression) &&
+      (u.expression.name.text === "filter" || u.expression.name.text === "map")
+    ) {
+      return isSmallLitOrFiltered(u.expression.expression);
+    }
+    return false;
+  };
+
+  function collectSmallFns(node) {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      ts.isArrowFunction(node.initializer) &&
+      !ts.isBlock(node.initializer.body) &&
+      isSmallLitOrFiltered(node.initializer.body)
+    ) {
+      smallArrayReturningFns.add(node.name.text);
+    }
+    ts.forEachChild(node, collectSmallFns);
+  }
+  collectSmallFns(sf);
 
   function visit(node) {
+    if (ts.isParameter(node) && ts.isIdentifier(node.name) && isSmallTupleType(node.type)) {
+      smallConstArrays.add(node.name.text);
+    }
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
       const name = node.name.text;
       if (node.type && node.type.kind === ts.SyntaxKind.StringKeyword) {
         stringVars.add(name);
+      }
+      if (isSmallTupleType(node.type)) {
+        smallConstArrays.add(name);
       }
       if (node.initializer) {
         let init = unwrapExpr(node.initializer);
@@ -300,14 +346,7 @@ function collectLocalConstTables(sf) {
         const list = node.parent;
         const isConst =
           ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
-        const isSmallLitArray = (expr) => {
-          const u = unwrapExpr(expr);
-          return (
-            ts.isArrayLiteralExpression(u) &&
-            u.elements.length <= SMALL_ARRAY_LIMIT &&
-            !u.elements.some((e) => ts.isSpreadElement(e))
-          );
-        };
+        const isSmallLitArray = (expr) => isSmallLitOrFiltered(expr);
         const isSmallTernaryArray = (expr) => {
           const u = unwrapExpr(expr);
           return (
@@ -316,12 +355,20 @@ function collectLocalConstTables(sf) {
             isSmallLitArray(u.whenFalse)
           );
         };
+        const isSmallHelperCall = (expr) => {
+          const u = unwrapExpr(expr);
+          return (
+            ts.isCallExpression(u) &&
+            ts.isIdentifier(u.expression) &&
+            smallArrayReturningFns.has(u.expression.text)
+          );
+        };
         const isNeverGrownVar = (varName) => {
           const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           return !new RegExp(`\\b${esc}\\.(?:push|unshift|splice|concat)\\s*\\(`).test(sf.text);
         };
         if (
-          (isSmallLitArray(init) || isSmallTernaryArray(init)) &&
+          (isSmallLitArray(init) || isSmallTernaryArray(init) || isSmallHelperCall(init)) &&
           (isConst || isNeverGrownVar(name))
         ) {
           smallConstArrays.add(name);
@@ -1084,6 +1131,7 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
               const usesNonMembershipPredicate =
                 /\.(?:endsWith|startsWith|test|match|has)\s*\(/.test(cbText) ||
                 /\bMath\.abs\s*\(/.test(cbText) ||
+                /\btimingSafeEqual\w*\s*\(/i.test(cbText) ||
                 /^\(\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*\1\s*\(/.test(cbText.trim()) ||
                 (methodName === "some" &&
                   !/===|!==|==|!=/.test(cbText) &&

@@ -1793,10 +1793,12 @@ export async function runFullPerfLabScan(options) {
         return true;
       }
       // 5. Shared DB transaction OperationContext (`OperationContext` / `context.ctx` / `checkNameTaken`)
+      //    or cooperative in-process event-loop yielder (`yieldToEventLoop` / `createEventLoopYielder`)
       if (
         /\bOperationContext\b/.test(fnSnippet) ||
         /\bcontext\.ctx\b/.test(fnSnippet) ||
-        /\bcheckNameTaken\b/.test(fnSnippet)
+        /\bcheckNameTaken\b/.test(fnSnippet) ||
+        /\byieldToEventLoop\b|\bcreateEventLoopYielder\b/.test(fnSnippet)
       ) {
         return true;
       }

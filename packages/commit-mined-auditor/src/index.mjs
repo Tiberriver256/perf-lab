@@ -1958,7 +1958,21 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /\.\s*(?:transacting|forUpdate)\s*\(|\(\s*(?:trx|tx)\b/.test(call2Text) ||
           /\b(?:serviceRegistry|container|injector)\s*\.\s*get\s*\(/.test(call1Text) ||
           /\b(?:serviceRegistry|container|injector)\s*\.\s*get\s*\(/.test(call2Text);
-        if (!dependsOnFirst && !hasImplicitThisCallDep && !isWrappedInTx24 && !sharesSingleTxConn) {
+        // Skip when a leading comment explicitly documents intentional serialization (e.g. cursor-before-payload invariant)
+        const leadingComments24 =
+          s1.getFullText(sf).slice(0, s1.getStart(sf) - s1.getFullStart()) +
+          s2.getFullText(sf).slice(0, s2.getStart(sf) - s2.getFullStart());
+        const hasIntentionalOrderComment =
+          /(?:on purpose|cursor first|must run (?:first|before|after)|intentionally sequential|order matters)/i.test(
+            leadingComments24,
+          );
+        if (
+          !dependsOnFirst &&
+          !hasImplicitThisCallDep &&
+          !isWrappedInTx24 &&
+          !sharesSingleTxConn &&
+          !hasIntentionalOrderComment
+        ) {
           push(
             "serial-independent-awaits",
             "medium",
@@ -2297,13 +2311,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         }
       }
       if (invariantFlag) {
-        push(
-          "filter-with-invariant-flag",
-          "medium",
-          node,
-          `\`.filter()\` checks outer invariant flag \`${invariantFlag}\` on every item and still scans/allocates the full array when \`${invariantFlag}\` is falsy.`,
-          `Gate the filter outside the loop: \`${invariantFlag} ? items.filter(...) : items\` (or \`items.slice()\` if a copy is required).`,
-        );
+        // Skip small constant literal arrays (`(['left', 'right', 'top', 'bottom'] as const).filter(...)`)
+        // or chains immediately followed by in-place `.sort(...)` (which require a fresh array copy anyway).
+        const filterRecv = unwrap(node.expression.expression);
+        const isSmallConstLiteralFilter =
+          ts.isArrayLiteralExpression(filterRecv) && filterRecv.elements.length <= 8;
+        const chainedToInPlaceSort =
+          node.parent &&
+          ts.isPropertyAccessExpression(node.parent) &&
+          node.parent.name.text === "sort";
+        if (!isSmallConstLiteralFilter && !chainedToInPlaceSort) {
+          push(
+            "filter-with-invariant-flag",
+            "medium",
+            node,
+            `\`.filter()\` checks outer invariant flag \`${invariantFlag}\` on every item and still scans/allocates the full array when \`${invariantFlag}\` is falsy.`,
+            `Gate the filter outside the loop: \`${invariantFlag} ? items.filter(...) : items\` (or \`items.slice()\` if a copy is required).`,
+          );
+        }
       }
     }
 
@@ -3576,6 +3601,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           while (
             enclosingFn &&
             !ts.isMethodDeclaration(enclosingFn) &&
+            !ts.isConstructorDeclaration(enclosingFn) &&
             !ts.isFunctionDeclaration(enclosingFn) &&
             !ts.isArrowFunction(enclosingFn) &&
             !ts.isFunctionExpression(enclosingFn)
@@ -6088,7 +6114,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
       if (inLoop && ts.isBinaryExpression(n) && COMPARE_OPS.has(n.operatorToken.kind)) {
         const hit = isDistanceSqrtCall(n.left) ?? isDistanceSqrtCall(n.right);
-        if (hit) {
+        // Skip when already guarded behind a cheap squared-distance pre-filter (`ex * ex + ey * ey < bound && Math.hypot(ex, ey) < limit`)
+        const guardedBySquaredDist =
+          n.parent &&
+          ts.isBinaryExpression(n.parent) &&
+          n.parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+          n.parent.right === n &&
+          /\*\s*\w+\s*\+\s*\w+\s*\*/.test(n.parent.left.getText(sf));
+        if (hit && !guardedBySquaredDist) {
           push(
             "math-sqrt-in-distance-compare",
             "medium",
@@ -18128,15 +18161,61 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const smallLiteralArrays = new Set();
     const provenThisArrays = new Set();
 
+    const isSmallTupleType = (t) => {
+      if (!t) return false;
+      const inner = ts.isTypeOperatorNode(t) ? t.type : t;
+      return ts.isTupleTypeNode(inner) && inner.elements.length <= 8;
+    };
+    const isFilteredSmallLiteral = (init) => {
+      if (!init) return false;
+      const u =
+        ts.isAsExpression(init) || ts.isParenthesizedExpression(init) ? init.expression : init;
+      if (isSmallConstArrayLiteral(u)) return true;
+      if (
+        ts.isCallExpression(u) &&
+        ts.isPropertyAccessExpression(u.expression) &&
+        (u.expression.name.text === "filter" || u.expression.name.text === "map")
+      ) {
+        return isSmallConstArrayLiteral(u.expression.expression);
+      }
+      return false;
+    };
+    const smallArrayReturningFns = new Set();
+    const collectSmallArrayFns = (n) => {
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        ts.isArrowFunction(n.initializer) &&
+        !ts.isBlock(n.initializer.body) &&
+        isFilteredSmallLiteral(n.initializer.body)
+      ) {
+        smallArrayReturningFns.add(n.name.text);
+      }
+      ts.forEachChild(n, collectSmallArrayFns);
+    };
+    collectSmallArrayFns(sf);
+
     const collectProvenArrays = (n) => {
       if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
-        if (isSmallConstArrayLiteral(n.initializer)) {
+        if (
+          isSmallTupleType(n.type) ||
+          isFilteredSmallLiteral(n.initializer) ||
+          (n.initializer &&
+            ts.isCallExpression(n.initializer) &&
+            ts.isIdentifier(n.initializer.expression) &&
+            smallArrayReturningFns.has(n.initializer.expression.text))
+        ) {
           smallLiteralArrays.add(n.name.text);
         } else if (isArrayTypeNode(n.type) || isArrayInitExpr(n.initializer)) {
           provenArrays.add(n.name.text);
         }
-      } else if (ts.isParameter(n) && ts.isIdentifier(n.name) && isArrayTypeNode(n.type)) {
-        provenArrays.add(n.name.text);
+      } else if (ts.isParameter(n) && ts.isIdentifier(n.name)) {
+        if (isSmallTupleType(n.type)) {
+          smallLiteralArrays.add(n.name.text);
+        } else if (isArrayTypeNode(n.type)) {
+          provenArrays.add(n.name.text);
+        }
       } else if (ts.isPropertyDeclaration(n) && ts.isIdentifier(n.name)) {
         if (
           !isSmallConstArrayLiteral(n.initializer) &&
@@ -21531,10 +21610,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               const esc = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               const isLiveSocketRegistry =
                 /\bWebSocket\b/.test(memberText) ||
-                /Map\s*<[^,>]+,\s*(?:\w*Client|\w*Config|\w*Lock\w*|Promise\s*<)\b/.test(
+                /Map\s*<[^,>]+,\s*(?:\w*Client|\w*Config|\w*Lock\w*|\w*Queue|\w*Tracked|Promise\s*<|\{[^}]*onNotification)\b/.test(
                   memberText,
                 ) ||
-                /(?:ToWs|Sockets?|Configs?|Locks?)$/i.test(propName) ||
+                /(?:ToWs|Sockets?|Configs?|Locks?|StreamState|Tracked|Queue|Types)$/i.test(
+                  propName,
+                ) ||
                 (/^(?:_?pending|.*Inflight)/i.test(propName) &&
                   new RegExp(`this\\.${esc}\\.delete\\s*\\(`).test(classText));
               if (
@@ -25208,17 +25289,23 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const denseCursorFillRe = new RegExp(
             `\\b${name}\\[(\\w+)(?:\\+\\+\\]\\s*=|\\]\\s*=[^;\\n]*[\\s\\S]{0,200}\\b\\1\\+\\+)`,
           );
-          // Skip dense indexed assignment (`periods[i] = ...`) when every slot is populated in a loop and never read inside that loop
+          // Skip dense indexed assignment (`periods[i] = ...`) when every slot is populated before any read
           const firstWriteIdx = bodyText.search(new RegExp(`\\b${name}\\[[^\\]]+\\]\\s*=(?!=)`));
           const firstReadIdx = bodyText.search(new RegExp(`\\b${name}\\[[^\\]]+\\](?!\\s*=(?!=))`));
           const writtenBeforeAnyRead =
             firstWriteIdx !== -1 && (firstReadIdx === -1 || firstWriteIdx < firstReadIdx);
-          // Require an actual sparse read inside a for..of loop (not just a write `arr[i] = ...`)
-          const forOfSparseReadRe = new RegExp(
-            `for\\s*\\([^)]*\\bof\\b[^{]*\\{[\\s\\S]*?\\b${name}\\[[^\\]]+\\](?!\\s*=(?!=))`,
-          );
+          // Require an actual sparse read inside a for..of loop that does NOT first populate the array
+          const hasAnyIndexedReadInSameForOf = (() => {
+            const m = bodyText.match(
+              new RegExp(
+                `for\\s*\\([^)]*\\bof\\b[^{]*\\{([\\s\\S]*?)\\b${name}\\[[^\\]]+\\](?!\\s*=(?!=))`,
+              ),
+            );
+            if (!m) return false;
+            return !new RegExp(`\\b${name}\\[[^\\]]+\\]\\s*=(?!=)`).test(m[1]);
+          })();
           if (
-            forOfSparseReadRe.test(bodyText) &&
+            hasAnyIndexedReadInSameForOf &&
             !denseInitRe.test(bodyText) &&
             !denseEntriesFillRe.test(bodyText) &&
             !denseCursorFillRe.test(bodyText) &&
@@ -25350,8 +25437,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // -------------------------------------------------------------------------
   if (sourceText.includes(".splice(")) {
     const scanInsertSpliceInLoop = (node, inLoop) => {
+      const isTinyForOf =
+        ts.isForOfStatement(node) &&
+        (() => {
+          let ex = node.expression;
+          while (ts.isAsExpression(ex) || ts.isParenthesizedExpression(ex)) ex = ex.expression;
+          return ts.isArrayLiteralExpression(ex) && ex.elements.length <= 4;
+        })();
       const nextInLoop =
-        inLoop || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
+        inLoop ||
+        ts.isForStatement(node) ||
+        (ts.isForOfStatement(node) && !isTinyForOf) ||
+        ts.isWhileStatement(node);
       if (
         inLoop &&
         ts.isCallExpression(node) &&
