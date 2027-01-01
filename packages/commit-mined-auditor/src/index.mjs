@@ -1569,7 +1569,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         !hasWriteOrMutate &&
         !hasOtherUnknownAwait &&
         !carriesState &&
-        !iterText.startsWith("[")
+        !iterText.startsWith("[") &&
+        !/\.worker\.[cm]?[jt]sx?$/i.test(relPath)
       ) {
         push(
           "serial-fs-loop",
@@ -2502,7 +2503,23 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   }
 
   if (abortAdds.length > 0 && !hasAbortRemove) {
+    const fileOwnsAbortController = /\bnew\s+AbortController\s*\(/.test(sourceText);
     for (const addNode of abortAdds) {
+      // Skip signals owned by a module/function-local `new AbortController()` (e.g. Svelte's per-reaction `abort_controller?.signal`)
+      let enclosingFnBody = "";
+      let curAb = addNode.parent;
+      while (curAb && !ts.isSourceFile(curAb)) {
+        if (ts.isFunctionLike(curAb)) {
+          enclosingFnBody = curAb.getText(sf);
+          break;
+        }
+        curAb = curAb.parent;
+      }
+      if (
+        fileOwnsAbortController &&
+        /\b(?:abort_controller|abortController)\b/.test(enclosingFnBody)
+      )
+        continue;
       // Skip registration/subscription APIs (`registerTool`, `addListener`, `subscribe`) whose abort listener
       // IS the unregister hook (`tools.delete(...)` / `map.delete(...)` / `set.delete(...)`)
       const cbText = addNode.arguments?.[1]?.getText(sf) ?? "";
@@ -3401,13 +3418,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const hasExitInSameBlock = (node) => {
       let cur = node;
       while (cur && !ts.isStatement(cur)) cur = cur.parent;
-      if (!cur || !cur.parent) return false;
-      if (ts.isBlock(cur.parent)) {
-        const stmts = cur.parent.statements;
-        const idx = stmts.indexOf(cur);
-        for (let i = idx + 1; i < stmts.length; i++) {
-          if (ts.isBreakStatement(stmts[i]) || ts.isReturnStatement(stmts[i])) return true;
+      while (cur && cur.parent) {
+        if (ts.isBlock(cur.parent)) {
+          const stmts = cur.parent.statements;
+          const idx = stmts.indexOf(cur);
+          for (let i = idx + 1; i < stmts.length; i++) {
+            if (
+              ts.isBreakStatement(stmts[i]) ||
+              ts.isReturnStatement(stmts[i]) ||
+              ts.isThrowStatement(stmts[i])
+            ) {
+              return true;
+            }
+          }
+          // Walk out of an enclosing `if (...) { ... } else { splice(); } throw x;` branch to check the parent block
+          if (cur.parent.parent && ts.isIfStatement(cur.parent.parent)) {
+            cur = cur.parent.parent;
+            continue;
+          }
         }
+        break;
       }
       return false;
     };
@@ -12020,7 +12050,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           return true;
         }
         if (ts.isIfStatement(p) && p.thenStatement && p.expression !== cur) {
-          if (hasTypeofObjectGuard(p.expression, targetText)) return true;
+          const condText = p.expression.getText(sf);
+          if (
+            hasTypeofObjectGuard(p.expression, targetText) ||
+            /\b__DEV__\b/.test(condText) ||
+            new RegExp(`\\bin\\s+${targetText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(
+              condText,
+            )
+          ) {
+            return true;
+          }
+        }
+        if (ts.isSwitchStatement(p) && ts.isTypeOfExpression(p.expression)) {
+          return true;
         }
         if (ts.isBlock(p)) {
           // Check prior statements in the same block for `if (typeof x !== 'object' ...) return`
@@ -18866,6 +18908,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             }
           }
         }
+        if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+          scanInterproc(node.initializer, activeIterables);
+          scanInterproc(node.expression, activeIterables);
+          scanInterproc(node.statement, nextIterables);
+          return;
+        }
         ts.forEachChild(node, (c) => scanInterproc(c, isLoop ? nextIterables : activeIterables));
       };
       scanInterproc(sf, null);
@@ -21293,22 +21341,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         // Collect only direct (non-nested-function) calls so separate drag-start / drag-move / drag-end
         // event handlers in a React hook don't false-positive as a synchronous DOM measurement probe.
         let hasCreate = false;
-        let hasAppend = false;
-        let hasMeasure = false;
+        let appendPos = -1;
+        let measurePos = -1;
         let hasRemove = false;
         const walkOwn = (n) => {
           if (n !== node.body && ts.isFunctionLike(n)) return;
           if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
             const m = n.expression.name.text;
             if (m === "createElement") hasCreate = true;
-            else if (m === "append" || m === "appendChild") hasAppend = true;
-            else if (m === "getBoundingClientRect") hasMeasure = true;
-            else if (m === "remove" || m === "removeChild") hasRemove = true;
+            else if (m === "append" || m === "appendChild") {
+              if (appendPos < 0) appendPos = n.getStart(sf);
+            } else if (m === "getBoundingClientRect") {
+              measurePos = n.getStart(sf);
+            } else if (m === "remove" || m === "removeChild") hasRemove = true;
           }
           ts.forEachChild(n, walkOwn);
         };
         walkOwn(node.body);
-        if (hasCreate && hasAppend && hasMeasure && hasRemove) {
+        if (hasCreate && appendPos >= 0 && measurePos > appendPos && hasRemove) {
           push(
             "resize-observer-dom-probe-thrash",
             "high",
@@ -23054,17 +23104,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     sourceText.includes("subtree")
   ) {
     const scanMoLayoutRead = (node) => {
-      const isFn =
-        ts.isFunctionDeclaration(node) ||
-        ts.isFunctionExpression(node) ||
-        ts.isArrowFunction(node) ||
-        ts.isMethodDeclaration(node);
-      if (isFn && node.body) {
-        const bodyText = node.body.getText(sf);
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "MutationObserver" &&
+        node.arguments &&
+        node.arguments.length >= 1
+      ) {
+        const cbText = node.arguments[0].getText(sf);
         if (
-          /new\s+MutationObserver\s*\(/.test(bodyText) &&
-          /getBoundingClientRect\s*\(/.test(bodyText) &&
-          !/\b(?:requestAnimationFrame|requestIdleCallback|setTimeout)\b/.test(bodyText)
+          /getBoundingClientRect\s*\(/.test(cbText) &&
+          !/\b(?:requestAnimationFrame|requestIdleCallback|setTimeout)\b/.test(cbText)
         ) {
           push(
             "mutation-observer-subtree-sync-layout-read",

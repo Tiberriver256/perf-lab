@@ -472,7 +472,7 @@ function analyzeFile(relFile, sf, findings) {
             (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query)$/i.test(
               recvText,
             ) ||
-              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName)$/i.test(
+              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName|bundle)$/i.test(
                 recvText,
               ) ||
               ((methodName === "indexOf" || methodName === "lastIndexOf") &&
@@ -546,13 +546,32 @@ function analyzeFile(relFile, sf, findings) {
               const usesNonMembershipPredicate =
                 /\.(?:endsWith|startsWith|test|match)\s*\(/.test(cbText) ||
                 /\bMath\.abs\s*\(/.test(cbText);
-              // Skip scans inside a block that immediately breaks/returns (runs at most once per loop)
+              // Skip scans inside a `return`/`throw` statement itself (only for real statement loops, NOT array callbacks like `.filter(u => { return arr.includes(u.id); })`)
+              // OR a block that immediately breaks/returns (runs at most once per loop)
+              const topLoopForExit = loopStack[loopStack.length - 1];
+              const isStatementLoop =
+                topLoopForExit &&
+                /^(?:for|for-of|for-in|while|do-while)$/.test(topLoopForExit.kind);
               let exitsLoopAfterScan = false;
               let stmtCur = node;
               while (stmtCur && stmtCur.parent && !ts.isBlock(stmtCur.parent)) {
+                if (
+                  (isStatementLoop && ts.isReturnStatement(stmtCur)) ||
+                  ts.isThrowStatement(stmtCur)
+                ) {
+                  exitsLoopAfterScan = true;
+                  break;
+                }
                 stmtCur = stmtCur.parent;
               }
-              if (stmtCur && stmtCur.parent && ts.isBlock(stmtCur.parent)) {
+              if (
+                !exitsLoopAfterScan &&
+                stmtCur &&
+                ((isStatementLoop && ts.isReturnStatement(stmtCur)) || ts.isThrowStatement(stmtCur))
+              ) {
+                exitsLoopAfterScan = true;
+              }
+              if (!exitsLoopAfterScan && stmtCur && stmtCur.parent && ts.isBlock(stmtCur.parent)) {
                 const stmts = stmtCur.parent.statements;
                 const sIdx = stmts.indexOf(stmtCur);
                 if (sIdx >= 0) {

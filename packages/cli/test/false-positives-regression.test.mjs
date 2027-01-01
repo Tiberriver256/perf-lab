@@ -2705,3 +2705,150 @@ export function cloneMask(resource: SVGElement) {
     },
   );
 });
+
+test("Blind Wave 11 FPs (Svelte, React, Remotion)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave11-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/svelte-fps.ts": `
+function create_role() {
+  return { parents: [] as string[] };
+}
+function is_destroyed(owner: { f: number }) {
+  return (owner.f & 1) !== 0;
+}
+export function buildRoles(specs: string[], owner: { f: number }, mutate: (x: string) => void) {
+  const out = [];
+  for (const spec of specs) {
+    const role = create_role();
+    mutate(spec);
+    if (is_destroyed(owner)) return out;
+    out.push(role);
+  }
+  return out;
+}
+export function checkBundle(bundle: string, strings: string[]) {
+  for (const s of strings) {
+    const idx = bundle.indexOf(s);
+    if (idx < 0) return false;
+  }
+  return true;
+}
+export function isParent(path: { type: string; name: string }[], elements: string[]) {
+  let i = path.length;
+  while (i--) {
+    if (path[i].type === "RegularElement") {
+      return elements.includes(path[i].name);
+    }
+  }
+  return false;
+}
+export function runAbortOwned() {
+  const abort_controller = new AbortController();
+  const signal = abort_controller.signal;
+  signal.addEventListener("abort", () => {});
+  return abort_controller;
+}
+`,
+      "src/svelte.worker.ts": `
+export async function runWorker(jobs: { code: string }[], bundle: (c: string) => Promise<string>) {
+  const out = [];
+  for (const job of jobs) {
+    out.push(await bundle(job.code));
+  }
+  return out;
+}
+`,
+      "src/react-fps.ts": `
+declare const __DEV__: boolean;
+declare const Dispatcher: any;
+export function getPrimitiveStackCache() {
+  Dispatcher.useSyncExternalStore(() => () => {}, () => null, () => null);
+}
+export function fizzReplay(replayNodes: any[], currentNode: any, x: any) {
+  for (let i = 0; i < replayNodes.length; i++) {
+    if (replayNodes[i].node === currentNode) {
+      replayNodes[i].replay = x;
+    } else {
+      replayNodes.splice(i, 1);
+    }
+    throw x;
+  }
+}
+export function inspectData(data: any) {
+  switch (typeof data) {
+    case "undefined":
+      if (Object.prototype.toString.call(data) === "[object HTMLAllCollection]") return "all";
+      return "undefined";
+    default:
+      if (data && "name" in data && "message" in data) {
+        if (Object.prototype.toString.call(data) === "[object Error]") return "err";
+      }
+      if (__DEV__) {
+        if (Object.prototype.toString.call(data) === "[object Generator]") return "gen";
+      }
+      return "other";
+  }
+}
+export function transformClientModule(names: string[]) {
+  let newSrc = "";
+  for (const name of names) {
+    newSrc += JSON.stringify(name) + ",";
+    newSrc += JSON.stringify(\`Attempted to call \${name}()\`) + ");\\n";
+  }
+  return newSrc;
+}
+`,
+      "src/remotion-fps.ts": `
+function decoratingAncestors(el: HTMLElement) {
+  const out: HTMLElement[] = [];
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    getComputedStyle(cur);
+    out.push(cur);
+    cur = cur.parentElement;
+  }
+  return out;
+}
+export function hasUnderline(el: HTMLElement) {
+  for (const anc of decoratingAncestors(el)) {
+    if (anc.dataset.underline) return true;
+  }
+  return false;
+}
+export function wrapWholePage(body: HTMLElement) {
+  const rect = body.getBoundingClientRect();
+  const mo = new MutationObserver((mutations) => {
+    for (const m of mutations) {
+      if (m.addedNodes.length) body.setAttribute("data-seen", "1");
+    }
+  });
+  mo.observe(body, { subtree: true, childList: true });
+  return rect;
+}
+export function capturePreview(element: HTMLElement) {
+  const rect = element.getBoundingClientRect();
+  const canvas = document.createElement("canvas");
+  document.body.appendChild(canvas);
+  canvas.remove();
+  return rect;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["loop-hoist", "quadratic-scans", "react-blast-radius", "starvation", "commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 11 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

@@ -297,8 +297,12 @@ export function analyzeReactBlastRadius(options) {
           }
         }
 
-        // 2. useSyncExternalStore with inline subscribe arrow fn
-        if (ts.isCallExpression(n) && n.expression.getText(sf).endsWith("useSyncExternalStore")) {
+        // 2. useSyncExternalStore with inline subscribe arrow fn (only inside React components or custom hooks)
+        if (
+          ts.isCallExpression(n) &&
+          n.expression.getText(sf).endsWith("useSyncExternalStore") &&
+          (/^[A-Z]/.test(fnName) || /^use[A-Z]/.test(fnName))
+        ) {
           const sub = n.arguments[0];
           const isInlineSub = sub && (ts.isArrowFunction(sub) || ts.isFunctionExpression(sub));
           const isUnmemoizedLocalSub =

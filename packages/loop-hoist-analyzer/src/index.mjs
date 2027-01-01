@@ -861,12 +861,13 @@ function checkInvariantCallExpr(
     }
   }
 
-  // Never hoist copy/clone helpers or zero-arg fresh mutable-object factories (`emptyTotals()`, `getInitialState()`),
+  // Never hoist copy/clone helpers or zero-arg fresh mutable-object factories (`emptyTotals()`, `create_role()`, `getInitialState()`),
   // nor calls assigned via `??=` or passed as the mutable target (arg 0) of `Object.assign(call(), ...)`.
   if (
     /^(?:copy|clone|duplicate|shallowCopy|deepCopy|shallowClone|deepClone|empty|initial|default|getInitial|createEmpty|blank|fresh)/i.test(
       info.method,
-    )
+    ) ||
+    (callExpr.arguments.length === 0 && /^(?:create_?|make_?|build_?)/i.test(info.method))
   ) {
     return;
   }
@@ -902,6 +903,27 @@ function checkInvariantCallExpr(
   // Check all arguments invariance
   for (const arg of callExpr.arguments) {
     if (!isExpressionInvariant(arg, variantVars, sf)) return;
+  }
+
+  // Skip same-file state predicates (`is_destroyed(owner)`, `hasError(ctx)`) when the loop body
+  // invokes other functions that could mutate the inspected object's fields between iterations.
+  if (
+    isPureSameFileFn &&
+    /^(?:is_|has_|can_|should_|is[A-Z]|has[A-Z])/.test(info.method) &&
+    callExpr.arguments.length >= 1
+  ) {
+    let hasOtherCallInLoop = false;
+    const checkOtherCalls = (n) => {
+      if (hasOtherCallInLoop || !n) return;
+      if (n !== loopNode && ts.isFunctionLike(n)) return;
+      if (ts.isCallExpression(n) && n !== callExpr) {
+        hasOtherCallInLoop = true;
+        return;
+      }
+      ts.forEachChild(n, checkOtherCalls);
+    };
+    checkOtherCalls(loopNode);
+    if (hasOtherCallInLoop) return;
   }
 
   reportedNodes.add(callExpr.pos);

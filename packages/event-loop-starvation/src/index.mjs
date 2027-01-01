@@ -287,6 +287,12 @@ export function analyzeStarvationSpans(options) {
           ) {
             // Skip `JSON.stringify` used solely to quote/escape short primitive strings during codegen
             const arg0 = n.arguments[0];
+            const isStringConcatContext =
+              (n.parent && ts.isTemplateSpan(n.parent)) ||
+              (n.parent &&
+                ts.isBinaryExpression(n.parent) &&
+                (n.parent.operatorToken.kind === ts.SyntaxKind.PlusToken ||
+                  n.parent.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken));
             const isPrimitiveStringQuote =
               prop === "stringify" &&
               n.arguments.length === 1 &&
@@ -294,9 +300,8 @@ export function analyzeStarvationSpans(options) {
               (ts.isStringLiteral(arg0) ||
                 ts.isTemplateExpression(arg0) ||
                 ts.isNoSubstitutionTemplateLiteral(arg0) ||
-                (n.parent &&
-                  ts.isTemplateSpan(n.parent) &&
-                  /(?:Name|Path|Id|Key|Title|Label|Url|Tag|Type|Kind|Slug|Prefix|Suffix)$/i.test(
+                (isStringConcatContext &&
+                  /(?:^|[._])(?:name|url|path|id|key|title|label|tag|type|kind|slug|prefix|suffix|file|src|href|module|specifier|export)$/i.test(
                     arg0.getText(sf),
                   )));
             if (!isPrimitiveStringQuote) {
