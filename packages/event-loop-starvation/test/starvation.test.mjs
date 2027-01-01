@@ -22,10 +22,14 @@ test("flags spawnSync & sync FS in loops while skipping migrations and time-slic
         const top = window.getComputedStyle(spine).top;
         const rect = sentinel.getBoundingClientRect();
         spine.setAttribute("data-stuck", String(rect.top < Number(top)));
-        for (const el of items) el.getBoundingClientRect();
+        for (const el of items) {
+          const r = el.getBoundingClientRect();
+          el.style.top = r.top + "px";
+        }
       }
-      export function readOnlyMeasure(items: any[]) {
-        // OK: read-only layout queries in a loop only trigger a single layout flush
+      export function readOnlyMeasure(items: any[], spine: any) {
+        // OK: read-only layout queries in a loop only trigger at most one layout flush
+        spine.setAttribute("data-ready", "1");
         const rects = [];
         for (const el of items) rects.push(el.getBoundingClientRect());
         return rects;

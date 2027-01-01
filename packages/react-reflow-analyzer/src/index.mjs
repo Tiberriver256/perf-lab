@@ -112,7 +112,18 @@ function isDomWrite(node, sf) {
   }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
     const leftText = node.left.getText(sf);
-    if (/\.style\.\w+$/.test(leftText)) return leftText.slice(leftText.indexOf(".style.") + 1);
+    if (/\.style\.\w+$/.test(leftText)) {
+      const styleProp = leftText.slice(leftText.lastIndexOf(".") + 1);
+      // Paint/composite-only CSS properties never invalidate layout geometry or trigger reflow
+      if (
+        /^(?:cursor|color|backgroundColor|opacity|pointerEvents|userSelect|visibility|zIndex|outline|outlineColor|boxShadow|caretColor|accentColor|fill|stroke|transform)$/.test(
+          styleProp,
+        )
+      ) {
+        return null;
+      }
+      return leftText.slice(leftText.indexOf(".style.") + 1);
+    }
   }
   return null;
 }

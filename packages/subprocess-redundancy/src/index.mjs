@@ -542,8 +542,52 @@ function analyzeFnDuplicatePathOps(fnNode, fnName, relFile, sf, findings) {
     list.push({ ...op, branchStack: [...branchStack] });
   }
 
+  function statementAlwaysExits(stmt) {
+    if (!stmt) return false;
+    if (
+      ts.isReturnStatement(stmt) ||
+      ts.isThrowStatement(stmt) ||
+      ts.isBreakStatement(stmt) ||
+      ts.isContinueStatement(stmt)
+    ) {
+      return true;
+    }
+    if (ts.isBlock(stmt)) {
+      return stmt.statements.some((s) => statementAlwaysExits(s));
+    }
+    if (ts.isIfStatement(stmt)) {
+      return Boolean(
+        stmt.elseStatement &&
+        statementAlwaysExits(stmt.thenStatement) &&
+        statementAlwaysExits(stmt.elseStatement),
+      );
+    }
+    return false;
+  }
+
   function walk(node, branchStack) {
     if (node !== fnNode.body && ts.isFunctionLike(node)) return;
+
+    // Handle sequential statements in a block so an early-return `if (...) { ... return; }`
+    // without an `else` marks subsequent statements as mutually exclusive with the `then` arm.
+    if (ts.isBlock(node)) {
+      let currentStack = branchStack;
+      for (const stmt of node.statements) {
+        if (
+          ts.isIfStatement(stmt) &&
+          !stmt.elseStatement &&
+          statementAlwaysExits(stmt.thenStatement)
+        ) {
+          const id = nextBranchId++;
+          walk(stmt.expression, currentStack);
+          walk(stmt.thenStatement, [...currentStack, { id, arm: "then" }]);
+          currentStack = [...currentStack, { id, arm: "else" }];
+          continue;
+        }
+        walk(stmt, currentStack);
+      }
+      return;
+    }
 
     // Track reassignment of a path variable: `p = ...`
     if (

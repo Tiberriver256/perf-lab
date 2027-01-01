@@ -1932,12 +1932,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
           curDom = curDom.parent;
         }
+        const loopBodyText = loopBody.getText(sf);
         const isDetachedCloneCopy =
           /\bcloneNode\s*\(/.test(enclosingFnText) ||
+          /\bcreateElement(?:NS)?\s*\(/.test(loopBodyText) ||
           (/\bcloneNode\s*\(/.test(sourceText) &&
-            /\b(?:copy|copies|clone|cloned|copied)\w*(?:\[[^\]]+\])?\.style\b/i.test(
-              loopBody.getText(sf),
-            ));
+            /\b(?:copy|copies|clone|cloned|copied)\w*(?:\[[^\]]+\])?\.style\b/i.test(loopBodyText));
         if (layoutRead && domWrite && !isDetachedCloneCopy) {
           push(
             "dom-read-write-in-loop",
@@ -16099,8 +16099,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.expression.expression.expression.name.text === "slice"
       ) {
         const sliceCall = node.expression.expression;
+        const sliceReceiver = sliceCall.expression.expression;
         const isFullCopy = sliceCall.arguments.length === 0;
-        if (isFullCopy || inLoop) {
+        if (
+          (isFullCopy || inLoop) &&
+          !isBoundedSmallArrayExpr(sliceReceiver, smallConstArrays, 8)
+        ) {
           const method = node.expression.name.text;
           push(
             "slice-before-predicate-search",
@@ -18748,7 +18752,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             const escRecv = incRecv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
             const isArrayCollection =
               /^[A-Z][A-Z0-9_]+$/.test(incRecv) ||
-              /(?:^|[._])(?:keys|items|list|arr|array|entries|modifiers|values|tags|names|ids|fields|props|attrs|tokens|nodes|elements|children|args|params|options|types|kinds|roles|events|handlers|results|errors|warnings)$/i.test(
+              /(?:^|[._])(?:keys|items|list|arr|array|entries|modifiers|values|tags|names|ids|fields|props|attrs|tokens|nodes|elements|children|args|params|options|types|kinds|roles|events|handlers|results|errors|warnings|existing)$/i.test(
                 incRecv,
               ) ||
               (incRecv !== "" && new RegExp(`\\b${escRecv}\\.push\\s*\\(`).test(bodyText));
@@ -20356,7 +20360,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags `spawnSync` / `execSync` / `execFileSync` inside an `async` function,
   // blocking the event loop and serializing concurrent `Promise.all` boot work.
   // -------------------------------------------------------------------------
+  const isStandaloneCliScript =
+    sourceText.startsWith("#!") && !/\bPromise\.all(?:Settled)?\s*\(/.test(sourceText);
   if (
+    !isStandaloneCliScript &&
     /\b(?:spawnSync|execSync|execFileSync)\s*\(/.test(sourceText) &&
     sourceText.includes("async")
   ) {
@@ -21192,7 +21199,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const scanInterleavedLoopThrash = (node) => {
       if (ts.isForOfStatement(node) || ts.isForStatement(node) || ts.isWhileStatement(node)) {
         const bodyText = node.statement.getText(sf);
-        if (LAYOUT_READ_RE.test(bodyText) && LAYOUT_STYLE_WRITE_RE.test(bodyText)) {
+        if (
+          LAYOUT_READ_RE.test(bodyText) &&
+          LAYOUT_STYLE_WRITE_RE.test(bodyText) &&
+          !/\b(?:createElement(?:NS)?|cloneNode)\s*\(/.test(bodyText)
+        ) {
           push(
             "raf-interleaved-layout-thrash",
             "high",

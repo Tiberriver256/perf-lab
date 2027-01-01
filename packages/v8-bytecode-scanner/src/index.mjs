@@ -554,6 +554,16 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
           }
         }
         if (isQueueMicrotask) continue;
+        // Skip dynamic method/API table builders where a closure is immediately assigned
+        // into a keyed property (`proto[method] = function() {}`, `api[name] = async () => ...`).
+        let isKeyedMethodInstall = false;
+        for (let k = idx + 1; k <= Math.min(instructions.length - 1, idx + 4); k++) {
+          if (/^(?:SetKeyedProperty|DefineKeyedOwnProperty)$/.test(instructions[k].mnemonic)) {
+            isKeyedMethodInstall = true;
+            break;
+          }
+        }
+        if (isKeyedMethodInstall) continue;
         emit(
           "bytecode-loop-closure-alloc",
           "high",

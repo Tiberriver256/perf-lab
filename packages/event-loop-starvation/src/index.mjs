@@ -77,7 +77,11 @@ function getLine(sf, node) {
 
 function isStandaloneCliScript(text) {
   if (/\brequire\.main\s*===\s*module\b/.test(text)) return true;
-  if (text.startsWith("#!") && /\b(?:function\s+main|main\s*\(\s*\))/.test(text)) return true;
+  if (text.startsWith("#!") && !/\b(?:createServer|express|fastify|hono|koa)\b/.test(text)) {
+    return true;
+  }
+  // Electron preload scripts (`contextBridge.exposeInMainWorld`) run once at window bootstrap
+  if (/\bcontextBridge\.exposeInMainWorld\b/.test(text)) return true;
   return false;
 }
 
@@ -132,10 +136,32 @@ export function analyzeStarvationSpans(options) {
       // Skip functions that explicitly time-slice via setImmediate / yieldToEventLoop / scheduler.yield
       if (/\b(setImmediate|yieldToEventLoop|yieldThread|scheduler\.yield)\b/.test(bodyText)) return;
 
-      const hasDomWrite =
-        /\.(setAttribute|removeAttribute|classList\.(?:add|remove|toggle)|style\.(?!opacity\b|transform\b|backgroundColor\b|color\b|visibility\b|pointerEvents\b|cursor\b|zIndex\b))/.test(
-          bodyText,
-        );
+      const DOM_WRITE_RE =
+        /\.(setAttribute|removeAttribute|classList\.(?:add|remove|toggle)|style\.(?!opacity\b|transform\b|backgroundColor\b|color\b|visibility\b|pointerEvents\b|cursor\b|zIndex\b))/;
+
+      function hasDomWriteInEnclosingLoop(node) {
+        let cur = node.parent;
+        while (cur && cur !== fnNode.body) {
+          if (
+            ts.isForStatement(cur) ||
+            ts.isForOfStatement(cur) ||
+            ts.isForInStatement(cur) ||
+            ts.isWhileStatement(cur) ||
+            ts.isDoStatement(cur)
+          ) {
+            return DOM_WRITE_RE.test(cur.statement.getText(sf));
+          }
+          if (
+            ts.isCallExpression(cur) &&
+            ts.isPropertyAccessExpression(cur.expression) &&
+            ARRAY_LOOP_METHODS.has(cur.expression.name.text)
+          ) {
+            return cur.arguments.some((arg) => DOM_WRITE_RE.test(arg.getText(sf)));
+          }
+          cur = cur.parent;
+        }
+        return false;
+      }
 
       function walkStatements(stmts, startIdx, loopDepth) {
         let score = 0;
@@ -315,7 +341,11 @@ export function analyzeStarvationSpans(options) {
               });
             }
           } else if (prop === "getBoundingClientRect" || prop === "getComputedStyle") {
-            if (loopDepth >= 1 && hasDomWrite && !/\bcloneNode\s*\(/.test(bodyText)) {
+            if (
+              loopDepth >= 1 &&
+              hasDomWriteInEnclosingLoop(n) &&
+              !/\b(?:cloneNode|createElement(?:NS)?)\s*\(/.test(bodyText)
+            ) {
               const w = 80 * loopDepth;
               score += w;
               sinks.push({

@@ -3030,3 +3030,123 @@ export function renderBanners(run: (args: string[]) => void) {
     },
   );
 });
+
+test("Blind Wave 14 FPs (Prettier, Svelte, React, Remotion): string characters, small const slice, existing array includes, Electron preload, detached createElement, paint-only style, OpenInEditor, early-return fs guard, keyed method table", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-14-repro",
+        private: true,
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/prettier-w14.js": `
+export function skipChars(text, startIndex, characters) {
+  let index = startIndex;
+  while (index < text.length) {
+    if (!characters.includes(text[index])) break;
+    index++;
+  }
+  return index;
+}
+export function parseVueFor(a, b, c) {
+  const left = [a, b, c];
+  return left.slice(1).some((node) => node.type === "Identifier");
+}
+export function mergeVisitorKeys(baseKeys, overrides) {
+  const out = { ...baseKeys };
+  for (const [key, extra] of Object.entries(overrides)) {
+    const existing = out[key];
+    for (const item of extra) {
+      if (!existing.includes(item)) {
+        out[key] = [...existing, item];
+      }
+    }
+  }
+  return out;
+}
+export function installApi(names, invoke) {
+  const api = {};
+  for (const name of names) {
+    api[name] = async (...args) => invoke(name, args);
+  }
+  return api;
+}
+`,
+      "src/react-w14.js": `#!/usr/bin/env node
+import { execSync } from "node:child_process";
+export async function deployScript() {
+  execSync("echo deploying");
+}
+`,
+      "src/preload-w14.js": `
+import { contextBridge } from "electron";
+import { readFileSync } from "node:fs";
+contextBridge.exposeInMainWorld("api", {
+  readConfig: (p) => readFileSync(p, "utf8"),
+});
+`,
+      "src/react-dom-w14.js": `
+export function measureNodes(nodes, target) {
+  target.className = "active";
+  for (let i = 0; i < nodes.length; i++) {
+    const rect = nodes[i].getBoundingClientRect();
+    if (rect.width > 0) return rect;
+  }
+  return null;
+}
+`,
+      "src/remotion-w14.tsx": `
+import { OpenInEditor } from "./OpenInEditor";
+export function Toolbar({ show }: { show: boolean }) {
+  return show ? <OpenInEditor /> : null;
+}
+export function updateCursor(el: HTMLElement) {
+  el.style.cursor = "grabbing";
+  return el.getBoundingClientRect();
+}
+export function buildRuns(target: HTMLElement, ranges: Range[]) {
+  for (const range of ranges) {
+    const rect = range.getBoundingClientRect();
+    const run = target.ownerDocument.createElement("span");
+    run.style.width = rect.width + "px";
+  }
+}
+`,
+      "src/catalog-w14.ts": `
+import { readFileSync } from "node:fs";
+export function loadCatalog(catalogPath: string, useFastPath: boolean) {
+  if (useFastPath) {
+    return readFileSync(catalogPath, "utf8");
+  }
+  return readFileSync(catalogPath, "utf8").trim();
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: [
+          "quadratic-scans",
+          "starvation",
+          "react-reflow",
+          "ui-mount-motion",
+          "v8-bytecode",
+          "subprocess-redundancy",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 14 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
