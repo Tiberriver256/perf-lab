@@ -227,7 +227,17 @@ function inspectConstTableInitializer(init, smallConstArrays, smallTableProps) {
   };
 
   const scan = (n, currentProp) => {
-    const u = unwrapExpr(n);
+    let u = unwrapExpr(n);
+    if (
+      ts.isCallExpression(u) &&
+      ts.isPropertyAccessExpression(u.expression) &&
+      ts.isIdentifier(u.expression.expression) &&
+      u.expression.expression.text === "Object" &&
+      u.expression.name.text === "freeze" &&
+      u.arguments.length === 1
+    ) {
+      u = unwrapExpr(u.arguments[0]);
+    }
     if (ts.isArrayLiteralExpression(u)) {
       sawArray = true;
       const isSmall = u.elements.length <= SMALL_ARRAY_LIMIT;
@@ -275,7 +285,17 @@ function collectLocalConstTables(sf) {
         stringVars.add(name);
       }
       if (node.initializer) {
-        const init = unwrapExpr(node.initializer);
+        let init = unwrapExpr(node.initializer);
+        if (
+          ts.isCallExpression(init) &&
+          ts.isPropertyAccessExpression(init.expression) &&
+          ts.isIdentifier(init.expression.expression) &&
+          init.expression.expression.text === "Object" &&
+          init.expression.name.text === "freeze" &&
+          init.arguments.length === 1
+        ) {
+          init = unwrapExpr(init.arguments[0]);
+        }
         const list = node.parent;
         const isConst =
           ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
@@ -285,6 +305,18 @@ function collectLocalConstTables(sf) {
           init.elements.length <= SMALL_ARRAY_LIMIT
         ) {
           smallConstArrays.add(name);
+        } else if (
+          isConst &&
+          ts.isNewExpression(init) &&
+          ts.isIdentifier(init.expression) &&
+          (init.expression.text === "Map" || init.expression.text === "Set") &&
+          init.arguments &&
+          init.arguments.length === 1
+        ) {
+          const arg0 = unwrapExpr(init.arguments[0]);
+          if (ts.isArrayLiteralExpression(arg0) && arg0.elements.length <= SMALL_ARRAY_LIMIT) {
+            smallConstArrays.add(name);
+          }
         } else if (isConst && ts.isObjectLiteralExpression(init)) {
           if (inspectConstTableInitializer(init, smallConstArrays, smallTableProps)) {
             smallConstTables.add(name);
@@ -297,6 +329,18 @@ function collectLocalConstTables(sf) {
         ) {
           stringVars.add(name);
         }
+      }
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(node.left) &&
+      ts.isIdentifier(node.left.expression) &&
+      node.left.expression.text === "module" &&
+      node.left.name.text === "exports"
+    ) {
+      const rhs = unwrapExpr(node.right);
+      if (ts.isObjectLiteralExpression(rhs)) {
+        inspectConstTableInitializer(rhs, smallConstArrays, smallTableProps);
       }
     } else if (ts.isParameter(node) && ts.isIdentifier(node.name)) {
       if (node.type && node.type.kind === ts.SyntaxKind.StringKeyword) {
@@ -339,35 +383,40 @@ function collectFileMetadata(sf, filePath = null, importCache = null) {
     collectLocalConstTables(sf);
 
   if (filePath && importCache) {
+    const loadDepMeta = (spec) => {
+      if (!spec || !spec.startsWith(".")) return null;
+      const resolved = resolveRelativeImportPath(filePath, spec);
+      if (!resolved) return null;
+      let depMeta = importCache.get(resolved);
+      if (!depMeta) {
+        try {
+          const depText = fs.readFileSync(resolved, "utf8");
+          const depKind =
+            resolved.endsWith(".tsx") || resolved.endsWith(".jsx")
+              ? ts.ScriptKind.TSX
+              : ts.ScriptKind.TS;
+          const depSf = getCachedSourceFile(resolved, depText, depKind);
+          depMeta = collectLocalConstTables(depSf);
+        } catch {
+          depMeta = {
+            smallConstArrays: new Set(),
+            smallConstTables: new Set(),
+            smallTableProps: new Set(),
+          };
+        }
+        importCache.set(resolved, depMeta);
+      }
+      return depMeta;
+    };
+
     for (const stmt of sf.statements) {
       if (
         ts.isImportDeclaration(stmt) &&
         ts.isStringLiteral(stmt.moduleSpecifier) &&
         stmt.importClause
       ) {
-        const spec = stmt.moduleSpecifier.text;
-        if (!spec.startsWith(".")) continue;
-        const resolved = resolveRelativeImportPath(filePath, spec);
-        if (!resolved) continue;
-        let depMeta = importCache.get(resolved);
-        if (!depMeta) {
-          try {
-            const depText = fs.readFileSync(resolved, "utf8");
-            const depKind =
-              resolved.endsWith(".tsx") || resolved.endsWith(".jsx")
-                ? ts.ScriptKind.TSX
-                : ts.ScriptKind.TS;
-            const depSf = getCachedSourceFile(resolved, depText, depKind);
-            depMeta = collectLocalConstTables(depSf);
-          } catch {
-            depMeta = {
-              smallConstArrays: new Set(),
-              smallConstTables: new Set(),
-              smallTableProps: new Set(),
-            };
-          }
-          importCache.set(resolved, depMeta);
-        }
+        const depMeta = loadDepMeta(stmt.moduleSpecifier.text);
+        if (!depMeta) continue;
         for (const p of depMeta.smallTableProps) smallTableProps.add(p);
         const bindings = stmt.importClause.namedBindings;
         if (bindings && ts.isNamedImports(bindings)) {
@@ -376,6 +425,35 @@ function collectFileMetadata(sf, filePath = null, importCache = null) {
             const localName = el.name.text;
             if (depMeta.smallConstArrays.has(origName)) smallConstArrays.add(localName);
             if (depMeta.smallConstTables.has(origName)) smallConstTables.add(localName);
+          }
+        }
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (
+            decl.initializer &&
+            ts.isCallExpression(decl.initializer) &&
+            ts.isIdentifier(decl.initializer.expression) &&
+            decl.initializer.expression.text === "require" &&
+            decl.initializer.arguments.length === 1 &&
+            ts.isStringLiteral(decl.initializer.arguments[0])
+          ) {
+            const depMeta = loadDepMeta(decl.initializer.arguments[0].text);
+            if (!depMeta) continue;
+            for (const p of depMeta.smallTableProps) smallTableProps.add(p);
+            if (ts.isObjectBindingPattern(decl.name)) {
+              for (const el of decl.name.elements) {
+                const origName = el.propertyName
+                  ? el.propertyName.getText(sf)
+                  : ts.isIdentifier(el.name)
+                    ? el.name.text
+                    : null;
+                const localName = ts.isIdentifier(el.name) ? el.name.text : null;
+                if (origName && localName) {
+                  if (depMeta.smallConstArrays.has(origName)) smallConstArrays.add(localName);
+                  if (depMeta.smallConstTables.has(origName)) smallConstTables.add(localName);
+                }
+              }
+            }
           }
         }
       }
@@ -469,6 +547,14 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
       if (ts.isForOfStatement(node)) {
         const iter = unwrapExpr(node.expression);
         if (ts.isArrayLiteralExpression(iter) && iter.elements.length <= 12) {
+          isSmallConstForOf = true;
+        } else if (
+          ts.isCallExpression(iter) &&
+          ts.isPropertyAccessExpression(iter.expression) &&
+          /^(?:keys|values|entries)$/.test(iter.expression.name.text) &&
+          ts.isIdentifier(iter.expression.expression) &&
+          smallConstArrays.has(iter.expression.expression.text)
+        ) {
           isSmallConstForOf = true;
         } else if (ts.isIdentifier(iter)) {
           if (smallConstArrays.has(iter.text)) {
@@ -635,13 +721,15 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
       // Rule 1: nested-linear-scan
       if (!reportedSortScan && loopStack.length > 0 && LINEAR_SCAN_METHODS.has(methodName)) {
         const isSmallInlineArray =
-          ts.isArrayLiteralExpression(receiver) && receiver.elements.length <= SMALL_ARRAY_LIMIT;
+          ts.isArrayLiteralExpression(receiver) &&
+          (receiver.elements.length <= SMALL_ARRAY_LIMIT ||
+            (!receiver.elements.some(ts.isSpreadElement) && receiver.elements.length <= 32));
         const isStringRec = isStringLiteralLike(receiver);
         const isValidReceiver =
           ts.isIdentifier(receiver) ||
           ts.isPropertyAccessExpression(receiver) ||
           ts.isElementAccessExpression(receiver) ||
-          (ts.isArrayLiteralExpression(receiver) && receiver.elements.length > SMALL_ARRAY_LIMIT);
+          (ts.isArrayLiteralExpression(receiver) && !isSmallInlineArray);
 
         if (isValidReceiver && !isSmallInlineArray && !isStringRec) {
           const rootId = getRootIdentifier(receiver);
@@ -815,20 +903,43 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
                 }
               }
               if (!usesLooseEq && !usesNonMembershipPredicate && !exitsLoopAfterScan) {
-                const topLoop = loopStack[loopStack.length - 1];
-                const isDeepNested = loopStack.length > 1;
-                const depthBonus = isDeepNested ? 5 : 0;
-                const baseScore = CALLBACK_SCAN_METHODS.has(methodName) ? 84 : 80;
-                const recvText = receiver.getText(sf);
-                findings.push({
-                  rule: "nested-linear-scan",
-                  severity: isDeepNested ? "high" : "medium",
-                  score: baseScore + depthBonus,
-                  file: relFile,
-                  line: getLine(sf, node),
-                  fn: fnName,
-                  message: `O(N^2) linear scan \`${recvText}.${methodName}(...)\` inside ${topLoop.kind} loop; if \`${recvText}\` can grow beyond a few dozen items, convert it to a Set or Map before the loop`,
-                });
+                // Skip cold error-event listeners (`emitter.on('connectionError', ...)`, `.on('error', ...)`)
+                let inErrorEventListener = false;
+                let ancFn = node.parent;
+                while (ancFn && !ts.isSourceFile(ancFn)) {
+                  if (
+                    ts.isFunctionLike(ancFn) &&
+                    ancFn.parent &&
+                    ts.isCallExpression(ancFn.parent) &&
+                    ts.isPropertyAccessExpression(ancFn.parent.expression) &&
+                    /^(?:on|once|addListener|addEventListener)$/.test(
+                      ancFn.parent.expression.name.text,
+                    ) &&
+                    ancFn.parent.arguments.length >= 2 &&
+                    ts.isStringLiteral(ancFn.parent.arguments[0]) &&
+                    /error$/i.test(ancFn.parent.arguments[0].text)
+                  ) {
+                    inErrorEventListener = true;
+                    break;
+                  }
+                  ancFn = ancFn.parent;
+                }
+                if (!inErrorEventListener) {
+                  const topLoop = loopStack[loopStack.length - 1];
+                  const isDeepNested = loopStack.length > 1;
+                  const depthBonus = isDeepNested ? 5 : 0;
+                  const baseScore = CALLBACK_SCAN_METHODS.has(methodName) ? 84 : 80;
+                  const recvText = receiver.getText(sf).replace(/\s+/g, " ");
+                  findings.push({
+                    rule: "nested-linear-scan",
+                    severity: isDeepNested ? "high" : "medium",
+                    score: baseScore + depthBonus,
+                    file: relFile,
+                    line: getLine(sf, node),
+                    fn: fnName,
+                    message: `O(N^2) linear scan \`${recvText}.${methodName}(...)\` inside ${topLoop.kind} loop; if \`${recvText}\` can grow beyond a few dozen items, convert it to a Set or Map before the loop`,
+                  });
+                }
               }
             }
           }

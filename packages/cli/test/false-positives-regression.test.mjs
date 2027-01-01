@@ -4039,3 +4039,89 @@ export function DebugItem({ doc }: { doc: Document }) {
     },
   );
 });
+
+test("Blind Wave 22 FPs (Undici, tldraw): CJS Object.freeze small const table, small Map.keys() for-of, error-event listener scan, static 13-item array literal includes, structuredClone polyfill double-json-roundtrip, helper-wrapped ALL_CAPS literal Math.min/max spread", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-22-repro",
+        private: true,
+      }),
+      "src/util.js": `
+module.exports = {
+  safeHTTPMethods: Object.freeze(["GET", "HEAD", "OPTIONS", "TRACE"]),
+};
+`,
+      "src/undici-w22.js": `
+const util = require("./util.js");
+export function checkMethods(methods) {
+  for (const method of methods) {
+    if (!util.safeHTTPMethods.includes(method)) {
+      throw new TypeError("bad method");
+    }
+  }
+}
+const validAlgs = new Map([["sha256", 0], ["sha384", 1], ["sha512", 2]]);
+export function pruneAlgs(cryptoHashes) {
+  for (const alg of validAlgs.keys()) {
+    if (cryptoHashes.includes(alg) === false) {
+      validAlgs.delete(alg);
+    }
+  }
+}
+export function attachPool(emitter, clients, retire) {
+  emitter.on("connectionError", (origin, targets) => {
+    for (const target of targets) {
+      if (clients.includes(target)) retire(target);
+    }
+  });
+}
+`,
+      "src/tldraw-w22.ts": `
+export function filterProps(propsForNextShape: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(propsForNextShape).filter(([key]) =>
+      [
+        "color", "labelColor", "dash", "fill", "size", "font", "align",
+        "verticalAlign", "icon", "geo", "arrowheadStart", "arrowheadEnd", "spline",
+      ].includes(key)
+    )
+  );
+}
+export function getStructuredClone(): [<T>(i: T) => T, boolean] {
+  if (typeof globalThis !== "undefined" && (globalThis as any).structuredClone) {
+    return [globalThis.structuredClone as <T>(i: T) => T, true];
+  }
+  return [<T>(i: T): T => (i ? JSON.parse(JSON.stringify(i)) : i), false];
+}
+function toPoints(nums: number[]) {
+  const out: { x: number; y: number }[] = [];
+  for (let i = 0; i < nums.length; i += 2) out.push({ x: nums[i], y: nums[i + 1] });
+  return out;
+}
+const DRAW_POINTS = toPoints([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+export const minX = Math.min(...DRAW_POINTS.map((p) => p.x));
+export const maxX = Math.max(...DRAW_POINTS.map((p) => p.x));
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "low",
+        only: ["quadratic-scans", "boundary-clone", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 22 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

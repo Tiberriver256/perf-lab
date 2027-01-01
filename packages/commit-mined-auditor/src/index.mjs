@@ -18229,7 +18229,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               if (
                 ts.isIdentifier(mapRecv) &&
                 /^[A-Z][A-Z0-9_]+$/.test(mapRecv.text) &&
-                new RegExp(`\\bconst\\s+${mapRecv.text}\\b[^=]*=\\s*\\[`).test(sourceText)
+                new RegExp(
+                  `\\bconst\\s+${mapRecv.text}\\b[^=]*=\\s*(?:[A-Za-z_$][\\w$.]*\\s*\\(\\s*)?\\[`,
+                ).test(sourceText)
               ) {
                 continue;
               }
@@ -18265,7 +18267,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               "math-minmax-spread-array",
               "medium",
               node,
-              `\`Math.${node.expression.name.text}(...${inner.getText(sf)})\` spreads an unbounded array into call arguments, risking \`RangeError: Maximum call stack size exceeded\` on large collections.`,
+              `\`Math.${node.expression.name.text}(...${inner.getText(sf).replace(/\s+/g, " ")})\` spreads an unbounded array into call arguments, risking \`RangeError: Maximum call stack size exceeded\` on large collections.`,
               `Compute the ${node.expression.name.text} with a simple \`for\` loop instead of spreading into \`Math.${node.expression.name.text}(...)\`.`,
             );
             break;

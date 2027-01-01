@@ -183,9 +183,27 @@ export function analyzeBoundaryClones(options) {
             }
             const line = getLine(sf, node);
             const nearbyContext = fileLines.slice(Math.max(0, line - 6), line).join("\n");
+            // Skip structuredClone polyfill fallbacks (only reached when globalThis.structuredClone is unavailable)
+            let isStructuredClonePolyfill = /structuredClone/i.test(currentFn);
+            if (!isStructuredClonePolyfill) {
+              let ancF = node.parent;
+              while (ancF && !ts.isSourceFile(ancF)) {
+                if (
+                  ts.isFunctionLike(ancF) &&
+                  /(?:typeof\s+structuredClone|(?:globalThis|window|global|self)[^;\n]*\.structuredClone)/.test(
+                    ancF.getText(sf),
+                  )
+                ) {
+                  isStructuredClonePolyfill = true;
+                  break;
+                }
+                ancF = ancF.parent;
+              }
+            }
             if (
               hasStringifyReplacer ||
               inCatchClause ||
+              isStructuredClonePolyfill ||
               (!inLoop && /\btoJSON\b/.test(nearbyContext))
             ) {
               // Intentional Error property extraction or toJSON normalization
