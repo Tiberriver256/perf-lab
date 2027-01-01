@@ -1739,10 +1739,18 @@ export async function runFullPerfLabScan(options) {
     const hotspots = Array.isArray(r.hotspots) ? r.hotspots : r.topHotspot ? [r.topHotspot] : [];
     const internalPct = hotspots
       .filter((h) =>
-        /symbolic-profiler\/src\/slice-bundler/i.test(String(h?.location ?? h?.url ?? "")),
+        /symbolic-profiler\/src\/(?:slice-bundler|react-hook-harness)/i.test(
+          String(h?.location ?? h?.url ?? ""),
+        ),
       )
       .reduce((sum, h) => sum + Number(h?.pct ?? h?.selfPct ?? 0), 0);
-    return internalPct >= 30;
+    if (internalPct >= 30) return true;
+    const nodeRuntimePct = hotspots
+      .filter((h) =>
+        /node:internal\/(?:deps\/undici|webidl)/i.test(String(h?.location ?? h?.url ?? "")),
+      )
+      .reduce((sum, h) => sum + Number(h?.pct ?? h?.selfPct ?? 0), 0);
+    return nodeRuntimePct >= 50;
   };
   const isBoundedCurveMath = (r) =>
     /\b(?:decasteljau|bezier|splitCurve)/i.test(String(r.exportName ?? "")) &&

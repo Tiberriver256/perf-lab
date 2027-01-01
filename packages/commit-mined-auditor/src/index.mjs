@@ -4208,9 +4208,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.expression.text === "TextEncoder" &&
         (!n.arguments || n.arguments.length === 0)
       ) {
-        // Skip lazy module-level singleton assignments (`if (!enc) enc = new TextEncoder()`, `enc ??= new TextEncoder()`, `this.enc = new TextEncoder()`)
-        const p = n.parent;
+        // Skip lazy module-level singleton assignments (`if (!enc) enc = new TextEncoder()`, `enc ??= new TextEncoder()`, `this.enc = new TextEncoder()`, `sha256Init = { ..., enc: new TextEncoder() }`)
+        let p = n.parent;
+        while (
+          p &&
+          (ts.isPropertyAssignment(p) ||
+            ts.isObjectLiteralExpression(p) ||
+            ts.isArrayLiteralExpression(p) ||
+            ts.isParenthesizedExpression(p))
+        ) {
+          p = p.parent;
+        }
         const isLazyCacheAssign =
+          Boolean(p) &&
           ts.isBinaryExpression(p) &&
           (p.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
             p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
@@ -10361,7 +10371,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const isKnown =
           ctrlVars.has(recvText) ||
           (leafName && ABORT_CTRL_NAME_RE.test(leafName) && !NON_ABORT_CTRL_RE.test(recvText));
-        if (isKnown) {
+        // Skip `try { controller.abort(reason) } catch { controller.abort() }` compatibility fallback
+        let isAbortReasonCatchFallback = false;
+        {
+          let cur = node.parent;
+          while (cur && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
+            if (ts.isCatchClause(cur) && cur.parent && ts.isTryStatement(cur.parent)) {
+              const tryText = cur.parent.tryBlock.getText(sf);
+              if (/\.abort\s*\(\s*[^)\s]/.test(tryText)) {
+                isAbortReasonCatchFallback = true;
+              }
+              break;
+            }
+            cur = cur.parent;
+          }
+        }
+        if (isKnown && !isAbortReasonCatchFallback) {
           push(
             "abort-without-reason-in-loop",
             "medium",
@@ -15915,11 +15940,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.arguments.length === 2
       ) {
         const initArg = unwrapParens150(node.arguments[1]);
+        const reducerArg = unwrapParens150(node.arguments[0]);
         const isStringInit =
           initArg && (ts.isStringLiteral(initArg) || ts.isNoSubstitutionTemplateLiteral(initArg));
+        const isEmptyStringInit = isStringInit && initArg.text === "";
+        const reducerLooksLikeStringConcat =
+          reducerArg &&
+          (ts.isArrowFunction(reducerArg) || ts.isFunctionExpression(reducerArg)) &&
+          (/[+`]/.test(reducerArg.body.getText(sf)) ||
+            /\.concat\s*\(/.test(reducerArg.body.getText(sf)));
         const mapCall = unwrapParens150(node.expression.expression);
         if (
           isStringInit &&
+          (isEmptyStringInit || reducerLooksLikeStringConcat) &&
           mapCall &&
           ts.isCallExpression(mapCall) &&
           ts.isPropertyAccessExpression(mapCall.expression) &&
@@ -19649,9 +19682,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           );
         }
       }
-      ts.forEachChild(node, (c) =>
-        scanSyncWriteInLoop(c, isLoop ? (nextVars ?? new Set()) : loopVars),
-      );
+      const childLoopVars = ts.isFunctionLike(node)
+        ? null
+        : isLoop
+          ? (nextVars ?? new Set())
+          : loopVars;
+      ts.forEachChild(node, (c) => scanSyncWriteInLoop(c, childLoopVars));
     };
     scanSyncWriteInLoop(sf, null);
   }
@@ -19738,20 +19774,40 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           domAncestorHelpers.add(stmt.name.text);
         }
         if (/\b(?:for|while)\s*\(/.test(bodyText)) {
-          const loopedParamIdxs = new Set();
-          stmt.parameters.forEach((p, idx) => {
-            if (!ts.isIdentifier(p.name)) return;
-            const pname = p.name.text;
-            const esc = pname.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          // Skip bounded lookahead helpers (`for (let i = index + 1; i < nodes.length; i++) { if (...) continue; return ... }`)
+          // where the loop starts after a cursor index and unconditionally returns on the first non-skipped sibling.
+          const isBoundedLookaheadHelper = stmt.body.statements.some((s) => {
             if (
-              new RegExp(`\\bfor\\s*\\([^)]*\\b${esc}\\.length\\b`).test(bodyText) ||
-              new RegExp(`\\bfor\\s*\\([^)]*\\bof\\s+${esc}\\b`).test(bodyText)
+              !ts.isForStatement(s) ||
+              !s.initializer ||
+              !ts.isVariableDeclarationList(s.initializer)
             ) {
-              loopedParamIdxs.add(idx);
+              return false;
             }
+            const decl = s.initializer.declarations[0];
+            if (!decl?.initializer || !/\+\s*1\b/.test(decl.initializer.getText(sf))) {
+              return false;
+            }
+            if (!ts.isBlock(s.statement) || s.statement.statements.length === 0) return false;
+            const lastStmt = s.statement.statements[s.statement.statements.length - 1];
+            return ts.isReturnStatement(lastStmt);
           });
-          if (loopedParamIdxs.size > 0) {
-            rescanHelpers.set(stmt.name.text, loopedParamIdxs);
+          if (!isBoundedLookaheadHelper) {
+            const loopedParamIdxs = new Set();
+            stmt.parameters.forEach((p, idx) => {
+              if (!ts.isIdentifier(p.name)) return;
+              const pname = p.name.text;
+              const esc = pname.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              if (
+                new RegExp(`\\bfor\\s*\\([^)]*\\b${esc}\\.length\\b`).test(bodyText) ||
+                new RegExp(`\\bfor\\s*\\([^)]*\\bof\\s+${esc}\\b`).test(bodyText)
+              ) {
+                loopedParamIdxs.add(idx);
+              }
+            });
+            if (loopedParamIdxs.size > 0) {
+              rescanHelpers.set(stmt.name.text, loopedParamIdxs);
+            }
           }
         }
       }
@@ -19794,18 +19850,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             let isSelfRecursive = false;
             let exitCur = node.parent;
             while (exitCur && !ts.isSourceFile(exitCur)) {
-              if (
-                !ts.isFunctionLike(exitCur) &&
-                !ts.isBlock(exitCur) &&
-                (ts.isReturnStatement(exitCur) || ts.isThrowStatement(exitCur))
-              ) {
+              if (ts.isReturnStatement(exitCur) || ts.isThrowStatement(exitCur)) {
                 inExitStmt = true;
               }
               if (ts.isFunctionDeclaration(exitCur) && exitCur.name?.text === calleeName) {
                 isSelfRecursive = true;
                 break;
               }
-              if (ts.isFunctionLike(exitCur)) break;
+              if (
+                ts.isForStatement(exitCur) ||
+                ts.isForOfStatement(exitCur) ||
+                ts.isForInStatement(exitCur) ||
+                ts.isWhileStatement(exitCur) ||
+                ts.isDoStatement(exitCur)
+              ) {
+                break;
+              }
               exitCur = exitCur.parent;
             }
             if (!inExitStmt && !isSelfRecursive) {
@@ -20226,6 +20286,55 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   if (sourceText.includes("Promise.all(") && sourceText.includes(".map(")) {
     const MUTATION_OR_FETCH_RE =
       /\bawait\s+(?:[\w$.]+\.)?(?:fetch|mark\w+|clear\w+|delete\w+|remove\w+|update\w+|create\w+|upload\w+|write\w+|post\w*|put\w*|patch\w*)\s*\(/;
+    const smallConstObjs = new Set();
+    const smallConstArrs = new Set();
+    const collectSmallConsts212 = (n) => {
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        n.parent &&
+        ts.isVariableDeclarationList(n.parent) &&
+        (n.parent.flags & ts.NodeFlags.Const) !== 0
+      ) {
+        let init = n.initializer;
+        while (ts.isAsExpression(init) || ts.isParenthesizedExpression(init))
+          init = init.expression;
+        if (
+          ts.isObjectLiteralExpression(init) &&
+          init.properties.length <= 16 &&
+          !init.properties.some((p) => ts.isSpreadAssignment(p))
+        ) {
+          smallConstObjs.add(n.name.text);
+        } else if (
+          ts.isArrayLiteralExpression(init) &&
+          init.elements.length <= 16 &&
+          !init.elements.some((e) => ts.isSpreadElement(e))
+        ) {
+          smallConstArrs.add(n.name.text);
+        }
+      }
+      ts.forEachChild(n, collectSmallConsts212);
+    };
+    collectSmallConsts212(sf);
+    const isBoundedSmallRecv = (recv) => {
+      if (ts.isArrayLiteralExpression(recv)) return true;
+      if (ts.isIdentifier(recv) && smallConstArrs.has(recv.text)) return true;
+      if (/\.slice\s*\(/.test(recv.getText(sf))) return true;
+      if (
+        ts.isCallExpression(recv) &&
+        ts.isPropertyAccessExpression(recv.expression) &&
+        ts.isIdentifier(recv.expression.expression) &&
+        recv.expression.expression.text === "Object" &&
+        /^(?:keys|values|entries)$/.test(recv.expression.name.text) &&
+        recv.arguments.length === 1 &&
+        ts.isIdentifier(recv.arguments[0]) &&
+        smallConstObjs.has(recv.arguments[0].text)
+      ) {
+        return true;
+      }
+      return false;
+    };
     const scanUnboundedPromiseAll = (node, inChunkLoop) => {
       const isChunkLoop =
         inChunkLoop ||
@@ -20249,8 +20358,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           (ts.isArrowFunction(arg.arguments[0]) || ts.isFunctionExpression(arg.arguments[0]))
         ) {
           const recv = arg.expression.expression;
-          // Skip small literal arrays or bounded .slice(...)
-          if (!ts.isArrayLiteralExpression(recv) && !/\.slice\s*\(/.test(recv.getText(sf))) {
+          // Skip small literal arrays, Object.keys(smallConstObj), or bounded .slice(...)
+          if (!isBoundedSmallRecv(recv)) {
             const cbText = arg.arguments[0].getText(sf);
             // Skip local environment creation (`createEnvironment(...)`) and pure recursive
             // in-memory tree traversals (`await selfFn(child.children, ...)`) with no network/DB calls.
@@ -20688,6 +20797,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const hasCancel =
             new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(finallyText) ||
             new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(catchText) ||
+            new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(tryText) ||
             /\.body\??\.cancel\s*\(/.test(finallyText);
           if (hasEarlyExit && !hasCancel && new RegExp(`\\b${esc}\\.read\\s*\\(`).test(tryText)) {
             push(
@@ -25149,7 +25259,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // -------------------------------------------------------------------------
   if (sourceText.includes(".send(") && !sourceText.includes("bufferedAmount")) {
     const scanWsBroadcast = (node, inForOf) => {
-      const nextInForOf = inForOf || ts.isForOfStatement(node);
+      const nextInForOf = ts.isFunctionLike(node) ? false : inForOf || ts.isForOfStatement(node);
       if (
         nextInForOf &&
         ts.isCallExpression(node) &&

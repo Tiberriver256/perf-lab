@@ -5024,3 +5024,211 @@ export class ControlAdapter {
     },
   );
 });
+
+test("Blind Wave 30 FPs (nuxt/nuxt, mui/material-ui)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave30-fp-test",
+        dependencies: {},
+      }),
+      "src/nuxt-w30.ts": `
+import { writeFileSync } from "node:fs";
+
+// 1. ast-paths/sqlite-sqlite.get on WeakMap.set().get()
+const warnedRules = new WeakMap<object, Set<string>>();
+function serializeRule(nuxt: object, rule: string) {
+  const warned = warnedRules.get(nuxt) ?? warnedRules.set(nuxt, new Set()).get(nuxt)!;
+  warned.add(rule);
+}
+export function addRouteRulesTemplate(nuxt: object, rules: string[]) {
+  for (const r of rules) {
+    serializeRule(nuxt, r);
+  }
+}
+
+// 2. commit-mined/interprocedural-rescan-in-loop on return nested.then(...)
+function unrollAsync(buffer: any[], from: number, html: string): Promise<string> {
+  let out = html;
+  for (let i = from; i < buffer.length; i++) {
+    out += String(buffer[i]);
+  }
+  return Promise.resolve(out);
+}
+export function unroll(buffer: any[]): string | Promise<string> {
+  let html = "";
+  for (let i = 0; i < buffer.length; i++) {
+    const item = buffer[i];
+    if (typeof item === "string") {
+      html += item;
+      continue;
+    }
+    const nested = unroll(item);
+    if (typeof nested !== "string") {
+      return nested.then((rest) => unrollAsync(buffer, i + 1, html + rest));
+    }
+    html += nested;
+  }
+  return html;
+}
+
+// 3. commit-mined/interprocedural-rescan-in-loop on bounded lookahead helper
+function hasAdjacentElse(nodes: { type: number; content: string }[], index: number) {
+  for (let i = index + 1; i < nodes.length; i++) {
+    const sibling = nodes[i]!;
+    if (sibling.type === 3 || (sibling.type === 2 && !sibling.content.trim())) {
+      continue;
+    }
+    return sibling.type === 1;
+  }
+  return false;
+}
+export function walkNodes(nodes: { type: number; content: string }[]) {
+  let count = 0;
+  for (let i = 0; i < nodes.length; i++) {
+    if (nodes[i]!.type === 1 && hasAdjacentElse(nodes, i)) count++;
+  }
+  return count;
+}
+
+// 4. commit-mined/sync-write-same-fd-in-loop inside deferred hook/virtual callbacks
+export function registerEntry(nuxt: any, nitro: any, diskServerEntry: string) {
+  for (const builder of ["webpack", "rspack"] as const) {
+    nuxt.hook(\`\${builder}:compile\`, ({ name }: { name: string }) => {
+      if (name === "server") {
+        nitro.options.virtual["nuxt/internal/entry"] = () => {
+          writeFileSync(diskServerEntry, "entry");
+        };
+      }
+    });
+  }
+}
+
+// 5. commit-mined/ws-broadcast-without-backpressure inside event callback
+export function listenForDevErrors(server: any) {
+  for (const environment of Object.values<any>(server.environments)) {
+    environment.hot.on("dev-error", async (msg: any, client: any) => {
+      client.send("dev-error-report", msg.id);
+    });
+  }
+}
+
+// 6. commit-mined/reader-release-lock-without-cancel when reader.cancel() is already called on early exit
+export async function readBoundedText(body: ReadableStream<Uint8Array>, maxBytes: number) {
+  const reader = body.getReader();
+  try {
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel();
+        return undefined;
+      }
+    }
+    return size;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// 7. commit-mined/abort-without-reason-in-loop in catch fallback after abort(reason)
+export function composeSignals(signals: AbortSignal[]) {
+  const controller = new AbortController();
+  for (const sig of signals) {
+    if (sig.aborted) {
+      const reason = sig.reason ?? new DOMException("Aborted", "AbortError");
+      try {
+        controller.abort(reason);
+      } catch {
+        controller.abort();
+      }
+      return { signal: controller.signal };
+    }
+  }
+  return { signal: controller.signal };
+}
+
+// 8. commit-mined/map-then-reduce-string-concat on non-concat combinator with non-empty identity
+function intersect(a: string, b: string) {
+  return a === "*" ? b : a;
+}
+export function mergeSchemas(allOf: string[]) {
+  return allOf.map((m) => m.trim()).reduce(intersect, "*");
+}
+
+// 9. commit-mined/text-encoder-alloc-in-function inside lazy singleton object literal
+let sha256Init: { enc: TextEncoder } | undefined;
+export function getSha256State() {
+  if (sha256Init) return sha256Init;
+  return (sha256Init = { enc: new TextEncoder() });
+}
+
+// 10. redundant-clone/conditional-mutation-clone inside try/catch JSON validation gate
+export function serializeResult(obj: { map: any }, inputCode?: string) {
+  try {
+    const cloned = JSON.parse(JSON.stringify(obj.map)) as Record<string, unknown>;
+    if (inputCode !== undefined && Array.isArray(cloned.sourcesContent)) {
+      cloned.sourcesContent = [null];
+    }
+    return { ok: true, map: cloned };
+  } catch {
+    return { ok: false };
+  }
+}
+`,
+      "src/mui-w30.mjs": `
+const themeMap = {
+  baseline: "",
+  outline: "_outlined",
+  round: "_round",
+  twotone: "_two_tone",
+  sharp: "_sharp",
+};
+const familyMap = {
+  baseline: "Material Icons",
+  outline: "Material Icons Outlined",
+  round: "Material Icons Round",
+  twotone: "Material Icons Two Tone",
+  sharp: "Material Icons Sharp",
+};
+export function downloadIcon(icon) {
+  return Promise.all(
+    Object.keys(themeMap).map(async (theme) => {
+      const family = familyMap[theme];
+      if (icon.unsupported_families.includes(family)) {
+        return;
+      }
+      const response = await fetch(\`https://example.com/\${icon.name}/\${theme}.svg\`);
+      if (!response.ok) {
+        await response.body?.cancel();
+        return;
+      }
+      return response.text();
+    }),
+  );
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["ast-paths", "quadratic-scans", "redundant-clone", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 30 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

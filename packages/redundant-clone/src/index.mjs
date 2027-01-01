@@ -806,6 +806,14 @@ export function analyzeRedundantClones(options = {}) {
               } else if (
                 mutations.length > 0 &&
                 areAllMutationsConditional(mutations, scopeBlock) &&
+                // Skip `JSON.parse(JSON.stringify(...))` inside a `try/catch` block where it also acts as a JSON-serializability validation gate
+                !(
+                  cloneInfo.kind.startsWith("JSON.") &&
+                  scopeBlock.parent &&
+                  ts.isTryStatement(scopeBlock.parent) &&
+                  scopeBlock.parent.tryBlock === scopeBlock &&
+                  Boolean(scopeBlock.parent.catchClause)
+                ) &&
                 // Skip defensive clones stored into internal state (`this._state.set(next)` / `this.state = next`)
                 !new RegExp(`\\bthis\\.[\\w$.]+\\.set\\s*\\(\\s*${copyVar}\\s*\\)`).test(
                   scopeBlock.getText(sf),

@@ -5148,7 +5148,7 @@ export const cmdSchema = z.union([
 ]);
 
 export const jsonValueSchema: any = z.lazy(() =>
-  z.union([z.string(), z.number(), z.boolean(), z.null()]),
+  z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(jsonValueSchema)]),
 );
 
 export function toPreview(text: string) {

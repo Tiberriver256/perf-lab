@@ -275,6 +275,7 @@ function inspectConstTableInitializer(init, smallConstArrays, smallTableProps) {
 function collectLocalConstTables(sf) {
   const smallConstArrays = new Set();
   const smallConstTables = new Set();
+  const smallConstObjects = new Set();
   const smallTableProps = new Set();
   const stringVars = new Set();
 
@@ -346,6 +347,12 @@ function collectLocalConstTables(sf) {
         ) {
           smallConstArrays.add(name);
         } else if (isConst && ts.isObjectLiteralExpression(init)) {
+          if (
+            init.properties.length <= SMALL_ARRAY_LIMIT &&
+            !init.properties.some((p) => ts.isSpreadAssignment(p))
+          ) {
+            smallConstObjects.add(name);
+          }
           if (inspectConstTableInitializer(init, smallConstArrays, smallTableProps)) {
             smallConstTables.add(name);
           }
@@ -379,7 +386,7 @@ function collectLocalConstTables(sf) {
   }
 
   visit(sf);
-  return { smallConstArrays, smallConstTables, smallTableProps, stringVars };
+  return { smallConstArrays, smallConstTables, smallConstObjects, smallTableProps, stringVars };
 }
 
 function resolveRelativeImportPath(fromFile, specifier) {
@@ -407,7 +414,7 @@ function resolveRelativeImportPath(fromFile, specifier) {
 }
 
 function collectFileMetadata(sf, filePath = null, importCache = null) {
-  const { smallConstArrays, smallConstTables, smallTableProps, stringVars } =
+  const { smallConstArrays, smallConstTables, smallConstObjects, smallTableProps, stringVars } =
     collectLocalConstTables(sf);
 
   if (filePath && importCache) {
@@ -429,6 +436,7 @@ function collectFileMetadata(sf, filePath = null, importCache = null) {
           depMeta = {
             smallConstArrays: new Set(),
             smallConstTables: new Set(),
+            smallConstObjects: new Set(),
             smallTableProps: new Set(),
           };
         }
@@ -453,6 +461,7 @@ function collectFileMetadata(sf, filePath = null, importCache = null) {
             const localName = el.name.text;
             if (depMeta.smallConstArrays.has(origName)) smallConstArrays.add(localName);
             if (depMeta.smallConstTables.has(origName)) smallConstTables.add(localName);
+            if (depMeta.smallConstObjects?.has(origName)) smallConstObjects.add(localName);
           }
         }
       } else if (ts.isVariableStatement(stmt)) {
@@ -479,6 +488,7 @@ function collectFileMetadata(sf, filePath = null, importCache = null) {
                 if (origName && localName) {
                   if (depMeta.smallConstArrays.has(origName)) smallConstArrays.add(localName);
                   if (depMeta.smallConstTables.has(origName)) smallConstTables.add(localName);
+                  if (depMeta.smallConstObjects?.has(origName)) smallConstObjects.add(localName);
                 }
               }
             }
@@ -488,15 +498,12 @@ function collectFileMetadata(sf, filePath = null, importCache = null) {
     }
   }
 
-  return { smallConstArrays, smallConstTables, smallTableProps, stringVars };
+  return { smallConstArrays, smallConstTables, smallConstObjects, smallTableProps, stringVars };
 }
 
 function analyzeFile(relFile, sf, findings, filePath = null, importCache = null) {
-  const { smallConstArrays, smallConstTables, smallTableProps, stringVars } = collectFileMetadata(
-    sf,
-    filePath,
-    importCache,
-  );
+  const { smallConstArrays, smallConstTables, smallConstObjects, smallTableProps, stringVars } =
+    collectFileMetadata(sf, filePath, importCache);
   const loopStack = [];
   const sortStack = [];
 
@@ -580,8 +587,13 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
           ts.isCallExpression(iter) &&
           ts.isPropertyAccessExpression(iter.expression) &&
           /^(?:keys|values|entries)$/.test(iter.expression.name.text) &&
-          ts.isIdentifier(iter.expression.expression) &&
-          smallConstArrays.has(iter.expression.expression.text)
+          ((ts.isIdentifier(iter.expression.expression) &&
+            smallConstArrays.has(iter.expression.expression.text)) ||
+            (ts.isIdentifier(iter.expression.expression) &&
+              iter.expression.expression.text === "Object" &&
+              iter.arguments.length === 1 &&
+              ts.isIdentifier(iter.arguments[0]) &&
+              smallConstObjects.has(iter.arguments[0].text)))
         ) {
           isSmallConstForOf = true;
         } else if (ts.isIdentifier(iter)) {
@@ -1014,7 +1026,8 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
           /^(?:entries|keys|values)$/.test(iterRecv.expression.name.text) &&
           iterRecv.arguments.length === 1 &&
           ts.isIdentifier(iterRecv.arguments[0]) &&
-          /^[A-Z][A-Z0-9_]+$/.test(iterRecv.arguments[0].text);
+          (/^[A-Z][A-Z0-9_]+$/.test(iterRecv.arguments[0].text) ||
+            smallConstObjects.has(iterRecv.arguments[0].text));
         const isSmallConstOuter =
           isObjectConstEntries ||
           (ts.isArrayLiteralExpression(iterRecv) &&

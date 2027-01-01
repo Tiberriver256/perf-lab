@@ -401,18 +401,24 @@ function detectSink(sf, node) {
     if (DB_TERMINAL_METHODS.has(prop)) {
       const recvText = expr.expression.getText(sf);
       const isUrlSearchParams = recvText === "query" && sf.text.includes("URLSearchParams");
-      // Skip in-memory Map/reactive Store properties (e.g. `db.metadata.get(uid)`, `editor.store.query.record(...).get()`)
+      // Skip in-memory Map/WeakMap/reactive Store properties (e.g. `db.metadata.get(uid)`, `warnedRules.set(k, v).get(k)`)
+      const rootMatch = recvText.match(/^([A-Za-z_$][\w$]*)\b/);
+      const isWeakOrMapVar =
+        Boolean(rootMatch) &&
+        new RegExp(`\\b${rootMatch[1]}\\s*=\\s*new\\s+(?:Weak)?Map\\b`).test(sf.text);
       const isInMemoryMapProp =
+        isWeakOrMapVar ||
         /\.(?:metadata|cache|map|registry|store|models|schemas|types|lookup|byId|byKey)$/i.test(
           recvText,
-        ) || /\bstore\.query\b/i.test(recvText);
+        ) ||
+        /\bstore\.query\b/i.test(recvText);
       const looksLikeDb =
         !isUrlSearchParams &&
         !isInMemoryMapProp &&
         (/\b(db|tx|sqlite|stmt|statement|database|conn|connection|drizzle|query)\b/i.test(
           recvText,
         ) ||
-          /\.(select|insert|update|delete|from|where|limit|orderBy|prepare|values|set|returning|innerJoin|leftJoin|groupBy)\s*\(/.test(
+          /\.(select|insert|update|delete|from|where|limit|orderBy|prepare|values|returning|innerJoin|leftJoin|groupBy)\s*\(/.test(
             recvText,
           ));
       if (looksLikeDb && !/^Promise\b/.test(recvText)) {
