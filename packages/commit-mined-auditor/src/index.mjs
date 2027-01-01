@@ -1834,7 +1834,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const dependsOnFirst = boundNames.some((b) =>
           new RegExp(`\\b${b.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(call2Text),
         );
-        if (!dependsOnFirst) {
+        // Skip `await this.methodA(); await this.methodB();` when `methodB`'s body calls `this.methodA(`
+        let hasImplicitThisCallDep = false;
+        const m1 = call1Text.match(/^this\.([A-Za-z_$][\w$]*)\s*\(/);
+        const m2 = call2Text.match(/^this\.([A-Za-z_$][\w$]*)\s*\(/);
+        if (m1 && m2 && m1[1] !== m2[1]) {
+          const m2BodyRe = new RegExp(
+            `\\b(?:async\\s+)?${m2[1]}\\s*\\([^)]*\\)[^{]*\\{[\\s\\S]{0,2000}?\\bthis\\.${m1[1]}\\s*\\(`,
+          );
+          if (m2BodyRe.test(sourceText)) {
+            hasImplicitThisCallDep = true;
+          }
+        }
+        if (!dependsOnFirst && !hasImplicitThisCallDep) {
           push(
             "serial-independent-awaits",
             "medium",
@@ -2846,6 +2858,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ...ctx,
         fnName: fnName ?? ctx.fnName,
         inFunction: true,
+        inLoop: ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) ? false : ctx.inLoop,
         inReactComponent: isComponent ? true : ctx.inReactComponent,
         inReactHook: isHook ? true : ctx.inReactHook,
         inCallback:
@@ -15822,10 +15835,50 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           rhs &&
           ((ts.isBinaryExpression(rhs) && rhs.operatorToken.kind === ts.SyntaxKind.PlusToken) ||
             ts.isTemplateExpression(rhs));
+        // Skip small constant-length `for..of` loops (`const replacements = [a, b].sort(...); for (const r of [...replacements].reverse())`)
+        let isTinyConstSpliceLoop = false;
+        {
+          let lpAnc = node.parent;
+          while (lpAnc && !ts.isFunctionLike(lpAnc) && !ts.isSourceFile(lpAnc)) {
+            if (ts.isForOfStatement(lpAnc)) {
+              const iterTxt = lpAnc.expression.getText(sf);
+              const spreadM = iterTxt.match(
+                /^\[\s*\.\.\.([A-Za-z_$][\w$]*)\s*\](?:\.reverse\(\))?$/,
+              );
+              const targetId = spreadM
+                ? spreadM[1]
+                : ts.isIdentifier(lpAnc.expression)
+                  ? lpAnc.expression.text
+                  : null;
+              if (targetId) {
+                const escId = targetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                const declM = sourceText.match(
+                  new RegExp(
+                    `\\bconst\\s+${escId}\\s*=\\s*\\[([\\s\\S]{0,600}?)\\](?:\\.sort|\\s*[;\\n])`,
+                  ),
+                );
+                if (declM) {
+                  // Count top-level object/value items roughly via top-level commas
+                  let depth = 0;
+                  let commas = 0;
+                  for (const ch of declM[1]) {
+                    if (ch === "{" || ch === "[" || ch === "(") depth++;
+                    else if (ch === "}" || ch === "]" || ch === ")") depth--;
+                    else if (ch === "," && depth === 0) commas++;
+                  }
+                  if (commas <= 4) isTinyConstSpliceLoop = true;
+                }
+              }
+              break;
+            }
+            lpAnc = lpAnc.parent;
+          }
+        }
         if (
           isConcatOrTemplate &&
           hasPrefixAndSuffixSlice(rhs, node.left.text) &&
-          !isFollowedByExit147(node)
+          !isFollowedByExit147(node) &&
+          !isTinyConstSpliceLoop
         ) {
           push(
             "string-splice-rewrite-in-loop",
@@ -27810,13 +27863,45 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   ) {
     const scanUncachedImportKey = (node) => {
       if (ts.isCallExpression(node) && node.expression.getText(sf) === "crypto.subtle.importKey") {
-        push(
-          "uncached-webcrypto-import-key",
-          "medium",
-          node,
-          "`crypto.subtle.importKey(...)` re-imports the cryptographic key on every request/call with no module-level `CryptoKey` cache.",
-          "Cache the imported `CryptoKey` promise in a bounded module-level `Map<string, Promise<CryptoKey>>` keyed by secret/material.",
-        );
+        // Skip pure key-deserializer helpers whose sole purpose is returning the imported `CryptoKey` for callers to cache
+        let isPureKeyFactory = false;
+        let fnAnc = node.parent;
+        while (fnAnc && !ts.isFunctionLike(fnAnc) && !ts.isSourceFile(fnAnc)) fnAnc = fnAnc.parent;
+        if (fnAnc && ts.isFunctionLike(fnAnc) && fnAnc.body) {
+          const fnBodyTxt = fnAnc.body.getText(sf);
+          const fnKeyName =
+            fnAnc.name && ts.isIdentifier(fnAnc.name)
+              ? fnAnc.name.text
+              : fnAnc.parent &&
+                  ts.isVariableDeclaration(fnAnc.parent) &&
+                  ts.isIdentifier(fnAnc.parent.name)
+                ? fnAnc.parent.name.text
+                : "";
+          const returnsImportDirectly =
+            node.parent &&
+            (ts.isReturnStatement(node.parent) ||
+              (ts.isAwaitExpression(node.parent) &&
+                node.parent.parent &&
+                ts.isReturnStatement(node.parent.parent)));
+          if (
+            returnsImportDirectly &&
+            /\b(?:decode|deserialize|parse|unpack)\w*Key\b/i.test(fnKeyName) &&
+            !/crypto\.subtle\.(?:encrypt|decrypt|sign|verify|deriveBits|deriveKey)\s*\(/.test(
+              fnBodyTxt,
+            )
+          ) {
+            isPureKeyFactory = true;
+          }
+        }
+        if (!isPureKeyFactory) {
+          push(
+            "uncached-webcrypto-import-key",
+            "medium",
+            node,
+            "`crypto.subtle.importKey(...)` re-imports the cryptographic key on every request/call with no module-level `CryptoKey` cache.",
+            "Cache the imported `CryptoKey` promise in a bounded module-level `Map<string, Promise<CryptoKey>>` keyed by secret/material.",
+          );
+        }
       }
       ts.forEachChild(node, scanUncachedImportKey);
     };

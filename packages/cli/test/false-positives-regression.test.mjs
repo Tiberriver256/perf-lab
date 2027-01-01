@@ -6464,3 +6464,109 @@ module.exports = { slowHook };
     },
   );
 });
+
+test("Blind Wave 37 FPs (withastro/astro)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave37-fp-test",
+        dependencies: {},
+      }),
+      "src/astro-w37.ts": `
+import fs from "node:fs";
+
+// 1. spread-push-in-loop inside nested FunctionDeclaration defined inside a loop
+export function runHooks(integrations: any[], updatedSettings: { pageExtensions: string[] }) {
+  for (const integration of integrations) {
+    function addPageExtension(...input: string[]) {
+      updatedSettings.pageExtensions.push(...input);
+    }
+    integration.hook({ addPageExtension });
+  }
+}
+
+// 2. string-splice-rewrite-in-loop over fixed 2-element replacement array
+export function rewriteExport(code: string) {
+  const replacements = [
+    { start: 0, length: 5, text: "a" },
+    { start: 10, length: 3, text: "b" },
+  ].sort((a, b) => a.start - b.start);
+  for (const r of [...replacements].reverse()) {
+    code = code.slice(0, r.start) + r.text + code.slice(r.start + r.length);
+  }
+  return code;
+}
+
+// 3. serial-independent-awaits where this.getIslandContent() calls this.getHostId()
+export class ServerIsland {
+  hostId?: string;
+  async getHostId() {
+    if (!this.hostId) this.hostId = "id";
+    return this.hostId;
+  }
+  async getIslandContent() {
+    const id = await this.getHostId();
+    return id;
+  }
+  async render() {
+    const hostId = await this.getHostId();
+    const islandContent = await this.getIslandContent();
+    return hostId + islandContent;
+  }
+}
+
+// 4. event-loop-starvation across await import() separating writeFileSync and unlinkSync
+export async function loadBundledConfig(tmpFile: string, code: string) {
+  fs.writeFileSync(tmpFile, code);
+  try {
+    return await import(tmpFile);
+  } finally {
+    fs.unlinkSync(tmpFile);
+  }
+}
+
+// 5. uncached-webcrypto-import-key in pure decodeKey() key-deserializer returning Promise<CryptoKey>
+export async function decodeKey(bytes: Uint8Array): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", bytes.buffer as ArrayBuffer, "AES-GCM", true, [
+    "encrypt",
+    "decrypt",
+  ]);
+}
+
+// 6. duplicate-path-decode-or-stat with disjoint startsWith() && fs.existsSync() guards
+export function checkRouteGuard(resolved: URL, publicDir: URL, srcDir: URL) {
+  return {
+    existsInPublic: resolved.pathname.startsWith(publicDir.pathname) && fs.existsSync(resolved),
+    existsInSrc: resolved.pathname.startsWith(srcDir.pathname) && fs.existsSync(resolved),
+  };
+}
+`,
+      "src/storage-driver-tests.ts": `
+export async function runDriverTests(reader: any) {
+  const a = await reader.get("a");
+  const b = await reader.get("b");
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["starvation", "subprocess-redundancy", "waterfalls", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 37 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

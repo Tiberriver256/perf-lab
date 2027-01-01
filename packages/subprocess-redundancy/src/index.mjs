@@ -640,7 +640,18 @@ function analyzeFnDuplicatePathOps(fnNode, fnName, relFile, sf, findings) {
     if (ts.isCallExpression(node)) {
       const op = classifyPathOp(node, sf);
       if (op) {
-        recordOp(op, branchStack);
+        // Skip short-circuiting prefix-guarded `existsSync` (`path.startsWith(dirA) && fs.existsSync(path)`)
+        // where distinct directory prefixes are mutually exclusive at runtime.
+        const isPrefixGuardedExists =
+          /\bexistsSync$/.test(op.opName) &&
+          node.parent &&
+          ts.isBinaryExpression(node.parent) &&
+          node.parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+          node.parent.right === node &&
+          /\.startsWith\s*\(/.test(node.parent.left.getText(sf));
+        if (!isPrefixGuardedExists) {
+          recordOp(op, branchStack);
+        }
         ts.forEachChild(node, (c) => walk(c, branchStack));
         return;
       }

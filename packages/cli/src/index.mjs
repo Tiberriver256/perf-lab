@@ -1277,7 +1277,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:[._-](?:test|spec|tst|e2e|e2e-spec|e2e-test|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:TestHelpers|-harness)\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
+    /(?:[._-](?:test|tests|spec|specs|tst|e2e|e2e-spec|e2e-test|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:TestHelpers|-harness)\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -1853,6 +1853,21 @@ export async function runFullPerfLabScan(options) {
     totalMs: Math.round(performance.now() - fullScanStartMs),
   };
 
+  const filteredTopRanked = symResult.ranked
+    .filter(
+      (r) =>
+        !isProxyOverheadDominated(r) &&
+        !(r.isSerialWaterfall && isExplicitlySequential(r)) &&
+        !((r.serialAwaitDepth ?? 0) >= 2000 && (r.globalAlpha ?? 0) === 0) &&
+        !(
+          !r.isSuperlinear &&
+          !r.isSerialWaterfall &&
+          Array.isArray(r.reasons) &&
+          r.reasons.some((rs) => /unstable-external-store-snapshot/i.test(String(rs)))
+        ),
+    )
+    .slice(0, 10);
+
   report.symbolic = {
     filesScanned: symResult.filesScanned,
     targetsDiscovered: symResult.targetsDiscovered,
@@ -1870,7 +1885,7 @@ export async function runFullPerfLabScan(options) {
     maxGlobalAlpha: symResult.summary.maxGlobalAlpha,
     maxPredictedWallMs: symResult.summary.maxPredictedWallMs,
     totalDurationMs: symResult.summary.totalDurationMs,
-    topRanked: symResult.ranked.slice(0, 10),
+    topRanked: filteredTopRanked,
   };
 
   return report;

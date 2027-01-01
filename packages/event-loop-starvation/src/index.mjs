@@ -197,6 +197,33 @@ export function analyzeStarvationSpans(options) {
               sinks: [...sinks, ...cond.sinks, ...picked.sinks],
             };
           }
+          if (
+            loopDepth === 0 &&
+            ts.isTryStatement(st) &&
+            /\bawait\b/.test(st.tryBlock.getText(sf))
+          ) {
+            const tryRes = walk(st.tryBlock, loopDepth);
+            const catchRes = st.catchClause
+              ? walk(st.catchClause.block, loopDepth)
+              : { score: 0, sinks: [] };
+            const finallyRes = st.finallyBlock
+              ? walk(st.finallyBlock, loopDepth)
+              : { score: 0, sinks: [] };
+            const post = walkStatements(stmts, i + 1, loopDepth);
+            const beforeAndTry = {
+              score: score + tryRes.score,
+              sinks: [...sinks, ...tryRes.sinks],
+            };
+            const afterTurn = {
+              score: finallyRes.score + post.score,
+              sinks: [...finallyRes.sinks, ...post.sinks],
+            };
+            let best = beforeAndTry;
+            for (const cand of [catchRes, afterTurn]) {
+              if (cand.score > best.score) best = cand;
+            }
+            return best;
+          }
           const res = walk(st, loopDepth);
           score += res.score;
           sinks.push(...res.sinks);
@@ -245,6 +272,10 @@ export function analyzeStarvationSpans(options) {
             ? walk(n.finallyBlock, loopDepth)
             : { score: 0, sinks: [] };
           const body = tryRes.score >= catchRes.score ? tryRes : catchRes;
+          // If `try` yields via `await`, `finally` runs in a separate event-loop turn — take max instead of summing
+          if (/\bawait\b/.test(n.tryBlock.getText(sf))) {
+            return body.score >= finallyRes.score ? body : finallyRes;
+          }
           return {
             score: body.score + finallyRes.score,
             sinks: [...body.sinks, ...finallyRes.sinks],
