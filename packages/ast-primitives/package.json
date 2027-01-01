@@ -1,0 +1,17 @@
+{
+  "name": "@perf-lab/ast-primitives",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Shared TypeScript AST, TypeChecker, CFG/scope, runtime-context, and same-file call-graph primitives for perf-lab analyzers",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "typescript": "^6.0.3"
+  },
+  "license": "MIT"
+}

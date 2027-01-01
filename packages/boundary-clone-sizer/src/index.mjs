@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import {
+  isUsingDisposableBinding,
+  postDominatesLoopExit,
+} from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -382,31 +386,13 @@ export function analyzeBoundaryClones(options) {
             currentFn + " " + argText,
           );
         // Skip `structuredClone` inside a loop branch that unconditionally exits (`return`/`throw`) after cloning
-        let exitsImmediatelyAfterClone = false;
-        if (inLoop) {
-          let curBlk = node.parent;
-          while (curBlk && !ts.isBlock(curBlk) && !ts.isSourceFile(curBlk)) curBlk = curBlk.parent;
-          if (curBlk && ts.isBlock(curBlk) && curBlk.statements.length > 0) {
-            const lastStmt = curBlk.statements[curBlk.statements.length - 1];
-            if (ts.isReturnStatement(lastStmt) || ts.isThrowStatement(lastStmt)) {
-              exitsImmediatelyAfterClone = true;
-            }
-          }
-        }
+        const exitsImmediatelyAfterClone = inLoop && postDominatesLoopExit(node);
         // Skip `structuredClone` of a `using` / `await using` Disposable resource outside a loop
         // (must be cloned before scope exit disposes the RPC stub/resource)
-        let isDisposableClone = false;
-        if (!inLoop && node.arguments[0] && ts.isIdentifier(node.arguments[0])) {
-          const cloneArgName = node.arguments[0].text;
-          let curBlk = node.parent;
-          while (curBlk && !ts.isBlock(curBlk) && !ts.isSourceFile(curBlk)) curBlk = curBlk.parent;
-          if (curBlk && ts.isBlock(curBlk)) {
-            const escArg = cloneArgName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            if (new RegExp(`\\busing\\s+${escArg}\\b`).test(curBlk.getText(sf))) {
-              isDisposableClone = true;
-            }
-          }
-        }
+        const isDisposableClone =
+          !inLoop &&
+          Boolean(node.arguments[0] && ts.isIdentifier(node.arguments[0])) &&
+          isUsingDisposableBinding(node, node.arguments[0].text);
         if (isHot && !exitsImmediatelyAfterClone && !isDisposableClone) {
           const isConstructor = currentFn === "constructor" || currentFn.endsWith(".constructor");
           const isOneShotSetup =

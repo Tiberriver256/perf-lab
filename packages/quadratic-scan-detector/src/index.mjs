@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isStringType } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 import {
   collectBindingNames,
@@ -926,6 +927,7 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
               ((methodName === "indexOf" || methodName === "lastIndexOf") &&
                 node.arguments.length >= 2));
           const isKnownString =
+            (!CALLBACK_SCAN_METHODS.has(methodName) && isStringType(sf, receiver) === true) ||
             (ts.isIdentifier(receiver) &&
               stringVars.has(receiver.text) &&
               !CALLBACK_SCAN_METHODS.has(methodName)) ||

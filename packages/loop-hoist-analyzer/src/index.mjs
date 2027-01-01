@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getFileCallGraph } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 import {
   MUTATING_METHODS,
@@ -967,34 +968,15 @@ function checkInvariantCallExpr(
     }
   }
 
-  // Never hoist a call whose identifier argument is a mutable outer/closure variable
-  // (`let code = ...;`) that is reassigned elsewhere in the file while the loop calls another
-  // function (e.g., `while (digit(next())) { consume(); repr += stringFromCode(code); }` where
-  // `consume()` mutates closure variable `code`).
+  // Never hoist a call whose identifier argument is mutated by another same-file function
+  // called inside the loop (e.g., `while (digit(next())) { consume(); repr += stringFromCode(code); }`
+  // where `consume()` mutates closure variable `code`). Uses pure AST 2-hop call-graph mutation analysis.
   if (callExpr.arguments.length >= 1) {
-    let hasOtherCallInLoop = false;
-    const scanOtherCalls = (n) => {
-      if (hasOtherCallInLoop || !n) return;
-      if (n !== loopNode && ts.isFunctionLike(n)) return;
-      if (ts.isCallExpression(n) && n !== callExpr) {
-        hasOtherCallInLoop = true;
+    const cg = getFileCallGraph(sf);
+    for (const arg of callExpr.arguments) {
+      const root = getRootIdentifier(arg);
+      if (root && cg?.doesLoopCallMutateVar(loopNode, root, callExpr)) {
         return;
-      }
-      ts.forEachChild(n, scanOtherCalls);
-    };
-    scanOtherCalls(loopNode);
-    if (hasOtherCallInLoop) {
-      const fileText = sf.getFullText();
-      for (const arg of callExpr.arguments) {
-        const root = getRootIdentifier(arg);
-        if (!root) continue;
-        const escRoot = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        if (
-          new RegExp(`\\b(?:let|var)\\s+${escRoot}\\b`).test(fileText) &&
-          new RegExp(`\\b${escRoot}\\s*(?:=(?!=)|\\+\\+|--)`).test(fileText)
-        ) {
-          return;
-        }
       }
     }
   }

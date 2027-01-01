@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { getFileCallGraph } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -189,10 +190,9 @@ export function analyzePollingStorms(options) {
             if (bodyText.includes(`${k}(`)) bodyText += " " + v;
           }
           // Skip wrapper helpers whose callback delegates to a passed-in handler (`onEvent(...)`)
-          // when the same file already debounces/throttles watcher events (`clearTimeout` + `setTimeout`).
+          // when the file's AST call graph already has a `clearTimeout` + `setTimeout` debounce timer.
           const delegatesToParamWithFileDebounce =
-            /\bclearTimeout\b/.test(text) &&
-            /\bsetTimeout\b/.test(text) &&
+            Boolean(getFileCallGraph(sf)?.fileHasDebounceTimer) &&
             /\bonEvent\s*\(|\bthis\._?(?:collect|schedule|enqueue|debounce|throttle)\w*\s*\(/.test(
               bodyText,
             );

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isUninvokedPreparedStmtProp } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
@@ -755,10 +756,7 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
           visitedSqlLiterals.add(arg0);
           // Prepared-statement factories (`return { get: db.stmt("SELECT ..."), list: db.prepare("SELECT ...") }`)
           // define statements once rather than executing repeated SELECTs in one call.
-          const isUninvokedPreparedStmtDef =
-            (method === "stmt" || method === "prepare") &&
-            node.parent &&
-            ts.isPropertyAssignment(node.parent);
+          const isUninvokedPreparedStmtDef = isUninvokedPreparedStmtProp(node);
           auditSqlQuery(
             sqlText,
             relFile,

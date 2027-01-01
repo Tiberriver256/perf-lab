@@ -33,6 +33,7 @@ import { detectLanguageEcosystems, runDotnetSidecarScan } from "./dotnet-bridge.
 import { runPythonSidecarScan } from "./python-bridge.mjs";
 import { runRustSidecarScan } from "./rust-bridge.mjs";
 import { ANALYZER_REGISTRY } from "./registry.mjs";
+import { withTypeContext } from "../../ast-primitives/src/index.mjs";
 import { withSourceFileCache } from "./source-cache.mjs";
 
 export { ANALYZER_REGISTRY };
@@ -483,7 +484,7 @@ function fingerprint(f) {
  * deduplicated, severity-ranked report enriched with source snippets, fix hints, and hotspot rankings.
  */
 export function runPerfLabScan(options) {
-  return withSourceFileCache(() => runPerfLabScanImpl(options));
+  return withSourceFileCache(() => withTypeContext(() => runPerfLabScanImpl(options)));
 }
 
 function runPerfLabScanImpl(options) {

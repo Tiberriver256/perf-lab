@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isInsideCatchClause } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 export const DEFAULT_IGNORE_DIRS = new Set([
@@ -775,16 +776,7 @@ function scanCodeFile(file, relFile, text, findings) {
         const meta = detectMetadataCommand(node);
         if (meta) {
           // Skip error-path diagnostic spawns inside `catch (...) { ... }` blocks
-          let inCatch = false;
-          let anc = node.parent;
-          while (anc && !ts.isSourceFile(anc)) {
-            if (ts.isCatchClause(anc)) {
-              inCatch = true;
-              break;
-            }
-            if (ts.isFunctionLike(anc)) break;
-            anc = anc.parent;
-          }
+          const inCatch = isInsideCatchClause(node);
           const isSync = SYNC_SPAWN_FNS.has(spawnFn);
           const inLoop = nextCtx.loopDepth > 0;
           const inHandler = nextCtx.isHandler;
