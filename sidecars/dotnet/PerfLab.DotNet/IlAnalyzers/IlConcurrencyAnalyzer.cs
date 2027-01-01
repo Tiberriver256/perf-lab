@@ -125,13 +125,13 @@ public static class IlConcurrencyAnalyzer
         var ctx = new AnalysisSession(index, mdReader, pdbReader, rootDir, relDll);
 
         // 1. Analyze explicit concurrency entrypoints (methods spawning tasks/threads,
-        //    holding locks across waits, acquiring locks, or using atomics/RWLock/SemaphoreSlim).
+        //    holding locks across waits, acquiring locks, locking .cctors, or using atomics/RWLock/SemaphoreSlim).
         foreach (var method in index.MethodsByToken.Values)
         {
             if (ctx.TotalRemainingSteps <= 0) break;
             if (!index.ConcurrencyRelevantTokens.Contains(method.Token)) continue;
             if (method.Instructions == null || method.Instructions.Count == 0) continue;
-            if (method.IsConstructor || method.IsAsyncStateMachineMoveNext) continue;
+            if ((method.IsConstructor && !method.IsStaticConstructor) || method.IsAsyncStateMachineMoveNext) continue;
 
             // Skip compiler-generated lambda/closure bodies as top-level entrypoints —
             // they are executed in context when reached from their enclosing method.
@@ -139,7 +139,7 @@ public static class IlConcurrencyAnalyzer
 
             // Non-public, non-virtual helper methods with intra-assembly callers are analyzed
             // inside their callers' real lock/heap context rather than as unconstrained entrypoints.
-            if (!method.IsPublic && !method.IsVirtual
+            if (!method.IsPublic && !method.IsVirtual && !method.IsStaticConstructor
                 && index.CallersByCallee.TryGetValue(method.Token, out var callers)
                 && callers.Any(c => c != method.Token))
             {
@@ -157,6 +157,7 @@ public static class IlConcurrencyAnalyzer
         VerifyWriteUnderReadLock(ctx, findings, emitted);
         VerifyMixedAtomicPlainRaces(ctx, findings, emitted);
         VerifyUnsyncSharedMutations(ctx, findings, emitted);
+        VerifyTornNullableHashCodeWrites(ctx, findings, emitted);
     }
 
     #region Stage 1: Metadata Indexing & Call-Graph Concurrency Pre-Filter
@@ -169,6 +170,7 @@ public static class IlConcurrencyAnalyzer
         public HashSet<string> AsyncStateMachineTypes { get; } = new(StringComparer.Ordinal);
         public HashSet<string> EventBackingFields { get; } = new(StringComparer.Ordinal);
         public HashSet<int> MethodsWithMemoryBarrier { get; } = [];
+        public HashSet<string> TypesWithLockingCctor { get; } = new(StringComparer.Ordinal);
         public Dictionary<int, List<int>> CallersByCallee { get; } = [];
         public HashSet<int> ConcurrencyRelevantTokens { get; } = [];
         public HashSet<int> PInvokeTokens { get; } = [];
@@ -212,7 +214,7 @@ public static class IlConcurrencyAnalyzer
                 var token = MetadataTokens.GetToken(fieldHandle);
                 var attrs = fd.Attributes;
                 var isThreadStatic = HasCustomAttribute(md, fd.GetCustomAttributes(), "System.ThreadStaticAttribute");
-                var isVolatile = FieldHasVolatileModifier(md, fd.Signature);
+                var (isVolatile, isNullableValueType) = DecodeFieldSignatureFlags(md, fd.Signature);
                 var fullFieldName = $"{fullType}.{fName}";
 
                 if (declaredEventNames != null && declaredEventNames.Contains(fName))
@@ -230,6 +232,7 @@ public static class IlConcurrencyAnalyzer
                     IsInitOnly = (attrs & FieldAttributes.InitOnly) != 0,
                     IsThreadStatic = isThreadStatic,
                     IsVolatile = isVolatile,
+                    IsNullableValueType = isNullableValueType,
                 };
             }
 
@@ -251,6 +254,7 @@ public static class IlConcurrencyAnalyzer
                 var isStatic = (mdef.Attributes & MethodAttributes.Static) != 0;
                 var isSync = (mdef.ImplAttributes & MethodImplAttributes.Synchronized) != 0;
                 var isCtor = mName is ".ctor" or ".cctor";
+                var isCctor = mName == ".cctor";
                 var isPublic = (mdef.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public;
                 var isVirtual = (mdef.Attributes & MethodAttributes.Virtual) != 0;
                 var isMoveNext = isAsyncSmType && mName == "MoveNext";
@@ -299,6 +303,7 @@ public static class IlConcurrencyAnalyzer
                     IsStatic = isStatic,
                     IsSynchronized = isSync,
                     IsConstructor = isCtor,
+                    IsStaticConstructor = isCctor,
                     IsAsyncStateMachineMoveNext = isMoveNext,
                     IsCompilerGenerated = isCompilerGen,
                     IsPublic = isPublic,
@@ -320,6 +325,7 @@ public static class IlConcurrencyAnalyzer
                 var hasUnmodeledSig = false;
                 var hasBackEdge = false;
                 var sawVolatilePrefix = false;
+                var isHashCodeOverride = mName == "GetHashCode" && isVirtual && !isStatic && paramCount == 0;
 
                 foreach (var ins in insns)
                 {
@@ -371,9 +377,16 @@ public static class IlConcurrencyAnalyzer
                     else if (ins.OpCode == OpCodes.Ldfld || ins.OpCode == OpCodes.Ldsfld || ins.OpCode == OpCodes.Stfld || ins.OpCode == OpCodes.Stsfld)
                     {
                         var fToken = ResolveLocalFieldToken(md, ins.MetadataToken);
-                        if (fToken != 0 && idx.FieldsByToken.TryGetValue(fToken, out var fi) && fi.IsVolatile)
+                        if (fToken != 0 && idx.FieldsByToken.TryGetValue(fToken, out var fi))
                         {
-                            hasPrim = true;
+                            if (fi.IsVolatile)
+                            {
+                                hasPrim = true;
+                            }
+                            if (isHashCodeOverride && ins.OpCode == OpCodes.Stfld && fi.IsNullableValueType)
+                            {
+                                hasPrim = true;
+                            }
                         }
                     }
                 }
@@ -418,6 +431,16 @@ public static class IlConcurrencyAnalyzer
                 {
                     queue.Enqueue((caller, depth + 1));
                 }
+            }
+        }
+
+        // Identify types whose static constructor (.cctor) transitively touches concurrency primitives / locks
+        // so callers holding explicit locks can be checked for CLR type-initializer lock inversions.
+        foreach (var m in idx.MethodsByToken.Values)
+        {
+            if (m.IsStaticConstructor && idx.ConcurrencyRelevantTokens.Contains(m.Token))
+            {
+                idx.TypesWithLockingCctor.Add(m.DeclaringType);
             }
         }
 
@@ -480,6 +503,7 @@ public static class IlConcurrencyAnalyzer
         public List<SemaphoreReentryEvent> SemaphoreReentries { get; } = [];
         public List<WaitUnderLockEvent> WaitsUnderLock { get; } = [];
         public List<FieldAccessEvent> FieldAccesses { get; } = [];
+        public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string FieldFullName)> TornNullableHashCodeWrites { get; } = [];
         public List<HbEdge> HbEdges { get; } = [];
         public Dictionary<string, SemaphoreTrackingInfo> Semaphores { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, List<HeldLockEntry>> LocksAcquiredByUnit { get; } = new(StringComparer.Ordinal);
@@ -585,6 +609,7 @@ public static class IlConcurrencyAnalyzer
                 Heap: heap,
                 HeldLocks: [],
                 Guards: [],
+                InitializedCctors: new HashSet<string>(StringComparer.Ordinal) { entry.DeclaringType },
                 EnclosingHasUnmodeledSignaling: entry.HasUnmodeledSignaling,
                 StepCounter: new StepBox(),
                 Budget: execBudget,
@@ -614,6 +639,7 @@ public static class IlConcurrencyAnalyzer
             Dictionary<string, Dictionary<string, SymVal>> Heap,
             List<HeldLockEntry> HeldLocks,
             List<GuardAtom> Guards,
+            HashSet<string> InitializedCctors,
             bool EnclosingHasUnmodeledSignaling,
             StepBox StepCounter,
             EntryBudget Budget,
@@ -625,6 +651,7 @@ public static class IlConcurrencyAnalyzer
             public Dictionary<string, Dictionary<string, SymVal>> Heap { get; } = Heap;
             public List<HeldLockEntry> HeldLocks { get; } = HeldLocks;
             public List<GuardAtom> Guards { get; } = Guards;
+            public HashSet<string> InitializedCctors { get; } = InitializedCctors;
             public bool EnclosingHasUnmodeledSignaling { get; set; } = EnclosingHasUnmodeledSignaling;
             public StepBox StepCounter { get; } = StepCounter;
             public EntryBudget Budget { get; } = Budget;
@@ -641,6 +668,7 @@ public static class IlConcurrencyAnalyzer
                     Heap,
                     new List<HeldLockEntry>(HeldLocks),
                     nextGuards,
+                    new HashSet<string>(InitializedCctors, StringComparer.Ordinal),
                     EnclosingHasUnmodeledSignaling,
                     StepCounter,
                     Budget,
@@ -655,6 +683,7 @@ public static class IlConcurrencyAnalyzer
                     Heap,
                     [],
                     new List<GuardAtom>(Guards),
+                    new HashSet<string>(InitializedCctors, StringComparer.Ordinal),
                     EnclosingHasUnmodeledSignaling,
                     new StepBox(),
                     Budget,
@@ -680,6 +709,21 @@ public static class IlConcurrencyAnalyzer
             {
                 state.EnclosingHasUnmodeledSignaling = true;
                 RootsWithUnmodeledSignaling.Add(state.EntryRunId);
+            }
+
+            // Acquire implicit CLR type-initializer lock for `.cctor` entrypoints
+            HeldLockEntry? cctorLock = null;
+            if (depth == 0 && method.IsStaticConstructor)
+            {
+                cctorLock = AcquireLock(
+                    SymVal.CctorLockSym(method.DeclaringType),
+                    LockKind.TypeInitializer,
+                    isBlocking: true,
+                    isReentrant: true,
+                    isExclusive: true,
+                    method,
+                    0,
+                    state);
             }
 
             // Acquire implicit lock for [MethodImpl(MethodImplOptions.Synchronized)]
@@ -901,6 +945,11 @@ public static class IlConcurrencyAnalyzer
                         var obj = isStaticOp ? null : DerefContainer(PopSafe(eval), locals, args, callerLocalsForByRef, callerArgsForByRef);
                         var (fToken, fFullName, fInfo) = ResolveField(ins.MetadataToken);
 
+                        if (isStaticOp && fInfo != null)
+                        {
+                            TouchStaticTypeCctor(fInfo.DeclaringType, method, ins.Offset, curState);
+                        }
+
                         if (isAddr)
                         {
                             eval.Push(SymVal.ByRefFieldSym(obj, fFullName, fToken));
@@ -966,6 +1015,11 @@ public static class IlConcurrencyAnalyzer
                         var obj = isStaticOp ? null : DerefContainer(PopSafe(eval), locals, args, callerLocalsForByRef, callerArgsForByRef);
                         var (fToken, fFullName, fInfo) = ResolveField(ins.MetadataToken);
 
+                        if (isStaticOp && fInfo != null)
+                        {
+                            TouchStaticTypeCctor(fInfo.DeclaringType, method, ins.Offset, curState);
+                        }
+
                         if (isStaticOp)
                         {
                             WriteHeapField(curState.Heap, "$static", fFullName, val);
@@ -979,6 +1033,15 @@ public static class IlConcurrencyAnalyzer
                         if (fInfo != null && !fInfo.IsInitOnly && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name)
                             && !Index.AsyncStateMachineTypes.Contains(fInfo.DeclaringType) && !method.IsConstructor)
                         {
+                            if (!isStaticOp
+                                && fInfo.IsNullableValueType
+                                && !isVolatileField
+                                && method.Name == "GetHashCode" && method.IsVirtual && !method.IsStatic && method.ParameterCount == 0
+                                && curState.HeldLocks.All(h => !h.IsExclusive))
+                            {
+                                TornNullableHashCodeWrites.Add((method.Handle, ins.Offset, curState.EntryRootName, fFullName));
+                            }
+
                             var targetKey = BuildFieldTargetKey(isStaticOp, obj, fFullName);
                             if (!string.IsNullOrEmpty(targetKey))
                             {
@@ -1200,6 +1263,10 @@ public static class IlConcurrencyAnalyzer
             {
                 ReleaseLock(syncMethodLock.Value.LockKey, LockKind.Monitor, state);
             }
+            if (cctorLock.HasValue)
+            {
+                ReleaseLock(cctorLock.Value.LockKey, LockKind.TypeInitializer, state);
+            }
 
             return returnVal;
         }
@@ -1231,6 +1298,24 @@ public static class IlConcurrencyAnalyzer
 
             var decl = declType ?? string.Empty;
             var name = memberName ?? string.Empty;
+
+            if (decl == "System.Type" && name == "get_TypeHandle" && callArgs.Length >= 1)
+            {
+                eval.Push(callArgs[0]);
+                return false;
+            }
+            if (decl == "System.Runtime.CompilerServices.RuntimeHelpers" && name == "RunClassConstructor" && callArgs.Length >= 1)
+            {
+                if (!string.IsNullOrEmpty(callArgs[0].TypeName))
+                {
+                    TouchStaticTypeCctor(callArgs[0].TypeName, caller, ins.Offset, state);
+                }
+                return false;
+            }
+            if ((isNewobj || !hasThis) && !string.IsNullOrEmpty(decl))
+            {
+                TouchStaticTypeCctor(decl, caller, ins.Offset, state);
+            }
 
             // --- 1. Object Creation (`newobj`) ---
             if (isNewobj)
@@ -1998,6 +2083,23 @@ public static class IlConcurrencyAnalyzer
             }
         }
 
+        private void TouchStaticTypeCctor(string targetType, MethodMetadataInfo caller, int ilOffset, ExecState state)
+        {
+            if (string.IsNullOrEmpty(targetType) || targetType == caller.DeclaringType) return;
+            if (!Index.TypesWithLockingCctor.Contains(targetType)) return;
+            if (!state.InitializedCctors.Add(targetType)) return;
+
+            if (state.HeldLocks.Any(h => h.IsExclusive))
+            {
+                var cctorSym = SymVal.CctorLockSym(targetType);
+                var entry = AcquireLock(cctorSym, LockKind.TypeInitializer, isBlocking: true, isReentrant: true, isExclusive: true, caller, ilOffset, state);
+                if (entry.HasValue)
+                {
+                    ReleaseLock(entry.Value.LockKey, LockKind.TypeInitializer, state);
+                }
+            }
+        }
+
         private void RecordBlockingWait(string targetUnitId, bool hasTimeoutOrCancel, MethodMetadataInfo method, int ilOffset, ExecState state)
         {
             var joinStep = state.StepCounter.Next();
@@ -2630,6 +2732,32 @@ public static class IlConcurrencyAnalyzer
         }
     }
 
+    /// <summary>
+    /// Detects unsynchronized writes to multi-word `Nullable&lt;T&gt;` fields inside `override GetHashCode()`,
+    /// which is invoked concurrently by shared dictionaries/caches and suffers torn `hasValue`/`value` reads
+    /// (e.g., dotnet/aspnetcore#70667 `ModelMetadata.GetHashCode`).
+    /// </summary>
+    private static void VerifyTornNullableHashCodeWrites(AnalysisSession ctx, List<Finding> findings, HashSet<string> emitted)
+    {
+        foreach (var (mh, ilOffset, rootName, fieldFullName) in ctx.TornNullableHashCodeWrites)
+        {
+            var (file, line) = ctx.ResolveLoc(mh, ilOffset);
+            var dedupKey = $"{RuleUnsyncSharedMutation}:nullable-hash:{file}:{line}:{fieldFullName}";
+            if (!emitted.Add(dedupKey)) continue;
+
+            findings.Add(new Finding(
+                Tool: IlBytecodeAnalyzer.ToolId,
+                Rule: RuleUnsyncSharedMutation,
+                Severity: "high",
+                Score: 88,
+                File: file,
+                Line: line,
+                Fn: rootName,
+                Message: $"Data race (torn `Nullable<T>` write in `GetHashCode()`): `{fieldFullName}` is lazily written without synchronization inside `GetHashCode()`. Because `Nullable<T>` stores `hasValue` and `value` non-atomically, concurrent dictionary/cache lookups can observe a torn hash code or throw `InvalidOperationException`.",
+                Fix: "Compute the hash eagerly into a `readonly int` field in the constructor, or cache an `int` sentinel (e.g. `0` = uncomputed) with atomic `int` reads/writes instead of `Nullable<int>`."));
+        }
+    }
+
     private static Dictionary<string, List<HbEdge>> BuildTransitiveHb(List<HbEdge> edges)
     {
         var map = new Dictionary<string, List<HbEdge>>(StringComparer.Ordinal);
@@ -3187,15 +3315,18 @@ public static class IlConcurrencyAnalyzer
         return false;
     }
 
-    private static bool FieldHasVolatileModifier(MetadataReader md, BlobHandle sigHandle)
+    private static (bool IsVolatile, bool IsNullableValueType) DecodeFieldSignatureFlags(MetadataReader md, BlobHandle sigHandle)
     {
+        var isVolatile = false;
+        var isNullableValueType = false;
         try
         {
             var reader = md.GetBlobReader(sigHandle);
             var hdr = reader.ReadSignatureHeader();
-            if (hdr.Kind != SignatureKind.Field) return false;
+            if (hdr.Kind != SignatureKind.Field) return (false, false);
+
             var code = reader.ReadSignatureTypeCode();
-            if (code is SignatureTypeCode.RequiredModifier or SignatureTypeCode.OptionalModifier)
+            while (code is SignatureTypeCode.RequiredModifier or SignatureTypeCode.OptionalModifier)
             {
                 var modHandle = reader.ReadTypeHandle();
                 var modName = modHandle.Kind switch
@@ -3204,14 +3335,31 @@ public static class IlConcurrencyAnalyzer
                     HandleKind.TypeDefinition => IlBytecodeAnalyzer.FormatTypeDef(md, (TypeDefinitionHandle)modHandle),
                     _ => string.Empty,
                 };
-                return modName == "System.Runtime.CompilerServices.IsVolatile";
+                if (modName == "System.Runtime.CompilerServices.IsVolatile")
+                {
+                    isVolatile = true;
+                }
+                code = reader.ReadSignatureTypeCode();
+            }
+
+            if (code == SignatureTypeCode.GenericTypeInstance)
+            {
+                _ = reader.ReadByte(); // ELEMENT_TYPE_VALUETYPE / ELEMENT_TYPE_CLASS
+                var th = reader.ReadTypeHandle();
+                var typeName = th.Kind switch
+                {
+                    HandleKind.TypeReference => IlBytecodeAnalyzer.FormatTypeRef(md, (TypeReferenceHandle)th),
+                    HandleKind.TypeDefinition => IlBytecodeAnalyzer.FormatTypeDef(md, (TypeDefinitionHandle)th),
+                    _ => string.Empty,
+                };
+                isNullableValueType = typeName == "System.Nullable`1";
             }
         }
         catch (BadImageFormatException)
         {
             // Ignore malformed field signature
         }
-        return false;
+        return (isVolatile, isNullableValueType);
     }
 
     #endregion

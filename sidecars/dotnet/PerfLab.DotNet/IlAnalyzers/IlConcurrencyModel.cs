@@ -32,6 +32,7 @@ internal sealed class FieldMetadataInfo
     public required bool IsInitOnly { get; init; }
     public required bool IsThreadStatic { get; init; }
     public required bool IsVolatile { get; init; }
+    public bool IsNullableValueType { get; init; }
 }
 
 internal sealed class MethodMetadataInfo
@@ -46,6 +47,7 @@ internal sealed class MethodMetadataInfo
     public required bool IsStatic { get; init; }
     public required bool IsSynchronized { get; init; }
     public required bool IsConstructor { get; init; }
+    public bool IsStaticConstructor { get; init; }
     public required bool IsAsyncStateMachineMoveNext { get; init; }
     public required bool IsCompilerGenerated { get; init; }
     public required bool IsPublic { get; init; }
@@ -174,11 +176,16 @@ internal sealed record SymVal(
     {
         SymValKind.StaticField => Id.StartsWith("static:", StringComparison.Ordinal) ? Id[7..] : Id,
         SymValKind.InstanceField => BaseVal is { Kind: SymValKind.This } ? $"this.{Id}" : (BaseVal != null ? $"{BaseVal.ToDisplayName()}.{Id}" : Id),
-        SymValKind.TypeObj => Id.StartsWith("typeof:", StringComparison.Ordinal) ? $"typeof({Id[7..]})" : Id,
+        SymValKind.TypeObj => Id.StartsWith("typeof:", StringComparison.Ordinal)
+            ? $"typeof({Id[7..]})"
+            : Id.StartsWith("cctor:", StringComparison.Ordinal) ? $"{Id[6..]}..cctor" : Id,
         SymValKind.This => Id.StartsWith("this:", StringComparison.Ordinal) ? $"this ({Id[5..]})" : "this",
         SymValKind.Alloc => string.IsNullOrEmpty(TypeName) ? Id : $"{TypeName} ({Id})",
         _ => Id,
     };
+
+    public static SymVal CctorLockSym(string typeName) =>
+        new(SymValKind.TypeObj, $"cctor:{typeName}", typeName);
 }
 
 internal enum LockKind
@@ -190,6 +197,7 @@ internal enum LockKind
     ReaderWriterRead,
     Mutex,
     SemaphoreSlim,
+    TypeInitializer,
 }
 
 internal readonly record struct HeldLockEntry(

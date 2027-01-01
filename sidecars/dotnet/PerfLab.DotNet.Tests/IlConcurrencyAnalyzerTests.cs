@@ -658,4 +658,156 @@ public sealed class IlConcurrencyAnalyzerTests
             new GuardAtom("param_1", GuardOp.Lt, string.Empty, 10),
         ]));
     }
+
+    [Theory]
+    [InlineData(OptimizationLevel.Debug)]
+    [InlineData(OptimizationLevel.Release)]
+    public void Detects_Real_DotNet_Pr_Bugs_PreFix_And_Zero_FPs_PostFix(OptimizationLevel optLevel)
+    {
+        var buggySrc = """
+        using System;
+        using System.Collections.Generic;
+
+        // Real PR 1: dotnet/aspnetcore#70667 (ModelMetadata.GetHashCode torn Nullable<int> race)
+        public sealed class BuggyModelMetadata
+        {
+            private readonly string _identity;
+            private int? _hashCode;
+            public BuggyModelMetadata(string identity) => _identity = identity;
+            public override int GetHashCode()
+            {
+                if (_hashCode == null)
+                {
+                    _hashCode = _identity.GetHashCode();
+                }
+                return _hashCode.Value;
+            }
+        }
+
+        // Real PR 2: dotnet/runtime#105259 (Instrument.Publish <-> MeterListener..cctor deadlock)
+        public static class BuggyInstrument
+        {
+            public static readonly object SyncObject = new();
+            public static void Publish()
+            {
+                lock (SyncObject)
+                {
+                    _ = BuggyMeterListener.GetAllListeners();
+                }
+            }
+        }
+
+        public static class BuggyMeterListener
+        {
+            private static readonly List<object> s_allListeners = [];
+            static BuggyMeterListener()
+            {
+                BuggyInstrument.Publish();
+            }
+            public static List<object> GetAllListeners() => s_allListeners;
+        }
+
+        // Real PR 3: dotnet/runtime#131501 (EventSource.DoCommand <-> ArrayPoolEventSource..cctor deadlock)
+        public static class BuggyEventListener
+        {
+            public static readonly object EventListenersLock = new();
+            public static void DoCommand()
+            {
+                lock (EventListenersLock)
+                {
+                    _ = BuggyArrayPoolEventSource.Log;
+                }
+            }
+            public static void RegisterSource()
+            {
+                lock (EventListenersLock) { }
+            }
+        }
+
+        public sealed class BuggyArrayPoolEventSource
+        {
+            public static readonly BuggyArrayPoolEventSource Log = new();
+            private BuggyArrayPoolEventSource()
+            {
+                BuggyEventListener.RegisterSource();
+            }
+        }
+        """;
+
+        var buggyFindings = CompileAndAnalyze(buggySrc, optLevel);
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleUnsyncSharedMutation && f.Fn.Contains("BuggyModelMetadata.GetHashCode"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleLockOrderCycle && f.Message.Contains("BuggyMeterListener..cctor"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleLockOrderCycle && f.Message.Contains("BuggyArrayPoolEventSource..cctor"));
+
+        var fixedSrc = """
+        using System;
+        using System.Collections.Generic;
+        using System.Runtime.CompilerServices;
+
+        // Post-fix PR 1: dotnet/aspnetcore#70667 (eager readonly int)
+        public sealed class FixedModelMetadata
+        {
+            private readonly int _hashCode;
+            public FixedModelMetadata(string identity) => _hashCode = identity.GetHashCode();
+            public override int GetHashCode() => _hashCode;
+        }
+
+        // Post-fix PR 2: dotnet/runtime#105259 (RunClassConstructor before taking lock)
+        public static class FixedInstrument
+        {
+            public static readonly object SyncObject = new();
+            public static void Publish()
+            {
+                RuntimeHelpers.RunClassConstructor(typeof(FixedMeterListener).TypeHandle);
+                lock (SyncObject)
+                {
+                    _ = FixedMeterListener.GetAllListeners();
+                }
+            }
+        }
+
+        public static class FixedMeterListener
+        {
+            private static readonly List<object> s_allListeners = [];
+            static FixedMeterListener()
+            {
+                FixedInstrument.Publish();
+            }
+            public static List<object> GetAllListeners() => s_allListeners;
+        }
+
+        // Post-fix PR 3: dotnet/runtime#131501 (pre-touch .Log before taking lock)
+        public static class FixedEventListener
+        {
+            public static readonly object EventListenersLock = new();
+            public static void DoCommand()
+            {
+                _ = FixedArrayPoolEventSource.Log;
+                lock (EventListenersLock)
+                {
+                    _ = FixedArrayPoolEventSource.Log;
+                }
+            }
+            public static void RegisterSource()
+            {
+                lock (EventListenersLock) { }
+            }
+        }
+
+        public sealed class FixedArrayPoolEventSource
+        {
+            public static readonly FixedArrayPoolEventSource Log = new();
+            private FixedArrayPoolEventSource()
+            {
+                FixedEventListener.RegisterSource();
+            }
+        }
+        """;
+
+        var fixedFindings = CompileAndAnalyze(fixedSrc, optLevel).Where(f => ConcurrencyRules.Contains(f.Rule)).ToList();
+        Assert.True(
+            fixedFindings.Count == 0,
+            $"Expected 0 findings on post-fix PR code ({optLevel}), got {fixedFindings.Count}:\n"
+                + string.Join("\n", fixedFindings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
+    }
 }
