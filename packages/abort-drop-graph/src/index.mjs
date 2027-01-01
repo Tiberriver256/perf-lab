@@ -76,12 +76,17 @@ function extractSignalCarriers(fnNode, sf) {
         }
       }
     }
-    // Common options/context objects that carry signal (eliminates FP class #1)
+    // Common options/context objects that carry signal (require an explicit type annotation
+    // mentioning AbortSignal/RequestInit/Hono Context, not an untyped `context` param name)
     if (
       ts.isIdentifier(param.name) &&
+      param.type &&
       /^(opts|options|args|init|ctx|context|c|req|call)$/i.test(param.name.text)
     ) {
-      if (/\bAbortSignal\b|RequestInit|Context/i.test(text)) carriers.add(param.name.text);
+      const typeText = param.type.getText(sf);
+      if (/\bAbortSignal\b|\bRequestInit\b|\bContext\b/.test(typeText)) {
+        carriers.add(param.name.text);
+      }
     }
   }
   return carriers;

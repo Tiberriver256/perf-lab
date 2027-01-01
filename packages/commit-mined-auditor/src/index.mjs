@@ -1653,9 +1653,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const prefixSlice = new RegExp(
           `\\b${escapedBuf}\\.slice\\(\\s*0\\s*,\\s*${escapedCur}\\s*\\)`,
         );
-        // Ignore terminal tail flushes like `if (open === -1) { result += input.slice(pos); break; }` or `return buf.slice(pos)`
+        // Ignore terminal tail flushes like `if (open === -1) { result += input.slice(pos); break; }`,
+        // `return buf.slice(pos)`, or `if (...) { const tail = read(text.slice(idx)); if (tail) { ... break; } } return;`
         const isOnlyExitFlush = new RegExp(
-          `(?:\\breturn\\b[^;\\n]*${escapedBuf}\\.slice\\(\\s*(?:0\\s*,\\s*)?${escapedCur}\\s*\\)|${escapedBuf}\\.slice\\(\\s*${escapedCur}\\s*\\)[^;\\n]*;\\s*\\b(?:break|return)\\b)`,
+          `(?:\\breturn\\b[^;\\n]*${escapedBuf}\\.slice\\(\\s*(?:0\\s*,\\s*)?${escapedCur}\\s*\\)|${escapedBuf}\\.slice\\(\\s*${escapedCur}\\s*\\)[\\s\\S]{0,160}?\\b(?:break|return)\\b)`,
         );
         if (
           looksLikeTextBuf &&
@@ -1740,12 +1741,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const call2Text = d2.initializer.expression.getText(sf);
         if (!PURE_READ_CALL_RE.test(call1Text) || !PURE_READ_CALL_RE.test(call2Text)) continue;
         if (SIDE_EFFECT_RE.test(call1Text) || SIDE_EFFECT_RE.test(call2Text)) continue;
-        // Skip interactive CLI TTY prompt resolvers (`resolveProfileName(..., 'Name the ...', ctx)`)
-        // and queries sharing an explicit DB `transaction` (serialized on one DB connection / lock order).
+        // Skip interactive CLI TTY prompt resolvers (`resolveProfileName(..., 'Name the ...', ctx)`),
+        // queries sharing an explicit DB `transaction`, and single-connection `control-adapter` / SQLite `PRAGMA` probes.
         const isCliPromptCall = (t) =>
           /\bresolve[A-Z]\w*\s*\(/.test(t) && /\b(?:prompt|provide|name\s+the|--[a-z])/i.test(t);
         if (isCliPromptCall(call1Text) || isCliPromptCall(call2Text)) continue;
         if (/\btransaction\b/.test(call1Text) && /\btransaction\b/.test(call2Text)) continue;
+        if (
+          /\bPRAGMA\s+/i.test(call1Text) ||
+          /\bPRAGMA\s+/i.test(call2Text) ||
+          (/control-adapter/i.test(relPath) && /\bdriver\.query\b/.test(call1Text))
+        ) {
+          continue;
+        }
 
         // Collect all bound identifier names from d1.name
         const boundNames = [];
@@ -4819,6 +4827,23 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const method = cur.expression.name.text;
         if (
           ts.isIdentifier(recv) &&
+          ((recv.text === "Array" && method === "from") ||
+            (recv.text === "Object" &&
+              (method === "keys" || method === "values" || method === "entries"))) &&
+          cur.arguments.length >= 1
+        ) {
+          let first = unwrapParens(cur.arguments[0]);
+          while (
+            first &&
+            (ts.isPropertyAccessExpression(first) || ts.isElementAccessExpression(first))
+          ) {
+            first = unwrapParens(first.expression);
+          }
+          if (first && ts.isIdentifier(first)) return first.text;
+          return null;
+        }
+        if (
+          ts.isIdentifier(recv) &&
           (method === "map" ||
             method === "filter" ||
             method === "keys" ||
@@ -4826,16 +4851,6 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             method === "entries")
         ) {
           return recv.text;
-        }
-        if (
-          ts.isIdentifier(recv) &&
-          ((recv.text === "Array" && method === "from") ||
-            (recv.text === "Object" &&
-              (method === "keys" || method === "values" || method === "entries"))) &&
-          cur.arguments.length >= 1
-        ) {
-          const first = unwrapParens(cur.arguments[0]);
-          if (ts.isIdentifier(first)) return first.text;
         }
       }
       return null;
@@ -12596,9 +12611,32 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const arg = callNode.arguments[0];
           const targetText = arg.getText(sf);
           // Skip standalone 1-expression arrow predicates like `(v) => toString.call(v) === '[object ArrayBuffer]'`
+          // and guards like `isThenable(value) && (... || Object.prototype.toString.call(value) === '[object Promise]')`.
           const isExpressionArrowBody =
             n.parent && ts.isArrowFunction(n.parent) && n.parent.body === n;
-          if (!isExpressionArrowBody && !isGuardedByEnclosingScope(n, targetText)) {
+          let hasTypeGuardHelper = false;
+          {
+            const escTarget = targetText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            let anc = n.parent;
+            while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+              if (
+                ts.isBinaryExpression(anc) &&
+                anc.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+                new RegExp(
+                  `\\b(?:isThenable|isObject|isPlainObject|isRecord|isPromiseLike)\\s*\\(\\s*${escTarget}\\s*\\)`,
+                ).test(anc.left.getText(sf))
+              ) {
+                hasTypeGuardHelper = true;
+                break;
+              }
+              anc = anc.parent;
+            }
+          }
+          if (
+            !isExpressionArrowBody &&
+            !hasTypeGuardHelper &&
+            !isGuardedByEnclosingScope(n, targetText)
+          ) {
             push(
               "object-tostring-call-without-typeof-guard",
               "medium",
@@ -13192,8 +13230,21 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const varName = decl.name.text;
           const s2 = stmts[i + 1];
           // Skip hoisted multi-use variables (referenced > 1 time inside s2, e.g. both `name ?? ...` and `description ?? ...`)
+          // and variables captured by a nested closure inside s2 (pre-computing avoids retaining outer `args` in the closure).
           if (countIdentifierRefs(s2, varName) !== 1) continue;
           if (!isUsedOnlyOnNullishRhs(s2, varName)) continue;
+          let usedInsideNestedClosure = false;
+          const findRefInClosure = (n, inClosure) => {
+            if (usedInsideNestedClosure || !n) return;
+            if (inClosure && ts.isIdentifier(n) && n.text === varName) {
+              usedInsideNestedClosure = true;
+              return;
+            }
+            const nextInClosure = inClosure || ts.isFunctionLike(n);
+            ts.forEachChild(n, (c) => findRefInClosure(c, nextInClosure));
+          };
+          findRefInClosure(s2, false);
+          if (usedInsideNestedClosure) continue;
           let usedLater = false;
           for (let j = i + 2; j < stmts.length; j++) {
             if (countIdentifierRefs(stmts[j], varName) > 0) {
@@ -16678,6 +16729,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                   if (
                     new RegExp(`\\b${varName}\\s*=\\s*new\\s+WeakMap\\b`).test(bodyText) ||
                     /new\s+WeakMap\b/.test(bodyText) ||
+                    /new\s+WeakMap\s*(?:<[^>]+>)?\s*\(\s*\)/.test(sourceText) ||
                     isLocalEphemeralMap
                   ) {
                     return;
@@ -17361,6 +17413,31 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.forEachChild(node, scanFilterIncludes);
           return;
         }
+        // Skip filtering a slice/group destructured from `Object.entries(ALL_CAPS_CONST).map/forEach(...)`
+        let inAllCapsObjectEntries = false;
+        {
+          let anc = node.parent;
+          while (anc && !ts.isSourceFile(anc)) {
+            if (
+              ts.isCallExpression(anc) &&
+              ts.isPropertyAccessExpression(anc.expression) &&
+              ts.isCallExpression(anc.expression.expression) &&
+              ts.isPropertyAccessExpression(anc.expression.expression.expression) &&
+              anc.expression.expression.expression.getText(sf).startsWith("Object.") &&
+              anc.expression.expression.arguments.length === 1 &&
+              ts.isIdentifier(anc.expression.expression.arguments[0]) &&
+              /^[A-Z][A-Z0-9_]+$/.test(anc.expression.expression.arguments[0].text)
+            ) {
+              inAllCapsObjectEntries = true;
+              break;
+            }
+            anc = anc.parent;
+          }
+        }
+        if (inAllCapsObjectEntries) {
+          ts.forEachChild(node, (c) => scanFilterIncludes(c, nextLoopDepth));
+          return;
+        }
         const cb = node.arguments[0];
         const param = cb.parameters[0];
         const paramName = param && ts.isIdentifier(param.name) ? param.name.text : null;
@@ -17382,7 +17459,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               if (
                 ts.isIdentifier(recv) &&
                 provenArrays.has(recv.text) &&
-                !smallLiteralArrays.has(recv.text)
+                !smallLiteralArrays.has(recv.text) &&
+                // Skip arrays bounded via `.slice(0, K)` where K <= 16
+                !new RegExp(
+                  `\\b(?:const|let)\\s+${recv.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b[\\s\\S]{0,200}?\\.slice\\s*\\(\\s*0\\s*,\\s*(?:[1-9]|1[0-6])\\s*\\)`,
+                ).test(sourceText)
               ) {
                 targetLabel = recv.text;
               } else if (
@@ -19378,11 +19459,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             }
           }
           // Skip loops capped to a small fixed slot count (`if (picks.length >= FONT_TOP_PICKS_SLOTS) break;`)
-          // or iterating over a small constant `DEFAULT_*` array.
+          // or iterating over a small inline array literal (`for (const key of ['cause', 'errors', 'error', 'suppressed'])`).
           let isSmallCappedFor = false;
           let capCur = node.parent;
           while (capCur && !ts.isFunctionLike(capCur)) {
             if (ts.isForOfStatement(capCur) || ts.isForStatement(capCur)) {
+              if (
+                ts.isForOfStatement(capCur) &&
+                ts.isArrayLiteralExpression(unwrapExpr(capCur.expression)) &&
+                unwrapExpr(capCur.expression).elements.length <= 8
+              ) {
+                isSmallCappedFor = true;
+                break;
+              }
               const lpTxt = capCur.statement.getText(sf);
               if (
                 new RegExp(
@@ -19710,18 +19799,61 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               exitCur = exitCur.parent;
             }
             if (!inExitStmt && !isSelfRecursive) {
-              const idxs = rescanHelpers.get(calleeName);
-              for (const idx of idxs) {
-                const arg = node.arguments[idx];
-                if (arg && activeIterables.has(arg.getText(sf))) {
-                  push(
-                    "interprocedural-rescan-in-loop",
-                    "high",
-                    node,
-                    `Calling \`${calleeName}(..., ${arg.getText(sf)}, ...)\` inside a loop over \`${arg.getText(sf)}\` rescans the same collection per iteration (O(N^2)).`,
-                    "Precompute an index/prefix state in a single O(N) pass outside the loop instead of rescanning the full collection per element.",
-                  );
+              // Skip amortized O(N) monotonic cursor-advancing loops (`i = trailing.index`) and
+              // one-shot block-latch guards (`if (!ledByComment) { const led = ...; } ... ledByComment = true`).
+              let isAmortizedScan = false;
+              let lpAnc = node.parent;
+              while (lpAnc && !ts.isFunctionLike(lpAnc) && !ts.isSourceFile(lpAnc)) {
+                if (
+                  ts.isIfStatement(lpAnc) &&
+                  /^!\s*[A-Za-z_$][\w$]*$/.test(lpAnc.expression.getText(sf).trim())
+                ) {
+                  const flagName = lpAnc.expression.getText(sf).trim().slice(1).trim();
+                  let blkAnc = lpAnc.parent;
+                  while (blkAnc && !ts.isBlock(blkAnc) && !ts.isSourceFile(blkAnc))
+                    blkAnc = blkAnc.parent;
+                  if (
+                    blkAnc &&
+                    new RegExp(`\\b${flagName}\\s*=\\s*true\\b`).test(blkAnc.getText(sf))
+                  ) {
+                    isAmortizedScan = true;
+                    break;
+                  }
+                }
+                if (
+                  ts.isForStatement(lpAnc) &&
+                  lpAnc.initializer &&
+                  ts.isVariableDeclarationList(lpAnc.initializer)
+                ) {
+                  const idxDecl = lpAnc.initializer.declarations[0];
+                  if (idxDecl && ts.isIdentifier(idxDecl.name)) {
+                    const idxName = idxDecl.name.text;
+                    if (
+                      new RegExp(`\\b${idxName}\\s*=\\s*[A-Za-z_$][\\w$]*\\.index\\b`).test(
+                        lpAnc.statement.getText(sf),
+                      )
+                    ) {
+                      isAmortizedScan = true;
+                    }
+                  }
                   break;
+                }
+                lpAnc = lpAnc.parent;
+              }
+              if (!isAmortizedScan) {
+                const idxs = rescanHelpers.get(calleeName);
+                for (const idx of idxs) {
+                  const arg = node.arguments[idx];
+                  if (arg && activeIterables.has(arg.getText(sf))) {
+                    push(
+                      "interprocedural-rescan-in-loop",
+                      "high",
+                      node,
+                      `Calling \`${calleeName}(..., ${arg.getText(sf)}, ...)\` inside a loop over \`${arg.getText(sf)}\` rescans the same collection per iteration (O(N^2)).`,
+                      "Precompute an index/prefix state in a single O(N) pass outside the loop instead of rescanning the full collection per element.",
+                    );
+                    break;
+                  }
                 }
               }
             }
@@ -21380,7 +21512,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           /stylesheet/i.test(patternText) &&
           /<style>\$\{/.test(replacerText) &&
-          !/\.length\s*<=?\s*\d|MAX_INLINE|critical/i.test(replacerText)
+          !/\.length\s*<=?\s*\d|MAX_INLINE|critical/i.test(replacerText) &&
+          // Skip static single-file HTML report generators writing self-contained files to disk
+          !/\bsingleFile\b/.test(sourceText)
         ) {
           push(
             "unbounded-inline-stylesheet-in-html-transform",
@@ -21673,9 +21807,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 if (!immediatelyExits && stmt && stmt.parent && ts.isBlock(stmt.parent)) {
                   const stmts = stmt.parent.statements;
                   const si = stmts.indexOf(stmt);
-                  const next = si >= 0 ? stmts[si + 1] : null;
-                  if (next && (ts.isBreakStatement(next) || ts.isReturnStatement(next))) {
-                    immediatelyExits = true;
+                  if (si >= 0) {
+                    const last = stmts[stmts.length - 1];
+                    if (last && (ts.isBreakStatement(last) || ts.isReturnStatement(last))) {
+                      immediatelyExits = true;
+                    }
                   }
                 }
                 if (!immediatelyExits) hasLoopingSlice = true;
@@ -23597,8 +23733,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.arguments.length >= 1 &&
         ts.isPropertyAccessExpression(node.arguments[0]) &&
         node.arguments[0].name.text === "source" &&
-        // Skip flag-stripping option normalizers (`new RegExp(pat.source, pat.flags.replace(/[gy]/g, ""))`)
-        !(node.arguments[1] && /\.flags\.replace\s*\(/.test(node.arguments[1].getText(sf)))
+        // Skip flag-modifying normalizers (`new RegExp(pat.source, pat.flags.replace(...))` or `pat.flags + 'd'`)
+        // and generic value deep-clone helpers (`if (value instanceof RegExp) return new RegExp(value.source, value.flags)`).
+        !(
+          node.arguments[1] &&
+          (/\.flags\.replace\s*\(/.test(node.arguments[1].getText(sf)) ||
+            /\.flags\s*\+/.test(node.arguments[1].getText(sf)))
+        ) &&
+        !(() => {
+          let anc = node.parent;
+          while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+            if (
+              ts.isIfStatement(anc) &&
+              /\binstanceof\s+RegExp\b/.test(anc.expression.getText(sf))
+            ) {
+              return true;
+            }
+            anc = anc.parent;
+          }
+          return false;
+        })()
       ) {
         push(
           "v8-regexp-clone-from-source-breaks-cache",

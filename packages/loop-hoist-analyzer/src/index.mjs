@@ -547,6 +547,21 @@ function collectPureSameFileFunctions(sf) {
             /^(?:Set|Map|WeakMap|WeakSet|Array)$/.test(ret.expression.text))
         );
       };
+      // Skip trivial 1-expression pure arithmetic helpers (`function twips(px) { return Math.round(px * TWIPS_PER_PX); }`)
+      // that V8 TurboFan inlines and constant-folds automatically.
+      if (
+        ts.isBlock(fnNode.body) &&
+        fnNode.body.statements.length === 1 &&
+        ts.isReturnStatement(fnNode.body.statements[0]) &&
+        fnNode.body.statements[0].expression &&
+        /^(?:Math\.(?:round|floor|ceil|trunc|abs)\s*\([^)]+\)|[\w$.\s+\-*/()%]+)$/.test(
+          fnNode.body.statements[0].expression.getText(sf).trim(),
+        )
+      ) {
+        pure = false;
+        return;
+      }
+
       if (
         (ts.isReturnStatement(n) && n.expression && isFactoryExpr(n.expression)) ||
         (n === fnNode.body && !ts.isBlock(n) && isFactoryExpr(n))
@@ -978,6 +993,24 @@ function checkInvariantCallExpr(
     };
     checkOtherCalls(loopNode);
     if (hasOtherCallInLoop) return;
+  }
+
+  // Skip calls inside a throwing/error-formatting call (`throw new Error(...)`, `invalid(\`...\`)`, `fail(...)`)
+  // because hoisting them out of a loop would execute error formatting unconditionally on every valid iteration.
+  {
+    let errAnc = callExpr.parent;
+    while (errAnc && errAnc !== loopNode && !ts.isSourceFile(errAnc)) {
+      if (ts.isThrowStatement(errAnc)) return;
+      if (
+        ts.isCallExpression(errAnc) &&
+        /(?:^|\.)(?:invalid|fail|error|throwError|reportError|formatError|assert|invariant)$/i.test(
+          errAnc.expression.getText(sf),
+        )
+      ) {
+        return;
+      }
+      errAnc = errAnc.parent;
+    }
   }
 
   reportedNodes.add(callExpr.pos);

@@ -4770,3 +4770,167 @@ export function bindAll(extensions: { bindEditor: (e: unknown) => void }[], sche
     },
   );
 });
+
+test("Blind Wave 28 FPs (Outline, Vitest, NestJS, Prisma): slice(0,3) filter-array-includes, 1-line arithmetic twips, Object.entries(ALL_CAPS), singleFile inlineHtmlAssets & favicon data URI, untyped context abort-drop, 4-item literal dedup-push, WeakMap class values, RegExp flags+'d' & instanceof clone, closure-captured ?? fallback, Object.keys(local.prop) Set in loop, exit-flush slice, amortized cursor/latch rescan, isThenable toString, facade nested-lock, top-level SQL templates, PRAGMA/control-adapter/loadPackage waterfalls", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-28-repro",
+        private: true,
+      }),
+      "src/outline-vitest-w28.ts": `
+import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+export function filterIdent(terms: string[]) {
+  const identifiers = terms.filter((t) => t.startsWith("@")).slice(0, 3);
+  return terms.filter((term) => !identifiers.includes(term));
+}
+const TWIPS_PER_PX = 15;
+function twips(px: number): number {
+  return Math.round(px * TWIPS_PER_PX);
+}
+export function buildMargins(rows: number[]) {
+  return rows.map(() => ({ top: twips(4), left: twips(8) }));
+}
+const WEBHOOK_EVENTS = { a: ["x", "y"], b: ["z"] };
+export function checkWebhooks(selectedGroups: string[], events: string[]) {
+  return Object.entries(WEBHOOK_EVENTS).map(([group, groupEvents]) => {
+    const sel = selectedGroups.includes(group);
+    const kids = groupEvents.filter((e) => events.includes(e));
+    return { sel, kids };
+  });
+}
+export async function inlineHtmlAssets(content: string, options: { singleFile: boolean }) {
+  if (!options.singleFile) return content;
+  content = content.replace(/<link rel="icon">/, () => {
+    const icon = readFileSync("favicon.svg").toString("base64");
+    return \`<link rel="icon" href="data:image/svg+xml;base64,\${icon}">\`;
+  });
+  return content.replace(/<link rel="stylesheet">/, () => {
+    return \`<style>\${readFileSync("app.css", "utf-8")}</style>\`;
+  });
+}
+export async function screenshotMatcher(context: any, p: string, signalNote?: string) {
+  void signalNote;
+  return await readFile(p);
+}
+`,
+      "src/nestjs-prisma-w28.ts": `
+export function redactKeys(object: Record<string, unknown>, keysToVisit: string[]) {
+  for (const key of ["cause", "errors", "error", "suppressed"]) {
+    if (Object.hasOwn(object, key) && !keysToVisit.includes(key)) {
+      keysToVisit.push(key);
+    }
+  }
+}
+export class Wrapper {
+  transientMap = new Map<string, WeakMap<object, unknown>>();
+  init(id: string) {
+    this.transientMap.set(id, new WeakMap());
+  }
+  remove(ctx: object, id: string) {
+    const col = this.transientMap.get(id);
+    if (!col) return;
+    col.delete(ctx);
+  }
+}
+export function addIndicesFlag(regexp: RegExp) {
+  return new RegExp(regexp.source, regexp.flags + "d");
+}
+export function copyValue(value: unknown) {
+  if (value instanceof RegExp) {
+    return new RegExp(value.source, value.flags);
+  }
+  return value;
+}
+export function wrapStream(args: unknown[], kept: WeakMap<object, unknown[]>, res: any) {
+  const streamArgs = args.map((a, i) => (i === 1 ? undefined : a));
+  return res.catchError((err: unknown) => [kept.get(res) ?? streamArgs, err]);
+}
+export async function loadDeps(loadPackage: (n: string) => Promise<unknown>) {
+  await loadPackage("amqplib");
+  return await loadPackage("amqp-connection-manager");
+}
+export function checkOverlap(left: any[], right: any[], RouteConflictDetector: any) {
+  return left.some((l) => right.some((r) => RouteConflictDetector.segmentListsCanOverlap(l, r)));
+}
+export function validateTables(tables: { columns: Record<string, unknown> }[]) {
+  const out: boolean[] = [];
+  for (const rawTable of tables) {
+    const table = rawTable;
+    const columnNames = new Set(Object.keys(table.columns));
+    out.push(columnNames.has("id"));
+  }
+  return out;
+}
+export function parseInet(text: string, readTail: (s: string) => number | undefined) {
+  let index = 0;
+  let bits = 0;
+  while (index < text.length) {
+    if (text[index] === "/") {
+      const prefix = readTail(text.slice(index));
+      if (prefix !== undefined) {
+        bits = prefix;
+        break;
+      }
+      return undefined;
+    }
+    index++;
+  }
+  return bits;
+}
+export function isRunningPromise(value: unknown, isThenable: (v: unknown) => boolean) {
+  return isThenable(value) && Object.prototype.toString.call(value) === "[object Promise]";
+}
+export function buildTransactionContext(txCtx: any) {
+  return {
+    transaction: (fn: (tx: any) => any) => txCtx.transaction((nested: any) => fn(buildTransactionContext(nested))),
+  };
+}
+const SQL_A = "SELECT EXISTS (SELECT 1 FROM sqlite_master) AS r";
+const SQL_B = "SELECT NOT EXISTS (SELECT 1 FROM sqlite_master) AS r";
+const SQL_C = "SELECT name FROM sqlite_master";
+export const SQLS = [SQL_A, SQL_B, SQL_C];
+`,
+      "src/control-adapter.ts": `
+export async function introspect(driver: { query: (sql: string) => Promise<{ rows: { name: string }[] }> }) {
+  const tables = await driver.query("SELECT name FROM sqlite_master");
+  for (const t of tables.rows) {
+    const cols = await driver.query(\`PRAGMA table_info(\${t.name})\`);
+    const fks = await driver.query(\`PRAGMA foreign_key_list(\${t.name})\`);
+    void cols;
+    void fks;
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "waterfalls",
+          "locks",
+          "sql-schema",
+          "boundary-clone",
+          "abort-drops",
+          "loop-hoist",
+          "quadratic-scans",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 28 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

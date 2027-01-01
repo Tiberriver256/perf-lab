@@ -163,6 +163,16 @@ export function analyzeLockScopes(options) {
 
     function scanBody(body, isSqliteTx, depth, visited, out, reusesOuterTx = false) {
       function walk(n) {
+        // Do not descend into nested functions returned as facade/delegation methods on an object literal
+        // (e.g. `return { transaction: (fn) => txCtx.transaction((nested) => fn(buildTransactionContext(nested))) }`)
+        if (
+          n !== body &&
+          ts.isFunctionLike(n) &&
+          n.parent &&
+          (ts.isPropertyAssignment(n.parent) || ts.isMethodDeclaration(n))
+        ) {
+          return;
+        }
         const hit = classifyCrossing(sf, n, isSqliteTx);
         if (hit && !(reusesOuterTx && hit.kind === "nested-lock")) {
           out.push({ ...hit, line: getLine(sf, n), hop: depth });

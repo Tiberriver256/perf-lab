@@ -263,13 +263,33 @@ export function analyzeBoundaryClones(options) {
           node.arguments[0].text === "base64"
         ) {
           const callText = node.getText(sf);
-          // Skip `data:<mime>;base64,${buf.toString('base64')}` data-URI templates and `.digest().toString('base64')` crypto/SRI hashes
-          const isDataUriTemplate =
+          // Skip `data:<mime>;base64,${buf.toString('base64')}` data-URI templates,
+          // `const icon = readFileSync(...).toString('base64'); return \`...data:image/...;base64,${icon}\``,
+          // and `.digest().toString('base64')` crypto/SRI hashes.
+          let isDataUriTemplate =
             node.parent &&
             ts.isTemplateSpan(node.parent) &&
             node.parent.parent &&
             ts.isTemplateExpression(node.parent.parent) &&
             /data:[^;]*;base64,/i.test(node.parent.parent.getText(sf));
+          if (
+            !isDataUriTemplate &&
+            node.parent &&
+            ts.isVariableDeclaration(node.parent) &&
+            ts.isIdentifier(node.parent.name)
+          ) {
+            const vName = node.parent.name.text;
+            let blk = node.parent;
+            while (blk && !ts.isBlock(blk) && !ts.isSourceFile(blk)) blk = blk.parent;
+            if (
+              blk &&
+              new RegExp(`data:[^;\\s"'\`]+;base64,\\$\\{\\s*${vName}\\s*\\}`, "i").test(
+                blk.getText(sf),
+              )
+            ) {
+              isDataUriTemplate = true;
+            }
+          }
           const isCryptoDigest =
             /\.digest\s*\([^)]*\)\s*\.toString\s*\(/.test(callText) ||
             /\b(?:digest|hash|checksum|hmac|sig|signature|sha256|sha512|md5)\b/i.test(callText) ||

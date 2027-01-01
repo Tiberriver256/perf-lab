@@ -1747,7 +1747,11 @@ export async function runFullPerfLabScan(options) {
   const isBoundedCurveMath = (r) =>
     /\b(?:decasteljau|bezier|splitCurve)/i.test(String(r.exportName ?? "")) &&
     (r.globalAlpha ?? 0) < 2.2;
-  const isExplicitlySequential = (r) => /^synchronously/i.test(String(r.exportName ?? ""));
+  const isExplicitlySequential = (r) =>
+    /^synchronously/i.test(String(r.exportName ?? "")) ||
+    /(?:middleware|guard|interceptor|lifecycle|chain|activity|pipeline)/i.test(
+      `${r.exportName ?? ""} ${r.relPath ?? ""}`,
+    );
   const actionableSymbolic = symResult.ranked.filter(
     (r) =>
       (r.isSuperlinear &&

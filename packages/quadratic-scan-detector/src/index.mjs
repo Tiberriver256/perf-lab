@@ -328,6 +328,18 @@ function collectLocalConstTables(sf) {
           }
         } else if (
           isConst &&
+          ts.isCallExpression(init) &&
+          ts.isPropertyAccessExpression(init.expression) &&
+          init.expression.name.text === "slice" &&
+          init.arguments.length === 2 &&
+          ts.isNumericLiteral(init.arguments[0]) &&
+          Number(init.arguments[0].text) === 0 &&
+          ts.isNumericLiteral(init.arguments[1]) &&
+          Number(init.arguments[1].text) <= 16
+        ) {
+          smallConstArrays.add(name);
+        } else if (
+          isConst &&
           ts.isElementAccessExpression(init) &&
           ts.isIdentifier(init.expression) &&
           smallConstTables.has(init.expression.text)
@@ -879,7 +891,12 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
                 (methodName === "some" &&
                   !/===|!==|==|!=/.test(cbText) &&
                   (cbText.includes("[") ||
-                    /\b(?:is|has|can|should|match|check)[A-Z]\w*\s*\(/.test(cbText)));
+                    /\b(?:is|has|can|should|match|check|overlap|conflict|compat|compare)[A-Z]\w*\s*\(/i.test(
+                      cbText,
+                    ) ||
+                    /\b[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*(?:Can|Match|Overlap|Equal|Compat|Relevant|Valid|Contain)\w*\s*\(/i.test(
+                      cbText,
+                    )));
               // Skip scans inside a `return`/`throw` statement itself (only for real statement loops, NOT array callbacks like `.filter(u => { return arr.includes(u.id); })`)
               // OR a block that immediately breaks/returns (runs at most once per loop)
               const topLoopForExit = loopStack[loopStack.length - 1];
@@ -989,7 +1006,17 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
       ) {
         walk(node.expression, fnName);
         const iterRecv = unwrapExpr(node.expression.expression);
+        const isObjectConstEntries =
+          ts.isCallExpression(iterRecv) &&
+          ts.isPropertyAccessExpression(iterRecv.expression) &&
+          ts.isIdentifier(iterRecv.expression.expression) &&
+          iterRecv.expression.expression.text === "Object" &&
+          /^(?:entries|keys|values)$/.test(iterRecv.expression.name.text) &&
+          iterRecv.arguments.length === 1 &&
+          ts.isIdentifier(iterRecv.arguments[0]) &&
+          /^[A-Z][A-Z0-9_]+$/.test(iterRecv.arguments[0].text);
         const isSmallConstOuter =
+          isObjectConstEntries ||
           (ts.isArrayLiteralExpression(iterRecv) &&
             iterRecv.elements.length <= SMALL_ARRAY_LIMIT) ||
           (ts.isIdentifier(iterRecv) &&

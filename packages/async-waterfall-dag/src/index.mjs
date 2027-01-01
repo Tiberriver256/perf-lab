@@ -531,18 +531,30 @@ export function analyzeAsyncWaterfalls(options) {
             (info) => info.isIoBoundary && (includeMutating || !info.isMutating),
           );
           // Skip ordered SQL session setup / DDL statements, statements sharing an explicit `transaction`
-          // or row lock (`FOR UPDATE` / `FOR NO KEY UPDATE`), or interactive CLI TTY prompt resolvers.
+          // or row lock (`FOR UPDATE` / `FOR NO KEY UPDATE`), single-connection `driver.query` / `PRAGMA` / `set_config`
+          // introspection probes, void side-effecting `load*`/`resolve*`/`loadPackage` calls, or interactive CLI prompts.
           const hasOrderedDbBarrier = run.some((info) => {
             const t = info.stmt.getText(sf);
             return (
-              /\b(?:SET\s+LOCAL|CREATE\s+EXTENSION|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+(?:INDEX|TABLE)|CREATE\s+(?:UNLOGGED\s+|TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE|FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+SHARE)\b/i.test(
+              /\b(?:SET\s+LOCAL|CREATE\s+EXTENSION|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+(?:INDEX|TABLE)|CREATE\s+(?:UNLOGGED\s+|TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE|FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+SHARE|PRAGMA\s+|set_config\s*\(|current_setting\s*\()\b/i.test(
                 t,
               ) ||
               /\b(?:transaction|dbTransaction)\b/.test(t) ||
+              (/\bdriver\.query\s*[<(]/.test(t) && /control-adapter/i.test(relFile)) ||
+              /\bloadPackage\s*\(/.test(t) ||
               (/\bresolve[A-Z]\w*\s*\(/.test(t) &&
                 /\b(?:prompt|provide|name\s+the|--[a-z])/i.test(t))
             );
           });
+          // Skip waterfalls where an earlier void ExpressionStatement (`await this.loadConfiguration(...)`)
+          // mutates state read by a subsequent `resolve*`/`init*`/`start*` call.
+          const hasVoidSetupExpr = eligible.some(
+            (info) =>
+              ts.isExpressionStatement(info.stmt) &&
+              /\b(?:load|init|setup|register|configure|prepare)\w*\s*\(/i.test(
+                info.stmt.getText(sf),
+              ),
+          );
           // Skip 2-statement waterfalls where EVERY await is a conditional ternary (`id ? await ... : null`),
           // since polymorphic entity lookups (`collectionId ? ... : null`, `documentId ? ... : null`) are
           // frequently mutually exclusive at runtime.
@@ -556,7 +568,8 @@ export function analyzeAsyncWaterfalls(options) {
           if (
             eligible.length >= minIndependentAwaits &&
             !hasOrderedDbBarrier &&
-            !allConditionalTernaries
+            !allConditionalTernaries &&
+            !hasVoidSetupExpr
           ) {
             const anyMut = eligible.some((e) => e.isMutating);
             const isLocalFsMetaPair =
@@ -643,6 +656,8 @@ export function analyzeAsyncWaterfalls(options) {
             /getSortedPlugin(?:sByHook|Hooks)/i.test(iterText) ||
             /\bLOCK\.(?:NO_KEY_UPDATE|UPDATE|SHARE|KEY_SHARE)\b/.test(bodyText) ||
             /\bmergeConfig\s*\(/.test(bodyText) ||
+            (/\bdriver\.query\b/.test(bodyText) &&
+              (/control-adapter/i.test(relFile) || /\bPRAGMA\s+/i.test(bodyText))) ||
             (/(?:dStmnt|statement)\b/i.test(bodyText) &&
               /(?:push|migrate|schema|apply)/i.test(currentFn));
           let inTransaction = false;

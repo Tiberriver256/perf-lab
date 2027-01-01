@@ -599,6 +599,10 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
   let loopDepth = 0;
 
   function flushFunctionSelects(frame) {
+    // Skip module-level SQL template constants (`<top-level>`) and migration descriptor builders
+    if (frame.name === "<top-level>" || /(?:^|\/)migrations\//i.test(relFile)) return;
+    if (/^build[A-Z]\w*(?:Checks|Postchecks|Prechecks|Queries|Statements)$/i.test(frame.name))
+      return;
     for (const [table, hits] of frame.selects.entries()) {
       // Skip dynamic template-expression placeholders (`SELECT ... FROM ${tableName}`)
       if (table === "__expr__") continue;
