@@ -196,10 +196,14 @@ export function analyzeBoundaryClones(options) {
           });
         }
 
-        // 3. postMessage with binary buffer but no transferList
-        if (prop === "postMessage" && node.arguments.length === 1) {
+        // 3. postMessage with binary buffer but no transferList (skip BroadcastChannel which has no transferList)
+        if (
+          prop === "postMessage" &&
+          node.arguments.length === 1 &&
+          !/broadcast|channel/i.test(exprText)
+        ) {
           const argText = node.arguments[0].getText(sf);
-          if (/(buffer|bytes|arrayBuffer|uint8|binary|chunk|frame)/i.test(argText)) {
+          if (/(?:buffer|bytes|arrayBuffer|uint8|binary|chunk|(?<!i)frame)/i.test(argText)) {
             findings.push({
               kind: "postMessage-without-transfer",
               score: inLoop ? 92 : 78,
@@ -220,15 +224,17 @@ export function analyzeBoundaryClones(options) {
           node.arguments[0].text === "base64"
         ) {
           const callText = node.getText(sf);
-          // Skip `data:<mime>;base64,${buf.toString('base64')}` data-URI templates (HTML/CSS require base64)
+          // Skip `data:<mime>;base64,${buf.toString('base64')}` data-URI templates and `.digest().toString('base64')` crypto/SRI hashes
           const isDataUriTemplate =
             node.parent &&
             ts.isTemplateSpan(node.parent) &&
             node.parent.parent &&
             ts.isTemplateExpression(node.parent.parent) &&
             /data:[^;]*;base64,/i.test(node.parent.parent.getText(sf));
+          const isCryptoDigest = /\.digest\s*\([^)]*\)\s*\.toString\s*\(/.test(callText);
           if (
             !isDataUriTemplate &&
+            !isCryptoDigest &&
             (inLoop ||
               /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(
                 callText + " " + currentFn,

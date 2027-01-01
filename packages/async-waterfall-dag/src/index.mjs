@@ -393,8 +393,17 @@ function getStatementInfo(stmt, sf) {
   } else if (ts.isExpressionStatement(stmt)) {
     const expr = stmt.expression;
     if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-      if (ts.isIdentifier(expr.left)) writes.add(expr.left.text);
-      else collectIdentifiers(expr.left, reads);
+      if (ts.isIdentifier(expr.left)) {
+        writes.add(expr.left.text);
+      } else {
+        // Property/element assignment (`rawSnapshot.file = await ...`) mutates the root object
+        let root = expr.left;
+        while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
+          root = root.expression;
+        }
+        if (ts.isIdentifier(root)) writes.add(root.text);
+        collectIdentifiers(expr.left, reads);
+      }
       collectIdentifiers(expr.right, reads);
     } else {
       collectIdentifiers(expr, reads);

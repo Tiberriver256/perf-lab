@@ -660,7 +660,15 @@ function checkBuiltinNewExpr(newExpr, variantVars, sf, relFile, findings, report
 
   if (!builtinName) return;
 
-  // Skip lazy singleton initialization (`if (!re) { re = new RegExp(...); }`)
+  // Skip lazy singleton initialization (`if (!re) { re = new RegExp(...); }` or `(enc ??= new TextEncoder())`)
+  if (
+    newExpr.parent &&
+    ts.isBinaryExpression(newExpr.parent) &&
+    (newExpr.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
+      newExpr.parent.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken)
+  ) {
+    return;
+  }
   if (
     newExpr.parent &&
     ts.isBinaryExpression(newExpr.parent) &&

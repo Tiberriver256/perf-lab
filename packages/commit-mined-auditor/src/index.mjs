@@ -1545,6 +1545,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         /\bawait\s+(?:[\w$.]+\.)?(?:readFile|esbuildBuild|build|transform|bundle)\s*\(/.test(
           bodyText,
         );
+      const alreadyBatched = /\bPromise\.all(?:Settled)?\s*\(/.test(bodyText);
       const hasEarlyExit = /\b(?:break|return)\b/.test(bodyText);
       const hasWriteOrMutate =
         /\b(?:writeFile|mkdir|rm|unlink|rename|appendFile|copyFile|chmod)\s*\(/.test(bodyText);
@@ -1553,6 +1554,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (
         !isSmallLiteralIter &&
         hasSerialReadOrBuild &&
+        !alreadyBatched &&
         !hasEarlyExit &&
         !hasWriteOrMutate &&
         !hasOtherUnknownAwait &&
@@ -2431,6 +2433,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (decl.initializer.arguments && decl.initializer.arguments.length > 0) continue;
       const name = decl.name.text;
       if (
+        /^(?:reported|warned|logged|notified|printed|emitted|seen)[A-Z]/.test(name) ||
         !/(?:session|thread|request|client|connection|stats|fallback|trace|socket|peer)/i.test(name)
       )
         continue;
@@ -3353,9 +3356,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isPropertyAccessExpression(n.arguments[1]) &&
           n.arguments[1].name.text === "length" &&
           n.arguments[1].expression.getText(sf) === recv.getText(sf);
-        // Skip pure insertions `arr.splice(idx, 0, item)` (two-pointer compaction only applies to deletions)
+        // Skip pure insertions `arr.splice(idx, 0, item)` and 1-for-1 in-place replacements `arr.splice(idx, 1, item)` (O(1), 0 shifts)
         const isPureInsert =
           ts.isNumericLiteral(n.arguments[1]) && Number(n.arguments[1].text) === 0;
+        const isInPlaceReplace =
+          n.arguments.length === 3 &&
+          ts.isNumericLiteral(n.arguments[1]) &&
+          Number(n.arguments[1].text) === 1;
         // Skip O(1) tail splices: `splice(-1, ...)`, `splice(-k, arr.length)`, or `splice(arr.length - 1, ...)`
         const idxArgText = n.arguments[0].getText(sf).trim();
         const isTailSplice =
@@ -3366,6 +3373,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           !isDeclaredInsideLoop &&
           !isFullClear &&
           !isPureInsert &&
+          !isInPlaceReplace &&
           !isTailSplice &&
           !hasExitInSameBlock(n)
         ) {
@@ -10628,6 +10636,28 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (fnName && MUTATOR_FN_NAME_RE.test(fnName)) return;
 
       const optParams = new Set();
+      // Skip hook/plugin callbacks (e.g. `nuxt.hook('prepare:types', (opts) => opts.references.push(...))`)
+      // and explicit void mutators (`sync*`, `register*`, `add*`, `inject*`, `configure*`, `extend*`)
+      const fnParent = fn.parent;
+      if (
+        fnParent &&
+        ts.isCallExpression(fnParent) &&
+        ts.isPropertyAccessExpression(fnParent.expression) &&
+        /^(?:hook|hooks|tap|tapPromise|tapAsync|modify\w*|on\w*)$/i.test(
+          fnParent.expression.name.text,
+        )
+      ) {
+        return;
+      }
+      const fnIdName =
+        ts.isFunctionDeclaration(fn) && fn.name
+          ? fn.name.text
+          : ts.isMethodDeclaration(fn) && ts.isIdentifier(fn.name)
+            ? fn.name.text
+            : "";
+      if (/^(?:sync|register|add|inject|configure|extend|modify|prepare|setup)/i.test(fnIdName)) {
+        return;
+      }
       for (const p of fn.parameters || []) {
         if (ts.isIdentifier(p.name) && OPTIONS_PARAM_RE.test(p.name.text)) {
           optParams.add(p.name.text);
@@ -18688,7 +18718,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               `Calling \`${calleeName}(...)\` inside a loop repeatedly walks \`.parentElement\` with \`getComputedStyle\` per element (O(N * D) layout/style queries).`,
               `Memoize \`${calleeName}\` results per parent element in a \`Map\` outside the loop.`,
             );
-          } else if (rescanHelpers.has(calleeName)) {
+          } else if (
+            rescanHelpers.has(calleeName) &&
+            !(node.parent && ts.isReturnStatement(node.parent))
+          ) {
             const idxs = rescanHelpers.get(calleeName);
             for (const idx of idxs) {
               const arg = node.arguments[idx];
@@ -20940,6 +20973,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const bodyText = ts.isCallExpression(node)
           ? node.arguments[0].getText(sf)
           : node.statement.getText(sf);
+        // Skip loops that only register event listeners (DOM read/write runs on user events, not per loop iteration)
+        if (/\.addEventListener\s*\(/.test(bodyText)) {
+          ts.forEachChild(node, scanComputedLoop);
+          return;
+        }
         const writeMatch = bodyText.match(/\.style\.[A-Za-z_$][\w$]*\s*=/);
         if (writeMatch && writeMatch.index !== undefined) {
           const afterWrite = bodyText
@@ -21610,6 +21648,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const bodyText = node.statement.getText(sf);
         if (
           /(?:bytes|size|len|length)\s*>=?\s*[A-Za-z_$\d]/i.test(condText) &&
+          !/\.length\s*>\s*0\b/.test(condText) &&
           /\.(?:pop|shift)\s*\(\s*\)/.test(bodyText) &&
           /\b(?:JSON\.stringify|render\w*Html|serialize\w*)\s*\(/i.test(bodyText)
         ) {
@@ -21796,7 +21835,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (
         ts.isForOfStatement(node) &&
         node.expression.getText(sf).includes("Object.entries(") &&
-        !/^(?:init|boot|load\w*Env|setup|configure)/i.test(nextFnName) &&
+        !/^(?:init|boot|load\w*Env|setup|configure|buildStart|configResolved)/i.test(nextFnName) &&
         /process\.env\[[^\]]+\]\s*=/.test(node.statement.getText(sf))
       ) {
         push(
@@ -22810,7 +22849,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           /new\s+MutationObserver\s*\(/.test(bodyText) &&
           /getBoundingClientRect\s*\(/.test(bodyText) &&
-          !/requestAnimationFrame/.test(bodyText)
+          !/\b(?:requestAnimationFrame|requestIdleCallback|setTimeout)\b/.test(bodyText)
         ) {
           push(
             "mutation-observer-subtree-sync-layout-read",

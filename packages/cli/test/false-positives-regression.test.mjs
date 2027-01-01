@@ -1823,3 +1823,125 @@ export async function ensureDbs(databases: string[], ddlLimiter: any, createDb: 
     },
   );
 });
+
+test("Blind Batch 8 FPs (React Router, Astro, Vitest, Nuxt)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "blind-batch8-fp-repro" }),
+      // React Router: while (stack.length > 0) DFS + JSON.stringify, SRI createHash().digest().toString('base64')
+      "src/react-router.ts": `import { createHash } from "node:crypto";
+export function buildRoutes(stack: string[]) {
+  let code = "";
+  while (stack.length > 0) {
+    const route = stack.pop();
+    code += \`import(\${JSON.stringify(route)})\`;
+  }
+  return code;
+}
+export function sriHash(contents: Buffer) {
+  return \`sha384-\${createHash("sha384").update(contents).digest().toString("base64")}\`;
+}
+`,
+      // Astro: URLSearchParams query.get(), syncFonts(settings), addEventListener inside forEach, debounced MutationObserver, buildStart() env
+      "src/astro.ts": `export function isStyleQuery(rawQuery: string, files: string[]) {
+  for (const f of files) {
+    const query = new URLSearchParams(rawQuery);
+    if (query.get("type") === "style") return f;
+  }
+  return null;
+}
+export function syncFonts(settings: { injectedTypes: string[] }) {
+  settings.injectedTypes.push("fonts.d.ts");
+}
+export function attachHighlights(highlight: HTMLElement, tooltip: HTMLElement, originalElement: HTMLElement) {
+  (["mouseover", "focus"] as const).forEach((event) => {
+    highlight.addEventListener(event, () => {
+      tooltip.style.display = "block";
+      void window.getComputedStyle(originalElement);
+    });
+  });
+}
+export function watchAudit(el: HTMLElement) {
+  let timer: any;
+  const observer = new MutationObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      void el.getBoundingClientRect();
+    }, 250);
+  });
+  observer.observe(el, { subtree: true, childList: true });
+}
+export const envPlugin = {
+  buildStart(loadedEnv: Record<string, string>) {
+    for (const [k, v] of Object.entries(loadedEnv)) {
+      process.env[k] = v;
+    }
+  },
+};
+`,
+      // Vitest: BroadcastChannel.postMessage({ iframeId }), ??= new TextEncoder(), rawSnapshot.file = await ..., Promise.all chunk loop
+      "src/vitest.ts": `import { readFile } from "node:fs/promises";
+export function notifyReady(channel: BroadcastChannel, iframeId: string) {
+  channel.postMessage({ event: "ready", iframeId });
+}
+let encoder: TextEncoder | undefined;
+export function encodeLabels(labels: string[]) {
+  const out = [];
+  for (const label of labels) {
+    out.push((encoder ??= new TextEncoder()).encode(label));
+  }
+  return out;
+}
+export async function loadSnapshot(rawSnapshot: { file: string; content?: string }, env: any, filepath: string) {
+  rawSnapshot.file = await env.resolveRawPath(filepath, rawSnapshot.file);
+  rawSnapshot.content = await env.readSnapshotFile(rawSnapshot.file);
+}
+export async function readChunks(chunks: string[][]) {
+  for (const chunk of chunks) {
+    await Promise.all(chunk.map(async (f) => readFile(f, "utf8")));
+  }
+}
+`,
+      // Nuxt: nuxt.hook('prepare:types', opts => opts.references.push(...)), 1-for-1 splice(idx, 1, item), return unrollAsync(buf, i), reportedFallbacks Set
+      "src/nuxt.ts": `const reportedFallbacks = new Set<string>();
+export function warnFallback(id: string) {
+  reportedFallbacks.add(id);
+}
+export function registerTypes(nuxt: any) {
+  nuxt.hook("prepare:types", (opts: { references: string[] }) => {
+    opts.references.push("auto.d.ts");
+  });
+}
+export function replaceComponents(components: any[], incoming: any[]) {
+  for (const c of incoming) {
+    const idx = components.indexOf(c);
+    if (idx !== -1) components.splice(idx, 1, c);
+  }
+}
+function unrollAsync(buf: any[], start: number) {
+  let out = "";
+  for (let i = start; i < buf.length; i++) out += String(buf[i]);
+  return out;
+}
+export function renderBuffer(buf: any[]) {
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] instanceof Promise) return unrollAsync(buf, i);
+  }
+  return "";
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["boundary-clones", "ast-paths", "loop-hoist", "waterfalls", "commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 8 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

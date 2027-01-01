@@ -297,13 +297,15 @@ function detectSink(sf, node) {
 
     if (DB_TERMINAL_METHODS.has(prop)) {
       const recvText = expr.expression.getText(sf);
+      const isUrlSearchParams = recvText === "query" && sf.text.includes("URLSearchParams");
       const looksLikeDb =
-        /\b(db|tx|sqlite|stmt|statement|database|conn|connection|drizzle|query)\b/i.test(
+        !isUrlSearchParams &&
+        (/\b(db|tx|sqlite|stmt|statement|database|conn|connection|drizzle|query)\b/i.test(
           recvText,
         ) ||
-        /\.(select|insert|update|delete|from|where|limit|orderBy|prepare|values|set|returning|innerJoin|leftJoin|groupBy)\s*\(/.test(
-          recvText,
-        );
+          /\.(select|insert|update|delete|from|where|limit|orderBy|prepare|values|set|returning|innerJoin|leftJoin|groupBy)\s*\(/.test(
+            recvText,
+          ));
       if (looksLikeDb && !/^Promise\b/.test(recvText)) {
         return {
           category: "SQLITE",
@@ -371,6 +373,21 @@ function detectSink(sf, node) {
       return { category: "CPU", sinkName: name, snippet: node.getText(sf).slice(0, 100) };
     }
     if (FS_SINKS.has(name)) {
+      // Skip async fs calls already batched inside `Promise.all(...)`
+      if (!name.endsWith("Sync")) {
+        let cur = node.parent;
+        while (cur && !ts.isSourceFile(cur)) {
+          if (
+            ts.isCallExpression(cur) &&
+            ts.isPropertyAccessExpression(cur.expression) &&
+            cur.expression.expression.getText(sf) === "Promise" &&
+            (cur.expression.name.text === "all" || cur.expression.name.text === "allSettled")
+          ) {
+            return null;
+          }
+          cur = cur.parent;
+        }
+      }
       return { category: "IO_FS", sinkName: name, snippet: node.getText(sf).slice(0, 100) };
     }
     if (SUBPROCESS_SINKS.has(name)) {
