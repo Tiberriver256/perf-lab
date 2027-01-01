@@ -731,8 +731,8 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                 ):
                     emit(
                         "rust-quad-fixpoint-full-scan",
-                        "critical",
-                        94,
+                        "critical" if loop_depth >= 2 else "high",
+                        94 if loop_depth >= 2 else 88,
                         loop_node,
                         fn_name,
                         f"O(N^2 log N)+ monotone fixpoint loop rescanning full slice until `{map_var}.len() == {before_var}`",
@@ -1065,11 +1065,11 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                             if not is_dedup_set:
                                 emit(
                                     "rust-t4-cache-wipe-clear-on-cap",
-                                    "critical",
-                                    95,
+                                    "high" if loop_depth >= 1 else "medium",
+                                    88 if loop_depth >= 1 else 78,
                                     node,
                                     cur_fn,
-                                    f"Full cache wipe `{coll_name}.clear()` when `.len()` hits cap triggers thrashing storm",
+                                    f"Full cache wipe `{coll_name}.clear()` when `.len()` hits cap risks thrashing instead of LRU eviction",
                                     "Evict only the least-recently-used entry (LRU/clock eviction) instead of clearing the entire cache.",
                                 )
 
@@ -1160,11 +1160,23 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                                 if rv is not None:
                                     recv_root = _node_text(rv, source).strip().split(".")[0]
                             if not recv_root or recv_root not in loop_local_vars:
+                                in_guarded_arm = False
+                                anc = node.parent
+                                for _ in range(5):
+                                    if anc is None:
+                                        break
+                                    if anc.type == "match_arm":
+                                        pat_a = anc.child_by_field_name("pattern")
+                                        if pat_a is not None and b" if " in source[pat_a.start_byte : pat_a.end_byte]:
+                                            in_guarded_arm = True
+                                        break
+                                    anc = anc.parent
+                                is_crit_shift = loop_depth >= 2 and not in_guarded_arm
                                 op = "remove(0)" if ".remove(" in txt else "insert(0, _)"
                                 emit(
                                     "rust-quad-vec-remove-or-insert-zero-in-loop",
-                                    "critical",
-                                    93,
+                                    "critical" if is_crit_shift else "high",
+                                    93 if is_crit_shift else 88,
                                     node,
                                     cur_fn,
                                     f"O(N^2) `Vec::{op}` memmove shift inside loop (depth {loop_depth})",

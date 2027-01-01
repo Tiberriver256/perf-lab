@@ -941,6 +941,49 @@ class TestEscalationRustRules(unittest.TestCase):
         """
         self.assertNotIn("rust-loop-format-alloc", self._rules(cold_map_err))
 
+    def test_user_impact_severity_calibration(self) -> None:
+        # Bounded cache wipe outside loops is defense-in-depth (`medium`), not `critical`
+        cache_wipe = """
+        const MAX_CAP: usize = 512;
+        fn resolve(cache: &mut HashMap<u64, u64>, k: u64) {
+            if cache.len() >= MAX_CAP {
+                cache.clear();
+            }
+            cache.insert(k, k);
+        }
+        """
+        fs = analyze_source("src/style.rs", cache_wipe.encode("utf-8"))
+        cw = [f for f in fs if f.rule == "rust-t4-cache-wipe-clear-on-cap"]
+        self.assertEqual(len(cw), 1)
+        self.assertEqual(cw[0].severity, "medium")
+
+        # Depth-1 Vec::remove(0) is `high`, while unguarded nested depth-2 is `critical`
+        remove0_d1 = """
+        fn drain_rows(rows: &mut Vec<u32>, n: usize) -> Vec<u32> {
+            let mut out = Vec::new();
+            for _ in 0..n {
+                out.push(rows.remove(0));
+            }
+            out
+        }
+        """
+        r1 = [f for f in analyze_source("src/wrap.rs", remove0_d1.encode("utf-8")) if f.rule == "rust-quad-vec-remove-or-insert-zero-in-loop"]
+        self.assertEqual(len(r1), 1)
+        self.assertEqual(r1[0].severity, "high")
+
+        remove0_d2 = """
+        fn drain_nested(rows: &mut Vec<u32>, batches: &[usize]) {
+            for &n in batches {
+                for _ in 0..n {
+                    rows.remove(0);
+                }
+            }
+        }
+        """
+        r2 = [f for f in analyze_source("src/wrap.rs", remove0_d2.encode("utf-8")) if f.rule == "rust-quad-vec-remove-or-insert-zero-in-loop"]
+        self.assertEqual(len(r2), 1)
+        self.assertEqual(r2[0].severity, "critical")
+
 
 if __name__ == "__main__":
     unittest.main()

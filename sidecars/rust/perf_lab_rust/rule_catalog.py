@@ -114,8 +114,8 @@ ALL_RULES: list[RuleMeta] = [
     RuleMeta(
         id="rust-quad-vec-remove-or-insert-zero-in-loop",
         tool=AST_TOOL,
-        severity="critical",
-        score=93,
+        severity="high",
+        score=88,
         tier=2,
         description="O(N^2) Vec::remove(0) or Vec::insert(0, _) memmove shifting inside a loop",
     ),
@@ -146,8 +146,8 @@ ALL_RULES: list[RuleMeta] = [
     RuleMeta(
         id="rust-quad-fixpoint-full-scan",
         tool=AST_TOOL,
-        severity="critical",
-        score=94,
+        severity="high",
+        score=88,
         tier=2,
         description="O(N^2 log N)+ monotone graph-growth fixpoint loop rescanning full slice instead of BFS frontier queue",
     ),
@@ -244,10 +244,10 @@ ALL_RULES: list[RuleMeta] = [
     RuleMeta(
         id="rust-t4-cache-wipe-clear-on-cap",
         tool=AST_TOOL,
-        severity="critical",
-        score=95,
+        severity="medium",
+        score=78,
         tier=4,
-        description="Full cache .clear() wipe on capacity threshold causing frame-by-frame thrashing storm instead of LRU eviction",
+        description="Full cache .clear() wipe on capacity threshold risking thrashing instead of LRU eviction",
     ),
     RuleMeta(
         id="rust-t4-clone-self-for-field-diff",
