@@ -3396,3 +3396,155 @@ export function clearStack() {
     },
   );
 });
+
+test("Blind Wave 17 FPs (Rollup, Webpack, Angular): codegen JSON.stringify, dense entries fill, 128-bit BigUint64Array, return slice, base64url/dataURL, flag-strip RegExp, guarded surrogate, type-only dual import, break/throw/loop-local splice, readonly array dispose, virtual fs", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-17-repro",
+        private: true,
+      }),
+      "src/rollup-w17.ts": `
+function unescapeExportName(s: string) { return s; }
+export function getExportBlock(specs: { name: string }[]) {
+  let out = "";
+  for (const s of specs) {
+    out += \`Object.defineProperty(exports,\${JSON.stringify(unescapeExportName(s.name))},1);\`;
+    out += \`exports[\${JSON.stringify(unescapeExportName(s.name))}]=1;\`;
+  }
+  return out;
+}
+export function buildKeys(items: { id: string }[]) {
+  const keys: string[] = new Array(items.length);
+  for (const [index, item] of items.entries()) {
+    keys[index] = item.id;
+  }
+  return items.map((_, i) => keys[i]);
+}
+export function buildBitset(ids: number[]) {
+  let bits = 0n;
+  for (const id of ids) {
+    bits |= 1n << BigInt(id);
+  }
+  const buf = new BigUint64Array(2);
+  buf[0] = bits & ((1n << 64n) - 1n);
+  buf[1] = bits >> 64n;
+  return buf;
+}
+`,
+      "src/webpack-w17.js": `
+const loadedRequests = new Set();
+export function markLoaded(req) { loadedRequests.add(req); }
+const SURROGATE = /[\\uD800-\\uDFFF]/;
+export function escapeLone(str) {
+  if (!SURROGATE.test(str)) return str;
+  return str.replace(/[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|([\\uD800-\\uDBFF]|[\\uDC00-\\uDFFF])/g, "");
+}
+export function stripFlags(pattern) {
+  if (pattern instanceof RegExp && pattern.global) {
+    return new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ""));
+  }
+  return pattern;
+}
+export function encodeUrl(text) {
+  return Buffer.from(text).toString("base64").replace(/\\+/g, "-").replace(/\\//g, "_");
+}
+export function findMissing(ids) {
+  let pos = 0;
+  while (pos < ids.length) {
+    const id = ids[pos++];
+    if (!id) {
+      return [new Error(\`missing \${ids.slice(0, pos).map((x) => x).join(".")}\`)];
+    }
+  }
+  return [];
+}
+const NodeType = { A: 1, B: 2 };
+export const MAX_NODE = Math.max(...Object.values(NodeType));
+export class ParseError extends Error {
+  constructor(lines, lineNo) {
+    super("parse error");
+    for (let n = 0; n < lines.length; n++) {
+      if (n === lineNo) lines[n].replace(/[^\\t]/g, " ");
+    }
+  }
+}
+`,
+      "src/angular-w17.ts": `
+import { FooRenderer } from "./foo-renderer";
+export async function loadRenderer(): Promise<FooRenderer> {
+  const m = await import("./foo-renderer");
+  return m.create() as FooRenderer;
+}
+export function spliceOnBreak(list: string[], items: string[], ns: string) {
+  for (const item of items) {
+    const idx = list.indexOf(item);
+    if (idx >= 0) {
+      list.splice(idx + 1, 0, ns);
+      break;
+    }
+  }
+}
+export function splicePerItem(ops: { conditions: number[] }[]) {
+  for (const op of ops) {
+    const i = op.conditions.findIndex((c) => c === 0);
+    if (i >= 0) op.conditions.splice(i, 1);
+  }
+}
+export class StringConcat {
+  constructor(private lhs: string) {}
+  evaluate(args: string[]) {
+    let result = this.lhs;
+    for (const a of args) result = result.concat(a);
+    return result;
+  }
+}
+export class GroupPlayer {
+  public readonly players: { destroy(): void }[] = [];
+  destroy() {
+    this.players.forEach((p) => p.destroy());
+  }
+}
+export function readCookie(cookies: string[], name: string) {
+  for (const c of cookies) {
+    if (!c.startsWith(name)) continue;
+    let val = c;
+    try { val = decodeURIComponent(c); } catch {}
+    return val;
+  }
+  return null;
+}
+export function readVirtualDir(fs: { readdir(p: string): string[]; stat(p: string): { isDirectory(): boolean } }, p: string) {
+  for (const child of fs.readdir(p)) {
+    fs.stat(child).isDirectory();
+  }
+}
+`,
+      "src/render_spec.mts": `
+import { writeFileSync } from "node:fs";
+export function writeFixtures(files: string[]) {
+  for (const f of files) writeFileSync(f, "test");
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["starvation", "boundary-clone", "ast-paths", "v8-bytecode", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 17 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

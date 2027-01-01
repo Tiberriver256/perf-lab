@@ -1277,7 +1277,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:\.(?:test|spec|tst|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
+    /(?:[._](?:test|spec|tst|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -1747,6 +1747,7 @@ export async function runFullPerfLabScan(options) {
   const isBoundedCurveMath = (r) =>
     /\b(?:decasteljau|bezier|splitCurve)/i.test(String(r.exportName ?? "")) &&
     (r.globalAlpha ?? 0) < 2.2;
+  const isExplicitlySequential = (r) => /^synchronously/i.test(String(r.exportName ?? ""));
   const actionableSymbolic = symResult.ranked.filter(
     (r) =>
       (r.isSuperlinear &&
@@ -1754,7 +1755,7 @@ export async function runFullPerfLabScan(options) {
         (r.predictedCpuMs ?? 0) >= 1 &&
         !isProxyOverheadDominated(r) &&
         !isBoundedCurveMath(r)) ||
-      (r.isSerialWaterfall && r.isAsync !== false),
+      (r.isSerialWaterfall && r.isAsync !== false && !isExplicitlySequential(r)),
   );
 
   let symAdded = 0;

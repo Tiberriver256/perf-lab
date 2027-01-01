@@ -254,11 +254,25 @@ function detectSink(sf, node) {
     if (prop === "parse" || prop === "stringify") {
       const recvText = expr.expression.getText(sf);
       if (recvText === "JSON") {
-        // Skip JSON.stringify inside a throw statement (fatal error formatting, never a hot loop)
+        // Skip JSON.stringify inside a throw statement or diagnostic error-formatting helper
         if (prop === "stringify") {
           let cur = node.parent;
-          while (cur && !ts.isFunctionLike(cur)) {
+          while (cur && !ts.isSourceFile(cur)) {
             if (ts.isThrowStatement(cur)) return null;
+            if (
+              ts.isVariableDeclaration(cur) &&
+              ts.isIdentifier(cur.name) &&
+              /(?:stackToString|formatError|errorMessage|diagnostic)/i.test(cur.name.text)
+            ) {
+              return null;
+            }
+            if (
+              ts.isFunctionDeclaration(cur) &&
+              cur.name &&
+              /(?:stackToString|formatError|errorMessage|diagnostic)/i.test(cur.name.text)
+            ) {
+              return null;
+            }
             cur = cur.parent;
           }
         }
@@ -1074,6 +1088,21 @@ export function analyzeRepo(options) {
     seenPathKeys.add(key);
 
     const hopCount = hops.length;
+    // Skip multi-hop (>= 2) call-graph over-approximations for `new RegExp` (e.g. parser `this.next()` -> `readToken` -> `readRegexp`)
+    if (sink.sinkName === "new RegExp" && hopCount >= 2) return;
+    // Skip memoized cache-factory functions (`if (cached !== undefined) return cached`) for CPU sinks
+    if (
+      sink.category === "CPU" &&
+      rootFn.node?.body &&
+      /\bif\s*\(\s*cached\s*!==?\s*undefined\s*\)\s*return\s+cached\b/.test(
+        rootFn.sf.text.slice(
+          rootFn.node.body.pos,
+          Math.min(rootFn.node.body.end, rootFn.node.body.pos + 400),
+        ),
+      )
+    ) {
+      return;
+    }
     let minConf = "exact";
     for (const h of hops) {
       if (h.confidence === "method-name") minConf = "method-name";

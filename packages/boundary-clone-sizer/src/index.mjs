@@ -273,11 +273,16 @@ export function analyzeBoundaryClones(options) {
             /(?:anthropic|openai|bedrock|ollama|gemini|google|vertex|mistral|xai|cohere|groq|content_?part|message_?input)/i.test(
               relFile,
             );
+          const isBase64UrlOrDataUrlValidation =
+            /\.replace\s*\(\s*\/\\\+\/g\s*,\s*["']-["']\s*\)/.test(enclosingStmtText) ||
+            /dataurl/i.test(relFile) ||
+            /===?\s*[\w$.]*payload\b/i.test(enclosingStmtText);
           if (
             !isDataUriTemplate &&
             !isCryptoDigest &&
             !isOfflineCodegen &&
             !isApiBase64Payload &&
+            !isBase64UrlOrDataUrlValidation &&
             (inLoop ||
               /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(
                 callText + " " + currentFn,

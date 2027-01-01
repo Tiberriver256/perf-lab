@@ -331,9 +331,13 @@ export function analyzeStarvationSpans(options) {
                 ts.isTemplateExpression(arg0) ||
                 ts.isNoSubstitutionTemplateLiteral(arg0) ||
                 (isStringConcatContext &&
-                  /(?:^|[._])(?:name|url|path|id|key|title|label|tag|type|kind|slug|prefix|suffix|file|src|href|module|specifier|export)$/i.test(
+                  (/(?:^|[._])(?:name|url|path|id|key|title|label|tag|type|kind|slug|prefix|suffix|file|src|href|module|specifier|export)$/i.test(
                     arg0.getText(sf),
-                  )));
+                  ) ||
+                    (ts.isCallExpression(arg0) &&
+                      /(?:unescape|escape|quote|format|normalize|toString|toLowerCase|toUpperCase|trim)/i.test(
+                        arg0.expression.getText(sf),
+                      )))));
             if (!isPrimitiveStringQuote) {
               const w = 25 * loopDepth;
               score += w;

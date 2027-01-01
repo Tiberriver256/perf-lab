@@ -469,8 +469,8 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
         closureIndices.push(idx);
       }
 
-      // Rule: bytecode-loop-regexp-alloc (literal; skip regexes that exit the loop before JumpLoop)
-      if (m === "CreateRegExpLiteral" && canReachLoopBackEdge(idx)) {
+      // Rule: bytecode-loop-regexp-alloc (literal; skip regexes that exit the loop before JumpLoop or run in Error constructors)
+      if (m === "CreateRegExpLiteral" && !fn.endsWith("Error") && canReachLoopBackEdge(idx)) {
         emit(
           "bytecode-loop-regexp-alloc",
           "high",
@@ -518,7 +518,9 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     }
 
     // Rule: bytecode-loop-regexp-alloc (new RegExp(...) inside loop)
-    if (hasConstruct && regExpGlobalIndices.length > 0) {
+    // Skip Error constructors (formatting a one-shot parse/compile error message)
+    const isErrorCtor = fn.endsWith("Error");
+    if (hasConstruct && regExpGlobalIndices.length > 0 && !isErrorCtor) {
       for (const idx of regExpGlobalIndices) {
         if (!canReachLoopBackEdge(idx)) continue;
         emit(
@@ -554,13 +556,24 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
           }
         }
         if (isQueueMicrotask) continue;
-        // Skip dynamic method/API table builders where a closure is immediately assigned
-        // into a keyed property (`proto[method] = function() {}`, `api[name] = async () => ...`).
+        // Skip dynamic method/API table builders (`proto[method] = fn`) and Tapable hook
+        // registrations (`hooks.x.for(type).tap(name, (...) => ...)`)
         let isKeyedMethodInstall = false;
         for (let k = idx + 1; k <= Math.min(instructions.length - 1, idx + 4); k++) {
           if (/^(?:SetKeyedProperty|DefineKeyedOwnProperty)$/.test(instructions[k].mnemonic)) {
             isKeyedMethodInstall = true;
             break;
+          }
+        }
+        if (!isKeyedMethodInstall) {
+          for (let k = Math.max(0, idx - 6); k < idx; k++) {
+            if (
+              instructions[k].mnemonic === "GetNamedProperty" &&
+              /"(?:tap|tapAsync|tapPromise)"/.test(instructions[k].operands)
+            ) {
+              isKeyedMethodInstall = true;
+              break;
+            }
           }
         }
         if (isKeyedMethodInstall) continue;

@@ -2535,7 +2535,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (decl.initializer.arguments && decl.initializer.arguments.length > 0) continue;
       const name = decl.name.text;
       if (
-        /^(?:reported|warned|logged|notified|printed|emitted|seen)[A-Z]/.test(name) ||
+        /^(?:reported|warned|logged|notified|printed|emitted|seen|loaded|imported|registered)[A-Z]/.test(
+          name,
+        ) ||
         !/(?:session|thread|request|client|connection|stats|fallback|trace|socket|peer)/i.test(name)
       )
         continue;
@@ -3414,19 +3416,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const enclosingStmt = ts.isExpressionStatement(n.parent) ? n.parent : null;
         // Skip non-Array receivers that also implement `.concat(...)` (strings `""`, LangChain `*Chunk`, `RunLog`, Buffers, etc.)
         const escVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const initPropMatch = sourceText.match(
+          new RegExp(`\\b(?:let|var)\\s+${escVar}\\s*=\\s*this\\.([A-Za-z_$][\\w$]*)\\b`),
+        );
+        const initPropIsString =
+          initPropMatch !== null &&
+          new RegExp(`\\b${initPropMatch[1]}\\s*:\\s*string\\b`).test(sourceText);
         const isNonArrayReceiver =
-          new RegExp(
+          initPropIsString ||
+          (new RegExp(
             `\\b(?:let|var)\\s+${escVar}\\s*(?::\\s*(?:string|[^=;]*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b)[^=]*)?(?:=\\s*(?:["'\`]|new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b|RunLog\\.))?`,
           ).test(sourceText) &&
-          (new RegExp(
-            `\\b(?:let|var)\\s+${escVar}\\s*:\\s*(?:string|[^=;]*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b)`,
-          ).test(sourceText) ||
-            new RegExp(
-              `\\b(?:let|var)\\s+${escVar}\\s*=\\s*(?:["'\`]|new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b)`,
+            (new RegExp(
+              `\\b(?:let|var)\\s+${escVar}\\s*:\\s*(?:string|[^=;]*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b)`,
             ).test(sourceText) ||
-            new RegExp(
-              `\\b${escVar}\\s*=\\s*(?:new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b|RunLog\\.)`,
-            ).test(sourceText));
+              new RegExp(
+                `\\b(?:let|var)\\s+${escVar}\\s*=\\s*(?:["'\`]|new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b)`,
+              ).test(sourceText) ||
+              new RegExp(
+                `\\b${escVar}\\s*=\\s*(?:new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b|RunLog\\.)`,
+              ).test(sourceText)));
         if (
           !isDeclaredInsideLoop &&
           !isNonArrayReceiver &&
@@ -3508,6 +3517,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isDoStatement(n);
       if (isLoop) {
         const locals = collectLocalDecls(n.statement);
+        if (
+          (ts.isForOfStatement(n) || ts.isForInStatement(n)) &&
+          ts.isVariableDeclarationList(n.initializer)
+        ) {
+          for (const d of n.initializer.declarations) {
+            if (ts.isIdentifier(d.name)) locals.add(d.name.text);
+          }
+        }
         loopLocalsStack.push(locals);
         ts.forEachChild(n, (c) => scanSpliceInLoop(c, loopLocalsStack));
         loopLocalsStack.pop();
@@ -3550,8 +3567,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           idxArgText === "-1" ||
           idxArgText === `${recv.getText(sf)}.length - 1` ||
           (idxArgText.startsWith("-") && n.arguments.length === 2);
+        // Skip splicing a property on a loop-local item (`for (const op of ops) { op.conditions.splice(...); }`)
+        // because each iteration operates on a distinct object's array at most once.
+        const isPropOnLoopLocal =
+          ts.isPropertyAccessExpression(recv) &&
+          ts.isIdentifier(recv.expression) &&
+          loopLocalsStack.some((set) => set.has(recv.expression.text));
         if (
           !isDeclaredInsideLoop &&
+          !isPropOnLoopLocal &&
           !isFullClear &&
           !isPureInsert &&
           !isInPlaceReplace &&
@@ -3779,6 +3803,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               break;
             }
             cur = cur.parent;
+          }
+          // Also check if the enclosing loop block ends with an unconditional `return` after a guard `continue`
+          if (!isSingleReturnInForLoop && ts.isBlock(nextLoop.statement)) {
+            const stmts = nextLoop.statement.statements;
+            if (stmts.length > 0 && ts.isReturnStatement(stmts[stmts.length - 1])) {
+              isSingleReturnInForLoop = true;
+            }
           }
         }
         const loopText = nextLoop.getText(sf);
@@ -13938,13 +13969,27 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
         }
         if (shiftExpr) {
-          push(
-            "bigint-bitmask-or-in-loop",
-            "high",
-            node,
-            `BigInt bitmask accumulation \`${node.getText(sf)}\` inside a loop allocates and copies the entire growing BigInt on every iteration (O(N^2)).`,
-            "Accumulate bit positions in a `Uint32Array` word array (`words[i >>> 5] |= 1 << (i & 31)`) and construct the `BigInt` once after the loop, or keep a `Uint32Array` bitset.",
-          );
+          // Skip fixed-width bitsets explicitly packed into a constant-size `BigUint64Array(k)` (e.g. 128-bit `BigUint64Array(2)`)
+          let isFixedWidthBitset = false;
+          let curFn = node.parent;
+          while (curFn && !ts.isSourceFile(curFn)) {
+            if (ts.isFunctionLike(curFn)) {
+              if (/\bnew\s+BigUint64Array\s*\(\s*\d+\s*\)/.test(curFn.getText(sf))) {
+                isFixedWidthBitset = true;
+              }
+              break;
+            }
+            curFn = curFn.parent;
+          }
+          if (!isFixedWidthBitset) {
+            push(
+              "bigint-bitmask-or-in-loop",
+              "high",
+              node,
+              `BigInt bitmask accumulation \`${node.getText(sf)}\` inside a loop allocates and copies the entire growing BigInt on every iteration (O(N^2)).`,
+              "Accumulate bit positions in a `Uint32Array` word array (`words[i >>> 5] |= 1 << (i & 31)`) and construct the `BigInt` once after the loop, or keep a `Uint32Array` bitset.",
+            );
+          }
         }
       }
 
@@ -16556,7 +16601,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 fieldName &&
                 !flaggedFields.has(fieldName) &&
                 callbackUnconditionallyDisposesParam(cb, paramName) &&
-                !methodClearsThisField(node.body, fieldName)
+                !methodClearsThisField(node.body, fieldName) &&
+                // Skip `readonly` Array fields (`public readonly players: Player[]`) which do not have `.clear()`
+                !new RegExp(`\\breadonly\\s+${fieldName}\\s*:\\s*[^;\\n]*\\[\\s*\\]`).test(
+                  sourceText,
+                )
               ) {
                 flaggedFields.add(fieldName);
                 push(
@@ -17323,15 +17372,36 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         (!stmt.importClause || !stmt.importClause.isTypeOnly)
       ) {
         const named = stmt.importClause?.namedBindings;
-        if (
-          stmt.importClause &&
-          !stmt.importClause.name &&
-          named &&
-          ts.isNamedImports(named) &&
-          named.elements.length > 0 &&
-          named.elements.every((el) => el.isTypeOnly)
-        ) {
-          continue;
+        const importedNames = [];
+        if (stmt.importClause?.name) importedNames.push(stmt.importClause.name.text);
+        if (named && ts.isNamespaceImport(named)) importedNames.push(named.name.text);
+        else if (named && ts.isNamedImports(named)) {
+          for (const el of named.elements) {
+            if (!el.isTypeOnly) importedNames.push(el.name.text);
+          }
+        }
+        if (stmt.importClause) {
+          if (importedNames.length === 0) continue;
+          // Skip imports whose bindings are only referenced in TypeScript type positions (erased at compile time)
+          const nameSet = new Set(importedNames);
+          let hasRuntimeRef = false;
+          const checkRef = (n) => {
+            if (hasRuntimeRef || n === stmt || ts.isTypeNode(n)) return;
+            if (ts.isIdentifier(n) && nameSet.has(n.text)) {
+              const p = n.parent;
+              const isPropName =
+                p &&
+                ((ts.isPropertyAccessExpression(p) && p.name === n) ||
+                  (ts.isPropertyAssignment(p) && p.name === n));
+              if (!isPropName) {
+                hasRuntimeRef = true;
+                return;
+              }
+            }
+            ts.forEachChild(n, checkRef);
+          };
+          checkRef(sf);
+          if (!hasRuntimeRef) continue;
         }
         staticValueSpecs.add(stmt.moduleSpecifier.text);
       }
@@ -18061,6 +18131,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 new RegExp(`\\bconst\\s+${setName}\\s*=\\s*new\\s+Set\\s*\\(\\s*\\[([^\\]]*)\\]`),
               );
               if (setInitMatch && setInitMatch[1].split(",").length <= 16) continue;
+            }
+            // Skip static compile-time enum spreads (`Math.max(...Object.values(NodeType))`)
+            if (
+              ts.isCallExpression(inner) &&
+              ts.isPropertyAccessExpression(inner.expression) &&
+              inner.expression.expression.getText(sf) === "Object" &&
+              inner.expression.name.text === "values" &&
+              inner.arguments.length === 1
+            ) {
+              let enumArg = inner.arguments[0];
+              while (
+                ts.isParenthesizedExpression(enumArg) ||
+                ts.isAsExpression(enumArg) ||
+                ts.isSatisfiesExpression(enumArg)
+              ) {
+                enumArg = enumArg.expression;
+              }
+              if (ts.isIdentifier(enumArg) && /^[A-Z][A-Za-z0-9_]+$/.test(enumArg.text)) {
+                continue;
+              }
             }
             push(
               "math-minmax-spread-array",
@@ -19059,22 +19149,30 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               `Calling \`${calleeName}(...)\` inside a loop repeatedly walks \`.parentElement\` with \`getComputedStyle\` per element (O(N * D) layout/style queries).`,
               `Memoize \`${calleeName}\` results per parent element in a \`Map\` outside the loop.`,
             );
-          } else if (
-            rescanHelpers.has(calleeName) &&
-            !(node.parent && ts.isReturnStatement(node.parent))
-          ) {
-            const idxs = rescanHelpers.get(calleeName);
-            for (const idx of idxs) {
-              const arg = node.arguments[idx];
-              if (arg && activeIterables.has(arg.getText(sf))) {
-                push(
-                  "interprocedural-rescan-in-loop",
-                  "high",
-                  node,
-                  `Calling \`${calleeName}(..., ${arg.getText(sf)}, ...)\` inside a loop over \`${arg.getText(sf)}\` rescans the same collection per iteration (O(N^2)).`,
-                  "Precompute an index/prefix state in a single O(N) pass outside the loop instead of rescanning the full collection per element.",
-                );
+          } else if (rescanHelpers.has(calleeName)) {
+            let inExitStmt = false;
+            let exitCur = node.parent;
+            while (exitCur && !ts.isFunctionLike(exitCur) && !ts.isBlock(exitCur)) {
+              if (ts.isReturnStatement(exitCur) || ts.isThrowStatement(exitCur)) {
+                inExitStmt = true;
                 break;
+              }
+              exitCur = exitCur.parent;
+            }
+            if (!inExitStmt) {
+              const idxs = rescanHelpers.get(calleeName);
+              for (const idx of idxs) {
+                const arg = node.arguments[idx];
+                if (arg && activeIterables.has(arg.getText(sf))) {
+                  push(
+                    "interprocedural-rescan-in-loop",
+                    "high",
+                    node,
+                    `Calling \`${calleeName}(..., ${arg.getText(sf)}, ...)\` inside a loop over \`${arg.getText(sf)}\` rescans the same collection per iteration (O(N^2)).`,
+                    "Precompute an index/prefix state in a single O(N) pass outside the loop instead of rescanning the full collection per element.",
+                  );
+                  break;
+                }
               }
             }
           }
@@ -20406,13 +20504,39 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         !stmt.importClause.isTypeOnly
       ) {
         const clause = stmt.importClause;
-        const hasValueBinding =
-          Boolean(clause.name) ||
-          (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) ||
-          (clause.namedBindings &&
-            ts.isNamedImports(clause.namedBindings) &&
-            clause.namedBindings.elements.some((el) => !el.isTypeOnly));
-        if (hasValueBinding && !stmt.moduleSpecifier.text.startsWith("node:")) {
+        const importedLocalNames = [];
+        if (clause.name) importedLocalNames.push(clause.name.text);
+        if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
+          importedLocalNames.push(clause.namedBindings.name.text);
+        } else if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            if (!el.isTypeOnly) importedLocalNames.push(el.name.text);
+          }
+        }
+        // Verify at least one binding is referenced in a runtime value position (TypeScript erases type-only usages)
+        let hasRuntimeUsage = false;
+        if (importedLocalNames.length > 0 && !stmt.moduleSpecifier.text.startsWith("node:")) {
+          const nameSet = new Set(importedLocalNames);
+          const checkRuntimeRef = (n) => {
+            if (hasRuntimeUsage) return;
+            if (n === stmt) return;
+            if (ts.isTypeNode(n)) return;
+            if (ts.isIdentifier(n) && nameSet.has(n.text)) {
+              const p = n.parent;
+              const isPropName =
+                p &&
+                ((ts.isPropertyAccessExpression(p) && p.name === n) ||
+                  (ts.isPropertyAssignment(p) && p.name === n));
+              if (!isPropName) {
+                hasRuntimeUsage = true;
+                return;
+              }
+            }
+            ts.forEachChild(n, checkRuntimeRef);
+          };
+          checkRuntimeRef(sf);
+        }
+        if (hasRuntimeUsage) {
           staticSpecs.set(stmt.moduleSpecifier.text, stmt);
         }
       }
@@ -22833,7 +22957,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.arguments &&
         node.arguments.length >= 1 &&
         ts.isPropertyAccessExpression(node.arguments[0]) &&
-        node.arguments[0].name.text === "source"
+        node.arguments[0].name.text === "source" &&
+        // Skip flag-stripping option normalizers (`new RegExp(pat.source, pat.flags.replace(/[gy]/g, ""))`)
+        !(node.arguments[1] && /\.flags\.replace\s*\(/.test(node.arguments[1].getText(sf)))
       ) {
         push(
           "v8-regexp-clone-from-source-breaks-cache",
@@ -22968,6 +23094,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const denseInitRe = new RegExp(
             `for\\s*\\(\\s*(?:let\\s+|var\\s+)?(\\w+)\\s*=\\s*0[^{]*\\{[\\s\\S]*?\\b${name}\\[\\1\\]\\s*=`,
           );
+          // Skip dense `.entries()` fill (`for (const [index, ...] of arr.entries()) { out[index] = ...; }`)
+          const denseEntriesFillRe = new RegExp(
+            `for\\s*\\(\\s*(?:const|let|var)\\s*\\[\\s*(\\w+)\\b[^)]*\\.entries\\s*\\(\\s*\\)\\s*\\)\\s*\\{[\\s\\S]*?\\b${name}\\[\\1\\]\\s*=`,
+          );
           // Skip dense sequential fill `arr[idx++] = ...` where every slot is written before any read
           const denseCursorFillRe = new RegExp(`\\b${name}\\[\\w+\\+\\+\\]\\s*=`);
           // Require an actual sparse read inside a for..of loop (not just a write `arr[i] = ...`)
@@ -22977,6 +23107,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (
             forOfSparseReadRe.test(bodyText) &&
             !denseInitRe.test(bodyText) &&
+            !denseEntriesFillRe.test(bodyText) &&
             !denseCursorFillRe.test(bodyText)
           ) {
             push(
@@ -23106,7 +23237,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const recvText = node.expression.expression.getText(sf);
         const idxText = node.arguments[0].getText(sf).trim();
         const isTailInsert = idxText === "-1" || idxText === `${recvText}.length - 1`;
-        if (!isTailInsert) {
+        // Skip insertions immediately followed by `break` / `return` / `throw` in the same block (runs at most once)
+        let exitsAfterSplice = false;
+        let stmtCur = node;
+        while (stmtCur && stmtCur.parent && !ts.isBlock(stmtCur.parent)) {
+          stmtCur = stmtCur.parent;
+        }
+        if (stmtCur && stmtCur.parent && ts.isBlock(stmtCur.parent)) {
+          const stmts = stmtCur.parent.statements;
+          const sIdx = stmts.indexOf(stmtCur);
+          if (sIdx >= 0) {
+            for (let k = sIdx + 1; k < stmts.length; k++) {
+              if (
+                ts.isBreakStatement(stmts[k]) ||
+                ts.isReturnStatement(stmts[k]) ||
+                ts.isThrowStatement(stmts[k])
+              ) {
+                exitsAfterSplice = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!isTailInsert && !exitsAfterSplice) {
           push(
             "algo-insertion-splice-in-loop",
             "high",
@@ -24502,7 +24655,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags `fs.readdir(dir)` (without `{ withFileTypes: true }`) inside a
   // directory-listing function that calls `isDirectory` / `stat` on every entry.
   // -------------------------------------------------------------------------
-  if (sourceText.includes("readdir(") && !sourceText.includes("withFileTypes")) {
+  // Skip custom virtual FileSystem interfaces (e.g. Angular `ReadonlyFileSystem`) that do not accept `{ withFileTypes: true }`
+  const isCustomVirtualFs =
+    /\b(?:ReadonlyFileSystem|FileSystem|VirtualFs)\b/.test(sourceText) &&
+    !/from\s+["'](?:node:)?fs(?:\/promises)?["']/.test(sourceText);
+  if (
+    !isCustomVirtualFs &&
+    sourceText.includes("readdir(") &&
+    !sourceText.includes("withFileTypes")
+  ) {
     const scanReaddirThenStat = (node) => {
       if (
         (ts.isFunctionDeclaration(node) ||
@@ -24511,10 +24672,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.body
       ) {
         const bodyText = node.body.getText(sf);
-        const readdirMatch = bodyText.match(/\breaddir\s*\(\s*[^,)]+\s*\)/);
+        // Node's `fs.promises.readdir` is async (`await ...readdir(...)`); synchronous `fs.readdir(p)` without a callback is a virtual FS interface
+        const readdirMatch = bodyText.match(
+          /\bawait\s+(?:[A-Za-z_$][\w$.]*\.)?readdir\s*\(\s*[^,)]+\s*\)/,
+        );
         if (readdirMatch) {
-          // Only flag when `stat(` / `isDirectory` appears AFTER `readdir(...)` (not a single
-          // pre-check `stat(targetPath)` on the parent directory before calling `readdir(targetPath)`).
+          // Only flag the innermost function that directly contains `await readdir(...)`
           const afterReaddir = bodyText.slice(readdirMatch.index + readdirMatch[0].length);
           if (/\b(?:isDirectory|fs\.stat|stat\s*\()/.test(afterReaddir)) {
             push(
@@ -24524,6 +24687,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               "`readdir(dir)` omits `{ withFileTypes: true }` and then runs `stat()` / `isDirectory` on every entry (including regular files).",
               "Pass `{ withFileTypes: true }` to `readdir` and check `dirent.isDirectory()` directly, only calling `stat()` for symlinks.",
             );
+            return;
           }
         }
       }
@@ -24611,14 +24775,43 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const m = bodyText.match(
           /\.slice\s*\(\s*0\s*,\s*([A-Za-z_$][\w$]*)\s*\)(?!\s*\.join\s*\()/,
         );
+        let hasNonExitPrefixSlice = false;
         if (
           m &&
           new RegExp(`\\b${m[1]}\\s*(?:\\+\\+|\\+=\\s*1)`).test(bodyText) &&
           node.expression.getText(sf).includes(m[1]) &&
-          // Skip one-shot guarded slices (`if (frag === undefined) ...`) and slices inside `return`/`throw`
-          !/===\s*undefined/.test(bodyText) &&
-          !/\b(?:return|throw)\b[^;{}]*\.slice\s*\(\s*0\s*,/.test(bodyText)
+          !/===\s*undefined/.test(bodyText)
         ) {
+          const idxVar = m[1];
+          const findSliceCalls = (sub) => {
+            if (hasNonExitPrefixSlice) return;
+            if (sub !== node.statement && ts.isFunctionLike(sub)) return;
+            if (
+              ts.isCallExpression(sub) &&
+              ts.isPropertyAccessExpression(sub.expression) &&
+              sub.expression.name.text === "slice" &&
+              sub.arguments.length === 2 &&
+              ts.isNumericLiteral(sub.arguments[0]) &&
+              sub.arguments[0].text === "0" &&
+              ts.isIdentifier(sub.arguments[1]) &&
+              sub.arguments[1].text === idxVar
+            ) {
+              let inExit = false;
+              let cur = sub.parent;
+              while (cur && cur !== node) {
+                if (ts.isReturnStatement(cur) || ts.isThrowStatement(cur)) {
+                  inExit = true;
+                  break;
+                }
+                cur = cur.parent;
+              }
+              if (!inExit) hasNonExitPrefixSlice = true;
+            }
+            ts.forEachChild(sub, findSliceCalls);
+          };
+          findSliceCalls(node.statement);
+        }
+        if (hasNonExitPrefixSlice) {
           push(
             "progressive-prefix-slice-in-while-loop",
             "high",
@@ -24781,9 +24974,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const isWellFormedPairRegex =
           replaceMatch !== null &&
           /^\/\[\\uD800-\\uDBFF\]\[\\uDC00-\\uDFFF\]\/[gimsuy]*$/i.test(replaceMatch[1]);
+        // Skip regexes guarded by an early-return surrogate pre-check (`if (!SURROGATE.test(str)) return str;`)
+        const hasSurrogateFastGuard =
+          /\bif\s*\(\s*![A-Z_a-z$][\w$]*\.test\s*\([^)]+\)\s*\)\s*return\b/.test(bodyText);
         if (
           replaceMatch &&
           !isWellFormedPairRegex &&
+          !hasSurrogateFastGuard &&
           !bodyText.includes("isWellFormed(") &&
           !bodyText.includes("toWellFormed")
         ) {

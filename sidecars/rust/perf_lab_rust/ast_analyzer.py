@@ -1266,7 +1266,16 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                     if named_ch and named_ch[0].type == "macro_invocation":
                         fmt_node = named_ch[0]
                         mn = fmt_node.child_by_field_name("macro")
-                        if mn is not None and source[mn.start_byte : mn.end_byte] == b"format":
+                        in_return = False
+                        anc = node.parent
+                        while anc is not None:
+                            if anc.type == "return_expression":
+                                in_return = True
+                                break
+                            if anc.type in {"for_expression", "while_expression", "loop_expression", "function_item"}:
+                                break
+                            anc = anc.parent
+                        if mn is not None and source[mn.start_byte : mn.end_byte] == b"format" and not in_return:
                             is_push_str = False
                             p_args = node.parent
                             if p_args is not None and p_args.type == "arguments" and p_args.parent is not None:
