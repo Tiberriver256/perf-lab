@@ -433,6 +433,23 @@ class TestAllTierRustRules(unittest.TestCase):
         """
         self.assertEqual(self._rules(test_mod), set())
 
+    def test_radix_insert_zero_loop_not_flagged(self) -> None:
+        radix_code = """
+        fn get_numbered_id(mut num: usize) -> String {
+            const CHARS: &[u8] = b"etaoinshrdlucwmfygpbTAOISWCBvkxjqzPHFMDRELNGUKVYJQZX_$";
+            let mut out = Vec::new();
+            loop {
+                out.insert(0, CHARS[num % CHARS.len()]);
+                num /= CHARS.len();
+                if num == 0 {
+                    break;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        }
+        """
+        self.assertNotIn("rust-quad-vec-remove-or-insert-zero-in-loop", self._rules(radix_code))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -59,7 +59,7 @@ function collectFiles(dir, ignoreDirs, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (ignoreDirs.has(entry.name)) continue;
+      if (ignoreDirs.has(entry.name) || entry.name.startsWith("create-")) continue;
       collectFiles(full, ignoreDirs, out);
     } else if (entry.isFile()) {
       if (!/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry.name)) continue;

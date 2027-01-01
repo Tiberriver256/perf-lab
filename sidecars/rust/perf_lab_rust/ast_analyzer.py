@@ -1178,27 +1178,33 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                                     recv_root = _node_text(rv, source).strip().split(".")[0]
                             if not recv_root or recv_root not in loop_local_vars:
                                 in_guarded_arm = False
+                                in_radix_loop = False
                                 anc = node.parent
-                                for _ in range(5):
+                                for _ in range(8):
                                     if anc is None:
                                         break
-                                    if anc.type == "match_arm":
+                                    if anc.type == "match_arm" and not in_guarded_arm:
                                         pat_a = anc.child_by_field_name("pattern")
                                         if pat_a is not None and b" if " in source[pat_a.start_byte : pat_a.end_byte]:
                                             in_guarded_arm = True
+                                    if anc.type in ("loop_expression", "while_expression"):
+                                        loop_txt = _node_text(anc, source)
+                                        if re.search(r"\b[A-Za-z_]\w*\s*(?:/=|>>=)\s*", loop_txt):
+                                            in_radix_loop = True
                                         break
                                     anc = anc.parent
-                                is_crit_shift = loop_depth >= 2 and not in_guarded_arm
-                                op = "remove(0)" if ".remove(" in txt else "insert(0, _)"
-                                emit(
-                                    "rust-quad-vec-remove-or-insert-zero-in-loop",
-                                    "critical" if is_crit_shift else "high",
-                                    93 if is_crit_shift else 88,
-                                    node,
-                                    cur_fn,
-                                    f"O(N^2) `Vec::{op}` memmove shift inside loop (depth {loop_depth})",
-                                    "Use `VecDeque::pop_front` / `push_front` (O(1)) or single-pass `drain(..cut)` instead of shifting a `Vec` per iteration.",
-                                )
+                                if not in_radix_loop:
+                                    is_crit_shift = loop_depth >= 2 and not in_guarded_arm
+                                    op = "remove(0)" if ".remove(" in txt else "insert(0, _)"
+                                    emit(
+                                        "rust-quad-vec-remove-or-insert-zero-in-loop",
+                                        "critical" if is_crit_shift else "high",
+                                        93 if is_crit_shift else 88,
+                                        node,
+                                        cur_fn,
+                                        f"O(N^2) `Vec::{op}` memmove shift inside loop (depth {loop_depth})",
+                                        "Use `VecDeque::pop_front` / `push_front` (O(1)) or single-pass `drain(..cut)` instead of shifting a `Vec` per iteration.",
+                                    )
 
                     if (
                         loop_depth >= 2

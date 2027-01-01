@@ -1169,7 +1169,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           "unmemoized-sort-in-render",
           "medium",
           node,
-          `\`${node.getText(sf).slice(0, 60)}\` clones and sorts an array on every React render outside \`useMemo\`.`,
+          `\`${node.getText(sf).replace(/\s+/g, " ").slice(0, 60)}\` clones and sorts an array on every React render outside \`useMemo\`.`,
           "Wrap the sort in `useMemo(() => [...items].sort(...), [items])` so unrelated state updates reuse the sorted array.",
         );
       }
@@ -3600,6 +3600,37 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isPropertyAccessExpression(recv) &&
           ts.isIdentifier(recv.expression) &&
           loopLocalsStack.some((set) => set.has(recv.expression.text));
+        // Skip small constant-cap eviction loops (`while (this.outbox.length > MAX_OUTBOX)` where MAX_OUTBOX <= 64)
+        let isSmallCappedEviction = false;
+        {
+          const recvText = recv.getText(sf);
+          let anc = n.parent;
+          while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+            if (ts.isWhileStatement(anc) && ts.isBinaryExpression(anc.expression)) {
+              const cond = anc.expression;
+              if (
+                (cond.operatorToken.kind === ts.SyntaxKind.GreaterThanToken ||
+                  cond.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken) &&
+                cond.left.getText(sf) === `${recvText}.length`
+              ) {
+                let capVal = null;
+                if (ts.isNumericLiteral(cond.right)) {
+                  capVal = Number(cond.right.text);
+                } else if (ts.isIdentifier(cond.right)) {
+                  const mCap = sourceText.match(
+                    new RegExp(`\\bconst\\s+${cond.right.text}\\s*=\\s*(\\d+)\\b`),
+                  );
+                  if (mCap) capVal = Number(mCap[1]);
+                }
+                if (capVal !== null && capVal <= 64) {
+                  isSmallCappedEviction = true;
+                }
+              }
+              break;
+            }
+            anc = anc.parent;
+          }
+        }
         if (
           !isDeclaredInsideLoop &&
           !isPropOnLoopLocal &&
@@ -3607,6 +3638,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           !isPureInsert &&
           !isInPlaceReplace &&
           !isTailSplice &&
+          !isSmallCappedEviction &&
           !hasExitInSameBlock(n)
         ) {
           push(
@@ -3958,7 +3990,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             p.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
             p.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken) &&
           (ts.isIdentifier(p.left) || ts.isPropertyAccessExpression(p.left));
-        if (!isLazyCacheAssign) {
+        // Skip allocations guarded by a module-level memoization/cache-miss check (`if (secret !== cachedSecret) { ... }`)
+        let isInsideCacheMissGuard = false;
+        {
+          let anc = n.parent;
+          while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+            if (ts.isIfStatement(anc) && /\bcached?[A-Z_]\w*\b/i.test(anc.expression.getText(sf))) {
+              isInsideCacheMissGuard = true;
+              break;
+            }
+            anc = anc.parent;
+          }
+        }
+        if (!isLazyCacheAssign && !isInsideCacheMissGuard) {
           push(
             "text-encoder-alloc-in-function",
             "medium",
@@ -18649,13 +18693,34 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isStringLiteral(node.arguments[0]) &&
         node.arguments[0].text.trim() === "*"
       ) {
-        push(
-          "dom-universal-query-selector-all",
-          "medium",
-          node,
-          '`.querySelectorAll("*")` walks every descendant DOM node in the subtree.',
-          'Target a specific selector, `data-*` attribute, or tracked ref instead of scanning every element with `"*"`.',
-        );
+        // Skip diagnostic/debug node-count queries (`querySelectorAll('*')?.length` inside DebugMenu/DevTools/alert)
+        const isLengthOnlyRead =
+          ts.isPropertyAccessExpression(node.parent) && node.parent.name.text === "length";
+        const isDebugOrDiagnostic =
+          /(?:DebugMenu|DevTools|DebugPanel)/i.test(relPath) ||
+          (isLengthOnlyRead &&
+            (() => {
+              let anc = node.parent;
+              while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+                if (
+                  ts.isCallExpression(anc) &&
+                  /\b(?:alert|console\.(?:log|debug|info|warn))\b/.test(anc.expression.getText(sf))
+                ) {
+                  return true;
+                }
+                anc = anc.parent;
+              }
+              return false;
+            })());
+        if (!isDebugOrDiagnostic) {
+          push(
+            "dom-universal-query-selector-all",
+            "medium",
+            node,
+            '`.querySelectorAll("*")` walks every descendant DOM node in the subtree.',
+            'Target a specific selector, `data-*` attribute, or tracked ref instead of scanning every element with `"*"`.',
+          );
+        }
       }
       ts.forEachChild(node, scanUniversalQsa);
     };

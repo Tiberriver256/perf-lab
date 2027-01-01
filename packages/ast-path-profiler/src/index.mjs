@@ -254,11 +254,62 @@ function detectSink(sf, node) {
     if (prop === "parse" || prop === "stringify") {
       const recvText = expr.expression.getText(sf);
       if (recvText === "JSON") {
-        // Skip JSON.stringify inside a throw statement or diagnostic error-formatting helper
+        // Skip JSON.stringify inside a throw statement, Error constructor, error-reporting helper,
+        // or when serializing a statically narrowed primitive (e.g. `typeof value !== 'object'` or `Object.keys` string key)
         if (prop === "stringify") {
+          const arg0 = node.arguments.length >= 1 ? node.arguments[0] : null;
+          if (
+            arg0 &&
+            (ts.isStringLiteral(arg0) ||
+              ts.isNoSubstitutionTemplateLiteral(arg0) ||
+              ts.isNumericLiteral(arg0) ||
+              arg0.kind === ts.SyntaxKind.TrueKeyword ||
+              arg0.kind === ts.SyntaxKind.FalseKeyword ||
+              arg0.kind === ts.SyntaxKind.NullKeyword)
+          ) {
+            return null;
+          }
+          const argId = arg0 && ts.isIdentifier(arg0) ? arg0.text : null;
           let cur = node.parent;
           while (cur && !ts.isSourceFile(cur)) {
             if (ts.isThrowStatement(cur)) return null;
+            if (
+              ts.isNewExpression(cur) &&
+              ts.isIdentifier(cur.expression) &&
+              cur.expression.text.endsWith("Error")
+            ) {
+              return null;
+            }
+            if (
+              ts.isCallExpression(cur) &&
+              /(?:reportError|logError|captureException|console\.(?:error|warn|debug|log))$/.test(
+                cur.expression.getText(sf),
+              )
+            ) {
+              return null;
+            }
+            if (argId && ts.isIfStatement(cur)) {
+              const condText = cur.expression.getText(sf);
+              const primGuardRe = new RegExp(
+                `\\btypeof\\s+${argId}\\s*(?:!==?|===?)\\s*['"](?:object|string|number|boolean)['"]`,
+              );
+              if (primGuardRe.test(condText)) {
+                return null;
+              }
+            }
+            if (argId && ts.isForInStatement(cur)) {
+              if (cur.initializer.getText(sf).includes(argId)) return null;
+            }
+            if (argId && ts.isForOfStatement(cur)) {
+              const initText = cur.initializer.getText(sf);
+              const iterText = cur.expression.getText(sf);
+              if (
+                new RegExp(`\\b${argId}\\b`).test(initText) &&
+                /\bObject\.keys\s*\(/.test(iterText)
+              ) {
+                return null;
+              }
+            }
             if (
               ts.isVariableDeclaration(cur) &&
               ts.isIdentifier(cur.name) &&

@@ -394,6 +394,73 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
   }
 
   // 3. Per-loop rules
+  const isSmallInlineArrayForOf = (loopStartIdx) => {
+    const code = typeof sourceEntry === "string" ? sourceEntry : sourceEntry?.code;
+    if (!code) return false;
+    const charOffset = findNearestCharOffset(instructions, loopStartIdx);
+    if (charOffset == null || charOffset < 0) return false;
+    const winStart = Math.max(0, charOffset - 160);
+    const winEnd = Math.min(code.length, charOffset + 240);
+    const slice = code.slice(winStart, winEnd);
+    const relPos = charOffset - winStart;
+    const forOfMatches = [...slice.matchAll(/\bfor\s*\(\s*(?:const|let|var)\s+[^)]+?\bof\s*\[/g)];
+    for (const m of forOfMatches) {
+      if (m.index > relPos + 24) continue;
+      const openIdx = m.index + m[0].length - 1;
+      let depth = 0;
+      let parenDepth = 0;
+      let braceDepth = 0;
+      let topCommas = 0;
+      let closeIdx = -1;
+      let hasSpread = false;
+      for (let i = openIdx; i < slice.length; i++) {
+        const ch = slice[i];
+        if (ch === "'" || ch === '"' || ch === "`") {
+          const q = ch;
+          i++;
+          while (i < slice.length && slice[i] !== q) {
+            if (slice[i] === "\\") i++;
+            i++;
+          }
+          continue;
+        }
+        if (ch === "[") depth++;
+        else if (ch === "]") {
+          depth--;
+          if (depth === 0) {
+            closeIdx = i;
+            break;
+          }
+        } else if (depth === 1) {
+          if (ch === "(") parenDepth++;
+          else if (ch === ")") parenDepth--;
+          else if (ch === "{") braceDepth++;
+          else if (ch === "}") braceDepth--;
+          else if (ch === "," && parenDepth === 0 && braceDepth === 0) topCommas++;
+          else if (
+            ch === "." &&
+            parenDepth === 0 &&
+            braceDepth === 0 &&
+            slice.slice(i, i + 3) === "..."
+          ) {
+            hasSpread = true;
+          }
+        }
+      }
+      if (closeIdx === -1 || hasSpread || topCommas > 3) continue;
+      // Either `charOffset` lies inside the `for (... of [...])` header itself,
+      // or immediately after `)` before the loop body starts (no nested loop keyword in between).
+      if (relPos >= m.index && relPos <= closeIdx + 1) return true;
+      if (relPos > closeIdx) {
+        const between = slice.slice(closeIdx + 1, relPos);
+        if (/^\s*\)\s*\{?\s*$/.test(between) || !/\b(?:for|while|do)\b/.test(between)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
   for (const loop of loops) {
     let startIdx = offsetToIdx.get(loop.start);
     if (startIdx === undefined) {
@@ -407,6 +474,7 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
       }
       startIdx = lo;
     }
+    if (isSmallInlineArrayForOf(startIdx)) continue;
     const loopInsts = [];
     for (let i = startIdx; i <= loop.jumpIdx && i < instructions.length; i++) {
       const bo = instructions[i].byteOffset;
@@ -537,7 +605,7 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     // Ignore closures whose CFG paths all exit the loop (Return/Throw/break) without reaching JumpLoop,
     // one-time `#init` / prototype-method installation loops, and `queueMicrotask(() => ...)` error-rethrow loops.
     const isPrototypeSetupFn =
-      /#init\b/.test(fn.name) ||
+      /#init\b/.test(fn) ||
       (instructions.some((inst) => /"prototype"/.test(inst.operands)) &&
         instructions
           .slice(loop.startIdx, loop.endIdx + 1)

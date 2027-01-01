@@ -3934,3 +3934,108 @@ export async function mergeHistory(body: string, transform: (x: any) => Promise<
     },
   );
 });
+
+test("Blind Wave 21 FPs (Solid, tldraw): 2-element inline array for-of in v8-bytecode, memoized TextEncoder, create-* scaffolding CLI starvation, primitive/error JSON.stringify in ast-paths, small capped while-splice eviction, debug DOM node count", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-21-repro",
+        private: true,
+        dependencies: { react: "^19.0.0" },
+      }),
+      "packages/create-myapp/src/main.ts": `
+import { readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
+export async function renameTemplate(name: string, targetDir: string) {
+  const pkg = JSON.parse(readFileSync(resolve(targetDir, "package.json"), "utf-8"));
+  pkg.name = name;
+  writeFileSync(resolve(targetDir, "package.json"), JSON.stringify(pkg, null, "\\t"));
+}
+`,
+      "src/solid-w21.mjs": `
+let cachedSecret;
+let cachedKey;
+export function resolveFlashKey(resolveSecret, derive) {
+  const secret = resolveSecret();
+  if (typeof secret !== "string" || secret.length === 0) return null;
+  if (secret !== cachedSecret) {
+    cachedSecret = secret;
+    const encoder = new TextEncoder();
+    cachedKey = derive(encoder.encode(secret));
+  }
+  return cachedKey;
+}
+export function scanTwoFiles(a, b, scan, add) {
+  for (const f of [a, b]) {
+    scan(f, /^- \\*\\*(RUL-\\d+)\\b(.*)$/, (m, n, l) => add(m[1], f, n, l));
+  }
+}
+`,
+      "src/tldraw-w21.ts": `
+export function canonicalize(value: unknown): string | undefined {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map((item) => canonicalize(item) ?? "null").join(",") + "]";
+  }
+  const entries: string[] = [];
+  for (const key of Object.keys(value).sort()) {
+    const encoded = canonicalize((value as any)[key]);
+    if (encoded !== undefined) entries.push(JSON.stringify(key) + ":" + encoded);
+  }
+  return "{" + entries.join(",") + "}";
+}
+export function drainOutbox(unknownIds: string[], reportError: (e: Error) => void) {
+  for (const id of unknownIds) {
+    reportError(new Error("unknown record id " + JSON.stringify(id)));
+  }
+}
+const MAX_OUTBOX = 20;
+export class Queue {
+  outbox: { revocation?: boolean }[] = [];
+  enqueue(item: { revocation?: boolean }) {
+    this.outbox.push(item);
+    while (this.outbox.length > MAX_OUTBOX) {
+      const oldest = this.outbox.findIndex((p) => !p.revocation);
+      this.outbox.splice(oldest === -1 ? this.outbox.length - 1 : oldest, 1);
+    }
+  }
+}
+`,
+      "src/DebugMenu/DefaultDebugMenuContent.tsx": `
+export function DebugItem({ doc }: { doc: Document }) {
+  return (
+    <button
+      onClick={() => {
+        window.alert("DOM nodes:" + doc.querySelector(".shapes")?.querySelectorAll("*")?.length);
+      }}
+    >
+      Count
+    </button>
+  );
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        include: ["src", "packages"],
+        only: ["v8-bytecode", "starvation", "ast-paths", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 21 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
