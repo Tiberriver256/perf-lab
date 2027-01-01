@@ -502,6 +502,15 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
       const retU = unwrapExpr(node.expression);
       if (ts.isIdentifier(retU) && retU.text === varName) {
         escapes = true;
+      } else if (ts.isConditionalExpression(retU)) {
+        const t = unwrapExpr(retU.whenTrue);
+        const f = unwrapExpr(retU.whenFalse);
+        if (
+          (ts.isIdentifier(t) && t.text === varName) ||
+          (ts.isIdentifier(f) && f.text === varName)
+        ) {
+          escapes = true;
+        }
       } else if (ts.isObjectLiteralExpression(retU)) {
         for (const prop of retU.properties) {
           if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === varName) escapes = true;

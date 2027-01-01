@@ -1945,3 +1945,95 @@ export function renderBuffer(buf: any[]) {
     },
   );
 });
+
+test("Blind Batch 9 FPs (Strapi, Payload, Medusa, Effect)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({ name: "blind-batch9-fp-repro" }),
+      // Strapi: db.metadata.get(uid) Map lookup, bench-*.js exclusion
+      "src/strapi.ts": `export function getAttrs(db: { metadata: Map<string, any> }, uids: string[]) {
+  const out = [];
+  for (const uid of uids) {
+    out.push(db.metadata.get(uid));
+  }
+  return out;
+}
+`,
+      "src/bench-sanitize.js": `export function bench(x) { return JSON.parse(JSON.stringify(x)); }\n`,
+      // Payload: ternary return clone, __expr__ SQL template, Mongoose findOneAndUpdate().exec()
+      "src/payload.ts": `export function archiveVersion(version: any, hasChanged: boolean) {
+  const archived = structuredClone(version);
+  return hasChanged ? archived : undefined;
+}
+export async function migrateMongo(Model: any, items: any[], session: any) {
+  for (const item of items) {
+    await Model.findOneAndUpdate({ id: item.id }, { latest: true }, { session }).exec();
+  }
+}
+`,
+      // Medusa: ioredis pipeline.exec(), catch block JSON.parse(JSON.stringify(err, Object.getOwnPropertyNames(err))), multi-use hoisted var before ??
+      "src/medusa.ts": `export async function unlinkKeys(redis: any, batches: string[][]) {
+  for (const keys of batches) {
+    const deletePipeline = redis.pipeline();
+    for (const key of keys) deletePipeline.unlink(key);
+    await deletePipeline.exec();
+  }
+}
+export function safeCall(fn: () => void, errors: any[]) {
+  try {
+    fn();
+  } catch (error: any) {
+    errors.push(JSON.parse(JSON.stringify(error, Object.getOwnPropertyNames(error))));
+  }
+}
+export function buildPolicies(resources: string[], operations: Array<{ name?: string; description?: string; op: string }>, toPascalCase: (s: string) => string) {
+  return resources.flatMap((resource) => {
+    const normalizedResource = toPascalCase(resource);
+    return operations.map((o) => ({
+      name: o.name ?? \`\${o.op}\${normalizedResource}\`,
+      description: o.description ?? \`\${o.op} \${normalizedResource}\`,
+    }));
+  });
+}
+`,
+      // Effect: Effect.map / Effect.flatMap (not array loops), HttpClient client.execute, Effect.flatMap before ??, runtimeperf/ & *.tst.ts
+      "src/effect.ts": `declare const HttpClient: any;
+declare const Effect: any;
+export function runHttp(configClient: any, modelId: string, operation: string) {
+  void HttpClient;
+  return configClient.pipe(
+    Effect.flatMap((client: any) => client.execute(\`/model/\${encodeURIComponent(modelId)}/\${operation}\`)),
+  );
+}
+export function decodeBody(arrayBuffer: any) {
+  return arrayBuffer.pipe(Effect.map((buffer: ArrayBuffer) => new TextDecoder().decode(buffer)));
+}
+export function makeChannel(currentPull: any, toTransform: any) {
+  const makePull = Effect.flatMap(toTransform(), (p: any) => p);
+  return Effect.suspend(() => currentPull ?? makePull);
+}
+`,
+      "src/runtimeperf/suite.mts": `export function slow(arr: number[]) { for (let i = 0; i < arr.length; i++) arr.splice(0, 1); }\n`,
+      "src/Effect.tst.ts": `export function t(arr: number[]) { for (let i = 0; i < arr.length; i++) arr.splice(0, 1); }\n`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: [
+          "sql-schema",
+          "ast-paths",
+          "loop-hoist",
+          "redundant-clone",
+          "boundary-clones",
+          "commit-mined",
+        ],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 9 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

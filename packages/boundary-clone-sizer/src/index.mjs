@@ -165,10 +165,26 @@ export function analyzeBoundaryClones(options) {
             isJsonStringifyCall(arg0) ||
             (ts.isIdentifier(arg0) && nextStringifiedVars.has(arg0.text));
           if (isDirectRoundtrip) {
+            // Skip `JSON.parse(JSON.stringify(err, Object.getOwnPropertyNames(err)))` (custom replacer) or `catch` error serialization
+            const hasStringifyReplacer =
+              ts.isCallExpression(arg0) && arg0.arguments && arg0.arguments.length >= 2;
+            let inCatchClause = false;
+            let curC = node.parent;
+            while (curC && !ts.isFunctionLike(curC)) {
+              if (ts.isCatchClause(curC)) {
+                inCatchClause = true;
+                break;
+              }
+              curC = curC.parent;
+            }
             const line = getLine(sf, node);
             const nearbyContext = fileLines.slice(Math.max(0, line - 6), line).join("\n");
-            if (!inLoop && /\btoJSON\b/.test(nearbyContext)) {
-              // Intentional toJSON normalization outside a loop
+            if (
+              hasStringifyReplacer ||
+              inCatchClause ||
+              (!inLoop && /\btoJSON\b/.test(nearbyContext))
+            ) {
+              // Intentional Error property extraction or toJSON normalization
             } else {
               findings.push({
                 kind: "double-json-roundtrip",

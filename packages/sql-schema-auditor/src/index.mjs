@@ -478,7 +478,7 @@ function auditSqlQuery(sqlText, relFile, line, fnName, schemaMap, findings, fnSe
       if (!colName || SQL_KEYWORDS.has(colName)) continue;
 
       const tableName = aliasName ? aliases.get(aliasName) : primaryTable;
-      if (!tableName) continue;
+      if (!tableName || tableName === "__expr__" || colName === "__expr__") continue;
 
       const tableSchema = schemaMap.get(tableName);
       if (!tableSchema) continue;
@@ -530,8 +530,14 @@ function isSqlWriteCallExpr(expr, sf) {
   const method = expr.expression.name.text;
   if (method === "exec") {
     const recvText = expr.expression.expression.getText(sf);
-    // Avoid RegExp.exec()
-    if (/^\/.*\/[gimsuy]*$/.test(recvText) || /regex|regexp|pattern|re$/i.test(recvText)) {
+    // Avoid RegExp.exec(), Redis pipelines (`pipeline.exec()`), and Mongoose queries (`Model.findOneAndUpdate(...).exec()`)
+    if (
+      /^\/.*\/[gimsuy]*$/.test(recvText) ||
+      /regex|regexp|pattern|re$|pipeline|multi/i.test(recvText) ||
+      /\.(?:find|findOne|findOneAndUpdate|findById|updateOne|updateMany|deleteOne|deleteMany|aggregate|countDocuments)\s*\(/.test(
+        recvText,
+      )
+    ) {
       return false;
     }
     return true;

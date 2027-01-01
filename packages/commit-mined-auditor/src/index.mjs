@@ -12546,8 +12546,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             continue;
           }
           if (!isNonTrivialFallbackCall(decl.initializer, nextInLoop)) continue;
+          // Skip lazy Effect combinator constructors (`Effect.flatMap(...)`, `Effect.map(...)`)
+          if (decl.initializer.expression.getText(sf).startsWith("Effect.")) continue;
           const varName = decl.name.text;
           const s2 = stmts[i + 1];
+          // Skip hoisted multi-use variables (referenced > 1 time inside s2, e.g. both `name ?? ...` and `description ?? ...`)
+          if (countIdentifierRefs(s2, varName) !== 1) continue;
           if (!isUsedOnlyOnNullishRhs(s2, varName)) continue;
           let usedLater = false;
           for (let j = i + 2; j < stmts.length; j++) {

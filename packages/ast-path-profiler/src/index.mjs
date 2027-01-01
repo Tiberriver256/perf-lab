@@ -298,8 +298,14 @@ function detectSink(sf, node) {
     if (DB_TERMINAL_METHODS.has(prop)) {
       const recvText = expr.expression.getText(sf);
       const isUrlSearchParams = recvText === "query" && sf.text.includes("URLSearchParams");
+      // Skip in-memory Map properties on db handles (e.g. `db.metadata.get(uid)`, `strapi.db.metadata.get(uid)`)
+      const isInMemoryMapProp =
+        /\.(?:metadata|cache|map|registry|store|models|schemas|types|lookup|byId|byKey)$/i.test(
+          recvText,
+        );
       const looksLikeDb =
         !isUrlSearchParams &&
+        !isInMemoryMapProp &&
         (/\b(db|tx|sqlite|stmt|statement|database|conn|connection|drizzle|query)\b/i.test(
           recvText,
         ) ||
@@ -316,9 +322,13 @@ function detectSink(sf, node) {
     }
     if (DB_DIRECT_METHODS.has(prop)) {
       const recvText = expr.expression.getText(sf);
+      // Skip HTTP clients (e.g. Effect `HttpClient` `client.execute(...)`) when file uses HttpClient
+      const isHttpClientExecute =
+        prop === "execute" && recvText === "client" && /\bHttpClient\b/.test(sf.text);
       if (
-        /^(this\.)?(db|tx|sqlite|database|conn|connection|client|storeDb|_db)$/.test(recvText) ||
-        /\.(db|tx|sqlite|database)$/.test(recvText)
+        !isHttpClientExecute &&
+        (/^(this\.)?(db|tx|sqlite|database|conn|connection|client|storeDb|_db)$/.test(recvText) ||
+          /\.(db|tx|sqlite|database)$/.test(recvText))
       ) {
         return {
           category: "SQLITE",

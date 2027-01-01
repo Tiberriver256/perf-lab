@@ -29,12 +29,33 @@ export const MUTATING_METHODS = new Set([
   "clear",
 ]);
 
+const MONADIC_COMBINATOR_RECEIVERS = new Set([
+  "Effect",
+  "Option",
+  "Either",
+  "Result",
+  "Layer",
+  "Exit",
+  "Cause",
+  "Schema",
+  "Deferred",
+  "Fiber",
+  "Context",
+]);
+
 export function isArrayIterCallback(fnNode) {
   if (!ts.isArrowFunction(fnNode) && !ts.isFunctionExpression(fnNode)) return false;
   const p = fnNode.parent;
   if (!p || !ts.isCallExpression(p)) return false;
   if (p.arguments[0] !== fnNode) return false;
   if (!ts.isPropertyAccessExpression(p.expression)) return false;
+  // Skip monadic single-value combinators like `Effect.map(...)`, `Effect.flatMap(...)`, `Option.map(...)`
+  if (
+    ts.isIdentifier(p.expression.expression) &&
+    MONADIC_COMBINATOR_RECEIVERS.has(p.expression.expression.text)
+  ) {
+    return false;
+  }
   return ARRAY_ITER_METHODS.has(p.expression.name.text);
 }
 
