@@ -114,6 +114,7 @@ jobs:
       - name: Build stripped .NET NativeAOT binary inside AlmaLinux 8 (glibc 2.28 portability)
         if: matrix.platform == 'linux'
         run: |
+          mkdir -p dist-sidecars
           docker run --rm -v "${{ github.workspace }}:/work" -w /work almalinux:8 bash -euo pipefail -c '
             dnf install -q -y clang curl gzip tar zlib-devel binutils libicu
             export DOTNET_ROOT=/usr/share/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false
@@ -129,7 +130,7 @@ jobs:
               -p:TreatWarningsAsErrors=false --nologo -v minimal
             strip --strip-all /tmp/dotnet-aot/perf-lab-dotnet || true
             /tmp/dotnet-aot/perf-lab-dotnet --version
-            mkdir -p dist-sidecars /tmp/stage
+            mkdir -p /tmp/stage
             cp /tmp/dotnet-aot/perf-lab-dotnet /tmp/stage/perf-lab-dotnet
             chmod 755 /tmp/stage/perf-lab-dotnet
             tar --format=ustar -czf dist-sidecars/perf-lab-dotnet-linux-${{ matrix.arch }}.tar.gz -C /tmp/stage perf-lab-dotnet
@@ -140,6 +141,7 @@ jobs:
       - name: Build stripped .NET NativeAOT binary for Alpine Linux (musl)
         if: matrix.platform == 'linux'
         run: |
+          mkdir -p dist-sidecars
           docker run --rm -v "${{ github.workspace }}:/work" -w /work mcr.microsoft.com/dotnet/sdk:8.0-alpine sh -eu -c '
             apk add --no-cache clang build-base zlib-dev binutils icu-libs
             export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false
@@ -153,7 +155,7 @@ jobs:
               -p:TreatWarningsAsErrors=false --nologo -v minimal
             strip --strip-all /tmp/dotnet-aot/perf-lab-dotnet || true
             /tmp/dotnet-aot/perf-lab-dotnet --version
-            mkdir -p dist-sidecars /tmp/stage
+            mkdir -p /tmp/stage
             cp /tmp/dotnet-aot/perf-lab-dotnet /tmp/stage/perf-lab-dotnet
             chmod 755 /tmp/stage/perf-lab-dotnet
             tar -czf dist-sidecars/perf-lab-dotnet-linux-musl-${{ matrix.arch }}.tar.gz -C /tmp/stage perf-lab-dotnet
