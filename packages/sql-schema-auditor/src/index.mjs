@@ -215,6 +215,17 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
     const tableSchema = ensureTableSchema(schemaMap, tableName);
     if (!tableSchema) continue;
 
+    // Recognize PostgreSQL/MySQL `PARTITION BY LIST|RANGE|HASH (col)` partition keys as pruned/indexed columns
+    const afterParen = cleaned.slice(balanced.endIdx + 1, balanced.endIdx + 120);
+    const partMatch = afterParen.match(/^\s*PARTITION\s+BY\s+(?:LIST|RANGE|HASH)\s*\(([^)]+)\)/i);
+    if (partMatch) {
+      const partCols = parseIndexColumns(partMatch[1]);
+      if (partCols.length > 0) {
+        tableSchema.indexedLeadingCols.add(partCols[0]);
+        for (const c of partCols) tableSchema.allIndexedCols.add(c);
+      }
+    }
+
     const defs = splitTopLevel(balanced.content, /^,/);
     for (const def of defs) {
       // Table-level PRIMARY KEY (col1, col2, ...)

@@ -6843,3 +6843,254 @@ export function UploadDropzoneWidget({ widgetData }: WidgetServerProps<{ exclude
     },
   );
 });
+
+test("Blind Wave 39 FPs (Backstage, Strapi, Payload, Medusa)", async () => {
+  await withTempRepo(
+    {
+      "src/backstage-w39.ts": `
+// 1. sequential-await-waterfall: intentional sequential fallback when sibling else uses Promise.allSettled
+export async function readLdapOrg(client: any, groupClient: any, readUsers: any, readGroups: any) {
+  let usersResult: any;
+  let groupsResult: any;
+  if (groupClient === client) {
+    usersResult = await readUsers(client);
+    groupsResult = await readGroups(groupClient);
+  } else {
+    const [u, g] = await Promise.allSettled([readUsers(client), readGroups(groupClient)]);
+    usersResult = u;
+    groupsResult = g;
+  }
+  return { usersResult, groupsResult };
+}
+`,
+      "src/render.ts": `
+import { createRoot } from "react-dom/client";
+export const renderAdmin = async (mountNode: HTMLElement) => {
+  createRoot(mountNode).render(null);
+};
+`,
+      "src/strapi-w39.ts": `
+// 2. async-start-timer-leak: local timer cleared in finally
+export async function withMigrationLock(fn: () => Promise<void>, conn: any) {
+  let closed = false;
+  await conn.acquire();
+  let keepAliveTimer: any = setInterval(() => {
+    if (!closed) conn.ping();
+  }, 5000);
+  keepAliveTimer.unref?.();
+  try {
+    await fn();
+  } finally {
+    closed = true;
+    clearInterval(keepAliveTimer);
+  }
+}
+
+// 3. json-parse-stringify-deep-clone: intentional JSON normalization helpers
+export const toPersistedForm = (attributes: any) => JSON.parse(JSON.stringify(attributes ?? null));
+export const schemasToValidJSON = (schemas: any) => JSON.parse(JSON.stringify(schemas));
+export const jsonClean = <T extends object>(data: T): T => JSON.parse(JSON.stringify(data));
+
+// 4. nested-lock: SQL FOR UPDATE row-lock helper inside db.transaction
+async function lockPlannedRelease(id: string) {
+  return id;
+}
+export async function updateRelease(db: any, id: string) {
+  return db.transaction(async () => {
+    const release = await lockPlannedRelease(id);
+    return release;
+  });
+}
+
+// 5. zod-lazy-union-json-value: z.lazy returning z.object(...) with an inner field union
+export function buildFiltersSchema(z: any) {
+  let resolved: any;
+  const filtersSchema: any = z.lazy(() => {
+    if (resolved) return resolved;
+    const fieldShape = z.union([z.string(), z.number()]);
+    resolved = z.object({ $and: z.array(filtersSchema).optional(), field: fieldShape }).strict();
+    return resolved;
+  });
+  return filtersSchema;
+}
+
+// 6. sequential-await-waterfall & serial-await-loop inside wrapWriteInTransaction
+function wrapWriteInTransaction<T>(fn: T): T { return fn; }
+async function publish(db: any, ids: string[]) {
+  const a = await db.query("a").findMany();
+  const b = await db.query("b").findMany();
+  for (const id of ids) {
+    await db.query("c").findOne(id);
+  }
+  return [a, b];
+}
+export const repo = { publish: wrapWriteInTransaction(publish) };
+`,
+      "src/payload-w39.ts": `
+import fs from "node:fs/promises";
+
+// 7. set-from-array-in-loop: before/after Object.keys(row) snapshot around hook call
+export function flattenObject(fields: string[], row: Record<string, any>, invokeHook: (f: string) => any) {
+  for (const field of fields) {
+    const keysBeforeHook = new Set(Object.keys(row));
+    invokeHook(field);
+    const wrote = Object.keys(row).some((k) => !keysBeforeHook.has(k));
+    if (wrote) row[field] = true;
+  }
+}
+
+// 8. conditional-mutation-clone: TypeScript typeof === 'object' narrowing guard
+export function mergeMembersByConst(objects: any[], discriminator: string) {
+  const merged = structuredClone(objects[0]);
+  const prop = merged.properties[discriminator];
+  if (prop && typeof prop === "object") {
+    delete prop.const;
+    prop.enum = ["a", "b"];
+  }
+  return merged;
+}
+
+// 9. ast-paths: factory returning deferred async method calling fs.readFile
+function createFileOperations(adapter: any) {
+  return {
+    stageFiles: async (filePath: string) => {
+      return fs.readFile(filePath, "utf8");
+    },
+  };
+}
+export function cloudStoragePlugin(collections: any[], adapter: any) {
+  return collections.map((col) => ({
+    ...col,
+    fileOperations: createFileOperations(adapter),
+  }));
+}
+`,
+      "src/medusa-w39.tsx": `
+import React, { useEffect } from "react";
+import fs from "node:fs/promises";
+import { readFileSync } from "node:fs";
+
+// 10. unremoved-style-tag-in-effect: synchronous removeChild in same effect
+export function ThemeProvider({ value }: { value: string }) {
+  useEffect(() => {
+    const css = document.createElement("style");
+    document.head.appendChild(css);
+    window.getComputedStyle(css).opacity;
+    document.head.removeChild(css);
+  }, [value]);
+  return null;
+}
+
+// 11. algo-insertion-splice-in-loop: splice inside nested else followed by return in outer if
+export function insertCategory(categories: any[], newItem: any) {
+  for (const item of categories) {
+    if (item.id === newItem.parent_id) {
+      if (newItem.rank === null) {
+        item.children.push(newItem);
+      } else {
+        item.children.splice(newItem.rank, 0, newItem);
+      }
+      return categories;
+    }
+  }
+  return categories;
+}
+
+// 12. unbounded-read-then-slice: full-AST parse(code) then code.slice(node.start, node.end)
+export async function generateHash(file: string, parse: (c: string) => any) {
+  const code = await fs.readFile(file, "utf-8");
+  const ast = parse(code);
+  return code.slice(ast.start, ast.end);
+}
+
+// 13. readfile-split-newline-for-line-slice: sibling closures in outer function
+export function makePlugin() {
+  const hasSideEffects = (file: string) => readFileSync(file, "utf8").includes("side");
+  const lazyBarrel = (src: string) => src.slice(10).split("\\n");
+  return { hasSideEffects, lazyBarrel };
+}
+
+// 14. sequential-await-waterfall: knex .forUpdate() lock barrier
+export async function lockAndRead(knex: any, svc: any, id: string) {
+  await knex("inventory_level").where({ id }).forUpdate().select("id");
+  const [level] = await svc.list({ id });
+  return level;
+}
+
+// 15. n-plus-1-loopback-rpc: React Query useQueries and explicit if (!batch) fallback
+export function useFilterOptions(useQueries: any, configs: any[], sdk: any) {
+  return useQueries({
+    queries: configs.map((c) => ({
+      queryKey: [c.endpoint],
+      queryFn: async () => sdk.client.fetch(c.endpoint),
+    })),
+  });
+}
+export async function runSearch(batch: boolean, queries: any[], sdk: any) {
+  if (!batch) {
+    return Promise.all(queries.map((q) => sdk.client.fetch("/search", { body: q })));
+  }
+  return sdk.client.fetch("/search/batch", { body: queries });
+}
+
+// 16. ttl-map-no-global-eviction: InMemoryLockingProvider and MemoryStore
+export class InMemoryLockingProvider {
+  private locks: Map<string, { expiresAt: number }> = new Map();
+  acquire(k: string, ttlMs: number) {
+    this.locks.set(k, { expiresAt: Date.now() + ttlMs });
+  }
+}
+export class MemoryStore {
+  private runs: Map<string, { expiresAt: number }> = new Map();
+  save(k: string, ttlMs: number) {
+    this.runs.set(k, { expiresAt: Date.now() + ttlMs });
+  }
+}
+`,
+      "scripts/validate-translation.js": `
+import Ajv from "ajv";
+const ajv = new Ajv();
+const validate = ajv.compile({ type: "object" });
+const fileName = process.argv[2];
+if (!fileName) process.exit(1);
+console.log(validate({}));
+`,
+      "src/migrations/Migration1.ts": `
+export const sql = \`CREATE TABLE IF NOT EXISTS "index_data" ("id" text, "name" text, "staled_at" timestamptz) PARTITION BY LIST("name");\`;
+`,
+      "src/data-synchronizer.ts": `
+export async function markStale(manager: any, entity: string) {
+  return manager.execute(\`UPDATE "index_data" SET "staled_at" = NOW() WHERE "name" = ?\`, [entity]);
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "waterfalls",
+          "ast-paths",
+          "redundant-clone",
+          "sql-schema",
+          "io-sizing",
+          "lock-scopes",
+          "loopback",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 39 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

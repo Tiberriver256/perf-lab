@@ -1006,6 +1006,18 @@ export function analyzeRepo(options) {
 
     function walkBody(n, ctx) {
       if (n !== body && (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n))) return;
+      // Do not descend into deferred closures returned/stored by factory functions (e.g. `return { stageFiles: async () => fs.readFile(...) }`)
+      if (
+        n !== body &&
+        (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) &&
+        n.parent &&
+        (ts.isPropertyAssignment(n.parent) ||
+          ts.isReturnStatement(n.parent) ||
+          ts.isVariableDeclaration(n.parent) ||
+          ts.isBinaryExpression(n.parent))
+      ) {
+        return;
+      }
 
       if (ts.isIfStatement(n)) {
         const id = ++nextBranchId;
@@ -1053,14 +1065,20 @@ export function analyzeRepo(options) {
       if (ts.isForStatement(n)) {
         const loopKind = ts.SyntaxKind[n.kind];
         const isStateMachine = !n.initializer && !n.condition && !n.incrementor;
+        const isRetryLoop =
+          Boolean(
+            n.initializer && /\b(?:attempt|retry|retries|tries)\b/i.test(n.initializer.getText(sf)),
+          ) && /\bbreak\b/.test(n.statement.getText(sf));
         if (n.initializer) walkBody(n.initializer, ctx);
-        const nextCtx = {
-          ...ctx,
-          loopDepth: ctx.loopDepth + 1,
-          loopKind: ctx.loopKind ? `${ctx.loopKind}>${loopKind}` : loopKind,
-          inImperativeLoop: true,
-          innermostLoopIsStateMachine: isStateMachine,
-        };
+        const nextCtx = isRetryLoop
+          ? ctx
+          : {
+              ...ctx,
+              loopDepth: ctx.loopDepth + 1,
+              loopKind: ctx.loopKind ? `${ctx.loopKind}>${loopKind}` : loopKind,
+              inImperativeLoop: true,
+              innermostLoopIsStateMachine: isStateMachine,
+            };
         if (n.condition) walkBody(n.condition, nextCtx);
         if (n.incrementor) walkBody(n.incrementor, nextCtx);
         walkBody(n.statement, nextCtx);

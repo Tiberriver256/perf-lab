@@ -111,7 +111,33 @@ export function analyzeLoopbackDetours(options) {
             /\.(?:lookup|map|cache|store|registry|byId|byKey|headers|params)\.get$/i.test(
               exprText,
             ));
-        if (RPC_CALL_RE.test(exprText) && !isSyncMapGet && !/\/health/.test(callText)) {
+        // Skip client-side React Query `useQueries(...)` hooks and explicit `if (!batch)` non-batch fallback branches
+        let isClientQueryOrNonBatchFallback = false;
+        let anc = node.parent;
+        while (anc && !ts.isSourceFile(anc)) {
+          if (
+            ts.isCallExpression(anc) &&
+            ts.isIdentifier(anc.expression) &&
+            anc.expression.text === "useQueries"
+          ) {
+            isClientQueryOrNonBatchFallback = true;
+            break;
+          }
+          if (
+            ts.isIfStatement(anc) &&
+            /!\s*(?:batch|useBatch|batching)\b/i.test(anc.expression.getText(sf))
+          ) {
+            isClientQueryOrNonBatchFallback = true;
+            break;
+          }
+          anc = anc.parent;
+        }
+        if (
+          RPC_CALL_RE.test(exprText) &&
+          !isSyncMapGet &&
+          !isClientQueryOrNonBatchFallback &&
+          !/\/health/.test(callText)
+        ) {
           findings.push({
             kind: "n-plus-1-loopback-rpc",
             score: 85,

@@ -139,7 +139,20 @@ export function analyzeIoSizing(options) {
           (/\bfetch\s*\(/.test(fnText) && /\bsize\s*:/.test(fnText));
         // Skip read-modify-write helpers that splice a middle section and write the whole file back
         const isReadModifyWrite = /\b(?:writeFile|writeFileSync)\s*\(/.test(fnText);
-        if (hasUnboundedRead && hasPostReadCap && !hasPreStatCap && !isReadModifyWrite) {
+        // Skip full-AST source parsing (`ast = parse(code, ...); code.slice(node.start, node.end)`)
+        const isAstSourceSlice =
+          Boolean(readVar) &&
+          new RegExp(
+            `\\b(?:parse|parseSync|createSourceFile|tokenize)\\s*\\(\\s*${readVar}\\b`,
+          ).test(fnText) &&
+          new RegExp(`\\b${readVar}\\.slice\\s*\\([^)]*\\.(?:start|end|pos|range)\\b`).test(fnText);
+        if (
+          hasUnboundedRead &&
+          hasPostReadCap &&
+          !hasPreStatCap &&
+          !isReadModifyWrite &&
+          !isAstSourceSlice
+        ) {
           findings.push({
             kind: "unbounded-read-then-slice",
             score: /response\.text/.test(fnText) ? 90 : 82,

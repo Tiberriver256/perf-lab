@@ -1860,7 +1860,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             hasImplicitThisCallDep = true;
           }
         }
-        if (!dependsOnFirst && !hasImplicitThisCallDep) {
+        // Skip functions wrapped in a transaction helper elsewhere in the same file (`wrapWriteInTransaction(fnName)`)
+        let isWrappedInTx24 = false;
+        let fnAnc24 = node.parent;
+        while (fnAnc24 && !ts.isFunctionLike(fnAnc24) && !ts.isSourceFile(fnAnc24)) {
+          fnAnc24 = fnAnc24.parent;
+        }
+        if (fnAnc24 && ts.isFunctionLike(fnAnc24)) {
+          const fnName24 = fnAnc24.name && ts.isIdentifier(fnAnc24.name) ? fnAnc24.name.text : "";
+          if (
+            fnName24 &&
+            new RegExp(
+              `\\b(?:wrap\\w*InTransaction|withTransaction|inTransaction)\\s*\\(\\s*${fnName24.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\)`,
+            ).test(sourceText)
+          ) {
+            isWrappedInTx24 = true;
+          }
+        }
+        if (!dependsOnFirst && !hasImplicitThisCallDep && !isWrappedInTx24) {
           push(
             "serial-independent-awaits",
             "medium",
@@ -2021,10 +2038,42 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isPropertyAccessExpression(directIntervalNode.parent) &&
           directIntervalNode.parent.name.text === "unref";
         // Skip standalone CLI commands that register SIGINT/SIGTERM cleanup handlers right after setInterval
+        // or local timers inside a single async function that are unref'd / cleared in a `finally` block.
+        const fnBodyText27 = node.body.getText(sf);
         const isCliSignalCleanup =
-          !ts.isMethodDeclaration(node) &&
-          /\bprocess\.on\s*\(\s*["']SIGINT["']/.test(node.body.getText(sf));
-        if (!hasCloseGuard && lifecycleAlreadyReachable && !isUnrefd && !isCliSignalCleanup) {
+          !ts.isMethodDeclaration(node) && /\bprocess\.on\s*\(\s*["']SIGINT["']/.test(fnBodyText27);
+        let isLocalTimerCleanedInFinally = false;
+        if (!ts.isMethodDeclaration(node) && directIntervalNode.parent) {
+          let timerVar = null;
+          if (
+            ts.isBinaryExpression(directIntervalNode.parent) &&
+            ts.isIdentifier(directIntervalNode.parent.left)
+          ) {
+            timerVar = directIntervalNode.parent.left.text;
+          } else if (
+            ts.isVariableDeclaration(directIntervalNode.parent) &&
+            ts.isIdentifier(directIntervalNode.parent.name)
+          ) {
+            timerVar = directIntervalNode.parent.name.text;
+          }
+          if (timerVar) {
+            const escTimerVar = timerVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            if (
+              new RegExp(
+                `\\bfinally\\s*\\{[\\s\\S]*?clearInterval\\s*\\(\\s*${escTimerVar}\\s*\\)`,
+              ).test(fnBodyText27)
+            ) {
+              isLocalTimerCleanedInFinally = true;
+            }
+          }
+        }
+        if (
+          !hasCloseGuard &&
+          lifecycleAlreadyReachable &&
+          !isUnrefd &&
+          !isCliSignalCleanup &&
+          !isLocalTimerCleanedInFinally
+        ) {
           push(
             "async-start-timer-leak",
             "high",
@@ -2520,8 +2569,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             /\bhead\.(?:appendChild|prepend|append)\s*\(/.test(bodyText) &&
             !/\.getElementById\s*\(/.test(bodyText)
           ) {
-            // Check whether any returned cleanup function removes the style element
-            let hasCleanupRemoval = false;
+            // Check whether any returned cleanup function OR the effect body itself removes the style element
+            let hasCleanupRemoval = /\bhead\.removeChild\s*\(|\.(?:remove|removeChild)\s*\(/.test(
+              bodyText,
+            );
             for (const st of effectBody.statements) {
               if (ts.isReturnStatement(st) && st.expression) {
                 const retText = st.expression.getText(sf);
@@ -4547,9 +4598,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const objArg = n.expression.expression.arguments[0];
         const rootId = getRootIdentifier(objArg);
         const cbArg = n.arguments[0];
-        // Skip prefix/pattern predicates (`.startsWith`, `.endsWith`, `.includes`, `.test`) which cannot be replaced with O(1) Map.get
+        // Skip prefix/pattern predicates (`.startsWith`, `.endsWith`, `.includes`, `.test`) and
+        // negated Set membership diffs (`!beforeSet.has(k)`) which cannot be replaced with O(1) Map.get
         const isPatternPredicate =
-          cbArg && /\.(?:startsWith|endsWith|includes|test)\s*\(/.test(cbArg.getText(sf));
+          cbArg &&
+          /(?:\.(?:startsWith|endsWith|includes|test)\s*\(|![A-Za-z_$][\w$.]*\.has\s*\()/.test(
+            cbArg.getText(sf),
+          );
         if (rootId && !loopLocals.has(rootId) && !isPatternPredicate) {
           const objMethod = n.expression.expression.expression.name.text;
           const scanMethod = n.expression.name.text;
@@ -5198,7 +5253,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ts.forEachChild(argNode, checkArgLoopLocal);
           };
           checkArgLoopLocal(n.arguments[0]);
-          if (!declaredInLoop && !argRefsLoopLocal && !isIdentMutatedInNode(innerLoop, srcName)) {
+          // Skip before/after key snapshots (`const before = new Set(Object.keys(row)); invokeHook(...); Object.keys(row).some(...)`)
+          const escSrc = srcName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const isBeforeAfterKeySnapshot =
+            new RegExp(`^Object\\.(?:keys|entries)\\s*\\(\\s*${escSrc}\\s*\\)$`).test(
+              n.arguments[0].getText(sf).trim(),
+            ) &&
+            (innerLoop
+              .getText(sf)
+              .match(new RegExp(`\\bObject\\.(?:keys|entries)\\s*\\(\\s*${escSrc}\\s*\\)`, "g"))
+              ?.length ?? 0) >= 2;
+          if (
+            !declaredInLoop &&
+            !argRefsLoopLocal &&
+            !isBeforeAfterKeySnapshot &&
+            !isIdentMutatedInNode(innerLoop, srcName)
+          ) {
             const parent = n.parent;
             const isInlineRead =
               parent &&
@@ -6760,7 +6830,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   if (
     sourceText.includes("createRoot") &&
     sourceText.includes(".render(") &&
-    !/(?:^|\/)(?:main|index|entry|client|frontend|bootstrap|mount)\.[jt]sx?$/i.test(relPath) &&
+    !/(?:^|\/)(?:main|index|entry|client|frontend|bootstrap|mount|render)\.[jt]sx?$/i.test(
+      relPath,
+    ) &&
     !/\bDOMContentLoaded\b|\bhydrateRoot\s*\(/.test(sourceText)
   ) {
     const isDomRootLookup = (arg) => {
@@ -19390,10 +19462,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const isSelfRecursive =
           !assignedName ||
           new RegExp(`\\b${assignedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(bodyText);
-        // Skip schemas with `.transform(` / `.refine(` / `.pipe(` where replacing with `z.custom(...)` drops coercion/validation
+        // Skip schemas with `.transform(` / `.refine(` / `.pipe(` where replacing with `z.custom(...)` drops coercion/validation,
+        // and require the lazy getter to actually return `z.union(...)` (not `z.object(...)` containing an inner union field).
+        const returnsUnion =
+          /^\s*z\.union\s*\(/.test(bodyText) || /\breturn\s+z\.union\s*\(/.test(bodyText);
         if (
           isSelfRecursive &&
-          /\bz\.union\s*\(/.test(bodyText) &&
+          returnsUnion &&
           !/\.(?:transform|refine|superRefine|pipe|preprocess)\s*\(/.test(bodyText)
         ) {
           push(
@@ -21043,7 +21118,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const scanTtlClass = (node) => {
       if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
         const classText = node.getText(sf);
+        const className216 = node.name ? node.name.text : "";
+        const isPrimaryStateStoreOrLockProvider =
+          /(?:LockingProvider|LockManager|MemoryStore|InMemoryStore|StateStore)/i.test(
+            className216,
+          ) || /\bimplements\s+[A-Za-z_$][\w$]*Store\b/.test(classText.slice(0, 120));
         const hasCapEviction =
+          isPrimaryStateStoreOrLockProvider ||
           /\.keys\(\)\.next\(\)\.value/.test(classText) ||
           /\.size\s*>=?\s*(?:MAX_|this\.max|maxEntries|limit)/i.test(classText);
         if (!hasCapEviction) {
@@ -21058,8 +21139,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               const esc = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               const isLiveSocketRegistry =
                 /\bWebSocket\b/.test(memberText) ||
-                /Map\s*<[^,>]+,\s*(?:\w*Client|\w*Config|Promise\s*<)\b/.test(memberText) ||
-                /(?:ToWs|Sockets?|Configs?)$/i.test(propName) ||
+                /Map\s*<[^,>]+,\s*(?:\w*Client|\w*Config|\w*Lock\w*|Promise\s*<)\b/.test(
+                  memberText,
+                ) ||
+                /(?:ToWs|Sockets?|Configs?|Locks?)$/i.test(propName) ||
                 (/^(?:_?pending|.*Inflight)/i.test(propName) &&
                   new RegExp(`this\\.${esc}\\.delete\\s*\\(`).test(classText));
               if (
@@ -21752,10 +21835,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // `ajv.compile(...)`, or `*Schema.parse(...)` on static literal arrays, which
   // burns hundreds of milliseconds of JIT compilation/validation on every cold boot.
   // -------------------------------------------------------------------------
+  const isCliScript235 =
+    /(?:^|\/)scripts\//i.test(relPath) ||
+    (/\bprocess\.argv\b/.test(sourceText) && /\bprocess\.exit\s*\(/.test(sourceText));
   if (
-    sourceText.includes("Compile(") ||
-    sourceText.includes(".compile(") ||
-    sourceText.includes(".parse(")
+    !isCliScript235 &&
+    (sourceText.includes("Compile(") ||
+      sourceText.includes(".compile(") ||
+      sourceText.includes(".parse("))
   ) {
     const scanTopLevelInit = (node) => {
       if (
@@ -23304,9 +23391,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
           if (ts.isFunctionLike(cur)) {
             const fnTxt = cur.getText(sf);
-            const fnName265 = cur.name ? cur.name.getText(sf) : "";
+            const fnName265 = cur.name
+              ? cur.name.getText(sf)
+              : cur.parent &&
+                  ts.isVariableDeclaration(cur.parent) &&
+                  ts.isIdentifier(cur.parent.name)
+                ? cur.parent.name.text
+                : "";
             if (
               /\bstructuredClone\b/.test(fnTxt) ||
+              /(?:jsonClean|cleanJson|toValidJSON|schemasToValidJSON|toPersistedForm|normalizeJson|stripUndefined|sanitizeJson)/i.test(
+                fnName265,
+              ) ||
               (/^cloneJson$/i.test(fnName265) && /\bdiffersFromJson\b/.test(sourceText)) ||
               (ts.isConstructorDeclaration(cur) && /\.serialize\s*\(\s*\)/.test(fnTxt))
             ) {
@@ -24764,27 +24860,37 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             }
           }
         }
-        // Skip insertions immediately followed by `break` / `return` / `throw` in the same block (runs at most once)
+        // Skip insertions followed by `break` / `return` / `throw` in the same or an enclosing block inside the loop (runs at most once)
         let exitsAfterSplice = false;
-        let stmtCur = node;
-        while (stmtCur && stmtCur.parent && !ts.isBlock(stmtCur.parent)) {
-          stmtCur = stmtCur.parent;
-        }
-        if (stmtCur && stmtCur.parent && ts.isBlock(stmtCur.parent)) {
-          const stmts = stmtCur.parent.statements;
-          const sIdx = stmts.indexOf(stmtCur);
-          if (sIdx >= 0) {
-            for (let k = sIdx + 1; k < stmts.length; k++) {
-              if (
-                ts.isBreakStatement(stmts[k]) ||
-                ts.isReturnStatement(stmts[k]) ||
-                ts.isThrowStatement(stmts[k])
-              ) {
-                exitsAfterSplice = true;
-                break;
+        let walkUp = node;
+        while (
+          walkUp &&
+          walkUp.parent &&
+          !ts.isForStatement(walkUp) &&
+          !ts.isForOfStatement(walkUp) &&
+          !ts.isForInStatement(walkUp) &&
+          !ts.isWhileStatement(walkUp) &&
+          !ts.isDoStatement(walkUp) &&
+          !ts.isFunctionLike(walkUp)
+        ) {
+          if (ts.isBlock(walkUp.parent)) {
+            const stmts = walkUp.parent.statements;
+            const sIdx = stmts.indexOf(walkUp);
+            if (sIdx >= 0) {
+              for (let k = sIdx + 1; k < stmts.length; k++) {
+                if (
+                  ts.isBreakStatement(stmts[k]) ||
+                  ts.isReturnStatement(stmts[k]) ||
+                  ts.isThrowStatement(stmts[k])
+                ) {
+                  exitsAfterSplice = true;
+                  break;
+                }
               }
             }
+            if (exitsAfterSplice) break;
           }
+          walkUp = walkUp.parent;
         }
         if (!isTailInsert && !isLocalLoopArray && !isPropOnLoopVar && !exitsAfterSplice) {
           push(
@@ -26088,8 +26194,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 .slice(i + 1, i + 4)
                 .map((s) => s.getText(sf))
                 .join("\n");
+              const isAstSourceSlice326 =
+                new RegExp(
+                  `\\b(?:parse|parseSync|createSourceFile|tokenize)\\s*\\(\\s*${varName}\\b`,
+                ).test(afterText) &&
+                new RegExp(`\\b${varName}\\.slice\\s*\\([^)]*\\.(?:start|end|pos|range)\\b`).test(
+                  afterText,
+                );
               if (
                 !/\bstat\s*\(/.test(beforeText) &&
+                !isAstSourceSlice326 &&
                 new RegExp(`\\b${varName}\\.slice\\s*\\(`).test(afterText)
               ) {
                 push(
@@ -29123,13 +29237,33 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isArrowFunction(node)) &&
         node.body
       ) {
-        const bodyText = node.body.getText(sf);
-        if (
-          /\breadFile\s*\(/.test(bodyText) &&
-          bodyText.includes('.split("\\n")') &&
-          bodyText.includes(".slice(") &&
-          !/\bstat\s*\(/.test(bodyText)
-        ) {
+        // Only inspect calls in THIS function's own scope (do not mix sibling nested closures)
+        let hasOwnReadFile = false;
+        let hasOwnSplitNewline = false;
+        let hasOwnSlice = false;
+        let hasOwnStat = false;
+        const walkOwn397 = (n) => {
+          if (n !== node.body && ts.isFunctionLike(n)) return;
+          if (ts.isCallExpression(n)) {
+            const ct = n.expression.getText(sf);
+            if (/(?:^|\.)readFile(?:Sync)?$/.test(ct)) hasOwnReadFile = true;
+            if (/(?:^|\.)stat(?:Sync)?$/.test(ct)) hasOwnStat = true;
+            if (
+              ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "split" &&
+              n.arguments.length >= 1 &&
+              n.arguments[0].getText(sf) === '"\\n"'
+            ) {
+              hasOwnSplitNewline = true;
+            }
+            if (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "slice") {
+              hasOwnSlice = true;
+            }
+          }
+          ts.forEachChild(n, walkOwn397);
+        };
+        walkOwn397(node.body);
+        if (hasOwnReadFile && hasOwnSplitNewline && hasOwnSlice && !hasOwnStat) {
           push(
             "readfile-split-newline-for-line-slice",
             "high",

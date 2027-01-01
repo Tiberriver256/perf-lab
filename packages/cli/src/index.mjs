@@ -1773,15 +1773,50 @@ export async function runFullPerfLabScan(options) {
     }
   };
   const isMultiDimOutputBound = (r) => {
-    if ((r.globalAlpha ?? 0) >= 2.1 || (r.predictedCpuMs ?? 0) >= 25) return false;
+    if ((r.globalAlpha ?? 0) >= 2.35) return false;
     try {
       const fullPath = path.join(rootDir, r.relPath);
-      const lines = fs.readFileSync(fullPath, "utf8").split("\n");
+      const fileText = fs.readFileSync(fullPath, "utf8");
+      const lines = fileText.split("\n");
       const start = Math.max(0, (r.line ?? 1) - 1);
-      const fnSnippet = lines.slice(start, Math.min(lines.length, start + 100)).join("\n");
+      const fnSnippet = lines.slice(start, Math.min(lines.length, start + 120)).join("\n");
+      // 1. 2D HTML table rendering (`<tr>` + `<td>`) has inherent O(rows * cols) output lower bound
       if (/\.[jt]sx$/i.test(r.relPath) && /<tr\b/.test(fnSnippet) && /<td\b/.test(fnSnippet)) {
         return true;
       }
+      // 2. Recursive predicate-retry helper (`isNameTaken = (...) => ...`) where proxy truthiness drives synthetic recursion
+      if (
+        /\b(?:is\w+|check\w+|has\w+|exists\w*)\s*=\s*\([^)]*\)\s*=>/.test(fnSnippet) &&
+        r.exportName &&
+        new RegExp(
+          `\\breturn\\s+${String(r.exportName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\(`,
+        ).test(fnSnippet)
+      ) {
+        return true;
+      }
+      // 3. Multi-key comparator `.sort((a, b) => { for (... of orderBy/keys) { ... } })` (O(M log M * K), not quadratic)
+      if (
+        /\.sort\s*\(\s*\([^)]*\)\s*=>\s*\{[\s\S]{0,400}\bfor\s*\(\s*const\b[\s\S]{0,120}\bof\s+(?:orderBy|sortBy|keys|fields|comparators)\b/.test(
+          fnSnippet,
+        ) &&
+        !/\.(?:find|findIndex|includes|indexOf|some)\s*\(/.test(fnSnippet)
+      ) {
+        return true;
+      }
+      // 4. O(1) Map-indexed 2D grid builder (`new Map` + nested `for` building `Record` fields with no inner linear scan)
+      if (
+        (r.globalAlpha ?? 0) < 1.85 &&
+        /\bnew\s+Map\b/.test(fileText) &&
+        /for\s*\([^)]+\)\s*\{[\s\S]{0,300}for\s*\([^)]+\)\s*\{[\s\S]{0,200}\[[^\]]+\]\s*=/.test(
+          fileText,
+        ) &&
+        !/\.(?:find|findIndex|includes|indexOf|some|filter|splice|shift|unshift)\s*\(/.test(
+          fnSnippet,
+        )
+      ) {
+        return true;
+      }
+      if ((r.globalAlpha ?? 0) >= 2.1 || (r.predictedCpuMs ?? 0) >= 25) return false;
       const headSnippet = lines.slice(start, Math.min(lines.length, start + 35)).join("\n");
       const arrayParamCount = (
         headSnippet.match(/:\s*(?:readonly\s+)?[A-Za-z_$][\w$.<>]*\[\]/g) ?? []

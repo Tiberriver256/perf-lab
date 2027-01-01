@@ -539,6 +539,7 @@ export function analyzeAsyncWaterfalls(options) {
               /\b(?:SET\s+LOCAL|CREATE\s+EXTENSION|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+(?:INDEX|TABLE)|CREATE\s+(?:UNLOGGED\s+|TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE|FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+SHARE|PRAGMA\s+|set_config\s*\(|current_setting\s*\()\b/i.test(
                 t,
               ) ||
+              /\.\s*forUpdate\s*\(/.test(t) ||
               /\b(?:transaction|dbTransaction)\b/.test(t) ||
               (/\bdriver\b/.test(t) && /control-adapter/i.test(relFile)) ||
               /\bloadPackage\s*\(/.test(t) ||
@@ -546,6 +547,20 @@ export function analyzeAsyncWaterfalls(options) {
                 /\b(?:prompt|provide|name\s+the|--[a-z])/i.test(t))
             );
           });
+          // Skip intentional sequential fallback inside `if (sameClient) { await a; await b; } else { await Promise.allSettled([...]); }`
+          const hasParallelSiblingElse =
+            node.parent &&
+            ts.isIfStatement(node.parent) &&
+            node.parent.thenStatement === node &&
+            Boolean(node.parent.elseStatement) &&
+            /\bPromise\.all(?:Settled)?\s*\(/.test(node.parent.elseStatement.getText(sf));
+          // Skip functions wrapped in a transaction helper elsewhere in the same file (`wrapWriteInTransaction(fnName)`)
+          const escFn = currentFn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const isWrappedInTransaction =
+            currentFn !== "<top-level>" &&
+            new RegExp(
+              `\\b(?:wrap\\w*InTransaction|withTransaction|inTransaction)\\s*\\(\\s*${escFn}\\s*\\)`,
+            ).test(text);
           // Skip waterfalls where an earlier void ExpressionStatement (`await this.loadConfiguration(...)`,
           // mutating HTTP PATCH/POST/PUT/DELETE, or query `.cancel()`/`.invalidate()`) mutates or settles state
           // before a subsequent read.
@@ -571,6 +586,8 @@ export function analyzeAsyncWaterfalls(options) {
           if (
             eligible.length >= minIndependentAwaits &&
             !hasOrderedDbBarrier &&
+            !hasParallelSiblingElse &&
+            !isWrappedInTransaction &&
             !allConditionalTernaries &&
             !hasVoidSetupExpr
           ) {
@@ -685,8 +702,14 @@ export function analyzeAsyncWaterfalls(options) {
           }
           // Skip `for await (... of asyncIterable)` streaming iterators (each chunk must be drained sequentially)
           const isForAwait = ts.isForOfStatement(node) && Boolean(node.awaitModifier);
+          const isWrappedInTxLoop =
+            currentFn !== "<top-level>" &&
+            new RegExp(
+              `\\b(?:wrap\\w*InTransaction|withTransaction|inTransaction)\\s*\\(\\s*${currentFn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\)`,
+            ).test(text);
           if (
             !isForAwait &&
+            !isWrappedInTxLoop &&
             ioAwaits.length > 0 &&
             !hasEarlyExit &&
             !carriesState &&

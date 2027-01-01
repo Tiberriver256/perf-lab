@@ -826,7 +826,19 @@ export function analyzeRedundantClones(options = {}) {
                 // Skip defensive clones stored into internal state (`this._state.set(next)` / `this.state = next`)
                 !new RegExp(`\\bthis\\.[\\w$.]+\\.set\\s*\\(\\s*${copyVar}\\s*\\)`).test(
                   scopeBlock.getText(sf),
-                )
+                ) &&
+                // Skip TypeScript null/object narrowing guards (`if (prop && typeof prop === 'object')`)
+                !mutations.every((mut) => {
+                  let anc = mut.node?.parent;
+                  while (anc && anc !== scopeBlock) {
+                    if (ts.isIfStatement(anc)) {
+                      const condText = anc.expression.getText(sf);
+                      return /\btypeof\s+[A-Za-z_$][\w$.]*\s*===?\s*['"]object['"]/.test(condText);
+                    }
+                    anc = anc.parent;
+                  }
+                  return false;
+                })
               ) {
                 findings.push({
                   rule: "conditional-mutation-clone",
