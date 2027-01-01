@@ -1027,6 +1027,140 @@ export function hasObjectArgStringProp(callNode, propName, expectedValue) {
 }
 
 /**
+ * Pure AST check: true if `varName` is assigned a fresh non-spread value (`varName = fn(...)`)
+ * elsewhere inside `loopNode.statement` (meaning `varName = { ...varName, ... }` does not
+ * accumulate keys across iterations).
+ */
+export function isVarReassignedNonSpreadInLoop(loopNode, varName, excludeAssign) {
+  if (!loopNode || !loopNode.statement || !varName) return false;
+  let found = false;
+  const walk = (n) => {
+    if (found || !n) return;
+    if (n !== loopNode && ts.isFunctionLike(n)) return;
+    if (
+      n !== excludeAssign &&
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(n.left) &&
+      n.left.text === varName
+    ) {
+      const rhs = unwrapExpr(n.right);
+      const spreadsSelf =
+        rhs &&
+        ts.isObjectLiteralExpression(rhs) &&
+        rhs.properties.some(
+          (p) =>
+            ts.isSpreadAssignment(p) &&
+            ts.isIdentifier(unwrapExpr(p.expression)) &&
+            unwrapExpr(p.expression).text === varName,
+        );
+      if (!spreadsSelf) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(loopNode.statement);
+  return found;
+}
+
+/**
+ * Pure AST check: true if `spreadAssign` (`acc = { ...acc, ...patch }`) inside `loopNode`
+ * merges only `acc` and a loop-invariant outer object `patch` inside an `if` guard comparing
+ * `acc` against `patch` (one-shot whole-patch merge, not per-key O(N^2) accumulation).
+ */
+export function isOneShotWholePatchMergeInLoop(loopNode, accName, spreadAssign) {
+  if (!loopNode || !spreadAssign || !ts.isObjectLiteralExpression(spreadAssign.right)) {
+    return false;
+  }
+  const loopLocals = collectLoopLocalNames(loopNode);
+  const outerPatches = [];
+  for (const p of spreadAssign.right.properties) {
+    if (!ts.isSpreadAssignment(p)) return false;
+    const target = unwrapExpr(p.expression);
+    if (!target || !ts.isIdentifier(target)) return false;
+    if (target.text === accName) continue;
+    if (loopLocals.has(target.text)) return false;
+    outerPatches.push(target.text);
+  }
+  if (outerPatches.length !== 1) return false;
+  const patchName = outerPatches[0];
+  let cur = spreadAssign.parent;
+  while (cur && cur !== loopNode && !ts.isFunctionLike(cur)) {
+    if (ts.isIfStatement(cur)) {
+      let mentionsAcc = false;
+      let mentionsPatch = false;
+      const scanCond = (n) => {
+        if (!n) return;
+        if (ts.isIdentifier(n)) {
+          if (n.text === accName) mentionsAcc = true;
+          if (n.text === patchName) mentionsPatch = true;
+        }
+        ts.forEachChild(n, scanCond);
+      };
+      scanCond(cur.expression);
+      if (mentionsAcc && mentionsPatch) return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+const DESCRIPTOR_META_PROPS = new Set(["get", "set", "enumerable", "writable", "configurable"]);
+const DESCRIPTOR_IN_KEYS = new Set([
+  "value",
+  "get",
+  "set",
+  "enumerable",
+  "writable",
+  "configurable",
+]);
+
+/**
+ * Pure AST check: true if `Object.getOwnPropertyDescriptor(...)`'s result is inspected
+ * for PropertyDescriptor metadata (`'value' in desc`, `desc.enumerable`, `desc.get`, etc.),
+ * which `Object.hasOwn` cannot replace.
+ */
+export function isDescriptorMetadataInspected(callNode) {
+  if (!callNode || !callNode.parent || !ts.isVariableDeclaration(callNode.parent)) return false;
+  if (!ts.isIdentifier(callNode.parent.name)) return false;
+  const varName = callNode.parent.name.text;
+  let block = callNode.parent;
+  while (block && !ts.isBlock(block) && !ts.isFunctionLike(block) && !ts.isSourceFile(block)) {
+    block = block.parent;
+  }
+  if (!block) return false;
+  let inspected = false;
+  const walk = (n) => {
+    if (inspected || !n || ts.isFunctionLike(n)) return;
+    if (
+      ts.isPropertyAccessExpression(n) &&
+      ts.isIdentifier(unwrapExpr(n.expression)) &&
+      unwrapExpr(n.expression).text === varName &&
+      DESCRIPTOR_META_PROPS.has(n.name.text)
+    ) {
+      inspected = true;
+      return;
+    }
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.InKeyword &&
+      ts.isStringLiteral(unwrapExpr(n.left)) &&
+      DESCRIPTOR_IN_KEYS.has(unwrapExpr(n.left).text) &&
+      ts.isIdentifier(unwrapExpr(n.right)) &&
+      unwrapExpr(n.right).text === varName
+    ) {
+      inspected = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(block);
+  return inspected;
+}
+
+/**
  * Pure AST check: true if `callNode` is the TypeScript CJS dynamic-import escape hatch
  * `eval(\`import(...)\`)` or `eval("import(...)")`.
  */

@@ -10771,3 +10771,69 @@ export function computeRange(range: AxisRange | undefined, dataDomain: NumberDom
     },
   );
 });
+
+test("Blind Wave 62 FPs (xstate Pass 2): non-spread loop reassignment, one-shot whole-patch merge, inspected PropertyDescriptor metadata", async () => {
+  await withTempRepo(
+    {
+      "src/w62-xstate.ts": `
+export function replayUndo(
+  logic: { transition: (s: any, e: any) => [any] },
+  startSnapshot: any,
+  events: Array<{ event: any; synced?: { expected: any; history: Record<string, any> } }>,
+  isSameData: (a: any, b: any) => boolean,
+) {
+  let state = startSnapshot;
+  for (let i = 0; i < events.length; i++) {
+    state = logic.transition(state, events[i]!.event)[0];
+    const synced = events[i]!.synced;
+    if (synced && isSameData(state.context, synced.expected)) {
+      state = { ...state, ...synced.history };
+    }
+  }
+  return state;
+}
+
+export function applyPatch(
+  snapshot: { value: string; context: Record<string, unknown> },
+  patch: Record<string, unknown>,
+) {
+  let { context } = snapshot;
+  for (const key of Reflect.ownKeys({ ...patch })) {
+    if (!Object.hasOwn(context, key) || !Object.is(patch[key as string], context[key as string])) {
+      context = { ...context, ...patch };
+    }
+  }
+  return context;
+}
+
+export function validateJsonArray(value: unknown[], invalid: (msg: string) => void) {
+  for (let index = 0; index < value.length; index++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+    if (!descriptor?.enumerable || !("value" in descriptor)) {
+      invalid("Array accessor or hole is not JSON");
+    }
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 62 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

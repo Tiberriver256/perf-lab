@@ -16,6 +16,7 @@ import {
   isBomStripStatement,
   isBoundedStringProducer,
   isBufferOrTypedArrayType,
+  isDescriptorMetadataInspected,
   isFixedTupleType,
   isForOfElementBoundedSmallArray,
   isFullBufferPartitionMapFn,
@@ -26,12 +27,14 @@ import {
   isInteractiveCliCommandFile,
   isLocalEmptyObjectLiteral,
   isNonReactJsxFile,
+  isOneShotWholePatchMergeInLoop,
   isOnlyInLoopHeaderIterable,
   isPlainValueOrFallbackExpr,
   isReadBeforeWriteInLoop,
   isRegExpType,
   isRootBoundInLoop,
   isStringType,
+  isVarReassignedNonSpreadInLoop,
   isVarint64DecodeLoop,
   postDominatesLoopExit,
 } from "../../ast-primitives/src/index.mjs";
@@ -5870,7 +5873,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             !declaredInLoop &&
             !snapshotEscapesPerIter &&
             !isSingleShotBranch(exprStmt) &&
-            !allSmallConstLoops
+            !allSmallConstLoops &&
+            !isVarReassignedNonSpreadInLoop(topLp59, accName, n) &&
+            !isOneShotWholePatchMergeInLoop(topLp59, accName, n)
           ) {
             push(
               "object-spread-accumulate-in-loop",
@@ -24488,7 +24493,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "getOwnPropertyDescriptor" &&
         node.arguments.length >= 2 &&
-        /^String\s*\(/.test(node.arguments[1].getText(sf))
+        /^String\s*\(/.test(node.arguments[1].getText(sf)) &&
+        !isDescriptorMetadataInspected(node)
       ) {
         push(
           "descriptor-allocation-in-array-index-loop",
