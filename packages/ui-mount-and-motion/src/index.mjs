@@ -689,7 +689,9 @@ function scanCodeFile(file, relFile, text, findings) {
   walk(sf);
 
   // Finalize Rule 2 findings
+  const isRoutePageFile = /(?:^|\/)pages\/[^/]+\.[jt]sx$/i.test(relFile);
   for (const entry of modalImports.values()) {
+    if (isRoutePageFile && entry.localName.endsWith("Editor")) continue;
     if (entry.gatedUsages.length > 0 && entry.ungatedUsages.length === 0) {
       const first = entry.gatedUsages[0];
       findings.push({

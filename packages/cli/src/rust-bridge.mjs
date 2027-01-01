@@ -12,8 +12,17 @@ function commandExists(cmd, args = ["--version"]) {
   return res.status === 0;
 }
 
-function findPythonExecutable() {
-  for (const candidate of ["python3", "python"]) {
+function findPythonExecutable(sidecarDir = null) {
+  const candidates = [];
+  if (sidecarDir) {
+    const venvPy =
+      process.platform === "win32"
+        ? path.join(sidecarDir, ".venv", "Scripts", "python.exe")
+        : path.join(sidecarDir, ".venv", "bin", "python");
+    if (fs.existsSync(venvPy)) candidates.push(venvPy);
+  }
+  candidates.push("python3", "python");
+  for (const candidate of candidates) {
     if (
       commandExists(candidate, [
         "-c",
@@ -74,7 +83,7 @@ export function resolveRustSidecar({ rustBin = null, allowDownload = true } = {}
   const sidecarDir = path.join(PERF_LAB_ROOT, "sidecars", "rust");
   const sidecarPkg = path.join(sidecarDir, "perf_lab_rust", "__main__.py");
   if (fs.existsSync(sidecarPkg)) {
-    const py = findPythonExecutable();
+    const py = findPythonExecutable(sidecarDir);
     if (py) {
       return {
         available: true,

@@ -1208,15 +1208,43 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                     ):
                         txt = raw.decode("utf-8", errors="replace")
                         if LINEAR_FIND_RE.search(txt):
-                            emit(
-                                "rust-quad-linear-find-in-loop",
-                                "high",
-                                90,
-                                node,
-                                cur_fn,
-                                f"O(N*M) linear `.iter().find/position(...)` scan inside nested loop (depth {loop_depth})",
-                                "Pre-index the searched slice into a `HashMap` / `BTreeMap` once before the loop for O(1) lookup.",
+                            # Skip scanning a disjoint child slice owned by an enclosing `for` loop variable
+                            # (e.g. `relative.simple.iter().position(...)`, `complex.parts.iter().position(...)`)
+                            # or a tiny `&'static [...]` lookup slice returned from a helper.
+                            recv_root = txt.split(".", 1)[0].strip().lstrip("&*")
+                            is_loop_owned_child = False
+                            if "." in txt.split(".iter", 1)[0]:
+                                p_lp = node.parent
+                                while p_lp is not None:
+                                    if p_lp.type == "for_expression":
+                                        pat = p_lp.child_by_field_name("pattern")
+                                        if pat is not None and re.search(
+                                            rf"\b{re.escape(recv_root)}\b",
+                                            _node_text(pat, source),
+                                        ):
+                                            is_loop_owned_child = True
+                                            break
+                                    p_lp = p_lp.parent
+                            is_static_slice_lookup = bool(
+                                re.search(
+                                    rf"let\s+{re.escape(recv_root)}\s*=\s*([A-Za-z_]\w*)\s*\(",
+                                    source.decode("utf-8", errors="replace"),
+                                )
+                                and re.search(
+                                    r"->\s*&'static\s*\[",
+                                    source.decode("utf-8", errors="replace"),
+                                )
                             )
+                            if not is_loop_owned_child and not is_static_slice_lookup:
+                                emit(
+                                    "rust-quad-linear-find-in-loop",
+                                    "high",
+                                    90,
+                                    node,
+                                    cur_fn,
+                                    f"O(N*M) linear `.iter().find/position(...)` scan inside nested loop (depth {loop_depth})",
+                                    "Pre-index the searched slice into a `HashMap` / `BTreeMap` once before the loop for O(1) lookup.",
+                                )
 
                     if loop_depth >= 2 and (b".exact_bounds()" in raw or b".bounds()" in raw):
                         fn_part = node.child_by_field_name("function")

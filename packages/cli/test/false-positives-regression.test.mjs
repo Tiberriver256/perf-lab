@@ -3853,3 +3853,84 @@ export class Gen {
     },
   );
 });
+
+test("Blind Wave 20 FPs (Webpack, Angular, tldraw): alphabet string indexOf, getAttribute string indexOf, Box.includes geometry bounds, 2D table .some indexing, route-page primary Editor, read-modify-write JSON.stringify(JSON.parse(body))", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-20-repro",
+        private: true,
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/webpack-w20.js": `
+const ENCODE_TABLE = Object.freeze({ 62: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" });
+export function decodeBase(data, base) {
+  const alphabet = ENCODE_TABLE[base];
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) {
+    const digit = alphabet.indexOf(data[i]);
+    if (digit === -1) throw new Error("bad");
+    sum += digit;
+  }
+  return sum;
+}
+`,
+      "src/angular-w20.ts": `
+export function setJSAction(el: Element, eventTypes: string[]) {
+  const existingAttr = el.getAttribute("jsaction");
+  return eventTypes.reduce((prev, curr) => {
+    return (existingAttr?.indexOf(curr) ?? -1) === -1 ? prev + curr + ":;" : prev;
+  }, "");
+}
+`,
+      "src/pages/file.tsx": `
+import { TlaEditor } from "../components/TlaEditor";
+export function FilePage({ app }: { app: unknown }) {
+  return <div>{app && <TlaEditor />}</div>;
+}
+`,
+      "src/tldraw-w20.ts": `
+export function snapVisible(editor: any, ids: string[]) {
+  const renderingBounds = editor.getViewportPageBounds();
+  for (const id of ids) {
+    const pageBounds = editor.getShapePageBounds(id);
+    if (!(pageBounds && renderingBounds.includes(pageBounds))) continue;
+  }
+}
+export function validateRuns(runs: { results: Record<string, number[]> }[]) {
+  const names = Object.keys(runs[0]?.results ?? {});
+  for (const run of runs) {
+    if (names.some((name) => {
+      const trials = run.results[name];
+      return !Array.isArray(trials) || !trials.every((n) => Number.isFinite(n));
+    })) return false;
+  }
+  return true;
+}
+export async function mergeHistory(body: string, transform: (x: any) => Promise<any>) {
+  body = JSON.stringify(await transform(JSON.parse(body)));
+  return body;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["quadratic-scans", "ui-mount-motion", "boundary-clone"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 20 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

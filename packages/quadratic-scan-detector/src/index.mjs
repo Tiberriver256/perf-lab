@@ -289,7 +289,12 @@ function collectLocalConstTables(sf) {
           if (inspectConstTableInitializer(init, smallConstArrays, smallTableProps)) {
             smallConstTables.add(name);
           }
-        } else if (isStringLiteralLike(init)) {
+        } else if (
+          isStringLiteralLike(init) ||
+          (ts.isCallExpression(init) &&
+            ts.isPropertyAccessExpression(init.expression) &&
+            init.expression.name.text === "getAttribute")
+        ) {
           stringVars.add(name);
         }
       }
@@ -652,10 +657,10 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             /^[A-Z][A-Z0-9_]+$/.test(recvText) || recvText.endsWith(".options");
           const isStringNamed =
             !CALLBACK_SCAN_METHODS.has(methodName) &&
-            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query)$/i.test(
+            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query|Bounds|Rect|BBox|Viewport)$/i.test(
               recvText,
             ) ||
-              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName|bundle|characters|chars|flags|validFlags|modifiers|addModifiers|removeModifiers)$/i.test(
+              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName|bundle|characters|chars|flags|validFlags|modifiers|addModifiers|removeModifiers|alphabet)$/i.test(
                 recvText,
               ) ||
               ((methodName === "indexOf" || methodName === "lastIndexOf") &&
@@ -766,7 +771,8 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
               const usesNonMembershipPredicate =
                 /\.(?:endsWith|startsWith|test|match|has)\s*\(/.test(cbText) ||
                 /\bMath\.abs\s*\(/.test(cbText) ||
-                /^\(\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*\1\s*\(/.test(cbText.trim());
+                /^\(\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*\1\s*\(/.test(cbText.trim()) ||
+                (methodName === "some" && cbText.includes("[") && !/===|!==|==|!=/.test(cbText));
               // Skip scans inside a `return`/`throw` statement itself (only for real statement loops, NOT array callbacks like `.filter(u => { return arr.includes(u.id); })`)
               // OR a block that immediately breaks/returns (runs at most once per loop)
               const topLoopForExit = loopStack[loopStack.length - 1];

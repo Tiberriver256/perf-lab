@@ -105,7 +105,11 @@ def analyze_r2_rules(
             or fn_name.startswith("compare_")
             or fn_name.startswith("cmp_")
         )
-        if not is_comparator_fn and b"left" in braw and b"right" in braw:
+        is_audio_resampler_ctx = any(
+            tok in (fn_name + " " + btxt).lower()
+            for tok in ("resample", "sample", "interp", "fir", "sinc", "stereo", "phase", "audio", "pcm")
+        )
+        if not is_comparator_fn and is_audio_resampler_ctx and b"left" in braw and b"right" in braw:
             for m in DUP_STEREO_SAMPLE_RE.finditer(btxt):
                 callee, prefix, pos_var = m.group(1), m.group(2) or "", m.group(3)
                 if any(tok in callee.lower() for tok in ("name", "label", "cmp", "compare", "sort", "key")):

@@ -146,11 +146,15 @@ export function analyzeBoundaryClones(options) {
         node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
         ts.isIdentifier(node.left)
       ) {
+        // Walk RHS with the *previous* stringifiedVars so `body = JSON.stringify(transform(JSON.parse(body)))`
+        // does not mistake the old `body` for a JSON.stringify result.
+        visit(node.right, currentFn, nextInLoop, nextStringifiedVars);
         if (isJsonStringifyCall(node.right)) {
           nextStringifiedVars.add(node.left.text);
         } else {
           nextStringifiedVars.delete(node.left.text);
         }
+        return;
       }
 
       // 1. Double JSON roundtrip: ONLY when the direct first argument of JSON.parse(...)
