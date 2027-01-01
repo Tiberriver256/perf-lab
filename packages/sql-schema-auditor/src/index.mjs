@@ -181,6 +181,7 @@ function ensureTableSchema(schemaMap, tableName) {
       primaryKeys: new Set(),
       indexedLeadingCols: new Set(),
       allIndexedCols: new Set(),
+      indexes: [],
     });
   }
   return schemaMap.get(key);
@@ -291,6 +292,7 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
     if (cols.length > 0) {
       tableSchema.indexedLeadingCols.add(cols[0]);
       for (const c of cols) tableSchema.allIndexedCols.add(c);
+      tableSchema.indexes.push(cols);
     }
     // Recognize partial index predicates (`CREATE INDEX ... ON tbl (col) WHERE fired = 0`)
     const afterIdx = cleaned.slice(balanced.endIdx + 1, balanced.endIdx + 160);
@@ -521,6 +523,65 @@ function auditSqlQuery(sqlText, relFile, line, fnName, schemaMap, findings, fnSe
     }
 
     if (branchPredicates.length === 0) continue;
+
+    // Rule: sql-leading-range-blocks-second-range
+    // When a WHERE branch filters by equality col(s) plus TWO range predicates on distinct
+    // columns (`colA < ? AND colB >= ?`), a B-tree index `(eqCols..., colA, colB)` cannot
+    // bound `colB` after the leading range on `colA`. Flag if an index has `colA` before `colB`
+    // and no index puts `colB` ahead of `colA`.
+    const eqCols = new Set(branchPredicates.map((p) => p.colName));
+    const rangeCols = [];
+    for (const term of andTerms) {
+      const trimmed = term.replace(/^\(\s*|\s*\)$/g, "").trim();
+      const rangeMatch = trimmed.match(
+        /^(?:[`"[]?([a-zA-Z_][\w$]*)[`"\]]?\.)?[`"[]?([a-zA-Z_][\w$]*)[`"\]]?\s*(<=|>=|<|>)/,
+      );
+      if (!rangeMatch) continue;
+      const aliasName = rangeMatch[1] ? rangeMatch[1].toLowerCase() : null;
+      const colName = cleanIdent(rangeMatch[2]);
+      if (!colName || SQL_KEYWORDS.has(colName)) continue;
+      const tableName = aliasName ? aliases.get(aliasName) : primaryTable;
+      if (!tableName || !schemaMap.has(tableName)) continue;
+      rangeCols.push({ tableName, colName, op: rangeMatch[3] });
+    }
+    if (rangeCols.length >= 2) {
+      const byTable = new Map();
+      for (const rc of rangeCols) {
+        if (!byTable.has(rc.tableName)) byTable.set(rc.tableName, new Set());
+        byTable.get(rc.tableName).add(rc.colName);
+      }
+      for (const [tbl, colSet] of byTable) {
+        if (colSet.size < 2) continue;
+        const tsSchema = schemaMap.get(tbl);
+        const colsArr = [...colSet];
+        const colA = colsArr[0];
+        const colB = colsArr[1];
+        const indexes = tsSchema.indexes ?? [];
+        const hasIndexAB = indexes.some((idxCols) => {
+          const iA = idxCols.indexOf(colA);
+          const iB = idxCols.indexOf(colB);
+          return iA >= 0 && iB > iA;
+        });
+        const hasIndexBA = indexes.some((idxCols) => {
+          const iB = idxCols.indexOf(colB);
+          if (iB < 0) return false;
+          const iA = idxCols.indexOf(colA);
+          const prefixAllEq = idxCols.slice(0, iB).every((c) => eqCols.has(c));
+          return prefixAllEq && (iA === -1 || iB < iA);
+        });
+        if (hasIndexAB && !hasIndexBA) {
+          findings.push({
+            rule: "sql-leading-range-blocks-second-range",
+            severity: "high",
+            score: 88,
+            file: relFile,
+            line,
+            fn: fnName,
+            message: `WHERE clause combines two range predicates (\`${colA}\` and \`${colB}\`) on \`${tbl}\`, but the index places \`${colA}\` before \`${colB}\` so SQLite cannot bound \`${colB}\` and scans all historical rows matching \`${colA}\`; add an index leading with \`${colB}\` after equality columns.`,
+          });
+        }
+      }
+    }
 
     // If any AND predicate in this OR branch uses a PK or leading index column, the branch can use an index
     const branchHasIndexedFilter = branchPredicates.some((p) => p.isIndexed);

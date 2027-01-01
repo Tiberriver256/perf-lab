@@ -23911,6 +23911,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         let hasUnguardedDomOrSetState = false;
         let hasUnguardedRefCall = false;
         if (ts.isFunctionLike(cb) && cb.body) {
+          const callGraph = getFileCallGraph(sf);
           const walkCb = (n) => {
             if (hasUnguardedDomOrSetState || hasUnguardedRefCall || !n) return;
             if (n !== cb && ts.isFunctionLike(n)) return;
@@ -23918,7 +23919,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               const callee = n.expression;
               if (ts.isPropertyAccessExpression(callee)) {
                 const prop = callee.name.text;
-                if (prop === "getBoundingClientRect" || prop === "getComputedStyle") {
+                if (
+                  prop === "getBoundingClientRect" ||
+                  prop === "getComputedStyle" ||
+                  prop === "querySelectorAll" ||
+                  prop === "querySelector"
+                ) {
                   hasUnguardedDomOrSetState = true;
                   return;
                 }
@@ -23949,6 +23955,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                   hasUnguardedDomOrSetState = true;
                   return;
                 }
+              } else if (
+                ts.isIdentifier(callee) &&
+                (callGraph.doesCalleeInvokeMethod(callee.text, "querySelectorAll") ||
+                  callGraph.doesCalleeInvokeMethod(callee.text, "getBoundingClientRect") ||
+                  callGraph.doesCalleeInvokeMethod(callee.text, "getComputedStyle"))
+              ) {
+                hasUnguardedDomOrSetState = true;
+                return;
               }
             }
             ts.forEachChild(n, walkCb);
@@ -30763,7 +30777,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags `new MutationObserver(cb)` observing `{ subtree: true, childList: true }`
   // where `cb` runs `el.querySelector(...)` over the entire observed subtree.
   // -------------------------------------------------------------------------
-  if (sourceText.includes("MutationObserver") && sourceText.includes(".querySelector(")) {
+  if (
+    sourceText.includes("MutationObserver") &&
+    (sourceText.includes(".querySelector(") || sourceText.includes(".querySelectorAll("))
+  ) {
+    const moCallGraph = getFileCallGraph(sf);
     const scanSubtreeMoQuerySelector = (node) => {
       if (
         ts.isCallExpression(node) &&
@@ -30776,8 +30794,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         let cur = node.parent;
         while (cur && !ts.isBlock(cur) && !ts.isSourceFile(cur)) cur = cur.parent;
         const scopeText = cur ? cur.getText(sf) : "";
+        const callsQuerySelector =
+          scopeText.includes(".querySelector(") ||
+          scopeText.includes(".querySelectorAll(") ||
+          (cur &&
+            (moCallGraph.doesSubtreeInvokeMethod(cur, "querySelector") ||
+              moCallGraph.doesSubtreeInvokeMethod(cur, "querySelectorAll")));
         if (
-          scopeText.includes(".querySelector(") &&
+          callsQuerySelector &&
           !scopeText.includes("records") &&
           !scopeText.includes("mutations")
         ) {
@@ -30785,8 +30809,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             "queryselector-in-subtree-mutation-observer",
             "high",
             node,
-            "`MutationObserver({ subtree: true, childList: true })` runs a full-subtree `.querySelector(...)` walk on every DOM mutation without inspecting mutation records.",
-            "Track presence via a React context counter on mount/unmount (O(0) per mutation) instead of re-querying the entire subtree.",
+            "`MutationObserver({ subtree: true, childList: true })` runs a full-subtree `.querySelector(...)` / `.querySelectorAll(...)` walk on every DOM mutation without inspecting mutation records.",
+            "Track presence via a React context counter on mount/unmount or pure CSS `:has(...)` instead of re-querying the entire subtree.",
           );
         }
       }
@@ -30830,6 +30854,169 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ts.forEachChild(node, scanToggleAttrLayoutRead);
     };
     scanToggleAttrLayoutRead(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 410: use-sync-external-store-sync-storage-snapshot
+  // Flags `useSyncExternalStore(sub, getSnapshot)` when `getSnapshot` synchronously
+  // reads `localStorage.getItem` / `sessionStorage.getItem` (directly or via same-file helper).
+  // -------------------------------------------------------------------------
+  if (
+    sourceText.includes("useSyncExternalStore(") &&
+    (sourceText.includes("localStorage") || sourceText.includes("sessionStorage")) &&
+    sourceText.includes(".getItem(")
+  ) {
+    const storageGraph = getFileCallGraph(sf);
+    const scanSyncStoreStorage = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "useSyncExternalStore" &&
+        node.arguments.length >= 2
+      ) {
+        const snapArg = node.arguments[1];
+        const hitsGetItem =
+          (ts.isIdentifier(snapArg) &&
+            storageGraph.doesCalleeInvokeMethod(snapArg.text, "getItem")) ||
+          storageGraph.doesSubtreeInvokeMethod(snapArg, "getItem") ||
+          (ts.isFunctionLike(snapArg) &&
+            snapArg.body &&
+            storageGraph.doesSubtreeInvokeMethod(snapArg.body, "getItem"));
+        if (hitsGetItem) {
+          push(
+            "use-sync-external-store-sync-storage-snapshot",
+            "high",
+            node,
+            "`useSyncExternalStore` `getSnapshot` synchronously reads `localStorage`/`sessionStorage.getItem(...)` on every render/store check, blocking the main thread on disk-backed WebStorage.",
+            "Serve snapshots from an in-memory `Map` cache updated on writes and invalidated by the `window` `storage` event instead of calling `getItem()` in `getSnapshot`.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanSyncStoreStorage);
+    };
+    scanSyncStoreStorage(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 411: rpc-wrapper-uncached-fanout
+  // Flags an async function that awaits `*.list(...)` and then fans out
+  // `Promise.all(listed.map(...))` calling a service/RPC method with no cache check.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("Promise.all(") && sourceText.includes(".list(")) {
+    const scanRpcFanout = (node) => {
+      if (
+        ts.isFunctionLike(node) &&
+        node.body &&
+        ts.isBlock(node.body) &&
+        node.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+      ) {
+        const listVars = new Set();
+        let hasCacheGet = false;
+        let fanoutCall = null;
+        const walkFn = (n) => {
+          if (!n || (n !== node && ts.isFunctionLike(n))) return;
+          if (
+            ts.isVariableDeclaration(n) &&
+            ts.isIdentifier(n.name) &&
+            n.initializer &&
+            ts.isAwaitExpression(n.initializer) &&
+            ts.isCallExpression(n.initializer.expression) &&
+            ts.isPropertyAccessExpression(n.initializer.expression.expression) &&
+            n.initializer.expression.expression.name.text === "list"
+          ) {
+            listVars.add(n.name.text);
+          }
+          if (
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            n.expression.name.text === "get" &&
+            ts.isIdentifier(n.expression.expression) &&
+            /cache/i.test(n.expression.expression.text)
+          ) {
+            hasCacheGet = true;
+          }
+          if (
+            !fanoutCall &&
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            ts.isIdentifier(n.expression.expression) &&
+            n.expression.expression.text === "Promise" &&
+            n.expression.name.text === "all" &&
+            n.arguments.length === 1 &&
+            ts.isCallExpression(n.arguments[0]) &&
+            ts.isPropertyAccessExpression(n.arguments[0].expression) &&
+            n.arguments[0].expression.name.text === "map" &&
+            ts.isIdentifier(n.arguments[0].expression.expression) &&
+            listVars.has(n.arguments[0].expression.expression.text)
+          ) {
+            fanoutCall = n;
+          }
+          ts.forEachChild(n, walkFn);
+        };
+        walkFn(node.body);
+        if (fanoutCall && !hasCacheGet) {
+          push(
+            "rpc-wrapper-uncached-fanout",
+            "high",
+            fanoutCall,
+            "`Promise.all(<listed>.map(...))` fans out O(N) uncached RPC/service calls after `await *.list(...)` on every invocation.",
+            "Cache the resolved fan-out result with a short TTL/invalidation hook, or add a single batched RPC/query endpoint.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanRpcFanout);
+    };
+    scanRpcFanout(sf);
+  }
+
+  // -------------------------------------------------------------------------
+  // Rule 412: broad-status-query-js-filter
+  // Flags `list*(..., { statuses: [...4+ including idle/error] }).filter(...)`
+  // that loads all historical idle/error rows from DB only to discard them in JS.
+  // -------------------------------------------------------------------------
+  if (sourceText.includes("statuses:") && sourceText.includes(".filter(")) {
+    const scanBroadStatusFilter = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "filter" &&
+        ts.isCallExpression(node.expression.expression)
+      ) {
+        const innerCall = node.expression.expression;
+        let hasBroadIdleStatuses = false;
+        for (const arg of innerCall.arguments) {
+          if (ts.isObjectLiteralExpression(arg)) {
+            for (const p of arg.properties) {
+              if (
+                ts.isPropertyAssignment(p) &&
+                ts.isIdentifier(p.name) &&
+                p.name.text === "statuses" &&
+                ts.isArrayLiteralExpression(p.initializer) &&
+                p.initializer.elements.length >= 4
+              ) {
+                const lits = p.initializer.elements
+                  .filter((e) => ts.isStringLiteral(e))
+                  .map((e) => e.text);
+                if (lits.includes("idle") || lits.includes("error")) {
+                  hasBroadIdleStatuses = true;
+                }
+              }
+            }
+          }
+        }
+        if (hasBroadIdleStatuses) {
+          push(
+            "broad-status-query-js-filter",
+            "high",
+            node,
+            "Querying all `idle`/`error` rows via `{ statuses: [...] }` and immediately `.filter(...)`-ing in JS loads thousands of historical rows only to discard them.",
+            "Split into targeted DB queries (active/in-flight statuses + primary-key `IN (...)` lookup for specific IDs) so SQLite never scans historical idle rows.",
+          );
+        }
+      }
+      ts.forEachChild(node, scanBroadStatusFilter);
+    };
+    scanBroadStatusFilter(sf);
   }
 
   return findings;
@@ -31000,6 +31187,7 @@ function analyzeCssFile(sourceText, relPath, repoKeyframesProps = null) {
       });
     }
   }
+
   return findings;
 }
 
