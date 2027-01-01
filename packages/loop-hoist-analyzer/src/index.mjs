@@ -870,16 +870,34 @@ function checkInvariantCallExpr(
   // (hoisting would share a single mutable container across all iterations).
   if (MUTABLE_ALLOC_BUILTINS.has(info.full) && isResultEscaping(callExpr)) return;
 
-  // Never hoist Object.keys/values/entries when the loop awaits a method call on the same object
-  // (e.g. `await lazy[key].load()` mutating `lazy` between iterations).
+  // Never hoist Object.keys/values/entries when the loop contains an `await` suspension point
+  // AND accesses/indexes into the same object (e.g. `const r = _def.lazy[key]; await r.load()`
+  // mutating `_def.lazy` between iterations).
   if (
     (info.full === "Object.keys" ||
       info.full === "Object.values" ||
       info.full === "Object.entries") &&
     callExpr.arguments.length >= 1
   ) {
+    const argText = callExpr.arguments[0].getText(sf);
     const argRoot = getRootIdentifier(callExpr.arguments[0]);
-    if (argRoot && new RegExp(`\\bawait\\s+[^;\\n]*\\b${argRoot}\\b`).test(loopNode.getText(sf))) {
+    const loopText = loopNode.getText(sf);
+    let hasAwaitInLoop = false;
+    const scanAwait = (n) => {
+      if (hasAwaitInLoop || !n) return;
+      if (n !== loopNode && ts.isFunctionLike(n)) return;
+      if (ts.isAwaitExpression(n)) {
+        hasAwaitInLoop = true;
+        return;
+      }
+      ts.forEachChild(n, scanAwait);
+    };
+    scanAwait(loopNode);
+    if (
+      hasAwaitInLoop &&
+      (loopText.includes(`${argText}[`) ||
+        (argRoot && new RegExp(`\\bawait\\s+[^;\\n]*\\b${argRoot}\\b`).test(loopText)))
+    ) {
       return;
     }
   }

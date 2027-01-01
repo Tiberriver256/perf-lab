@@ -841,18 +841,37 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               lp = lp.parent;
             }
           }
-          // Skip geometry intersection helpers returning <= 4 points (`int = intersectLineSegmentCircle(...)`)
+          // Skip geometry intersection helpers returning <= 4 points (`int = intersectLineSegmentCircle(...)`),
+          // AST/code-snippet parser helpers called with a single string/template literal (`exported(\`...\`)`),
+          // and TypeScript `checker.getTypeArguments(...)` calls (tiny fixed generic parameter lists).
           const geomArgName = ts.isIdentifier(arg.expression) ? arg.expression.text : null;
           const isSmallGeometryIntersection =
             geomArgName !== null &&
             new RegExp(`\\b${geomArgName}\\s*=\\s*intersect[A-Z]\\w*\\s*\\(`).test(sourceText);
-          if (!isTerminalExitOrTinyLoop && !isSmallGeometryIntersection) {
+          const isLiteralSnippetCall =
+            ts.isCallExpression(arg.expression) &&
+            arg.expression.arguments.length === 1 &&
+            (ts.isStringLiteral(arg.expression.arguments[0]) ||
+              ts.isNoSubstitutionTemplateLiteral(arg.expression.arguments[0]) ||
+              ts.isTemplateExpression(arg.expression.arguments[0]));
+          const isTypeArgsCall =
+            ts.isCallExpression(arg.expression) &&
+            ts.isPropertyAccessExpression(arg.expression.expression) &&
+            arg.expression.expression.name.text === "getTypeArguments";
+          if (
+            !isTerminalExitOrTinyLoop &&
+            !isSmallGeometryIntersection &&
+            !isLiteralSnippetCall &&
+            !isTypeArgsCall
+          ) {
+            const rawArg = arg.expression.getText(sf).replace(/\s+/g, " ");
+            const argSnippet = rawArg.length > 60 ? `${rawArg.slice(0, 57)}...` : rawArg;
             push(
               "spread-push-in-loop",
               "medium",
               node,
-              `\`${node.expression.getText(sf)}(...${arg.expression.getText(sf)})\` inside a loop risks V8 call-stack overflow (>65k items) and copies all elements onto the JS argument stack.`,
-              `Append with a \`for (const item of ${arg.expression.getText(sf)}) target.push(item);\` loop instead of argument spreading.`,
+              `\`${node.expression.getText(sf)}(...${argSnippet})\` inside a loop risks V8 call-stack overflow (>65k items) and copies all elements onto the JS argument stack.`,
+              `Append with a \`for (const item of ${argSnippet}) target.push(item);\` loop instead of argument spreading.`,
             );
           }
         }
@@ -20778,7 +20797,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // blocking the event loop and serializing concurrent `Promise.all` boot work.
   // -------------------------------------------------------------------------
   const isStandaloneCliScript =
-    sourceText.startsWith("#!") && !/\bPromise\.all(?:Settled)?\s*\(/.test(sourceText);
+    (sourceText.startsWith("#!") || /(?:^|\/)scripts\//.test(relPath)) &&
+    !/\bPromise\.all(?:Settled)?\s*\(/.test(sourceText);
   if (
     !isStandaloneCliScript &&
     /\b(?:spawnSync|execSync|execFileSync)\s*\(/.test(sourceText) &&

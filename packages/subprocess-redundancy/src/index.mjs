@@ -15,6 +15,7 @@ export const DEFAULT_IGNORE_DIRS = new Set([
   "__pycache__",
   "test",
   "tests",
+  "scripts",
   "bench",
   "evals",
   "vendor",
@@ -717,18 +718,26 @@ function scanCodeFile(file, relFile, text, findings) {
       // Run Rule 2 on each function body
       analyzeFnDuplicatePathOps(node, fnName, relFile, sf, findings);
     } else {
-      const isLoop =
+      const isStmtLoop =
         ts.isForStatement(node) ||
         ts.isForOfStatement(node) ||
         ts.isForInStatement(node) ||
         ts.isWhileStatement(node) ||
-        ts.isDoStatement(node) ||
-        (ts.isCallExpression(node) &&
-          ts.isPropertyAccessExpression(node.expression) &&
-          ITERATOR_METHODS.has(node.expression.name.text));
+        ts.isDoStatement(node);
 
-      if (isLoop) {
+      if (isStmtLoop) {
         nextCtx = { ...ctx, loopDepth: ctx.loopDepth + 1 };
+      } else if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ITERATOR_METHODS.has(node.expression.name.text)
+      ) {
+        // Only the callback arguments run inside the iterator loop — NOT the receiver expression
+        // (e.g. `execFileSync('git', ['ls-files']).split('\n').filter(...)` runs execFileSync once at outer depth).
+        walk(node.expression, ctx);
+        const cbCtx = { ...ctx, loopDepth: ctx.loopDepth + 1 };
+        for (const arg of node.arguments) walk(arg, cbCtx);
+        return;
       }
     }
 

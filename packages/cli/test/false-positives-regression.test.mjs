@@ -4125,3 +4125,75 @@ export const maxX = Math.max(...DRAW_POINTS.map((p) => p.x));
     },
   );
 });
+
+test("Blind Wave 23 FPs (tRPC): Object.keys in loop with await mutation, scripts/ git metadata subprocess, single-template exported(...) spread push, checker.getTypeArguments spread push", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-23-repro",
+        private: true,
+      }),
+      "packages/upgrade/scripts/tryExamples.ts": `
+import { execFileSync } from "node:child_process";
+export async function tryExample(dir: string) {
+  if (execFileSync("git", ["status", "--porcelain", "."], { cwd: dir, encoding: "utf8" })) {
+    return;
+  }
+  const files = execFileSync("git", ["ls-files", "*.ts"], { cwd: dir, encoding: "utf8" })
+    .trim()
+    .split("\\n")
+    .filter(Boolean);
+  return files;
+}
+`,
+      "src/trpc-w23.ts": `
+export async function resolveLazy(_def: { lazy: Record<string, { load: () => Promise<void> }>; procedures: Record<string, unknown> }, path: string) {
+  let procedure = _def.procedures[path];
+  while (!procedure) {
+    const key = Object.keys(_def.lazy).find((k) => path === k || path.startsWith(k + "."));
+    if (!key) return null;
+    const lazyRouter = _def.lazy[key]!;
+    await lazyRouter.load();
+    procedure = _def.procedures[path];
+  }
+  return procedure;
+}
+export function transformStatements(items: string[], exported: (code: string) => unknown[]) {
+  const statements: unknown[] = [];
+  for (const name of items) {
+    statements.push(...exported(\`export const \${name} = 1;\`));
+  }
+  return statements;
+}
+export function unwrapPromises(stack: unknown[], checker: { getTypeArguments: (t: unknown) => unknown[] }) {
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current) {
+      stack.push(...checker.getTypeArguments(current));
+    }
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        include: ["src", "packages"],
+        only: ["loop-hoist", "subprocess-redundancy", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 23 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
