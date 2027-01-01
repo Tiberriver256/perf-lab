@@ -51,6 +51,8 @@ function extractRegexesFromFile(filePath, rootDir) {
       const pattern = m[1];
       const flags = m[2];
       if (!/[+*?{]/.test(pattern)) continue;
+      // Skip trivial whitespace-delimiter split on browser-serialized CSS style properties (`style.transitionProperty.split(/\s*,\s*/)`)
+      if (/^\\s\*[,;:]\\s\*$/.test(pattern) && /\bstyle\.\w+\.split\s*\(/.test(line)) continue;
       const quantCount = (pattern.match(/[+*]|\{\d+,/g) ?? []).length;
       if (quantCount < 2 && !(quantCount >= 1 && pattern.includes("|"))) continue;
       const key = `${pattern}/${flags}`;

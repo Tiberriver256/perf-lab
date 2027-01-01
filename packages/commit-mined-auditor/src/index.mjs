@@ -18770,6 +18770,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 continue;
               }
             }
+            // Skip fixed-bucket histogram spreads (`Math.max(1, ...histogram.bins)`)
+            if (
+              ts.isPropertyAccessExpression(inner) &&
+              /^(?:bins|buckets)$/.test(inner.name.text) &&
+              /histogram/i.test(inner.expression.getText(sf))
+            ) {
+              continue;
+            }
             // Skip fixed-size TypedArrays initialized with a small numeric literal or small const (`const MAX_WAVES = 8; new Float32Array(MAX_WAVES)`)
             if (ts.isIdentifier(inner)) {
               const escId = inner.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

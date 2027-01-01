@@ -187,6 +187,20 @@ function isBooleanGatedJsx(jsxNode, sf) {
         cur = parent;
         continue;
       }
+      // Skip DOM ref attachment guards (`pickerTriggerRef.current && <Popover />` or `cellElement && <Popover />` initialized from `*.current`)
+      if (/\.current\b/.test(leftText)) {
+        cur = parent;
+        continue;
+      }
+      if (ts.isIdentifier(parent.left)) {
+        const escLeft = parent.left.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (
+          new RegExp(`\\b(?:const|let|var)\\s+${escLeft}\\s*=[^;\\n]*\\.current\\b`).test(sf.text)
+        ) {
+          cur = parent;
+          continue;
+        }
+      }
       // Skip mutually-exclusive mode/enum discriminants (`editorMode !== EditorMode.Code && <VisualEditor />`)
       if (
         ts.isBinaryExpression(parent.left) &&
@@ -207,6 +221,12 @@ function isBooleanGatedJsx(jsxNode, sf) {
       ts.isConditionalExpression(parent) &&
       (parent.whenTrue === cur || parent.whenFalse === cur)
     ) {
+      // The falsy/else branch of a ternary (`cond ? <A /> : <B />`) renders by default on initial mount
+      // when `cond` starts falsy (`null`/`false`), so `React.lazy()` cannot defer it out of initial load.
+      if (parent.whenFalse === cur) {
+        cur = parent;
+        continue;
+      }
       if (RESPONSIVE_GATE_RE.test(parent.condition.getText(sf))) {
         cur = parent;
         continue;
@@ -572,7 +592,17 @@ function scanCodeFile(file, relFile, text, findings) {
         const entry = modalImports.get(node.tagName.text);
         if (entry) {
           const jsxNode = ts.isJsxOpeningElement(node) ? node.parent : node;
-          if (isBooleanGatedJsx(jsxNode, sf)) {
+          // Skip render-prop trigger wrappers (`<SeriesColorPicker>{({ ref, showColorPicker }) => <SeriesIcon />}</SeriesColorPicker>`)
+          // because their children function renders the visible trigger on initial mount.
+          const isRenderPropTrigger =
+            ts.isJsxElement(jsxNode) &&
+            jsxNode.children.some(
+              (ch) =>
+                ts.isJsxExpression(ch) &&
+                Boolean(ch.expression) &&
+                ts.isFunctionLike(ch.expression),
+            );
+          if (!isRenderPropTrigger && isBooleanGatedJsx(jsxNode, sf)) {
             entry.gatedUsages.push({ line: getLine(sf, node), fn: getEnclosingFnName(node, sf) });
           } else {
             entry.ungatedUsages.push({ line: getLine(sf, node) });

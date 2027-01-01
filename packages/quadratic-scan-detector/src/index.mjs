@@ -405,7 +405,7 @@ function collectLocalConstTables(sf) {
           smallConstTables.has(init.expression.text)
         ) {
           smallConstArrays.add(name);
-        } else if (isConst && ts.isObjectLiteralExpression(init)) {
+        } else if (ts.isObjectLiteralExpression(init) && (isConst || isNeverGrownVar(name))) {
           if (
             init.properties.length <= SMALL_ARRAY_LIMIT &&
             !init.properties.some((p) => ts.isSpreadAssignment(p))

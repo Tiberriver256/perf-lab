@@ -135,8 +135,13 @@ export function analyzeBoundaryClones(options) {
       const nextStringifiedVars =
         ts.isBlock(node) || ts.isFunctionLike(node) ? new Set(stringifiedVars) : stringifiedVars;
 
+      const isPlainJsonStringify = (expr) => {
+        const u = unwrapExpr(expr);
+        return isJsonStringifyCall(u) && (!u.arguments || u.arguments.length <= 1);
+      };
+
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-        if (isJsonStringifyCall(node.initializer)) {
+        if (isPlainJsonStringify(node.initializer)) {
           nextStringifiedVars.add(node.name.text);
         } else {
           nextStringifiedVars.delete(node.name.text);
@@ -149,7 +154,7 @@ export function analyzeBoundaryClones(options) {
         // Walk RHS with the *previous* stringifiedVars so `body = JSON.stringify(transform(JSON.parse(body)))`
         // does not mistake the old `body` for a JSON.stringify result.
         visit(node.right, currentFn, nextInLoop, nextStringifiedVars);
-        if (isJsonStringifyCall(node.right)) {
+        if (isPlainJsonStringify(node.right)) {
           nextStringifiedVars.add(node.left.text);
         } else {
           nextStringifiedVars.delete(node.left.text);

@@ -546,15 +546,18 @@ export function analyzeAsyncWaterfalls(options) {
                 /\b(?:prompt|provide|name\s+the|--[a-z])/i.test(t))
             );
           });
-          // Skip waterfalls where an earlier void ExpressionStatement (`await this.loadConfiguration(...)`)
-          // mutates state read by a subsequent `resolve*`/`init*`/`start*` call.
-          const hasVoidSetupExpr = eligible.some(
-            (info) =>
-              ts.isExpressionStatement(info.stmt) &&
-              /\b(?:load|init|setup|register|configure|prepare)\w*\s*\(/i.test(
-                info.stmt.getText(sf),
-              ),
-          );
+          // Skip waterfalls where an earlier void ExpressionStatement (`await this.loadConfiguration(...)`,
+          // mutating HTTP PATCH/POST/PUT/DELETE, or query `.cancel()`/`.invalidate()`) mutates or settles state
+          // before a subsequent read.
+          const hasVoidSetupExpr = eligible.some((info) => {
+            if (!ts.isExpressionStatement(info.stmt)) return false;
+            const stmtText = info.stmt.getText(sf);
+            return (
+              /\b(?:load|init|setup|register|configure|prepare)\w*\s*\(/i.test(stmtText) ||
+              /\bmethod\s*:\s*["'](?:POST|PUT|PATCH|DELETE)["']/i.test(stmtText) ||
+              /\.\s*(?:cancel|invalidate|reset|flush)\s*\(/i.test(stmtText)
+            );
+          });
           // Skip 2-statement waterfalls where EVERY await is a conditional ternary (`id ? await ... : null`),
           // since polymorphic entity lookups (`collectionId ? ... : null`, `documentId ? ... : null`) are
           // frequently mutually exclusive at runtime.

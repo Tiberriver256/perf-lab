@@ -5725,3 +5725,127 @@ model Account {
     },
   );
 });
+
+test("Blind Wave 33 FPs (adobe/react-spectrum, grafana/grafana, calcom/cal.com)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave33-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/react-spectrum-w33.tsx": `
+// 1. regex-redos on browser-serialized style.transitionProperty.split(/\\s*,\\s*/)
+export function getTransitionProps(element: HTMLElement) {
+  const style = window.getComputedStyle(element);
+  if (style.transitionProperty !== "none") {
+    return style.transitionProperty.split(/\\s*,\\s*/);
+  }
+  return [];
+}
+`,
+      "src/grafana-w33.tsx": `
+import React, { useRef } from "react";
+import { SeriesColorPicker } from "./SeriesColorPicker";
+import { Popover } from "./Popover";
+
+// 2. static-import-gated-modal on render-prop trigger wrapper & DOM ref guards
+export function LegendIcon({ seriesName, color, readonly }: any) {
+  const triggerRef = useRef<HTMLDivElement>(null);
+  const cellElement = triggerRef.current?.closest(".rdg-cell");
+  if (seriesName && color && !readonly) {
+    return (
+      <SeriesColorPicker color={color}>
+        {({ showColorPicker }: any) => (
+          <div ref={triggerRef} onClick={showColorPicker}>
+            {triggerRef.current && <Popover />}
+            {cellElement && <Popover />}
+          </div>
+        )}
+      </SeriesColorPicker>
+    );
+  }
+  return null;
+}
+
+// 3. math-minmax-spread-array on fixed-bucket histogram.bins
+export function getMaxBin(histogram: { bins: number[] }) {
+  return Math.max(1, ...histogram.bins);
+}
+
+// 4. nested-linear-scan on var-declared numberingSystems.hanidec[0].replace().split("")
+var numberingSystems = { hanidec: ["[0123456789]"] };
+var hanidecChars = numberingSystems.hanidec[0]!.replace(/[\\[\\]]/g, "").split("");
+export function parseDigits(str: string) {
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    out += hanidecChars.indexOf(str[i]!);
+  }
+  return out;
+}
+`,
+      "src/calcom-w33.tsx": `
+import React, { useState } from "react";
+import { OAuthClientCreateDialog } from "./OAuthClientCreateDialog";
+import { Editor } from "./Editor";
+
+// 5. double-json-roundtrip with custom replacer variable
+export function redactSensitiveData(data: unknown, createReplacer: () => (k: string, v: unknown) => unknown) {
+  const replacer = createReplacer();
+  const jsonString = JSON.stringify(data, replacer);
+  return JSON.parse(jsonString);
+}
+
+// 6. sequential-await-waterfall on HTTP PATCH followed by GET read-after-write
+export async function updateMeeting(fetchZoomApi: any, uid: string, body: string) {
+  await fetchZoomApi(\`meetings/\${uid}\`, { method: "PATCH", body });
+  return await fetchZoomApi(\`meetings/\${uid}\`);
+}
+
+// 7. sequential-await-waterfall on TanStack Query cancel() followed by getData()
+export async function onMutate(utils: any) {
+  await utils.viewer.me.get.cancel();
+  const previousValue = await utils.viewer.me.get.getData();
+  return previousValue;
+}
+
+// 8. static-import-gated-modal on ternary whenFalse (default initial mount) branch
+export function OAuthClientsView({ isPlatform }: { isPlatform: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [submitted, setSubmitted] = useState<string | null>(null);
+  return (
+    <div>
+      {submitted ? <div>{submitted}</div> : <OAuthClientCreateDialog open={open} onOpenChange={setOpen} />}
+      {isPlatform ? <textarea /> : <Editor />}
+    </div>
+  );
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "regex-redos",
+          "ui-mount-motion",
+          "boundary-clones",
+          "waterfalls",
+          "quadratic-scans",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 33 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
