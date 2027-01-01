@@ -4460,6 +4460,9 @@ function generateParamVariants(param, hint, { ioBoundary = null } = {}) {
 // 4. Generic Parametric Scaler
 // ---------------------------------------------------------------------------
 
+const NON_KEY_COUNT_FIELD_RE =
+  /(?:count|size|length|len|repeat|times|steps|iterations|samples|frames|limit|capacity|width|height|depth|span)$/i;
+
 function detectVaryingKeyField(arr, parentObj = null) {
   if (!Array.isArray(arr) || arr.length === 0) return null;
   const first = arr[0];
@@ -4472,7 +4475,10 @@ function detectVaryingKeyField(arr, parentObj = null) {
   // If a parent object has a scalar field matching a field on the element, that's the key!
   if (parentObj && typeof parentObj === "object") {
     for (const [k, v] of Object.entries(parentObj)) {
-      if ((typeof v === "string" || typeof v === "number") && k in first) {
+      if (
+        (typeof v === "string" || (typeof v === "number" && !NON_KEY_COUNT_FIELD_RE.test(k))) &&
+        k in first
+      ) {
         return k;
       }
     }
@@ -4483,7 +4489,8 @@ function detectVaryingKeyField(arr, parentObj = null) {
     for (const k of Object.keys(first)) {
       if (
         first[k] !== arr[1][k] &&
-        (typeof first[k] === "string" || typeof first[k] === "number")
+        (typeof first[k] === "string" ||
+          (typeof first[k] === "number" && !NON_KEY_COUNT_FIELD_RE.test(k)))
       ) {
         return k;
       }
@@ -4514,6 +4521,13 @@ function cloneElementWithIndex(
     return Promise.resolve(`r_${index}`);
   }
   if (Array.isArray(sample)) {
+    // For numeric 2-tuples `[start, end]` (e.g. frame/byte ranges), shift both endpoints
+    // together so the span `end - start` stays constant O(1) instead of growing as O(N^2).
+    if (sample.length === 2 && typeof sample[0] === "number" && typeof sample[1] === "number") {
+      const span = Math.abs(sample[1] - sample[0]) + 1;
+      const offset = index * span;
+      return [sample[0] + offset, sample[1] + offset];
+    }
     // Preserve index 0 of tuples (often a numeric or string discriminant tag like `[0, ...]`)
     return sample.map((el, elIdx) =>
       typeof el === "string"
@@ -4536,7 +4550,7 @@ function cloneElementWithIndex(
         clone[k] = preserveFirstKeyValue;
       } else if (typeof v === "string") {
         clone[k] = `r_${index}`;
-      } else if (typeof v === "number") {
+      } else if (typeof v === "number" && !NON_KEY_COUNT_FIELD_RE.test(k)) {
         clone[k] = index;
       }
     } else if (typeof v === "number" && /(seq|sequence|index|idx|At|Start|End)$/i.test(k)) {

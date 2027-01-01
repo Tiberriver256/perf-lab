@@ -23237,6 +23237,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // large SVGs 2-3x into giant UTF-16 strings and triggers Chromium tab OOM.
   // -------------------------------------------------------------------------
   if (sourceText.includes("data:image/svg+xml") && sourceText.includes("encodeURIComponent(")) {
+    const smallStaticSvgVars = new Set();
+    const collectStaticSvgs = (n) => {
+      if (
+        ts.isVariableDeclaration(n) &&
+        ts.isIdentifier(n.name) &&
+        n.initializer &&
+        (ts.isTemplateExpression(n.initializer) ||
+          ts.isNoSubstitutionTemplateLiteral(n.initializer) ||
+          ts.isStringLiteral(n.initializer))
+      ) {
+        const initText = n.initializer.getText(sf);
+        if (/<svg\b/i.test(initText) && !/<image\b|base64|data:image\/(?!svg)/i.test(initText)) {
+          smallStaticSvgVars.add(n.name.text);
+        }
+      }
+      ts.forEachChild(n, collectStaticSvgs);
+    };
+    collectStaticSvgs(sf);
+
     const scanSvgDataUri = (node) => {
       if (ts.isTemplateExpression(node)) {
         const text = node.getText(sf);
@@ -23244,13 +23263,43 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /data:image\/svg\+xml[^`]*\$\{\s*encodeURIComponent\s*\(/.test(text) &&
           !/url\s*\(\s*["']?\s*data:image\/svg\+xml/i.test(text)
         ) {
-          push(
-            "svg-data-uri-encodeuricomponent-on-image",
-            "high",
-            node,
-            "Building a `data:image/svg+xml` URL with `encodeURIComponent(svg)` expands large SVGs 2–3x into giant UTF-16 strings and can crash browser tabs with OOM.",
-            "Create a Blob URL via `URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }))` and revoke it after `img.onload`.",
-          );
+          let isSmallStaticSvg = false;
+          for (const span of node.templateSpans) {
+            if (
+              ts.isCallExpression(span.expression) &&
+              ts.isIdentifier(span.expression.expression) &&
+              span.expression.expression.text === "encodeURIComponent" &&
+              span.expression.arguments.length >= 1
+            ) {
+              const arg = span.expression.arguments[0];
+              const argText = arg.getText(sf);
+              if (
+                (ts.isTemplateExpression(arg) ||
+                  ts.isNoSubstitutionTemplateLiteral(arg) ||
+                  ts.isStringLiteral(arg)) &&
+                !/<image\b|base64|data:image\/(?!svg)/i.test(argText)
+              ) {
+                isSmallStaticSvg = true;
+              } else if (
+                ts.isIdentifier(arg) &&
+                (smallStaticSvgVars.has(arg.text) ||
+                  /(?:icon|flag|logo|badge|arrow|chevron|spinner|caret|checkmark|cursor|emoji|avatar)/i.test(
+                    arg.text,
+                  ))
+              ) {
+                isSmallStaticSvg = true;
+              }
+            }
+          }
+          if (!isSmallStaticSvg) {
+            push(
+              "svg-data-uri-encodeuricomponent-on-image",
+              "high",
+              node,
+              "Building a `data:image/svg+xml` URL with `encodeURIComponent(svg)` expands large SVGs 2–3x into giant UTF-16 strings and can crash browser tabs with OOM.",
+              "Create a Blob URL via `URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }))` and revoke it after `img.onload`.",
+            );
+          }
         }
       }
       ts.forEachChild(node, scanSvgDataUri);

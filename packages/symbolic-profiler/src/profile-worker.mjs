@@ -5,15 +5,34 @@ import { computeBottleneckRiskScore } from "./directory-scanner.mjs";
 import { profileTarget } from "./index.mjs";
 
 // Isolate each worker's cwd inside an empty temp dir so no target can ever mutate the host repo.
+let workerSandboxDir = null;
+function cleanupWorkerSandbox() {
+  if (!workerSandboxDir) return;
+  const dir = workerSandboxDir;
+  workerSandboxDir = null;
+  try {
+    process.chdir(os.tmpdir());
+  } catch {
+    // ignore chdir errors
+  }
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
+}
 try {
-  const workerSandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-worker-cwd-"));
+  workerSandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-lab-worker-cwd-"));
   process.chdir(workerSandboxDir);
-  process.once("exit", () => {
-    try {
-      fs.rmSync(workerSandboxDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup errors
-    }
+  process.once("exit", cleanupWorkerSandbox);
+  process.once("disconnect", cleanupWorkerSandbox);
+  process.once("SIGTERM", () => {
+    cleanupWorkerSandbox();
+    process.exit(0);
+  });
+  process.once("SIGINT", () => {
+    cleanupWorkerSandbox();
+    process.exit(0);
   });
 } catch {
   // ignore chdir errors

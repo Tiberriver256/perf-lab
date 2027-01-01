@@ -1744,12 +1744,16 @@ export async function runFullPerfLabScan(options) {
       .reduce((sum, h) => sum + Number(h?.pct ?? h?.selfPct ?? 0), 0);
     return internalPct >= 30;
   };
+  const isBoundedCurveMath = (r) =>
+    /\b(?:decasteljau|bezier|splitCurve)/i.test(String(r.exportName ?? "")) &&
+    (r.globalAlpha ?? 0) < 2.2;
   const actionableSymbolic = symResult.ranked.filter(
     (r) =>
       (r.isSuperlinear &&
         (r.globalR2 ?? 0) >= 0.94 &&
         (r.predictedCpuMs ?? 0) >= 1 &&
-        !isProxyOverheadDominated(r)) ||
+        !isProxyOverheadDominated(r) &&
+        !isBoundedCurveMath(r)) ||
       (r.isSerialWaterfall && r.isAsync !== false),
   );
 

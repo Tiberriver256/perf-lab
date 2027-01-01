@@ -164,7 +164,8 @@ def check_wave13_15_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
             kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
             for kw in node.keywords
         )
-        if not has_shell_true:
+        is_small_const_loop = v.max_loop_iterations is not None and v.max_loop_iterations <= 8
+        if not has_shell_true and not is_small_const_loop:
             v.add(
                 rule="py-subprocess-spawn-in-loop",
                 severity="high",

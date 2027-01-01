@@ -3150,3 +3150,86 @@ export function loadCatalog(catalogPath: string, useFastPath: boolean) {
     },
   );
 });
+
+test("Blind Wave 15 FPs (Svelte, Remotion): imported/local small const lookup tables, mutually exclusive heavy alloc branches, static/icon SVG data URIs", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-15-repro",
+        private: true,
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/a11y-constants.js": `
+export const a11y_recommended_interactive_handlers = ["click", "mousedown", "mouseup", "keydown", "keyup"];
+export const a11y_exceptions = {
+  button: ["separator"],
+  li: ["menuitem", "option", "tab"],
+};
+export const aria_roles = {
+  alert: { prohibited_props: ["aria-label", "aria-labelledby"] },
+};
+`,
+      "src/svelte-w15.js": `
+import { a11y_recommended_interactive_handlers, a11y_exceptions, aria_roles } from "./a11y-constants.js";
+const disallowed_children = {
+  p: { reset_by: ["dl"] },
+};
+export function checkA11y(handlers, nodeName, role, ancestors, props) {
+  const hasInteractive = [...handlers].some((h) => a11y_recommended_interactive_handlers.includes(h));
+  for (const r of props) {
+    if (a11y_exceptions[nodeName]?.includes(r)) return true;
+    const def = aria_roles[role];
+    if (def?.prohibited_props?.includes(r)) return false;
+  }
+  const disallowed = disallowed_children[nodeName];
+  if (disallowed?.reset_by) {
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+      if (disallowed.reset_by.includes(ancestors[i])) return null;
+    }
+  }
+  return hasInteractive;
+}
+export function checkRune(nodes, err) {
+  let i = 0;
+  while (i < nodes.length) {
+    const name = nodes[i++];
+    if (name === "$a") err({ name: "$a" });
+    else if (name === "$b") err({ name: "$b" });
+    else if (name === "$c") err({ name: "$c" });
+    else if (name === "$d") err({ name: "$d" });
+  }
+}
+`,
+      "src/remotion-w15.tsx": `
+export function PaperBox(w: number, h: number) {
+  const svg = \`<svg xmlns="http://www.w3.org/2000/svg" width="\${w}" height="\${h}"><rect width="\${w}" height="\${h}"/></svg>\`;
+  return \`data:image/svg+xml;charset=utf-8,\${encodeURIComponent(svg)}\`;
+}
+export const ARROW_SRC = \`data:image/svg+xml;charset=utf-8,\${encodeURIComponent(
+  \`<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L10 10"/></svg>\`,
+)}\`;
+export function FlagIcon({ countryFlag }: { countryFlag: string }) {
+  return <img src={\`data:image/svg+xml;charset=utf-8,\${encodeURIComponent(countryFlag)}\`} />;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["quadratic-scans", "v8-bytecode", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 15 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

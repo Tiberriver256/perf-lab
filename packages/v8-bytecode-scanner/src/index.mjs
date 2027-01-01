@@ -580,24 +580,62 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
 
     // Rule: bytecode-loop-heavy-alloc (>= 3 distinct alloc instructions in tight loop < 250 bytes)
     // Ignore allocations whose CFG paths all exit the loop (Return/Throw/break) without ever
-    // reaching the JumpLoop back-edge (they execute at most once per call, never per iteration).
+    // reaching the JumpLoop back-edge, and compute the max allocations reachable on any SINGLE
+    // acyclic path through the loop body so mutually exclusive `if/else if` error branches do not sum.
     const loopingHeavyAllocs = heavyAllocIndices.filter((allocIdx) =>
       canReachLoopBackEdge(allocIdx),
     );
     if (loop.size < 250 && loopingHeavyAllocs.length >= 3) {
-      const allocKinds = loopingHeavyAllocs.map((idx) => instructions[idx].mnemonic);
-      emit(
-        "bytecode-loop-heavy-alloc",
-        "medium",
-        loopingHeavyAllocs[0],
-        `${loopingHeavyAllocs.length} heap allocation instructions (${[...new Set(allocKinds)].join(", ")}) inside a tight ${loop.size}-byte V8 bytecode loop [${loop.start}..${loop.end}]`,
-        {
-          allocCount: loopingHeavyAllocs.length,
-          loopSize: loop.size,
-          loopStart: loop.start,
-          loopEnd: loop.end,
-        },
-      );
+      const allocSet = new Set(loopingHeavyAllocs);
+      const maxPathMemo = new Map();
+      const maxAllocsFrom = (curIdx, visiting = new Set()) => {
+        if (maxPathMemo.has(curIdx)) return maxPathMemo.get(curIdx);
+        if (visiting.has(curIdx)) return 0;
+        const inst = instructions[curIdx];
+        if (!inst || inst.byteOffset < loop.start || inst.byteOffset > loop.end) return 0;
+        const self = allocSet.has(curIdx) ? 1 : 0;
+        const nm = inst.mnemonic;
+        if (nm === "Return" || nm === "Throw" || nm === "ReThrow" || nm === "JumpLoop") {
+          maxPathMemo.set(curIdx, self);
+          return self;
+        }
+        visiting.add(curIdx);
+        let bestNext = 0;
+        if (nm.startsWith("Jump")) {
+          const atMatch = inst.operands.match(/@\s*(\d+)\)/);
+          if (atMatch) {
+            const targetIdx = offsetToIdx.get(Number(atMatch[1]));
+            if (targetIdx !== undefined && targetIdx > curIdx) {
+              bestNext = Math.max(bestNext, maxAllocsFrom(targetIdx, visiting));
+            }
+          }
+          if (nm !== "Jump" && nm !== "JumpConstant" && curIdx + 1 < instructions.length) {
+            bestNext = Math.max(bestNext, maxAllocsFrom(curIdx + 1, visiting));
+          }
+        } else if (curIdx + 1 < instructions.length) {
+          bestNext = maxAllocsFrom(curIdx + 1, visiting);
+        }
+        visiting.delete(curIdx);
+        const total = self + bestNext;
+        maxPathMemo.set(curIdx, total);
+        return total;
+      };
+      const maxPerIter = maxAllocsFrom(startIdx);
+      if (maxPerIter >= 3) {
+        const allocKinds = loopingHeavyAllocs.map((idx) => instructions[idx].mnemonic);
+        emit(
+          "bytecode-loop-heavy-alloc",
+          "medium",
+          loopingHeavyAllocs[0],
+          `${maxPerIter} heap allocation instructions (${[...new Set(allocKinds)].join(", ")}) inside a tight ${loop.size}-byte V8 bytecode loop [${loop.start}..${loop.end}]`,
+          {
+            allocCount: maxPerIter,
+            loopSize: loop.size,
+            loopStart: loop.start,
+            loopEnd: loop.end,
+          },
+        );
+      }
     }
   }
 }
@@ -886,15 +924,39 @@ export async function analyzeV8BytecodeAsync(options = {}) {
     minShard.bytes += item.code.length;
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "v8-bytecode-scanner-"));
+  const writeShardManifests = (baseDir) => {
+    const dir = fs.mkdtempSync(path.join(baseDir, "v8-bytecode-scanner-"));
+    try {
+      const paths = shards
+        .filter((s) => s.items.length > 0)
+        .map((s, idx) => {
+          const p = path.join(dir, `manifest-${idx}.json`);
+          fs.writeFileSync(p, JSON.stringify(s.items), "utf8");
+          return p;
+        });
+      return { tmpDir: dir, paths };
+    } catch (err) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw err;
+    }
+  };
+
+  let tmpDir;
+  let paths;
   try {
-    const paths = shards
-      .filter((s) => s.items.length > 0)
-      .map((s, idx) => {
-        const p = path.join(tmpDir, `manifest-${idx}.json`);
-        fs.writeFileSync(p, JSON.stringify(s.items), "utf8");
-        return p;
-      });
+    ({ tmpDir, paths } = writeShardManifests(os.tmpdir()));
+  } catch (err) {
+    const code = err?.code;
+    const errno = err?.errno;
+    const isQuotaOrSpace =
+      code === "EDQUOT" || code === "ENOSPC" || errno === -122 || errno === -28;
+    if (isQuotaOrSpace && os.tmpdir() !== "/var/tmp" && fs.existsSync("/var/tmp")) {
+      ({ tmpDir, paths } = writeShardManifests("/var/tmp"));
+    } else {
+      throw err;
+    }
+  }
+  try {
     const stdouts = await Promise.all(paths.map((p) => runWorkerShardAsync(p)));
     // Parse each shard stdout independently so Node bootstrap bytecode from shard N+1
     // can never bleed into shard N's last file.

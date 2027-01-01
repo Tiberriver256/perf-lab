@@ -211,8 +211,61 @@ function hasJsonParseAncestor(node, stopNode, sf) {
   return false;
 }
 
-function collectFileMetadata(sf) {
+function inspectConstTableInitializer(init, smallConstArrays, smallTableProps) {
+  let sawArray = false;
+  let hasLargeArray = false;
+  const localPropArrays = new Map(); // propName -> { sawSmall: bool, sawLarge: bool }
+
+  const recordProp = (propName, isSmall) => {
+    let entry = localPropArrays.get(propName);
+    if (!entry) {
+      entry = { sawSmall: false, sawLarge: false };
+      localPropArrays.set(propName, entry);
+    }
+    if (isSmall) entry.sawSmall = true;
+    else entry.sawLarge = true;
+  };
+
+  const scan = (n, currentProp) => {
+    const u = unwrapExpr(n);
+    if (ts.isArrayLiteralExpression(u)) {
+      sawArray = true;
+      const isSmall = u.elements.length <= SMALL_ARRAY_LIMIT;
+      if (!isSmall) hasLargeArray = true;
+      if (currentProp) recordProp(currentProp, isSmall);
+      return;
+    }
+    if (ts.isIdentifier(u) && smallConstArrays.has(u.text)) {
+      sawArray = true;
+      if (currentProp) recordProp(currentProp, true);
+      return;
+    }
+    if (ts.isObjectLiteralExpression(u)) {
+      for (const prop of u.properties) {
+        if (ts.isPropertyAssignment(prop)) {
+          const pName =
+            ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null;
+          scan(prop.initializer, pName);
+        } else if (ts.isSpreadAssignment(prop)) {
+          scan(prop.expression, currentProp);
+        }
+      }
+    }
+  };
+
+  scan(init, null);
+  for (const [pName, info] of localPropArrays) {
+    if (info.sawSmall && !info.sawLarge) {
+      smallTableProps.add(pName);
+    }
+  }
+  return sawArray && !hasLargeArray;
+}
+
+function collectLocalConstTables(sf) {
   const smallConstArrays = new Set();
+  const smallConstTables = new Set();
+  const smallTableProps = new Set();
   const stringVars = new Set();
 
   function visit(node) {
@@ -223,11 +276,18 @@ function collectFileMetadata(sf) {
       }
       if (node.initializer) {
         const init = unwrapExpr(node.initializer);
-        if (ts.isArrayLiteralExpression(init) && init.elements.length <= SMALL_ARRAY_LIMIT) {
-          // Only treat as small constant array if declared with const
-          const list = node.parent;
-          if (ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0) {
-            smallConstArrays.add(name);
+        const list = node.parent;
+        const isConst =
+          ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+        if (
+          isConst &&
+          ts.isArrayLiteralExpression(init) &&
+          init.elements.length <= SMALL_ARRAY_LIMIT
+        ) {
+          smallConstArrays.add(name);
+        } else if (isConst && ts.isObjectLiteralExpression(init)) {
+          if (inspectConstTableInitializer(init, smallConstArrays, smallTableProps)) {
+            smallConstTables.add(name);
           }
         } else if (isStringLiteralLike(init)) {
           stringVars.add(name);
@@ -242,11 +302,90 @@ function collectFileMetadata(sf) {
   }
 
   visit(sf);
-  return { smallConstArrays, stringVars };
+  return { smallConstArrays, smallConstTables, smallTableProps, stringVars };
 }
 
-function analyzeFile(relFile, sf, findings) {
-  const { smallConstArrays, stringVars } = collectFileMetadata(sf);
+function resolveRelativeImportPath(fromFile, specifier) {
+  if (!fromFile || !specifier.startsWith(".")) return null;
+  const base = path.resolve(path.dirname(fromFile), specifier);
+  const candidates = [
+    base,
+    base.replace(/\.js$/, ".ts"),
+    base.replace(/\.js$/, ".tsx"),
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.js`,
+    `${base}.mjs`,
+    path.join(base, "index.ts"),
+    path.join(base, "index.js"),
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+function collectFileMetadata(sf, filePath = null, importCache = null) {
+  const { smallConstArrays, smallConstTables, smallTableProps, stringVars } =
+    collectLocalConstTables(sf);
+
+  if (filePath && importCache) {
+    for (const stmt of sf.statements) {
+      if (
+        ts.isImportDeclaration(stmt) &&
+        ts.isStringLiteral(stmt.moduleSpecifier) &&
+        stmt.importClause
+      ) {
+        const spec = stmt.moduleSpecifier.text;
+        if (!spec.startsWith(".")) continue;
+        const resolved = resolveRelativeImportPath(filePath, spec);
+        if (!resolved) continue;
+        let depMeta = importCache.get(resolved);
+        if (!depMeta) {
+          try {
+            const depText = fs.readFileSync(resolved, "utf8");
+            const depKind =
+              resolved.endsWith(".tsx") || resolved.endsWith(".jsx")
+                ? ts.ScriptKind.TSX
+                : ts.ScriptKind.TS;
+            const depSf = getCachedSourceFile(resolved, depText, depKind);
+            depMeta = collectLocalConstTables(depSf);
+          } catch {
+            depMeta = {
+              smallConstArrays: new Set(),
+              smallConstTables: new Set(),
+              smallTableProps: new Set(),
+            };
+          }
+          importCache.set(resolved, depMeta);
+        }
+        for (const p of depMeta.smallTableProps) smallTableProps.add(p);
+        const bindings = stmt.importClause.namedBindings;
+        if (bindings && ts.isNamedImports(bindings)) {
+          for (const el of bindings.elements) {
+            const origName = el.propertyName ? el.propertyName.text : el.name.text;
+            const localName = el.name.text;
+            if (depMeta.smallConstArrays.has(origName)) smallConstArrays.add(localName);
+            if (depMeta.smallConstTables.has(origName)) smallConstTables.add(localName);
+          }
+        }
+      }
+    }
+  }
+
+  return { smallConstArrays, smallConstTables, smallTableProps, stringVars };
+}
+
+function analyzeFile(relFile, sf, findings, filePath = null, importCache = null) {
+  const { smallConstArrays, smallConstTables, smallTableProps, stringVars } = collectFileMetadata(
+    sf,
+    filePath,
+    importCache,
+  );
   const loopStack = [];
   const sortStack = [];
 
@@ -504,7 +643,10 @@ function analyzeFile(relFile, sf, findings) {
           const allVariantVars = getAllLoopVariantVars();
           const isOuterScoped =
             (!rootId || !isLocalToAnyLoop(rootId)) && !referencesAnyVar(receiver, allVariantVars);
-          const isSmallConst = ts.isIdentifier(receiver) && smallConstArrays.has(receiver.text);
+          const isSmallConst =
+            (ts.isIdentifier(receiver) && smallConstArrays.has(receiver.text)) ||
+            (ts.isElementAccessExpression(receiver) && rootId && smallConstTables.has(rootId)) ||
+            (ts.isPropertyAccessExpression(receiver) && smallTableProps.has(receiver.name.text));
           const recvText = receiver.getText(sf);
           const isConstEnumLike =
             /^[A-Z][A-Z0-9_]+$/.test(recvText) || recvText.endsWith(".options");
@@ -745,13 +887,14 @@ export function analyzeQuadraticScans({ rootDir, include = [], ignoreDirs = [] }
   }
 
   const findings = [];
+  const importCache = new Map();
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     const scriptKind =
       file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
     const sf = getCachedSourceFile(file, text, scriptKind);
     const relFile = path.relative(resolvedRoot, file);
-    analyzeFile(relFile, sf, findings);
+    analyzeFile(relFile, sf, findings, file, importCache);
   }
 
   findings.sort((a, b) => b.score - a.score || a.file.localeCompare(b.file) || a.line - b.line);
