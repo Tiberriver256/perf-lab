@@ -4679,3 +4679,94 @@ export function rectDist(el: any, deconstructRectanguloidElement: (e: any) => [a
     },
   );
 });
+
+test("Blind Wave 27 FPs (Outline): registerResource wide lookback, SetNamedProperty escaping wrapper, guarded output-node push heavy-alloc, nested .map() createHash in memoized loader, nested-object factory stubEditor", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-27-repro",
+        private: true,
+      }),
+      "src/outline-w27.ts": `
+import { createHash } from "node:crypto";
+let cachedSkills: { digest: string }[] | undefined;
+export function loadSkills(dirs: string[], listFiles: (d: string) => string[], read: (p: string) => Buffer) {
+  if (cachedSkills) return cachedSkills;
+  cachedSkills = dirs.map((d) => ({
+    digest: listFiles(d)
+      .map((f) => createHash("sha256").update(read(f)).digest("hex"))
+      .join(","),
+  }));
+  return cachedSkills;
+}
+export function registerSkills(server: any, skills: any[]) {
+  for (const skill of skills) {
+    for (const file of skill.files) {
+      const isSkillFile = file.uri === skill.uri;
+      server.registerResource(
+        isSkillFile ? skill.name : file.name,
+        file.uri,
+        { description: isSkillFile ? skill.desc : undefined, mimeType: file.mimeType },
+        (uri: any) => ({ contents: [{ uri: uri.href, text: file.text }] }),
+      );
+    }
+  }
+}
+export function wrapPlugins(plugins: any[], seen: WeakSet<any>) {
+  for (const plugin of plugins) {
+    if (!plugin.props.decorations || seen.has(plugin)) continue;
+    const orig = plugin.props.decorations.bind(plugin);
+    plugin.props.decorations = (state: any) => orig(state);
+    seen.add(plugin);
+  }
+}
+export function groupNotice(children: any[], style: string) {
+  const after: any[] = [];
+  let open: any[] | undefined;
+  for (const child of children) {
+    if (!child.ok) {
+      after.push(child);
+      open = undefined;
+      continue;
+    }
+    if (!open) {
+      open = [];
+      after.push({ type: "notice", attrs: { style }, content: open });
+    }
+    open.push(child);
+  }
+  return after;
+}
+const stubEditor = (s: unknown) =>
+  ({
+    schema: s,
+    props: { theme: { isDark: false }, embedsDisabled: false },
+  }) as unknown;
+export function bindAll(extensions: { bindEditor: (e: unknown) => void }[], schema: unknown) {
+  for (const ext of extensions) {
+    ext.bindEditor(stubEditor(schema));
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["v8-bytecode", "ast-paths", "loop-hoist"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 27 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

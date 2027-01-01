@@ -628,17 +628,22 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
           }
         }
         if (isQueueMicrotask) continue;
-        // Skip dynamic method/API table builders (`proto[method] = fn`) and Tapable hook
-        // registrations (`hooks.x.for(type).tap(name, (...) => ...)`)
+        // Skip dynamic method/API table builders (`proto[method] = fn`), escaping per-item method
+        // wrappers (`plugin.props.decorations = (state) => ...`), and Tapable/MCP/router registrations
+        // (`hooks.x.for(type).tap(...)`, `server.registerResource(..., (uri) => ...)`).
         let isKeyedMethodInstall = false;
         for (let k = idx + 1; k <= Math.min(instructions.length - 1, idx + 4); k++) {
-          if (/^(?:SetKeyedProperty|DefineKeyedOwnProperty)$/.test(instructions[k].mnemonic)) {
+          if (
+            /^(?:SetKeyedProperty|DefineKeyedOwnProperty|SetNamedProperty|DefineNamedOwnProperty)$/.test(
+              instructions[k].mnemonic,
+            )
+          ) {
             isKeyedMethodInstall = true;
             break;
           }
         }
         if (!isKeyedMethodInstall) {
-          for (let k = Math.max(0, idx - 6); k < idx; k++) {
+          for (let k = Math.max(startIdx, idx - 28); k < idx; k++) {
             if (
               instructions[k].mnemonic === "GetNamedProperty" &&
               /"(?:tap|tapAsync|tapPromise|resource|registerResource|tool|registerTool|get|post|put|patch|delete|use|all|route)"/.test(
@@ -720,7 +725,23 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     const loopingHeavyAllocs = heavyAllocIndices.filter(
       (allocIdx) => canReachLoopBackEdge(allocIdx) && !isErrorPayloadAlloc(allocIdx),
     );
-    if (!hasSuspendGenerator && loop.size < 250 && loopingHeavyAllocs.length >= 3) {
+    // Skip guarded output-node construction (`if (!open) { open = []; after.push({ type, attrs: { style }, content: open }); }`)
+    const isGuardedOutputPushLoop =
+      loopInsts.some(({ inst }) => inst.mnemonic === "JumpIfToBooleanTrue") &&
+      loopInsts.some(
+        ({ inst }) => inst.mnemonic === "GetNamedProperty" && /"push"/.test(inst.operands),
+      ) &&
+      loopingHeavyAllocs.every((idx) =>
+        /^(?:CreateObjectLiteral|CreateEmptyArrayLiteral|CreateArrayLiteral)$/.test(
+          instructions[idx]?.mnemonic ?? "",
+        ),
+      );
+    if (
+      !hasSuspendGenerator &&
+      !isGuardedOutputPushLoop &&
+      loop.size < 250 &&
+      loopingHeavyAllocs.length >= 3
+    ) {
       const allocSet = new Set(loopingHeavyAllocs);
       const maxPathMemo = new Map();
       const maxAllocsFrom = (curIdx, visiting = new Set()) => {

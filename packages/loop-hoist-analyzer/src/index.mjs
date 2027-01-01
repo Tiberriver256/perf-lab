@@ -524,13 +524,21 @@ function collectPureSameFileFunctions(sf) {
         return;
       }
 
-      // A function that returns a fresh closure, array, Set/Map, or mutable state-bag object (>= 4 props)
-      // is a factory — hoisting it out of a loop would share mutable state across iterations.
+      // A function that returns a fresh closure, array, Set/Map, or mutable state-bag object (>= 4 props
+      // or containing nested mutable object/array literals) is a factory — hoisting it out of a loop would
+      // share mutable state across iterations.
       const isFactoryExpr = (expr) => {
         let ret = expr;
         while (ts.isParenthesizedExpression(ret) || ts.isAsExpression(ret)) ret = ret.expression;
         return (
-          (ts.isObjectLiteralExpression(ret) && ret.properties.length >= 4) ||
+          (ts.isObjectLiteralExpression(ret) &&
+            (ret.properties.length >= 4 ||
+              ret.properties.some(
+                (p) =>
+                  ts.isPropertyAssignment(p) &&
+                  (ts.isObjectLiteralExpression(p.initializer) ||
+                    ts.isArrayLiteralExpression(p.initializer)),
+              ))) ||
           ts.isArrayLiteralExpression(ret) ||
           ts.isArrowFunction(ret) ||
           ts.isFunctionExpression(ret) ||

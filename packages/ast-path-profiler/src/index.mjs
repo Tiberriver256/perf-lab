@@ -358,15 +358,13 @@ function detectSink(sf, node) {
         // Skip process-lifetime memoized loaders (`if (cachedSkills) return cachedSkills; ... createHash(...)`)
         let curFn = node.parent;
         while (curFn && !ts.isSourceFile(curFn)) {
-          if (ts.isFunctionLike(curFn)) {
-            if (
-              /\bif\s*\(\s*cached[A-Z]\w*\s*\)\s*\{?\s*return\s+cached[A-Z]\w*/.test(
-                curFn.getText(sf),
-              )
-            ) {
-              return null;
-            }
-            break;
+          if (
+            ts.isFunctionLike(curFn) &&
+            /\bif\s*\(\s*cached[A-Z]\w*\s*\)\s*\{?\s*return\s+cached[A-Z]\w*/.test(
+              curFn.getText(sf),
+            )
+          ) {
+            return null;
           }
           curFn = curFn.parent;
         }
@@ -485,6 +483,16 @@ function detectSink(sf, node) {
   } else if (ts.isIdentifier(expr)) {
     const name = expr.text;
     if (name === "createHash" || name === "createHmac") {
+      let curFn = node.parent;
+      while (curFn && !ts.isSourceFile(curFn)) {
+        if (
+          ts.isFunctionLike(curFn) &&
+          /\bif\s*\(\s*cached[A-Z]\w*\s*\)\s*\{?\s*return\s+cached[A-Z]\w*/.test(curFn.getText(sf))
+        ) {
+          return null;
+        }
+        curFn = curFn.parent;
+      }
       return { category: "CPU", sinkName: name, snippet: node.getText(sf).slice(0, 100) };
     }
     if (FS_SINKS.has(name)) {
