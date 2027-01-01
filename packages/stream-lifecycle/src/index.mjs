@@ -357,12 +357,17 @@ function checkR2GetForMetadata(decl, fnBody, fnName, relFile, sf, findings) {
   }
 
   // R2 bucket.get() is always async (awaited); skip synchronous storage.get() wrappers like browser store2
+  // and DurableObjectStorage (`this.#state.storage.get(...)` / `ctx.storage.get(...)`) which has no `.head()`.
+  const calleeText = callExpr.expression.getText(sf);
+  const isDurableObjectStorage =
+    /(?:state|ctx|context)\.storage\.get$/i.test(calleeText) ||
+    /\bDurableObjectStorage\b/.test(sf.text);
   const isAwaitedGet =
     callExpr.parent &&
     (ts.isAwaitExpression(callExpr.parent) ||
       (ts.isParenthesizedExpression(callExpr.parent) &&
         ts.isAwaitExpression(callExpr.parent.parent)));
-  if (hasMetadataOrExistence && !hasBodyReadOrEscape && isAwaitedGet) {
+  if (hasMetadataOrExistence && !hasBodyReadOrEscape && isAwaitedGet && !isDurableObjectStorage) {
     findings.push({
       rule: "r2-get-for-metadata",
       severity: "high",

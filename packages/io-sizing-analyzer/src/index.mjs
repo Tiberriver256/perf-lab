@@ -89,14 +89,19 @@ export function analyzeIoSizing(options) {
         fnNode.parent.arguments[0]?.getText(sf).includes("data") &&
         /([A-Za-z_$][\w$.]*)\s*=\s*Buffer\.concat\s*\(\s*\[\s*\1\s*,/.test(fnText)
       ) {
-        findings.push({
-          kind: "quadratic-buffer-concat",
-          score: 98,
-          file: relFile,
-          fn: fnName,
-          line: getLine(sf, fnNode),
-          snippet: "Buffer.concat inside 'data' event handler",
-        });
+        // Skip bounded header-only framing (`if (headersSent) { write(chunk); return; } ... if (header.length > 64 * 1024) ... headersSent = true; header = Buffer.alloc(0);`)
+        const isBoundedHeaderBuffer =
+          /\.length\s*(?:>|>=)\s*\d+/.test(fnText) && /Buffer\.alloc\s*\(\s*0\s*\)/.test(fnText);
+        if (!isBoundedHeaderBuffer) {
+          findings.push({
+            kind: "quadratic-buffer-concat",
+            score: 98,
+            file: relFile,
+            fn: fnName,
+            line: getLine(sf, fnNode),
+            snippet: "Buffer.concat inside 'data' event handler",
+          });
+        }
       }
 
       // 2. Unbounded readFile / readFileSync / response.text() followed by slice/subarray/max-size rejection
@@ -111,17 +116,15 @@ export function analyzeIoSizing(options) {
         const readVar = readAssign?.[1] ?? null;
         // Strip `catch (...) { ... }` error-formatting blocks using the AST (handles nested `${...}` braces)
         const catchRanges = [];
+        const bodyStart = fnNode.body.getStart(sf);
         const collectCatchRanges = (n) => {
           if (ts.isCatchClause(n)) {
-            catchRanges.push([
-              n.getStart(sf) - fnNode.getStart(sf),
-              n.getEnd() - fnNode.getStart(sf),
-            ]);
+            catchRanges.push([n.getStart(sf) - bodyStart, n.getEnd() - bodyStart]);
             return;
           }
           ts.forEachChild(n, collectCatchRanges);
         };
-        collectCatchRanges(fnNode);
+        collectCatchRanges(fnNode.body);
         let fnTextNoCatch = fnText;
         for (let ci = catchRanges.length - 1; ci >= 0; ci--) {
           const [s, e] = catchRanges[ci];
@@ -140,12 +143,19 @@ export function analyzeIoSizing(options) {
         // Skip read-modify-write helpers that splice a middle section and write the whole file back
         const isReadModifyWrite = /\b(?:writeFile|writeFileSync)\s*\(/.test(fnText);
         // Skip full-AST source parsing (`ast = parse(code, ...); code.slice(node.start, node.end)`)
+        // or full-file regex extraction where `.slice(0, idx).split('\n').length` only computes a line offset
         const isAstSourceSlice =
           Boolean(readVar) &&
-          new RegExp(
+          ((new RegExp(
             `\\b(?:parse|parseSync|createSourceFile|tokenize)\\s*\\(\\s*${readVar}\\b`,
           ).test(fnText) &&
-          new RegExp(`\\b${readVar}\\.slice\\s*\\([^)]*\\.(?:start|end|pos|range)\\b`).test(fnText);
+            new RegExp(`\\b${readVar}\\.slice\\s*\\([^)]*\\.(?:start|end|pos|range)\\b`).test(
+              fnText,
+            )) ||
+            (new RegExp(`\\.exec\\s*\\(\\s*${readVar}\\s*\\)`).test(fnText) &&
+              new RegExp(`\\b${readVar}\\.slice\\s*\\(\\s*0\\s*,[^)]+\\)\\.split\\s*\\(`).test(
+                fnText,
+              )));
         if (
           hasUnboundedRead &&
           hasPostReadCap &&

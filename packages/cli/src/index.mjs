@@ -1792,13 +1792,15 @@ export async function runFullPerfLabScan(options) {
       if (/\b(?:parentFolderId|targetParentFolderId|parentId)\b/.test(fnSnippet)) {
         return true;
       }
-      // 5. Shared DB transaction OperationContext (`OperationContext` / `context.ctx` / `checkNameTaken`)
-      //    or cooperative in-process event-loop yielder (`yieldToEventLoop` / `createEventLoopYielder`)
+      // 5. Shared DB transaction OperationContext (`OperationContext` / `context.ctx` / `checkNameTaken`),
+      //    cooperative in-process event-loop yielder (`yieldToEventLoop` / `createEventLoopYielder`),
+      //    or ordered fail-fast SQL statement runner (`driver.query(...)` with `break` on error)
       if (
         /\bOperationContext\b/.test(fnSnippet) ||
         /\bcontext\.ctx\b/.test(fnSnippet) ||
         /\bcheckNameTaken\b/.test(fnSnippet) ||
-        /\byieldToEventLoop\b|\bcreateEventLoopYielder\b/.test(fnSnippet)
+        /\byieldToEventLoop\b|\bcreateEventLoopYielder\b/.test(fnSnippet) ||
+        (/\bdriver\.query\s*\(/.test(fnSnippet) && /\bbreak\b/.test(fnSnippet))
       ) {
         return true;
       }

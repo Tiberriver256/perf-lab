@@ -126,6 +126,21 @@ export function analyzePollingStorms(options) {
             ) {
               hasClearOrUnref = true;
             }
+          } else if (
+            !hasClearOrUnref &&
+            node.parent &&
+            ts.isBinaryExpression(node.parent) &&
+            node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            node.parent.right === node
+          ) {
+            const lhsText = node.parent.left.getText(sf);
+            const escLhs = lhsText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            if (
+              new RegExp(`\\bclearInterval\\s*\\(\\s*${escLhs}\\b`).test(text) ||
+              new RegExp(`${escLhs}\\??\\.unref\\b`).test(text)
+            ) {
+              hasClearOrUnref = true;
+            }
           }
           if (SINK_RE.test(bodyText) && !GUARD_RE.test(bodyText) && !hasClearOrUnref) {
             const ms =

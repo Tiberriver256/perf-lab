@@ -574,7 +574,7 @@ export function analyzeAsyncWaterfalls(options) {
               /\b(?:load|init|setup|register|configure|prepare|validate)\w*(?:(?:\?\.|\.)\w+)?(?:\?\.)?\s*\(/i.test(
                 stmtText,
               ) ||
-              /\b(?:batchWrite|reload\w*Config|writeTextFile|writeFile)\b/.test(stmtText) ||
+              /\b(?:batchWrite|reload\w*Config|writeTextFile|writeFile|runGit)\b/.test(stmtText) ||
               /\brequest\s*\([^,]+,\s*\{/.test(stmtText) ||
               /\bmethod\s*:\s*["'](?:POST|PUT|PATCH|DELETE)["']/i.test(stmtText) ||
               /\.\s*(?:cancel|invalidate|reset|flush)\s*\(/i.test(stmtText)
@@ -682,9 +682,9 @@ export function analyzeAsyncWaterfalls(options) {
           );
           const bodyText = node.statement.getText(sf);
           const iterText = node.expression.getText(sf);
-          // Skip loops that break/return/throw early (sequential search/validation), have unknown/mutating awaits,
-          // carry state across iterations, run inside a single SQL transaction, or execute ordered DDL statements.
-          const hasEarlyExit = /\b(break|return|throw)\b/.test(bodyText);
+          // Skip loops that break/return/throw early (sequential search/validation), yield lazily in an AsyncGenerator,
+          // have unknown/mutating awaits, carry state across iterations, run inside a single SQL transaction, or execute ordered DDL statements.
+          const hasEarlyExit = /\b(break|return|throw|yield)\b/.test(bodyText);
           const carriesState = hasLoopCarriedState(node);
           const isOrderedDdlLoop =
             /(?:statements?ToExecute|sqlStatements|ddl|migrations?)/i.test(iterText) ||

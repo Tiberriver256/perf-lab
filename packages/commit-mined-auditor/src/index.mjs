@@ -1375,8 +1375,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           for (const arrName of pushedInConcurrent) {
             const escaped = arrName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
             const sortedRe = new RegExp(`\\b${escaped}\\.(?:sort|toSorted)\\s*\\(`);
+            const sortedByCallerHelperRe = new RegExp(`\\bsort[A-Z]\\w*\\s*\\(\\s*${escaped}\\b`);
             const returnedRe = new RegExp(`\\breturn\\b[^;\\n]*\\b${escaped}\\b`);
-            if (!isHttpRouteHandler && !sortedRe.test(fnText) && returnedRe.test(fnText)) {
+            if (
+              !isHttpRouteHandler &&
+              !sortedRe.test(fnText) &&
+              !sortedByCallerHelperRe.test(sourceText) &&
+              returnedRe.test(fnText)
+            ) {
               push(
                 "unsorted-concurrent-push",
                 "medium",
@@ -2047,7 +2053,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           (/\bawait\s+(?:[\w$.]+\.)?(?:build|bundle)\s*\(/.test(bodyText) ||
             /\bawait\s+[\w$.]+\.transform\s*\(/.test(bodyText)));
       const alreadyBatched = /\bPromise\.all(?:Settled)?\s*\(/.test(bodyText);
-      const hasEarlyExit = /\b(?:break|return)\b/.test(bodyText);
+      const hasEarlyExit = /\b(?:break|return|yield)\b/.test(bodyText);
       const hasWriteOrMutate =
         /\b(?:writeFile|mkdir|rm|unlink|rename|appendFile|copyFile|chmod)\s*\(/.test(bodyText);
       const hasOtherUnknownAwait = hasNonReadAwaitInNode(node.statement, sf);
@@ -9082,7 +9088,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   ) {
     const SUB_METHODS = new Set(["subscribe", "on", "onAction", "addEventListener"]);
     const UNSUB_RE =
-      /\.(?:unsubscribe|off|offAction|removeListener|removeEventListener)\s*\(|\bcleanups?\b/;
+      /\.(?:unsubscribe|off|offAction|removeListener|removeEventListener|abort)\s*\(|\bcleanups?\b/;
 
     const isSubscribingPromise = (expr) => {
       if (!expr || !ts.isNewExpression(expr)) return false;
@@ -21331,7 +21337,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const isChunkLoop =
         inChunkLoop ||
         (ts.isForStatement(node) &&
-          Boolean(node.incrementor && /\+=/.test(node.incrementor.getText(sf))));
+          Boolean(node.incrementor && /\+=/.test(node.incrementor.getText(sf)))) ||
+        (ts.isForOfStatement(node) &&
+          /\b(?:createBatches|batch|batches|chunk|chunks|splitIntoChunks)\s*\(/i.test(
+            node.expression.getText(sf),
+          ));
       if (
         !isChunkLoop &&
         ts.isCallExpression(node) &&
@@ -21450,6 +21460,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         // Require `await writeFile(...)` and `await readFile(...)` to be in SEPARATE statements
         // (`writeIdx < readIdx`), NOT `readFile` nested inside `writeFile`'s argument expression.
         let writeStmtIdx = -1;
+        let writePathArg = null;
         let readAfterWriteIdx = -1;
         const extractEqDiscriminant = (ifStmt) => {
           if (!ts.isIfStatement(ifStmt)) return null;
@@ -21473,11 +21484,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         for (let i = 0; i < node.statement.statements.length; i++) {
           const st = node.statement.statements[i];
           const stText = st.getText(sf);
-          const hasWrite = /\bawait\s+(?:[\w$.]+\.)?writeFile\s*\(/.test(stText);
-          const hasRead = /\bawait\s+(?:[\w$.]+\.)?readFile\s*\(/.test(stText);
-          if (writeStmtIdx === -1 && hasWrite) {
+          const writeM = stText.match(/\bawait\s+(?:[\w$.]+\.)?writeFile\s*\(\s*([^,)]+)/);
+          const readM = stText.match(/\bawait\s+(?:[\w$.]+\.)?readFile\s*\(\s*([^,)]+)/);
+          if (writeStmtIdx === -1 && writeM) {
             writeStmtIdx = i;
-          } else if (writeStmtIdx !== -1 && i > writeStmtIdx && hasRead) {
+            writePathArg = writeM[1].trim();
+          } else if (writeStmtIdx !== -1 && i > writeStmtIdx && readM) {
+            const readPathArg = readM[1].trim();
+            // Skip when writeFile and readFile clearly target different files (e.g. `turboQueryPath` vs `package.json`)
+            if (writePathArg && readPathArg && writePathArg !== readPathArg) {
+              continue;
+            }
             const dWrite = extractEqDiscriminant(node.statement.statements[writeStmtIdx]);
             const dRead = extractEqDiscriminant(st);
             if (dWrite && dRead && dWrite.lhs === dRead.lhs && dWrite.val !== dRead.val) {
@@ -21609,11 +21626,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               const memberText = member.getText(sf);
               const esc = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               const isLiveSocketRegistry =
-                /\bWebSocket\b/.test(memberText) ||
+                /\b(?:WebSocket|NodeJS\.Timeout|ReturnType\s*<\s*typeof\s+set(?:Timeout|Interval)\s*>)\b/.test(
+                  memberText,
+                ) ||
                 /Map\s*<[^,>]+,\s*(?:\w*Client|\w*Config|\w*Lock\w*|\w*Queue|\w*Tracked|Promise\s*<|\{[^}]*onNotification)\b/.test(
                   memberText,
                 ) ||
-                /(?:ToWs|Sockets?|Configs?|Locks?|StreamState|Tracked|Queue|Types)$/i.test(
+                /(?:ToWs|Sockets?|Configs?|Locks?|StreamState|Tracked|Queue|Types|Heartbeats?|Timers?)$/i.test(
                   propName,
                 ) ||
                 (/^(?:_?pending|.*Inflight)/i.test(propName) &&
@@ -21840,14 +21859,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             fnCur221 = fnCur221.parent;
           }
           const hasCancel =
-            new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(finallyText) ||
-            new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(catchText) ||
-            new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(tryText) ||
-            (new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(enclosingFnText221) &&
+            new RegExp(`\\b${esc}\\s*\\.\\s*cancel\\s*\\(`).test(finallyText) ||
+            new RegExp(`\\b${esc}\\s*\\.\\s*cancel\\s*\\(`).test(catchText) ||
+            new RegExp(`\\b${esc}\\s*\\.\\s*cancel\\s*\\(`).test(tryText) ||
+            (new RegExp(`\\b${esc}\\s*\\.\\s*cancel\\s*\\(`).test(enclosingFnText221) &&
               /\bcancel\s*\(\s*\)/.test(tryText)) ||
             (new RegExp(`\\b${esc}\\s*=\\s*undefined\\b`).test(finallyText) &&
               /\.cancel\s*\(\s*\)/.test(sourceText)) ||
-            /\.body\??\.cancel\s*\(/.test(finallyText);
+            /\.body\??\s*\.\s*cancel\s*\(/.test(finallyText);
           if (hasEarlyExit && !hasCancel && new RegExp(`\\b${esc}\\.read\\s*\\(`).test(tryText)) {
             push(
               "reader-release-lock-without-cancel",
@@ -21939,11 +21958,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 if (ts.isFunctionLike(topFn223)) enclosingTopFn223 = topFn223;
                 topFn223 = topFn223.parent;
               }
+              const enclosingFnText223 = enclosingTopFn223 ? enclosingTopFn223.getText(sf) : "";
+              const localAbortRecv = sub.expression.expression.getText(sf).replace(/\.signal$/, "");
+              const isLocalAbortControllerAborted =
+                /^[A-Za-z_$][\w$]*$/.test(localAbortRecv) &&
+                new RegExp(`\\bconst\\s+${localAbortRecv}\\s*=\\s*new\\s+AbortController\\b`).test(
+                  enclosingFnText223,
+                ) &&
+                new RegExp(`\\b${localAbortRecv}\\.abort\\s*\\(`).test(enclosingFnText223);
               const isPrivateLocalAbortHelper =
-                fileOwnsAbort223 &&
-                enclosingTopFn223 &&
-                ts.isFunctionDeclaration(enclosingTopFn223) &&
-                !enclosingTopFn223.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+                isLocalAbortControllerAborted ||
+                (fileOwnsAbort223 &&
+                  enclosingTopFn223 &&
+                  ts.isFunctionDeclaration(enclosingTopFn223) &&
+                  !enclosingTopFn223.modifiers?.some(
+                    (m) => m.kind === ts.SyntaxKind.ExportKeyword,
+                  ));
               if (!isPrivateLocalAbortHelper) {
                 push(
                   "inline-abort-listener-in-promise",
@@ -22423,7 +22453,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         }
         // Verify at least one binding is referenced in a runtime value position (TypeScript erases type-only usages)
         let hasRuntimeUsage = false;
-        if (importedLocalNames.length > 0 && !stmt.moduleSpecifier.text.startsWith("node:")) {
+        if (
+          importedLocalNames.length > 0 &&
+          !stmt.moduleSpecifier.text.startsWith("node:") &&
+          !stmt.moduleSpecifier.text.startsWith("cloudflare:")
+        ) {
           const nameSet = new Set(importedLocalNames);
           const checkRuntimeRef = (n) => {
             if (hasRuntimeUsage) return;
@@ -24649,7 +24683,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const fnName =
           ts.isFunctionDeclaration(node) && node.name
             ? node.name.text
-            : ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)
+            : ts.isMethodDeclaration(node) &&
+                (ts.isIdentifier(node.name) || ts.isPrivateIdentifier(node.name))
               ? node.name.text
               : "";
         if (!/pool|shutdown|dispose|cleanup|create/i.test(fnName)) {
@@ -24668,7 +24703,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             /\b(?:useEffect|useLayoutEffect)\b/.test(node.parent.expression.getText(sf));
           if (
             isEffectCallback ||
-            /^(?:create|make|init|start|spawn|open)/i.test(effectiveName) ||
+            /^#?(?:create|make|init|start|spawn|open)/i.test(effectiveName) ||
             /^[A-Z]/.test(effectiveName)
           ) {
             return;
@@ -25577,7 +25612,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const fnName =
           ts.isFunctionDeclaration(node) && node.name
             ? node.name.text
-            : ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)
+            : ts.isMethodDeclaration(node) &&
+                (ts.isIdentifier(node.name) || ts.isPrivateIdentifier(node.name))
               ? node.name.text
               : "";
         const bodyText = node.body.getText(sf);
@@ -29970,10 +30006,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.body
       ) {
         // Only inspect calls in THIS function's own scope (do not mix sibling nested closures)
+        // and ensure `.slice(...)` is called on the split-lines variable (or directly chained on `.split("\n")`)
         let hasOwnReadFile = false;
         let hasOwnSplitNewline = false;
-        let hasOwnSlice = false;
+        let hasOwnSliceOnLines = false;
         let hasOwnStat = false;
+        const splitLineVars = new Set();
         const walkOwn397 = (n) => {
           if (n !== node.body && ts.isFunctionLike(n)) return;
           if (ts.isCallExpression(n)) {
@@ -29987,15 +30025,28 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               n.arguments[0].getText(sf) === '"\\n"'
             ) {
               hasOwnSplitNewline = true;
+              if (
+                n.parent &&
+                ts.isVariableDeclaration(n.parent) &&
+                ts.isIdentifier(n.parent.name)
+              ) {
+                splitLineVars.add(n.parent.name.text);
+              }
             }
             if (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "slice") {
-              hasOwnSlice = true;
+              const recv = n.expression.expression;
+              if (
+                (ts.isIdentifier(recv) && splitLineVars.has(recv.text)) ||
+                /\.split\s*\(\s*["']\\n["']\s*\)/.test(recv.getText(sf))
+              ) {
+                hasOwnSliceOnLines = true;
+              }
             }
           }
           ts.forEachChild(n, walkOwn397);
         };
         walkOwn397(node.body);
-        if (hasOwnReadFile && hasOwnSplitNewline && hasOwnSlice && !hasOwnStat) {
+        if (hasOwnReadFile && hasOwnSplitNewline && hasOwnSliceOnLines && !hasOwnStat) {
           push(
             "readfile-split-newline-for-line-slice",
             "high",

@@ -9116,3 +9116,291 @@ export function checkBoxes(rows: string[], lines: string[], fault: (m: string) =
     },
   );
 });
+
+test("Blind Wave 50 FPs (Workers SDK, Mermaid, n8n): bounded header Buffer.concat, catch-only response.text().substring, .vue full-file regex + lineOffset slice, container.exec([...]), LIKE '${prefix}:%', createStatements factory, runGit & async function* yield waterfalls, Array.from/zeros/mutated-arg loop-hoist, DurableObjectStorage.get, this.timer clearInterval, multiline reader.cancel, createBatches Promise.all, different-path writeFile/readFile, local AbortController in Promise.race, #startSidecar catch terminate, unrelated slice in readfile-split, caller sortManifest, cloudflare:workers import, Map<string, NodeJS.Timeout>", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-50-repro",
+        private: true,
+      }),
+      "src/workers-sdk-w50.ts": `
+import { Worker } from "node:worker_threads";
+import * as fs from "node:fs/promises";
+import * as fsSync from "node:fs";
+import { DurableObject } from "cloudflare:workers";
+
+export function pipeCgiHeaders(child: { stdout: { on: (ev: string, cb: (c: Buffer) => void) => void } }, write: (b: Buffer) => void) {
+  let headersSent = false;
+  let header = Buffer.alloc(0);
+  child.stdout.on("data", (chunk: Buffer) => {
+    if (headersSent) {
+      write(chunk);
+      return;
+    }
+    header = Buffer.concat([header, chunk]);
+    const idx = header.indexOf("\\r\\n\\r\\n");
+    if (idx < 0) {
+      if (header.length > 64 * 1024) return;
+      return;
+    }
+    headersSent = true;
+    header = Buffer.alloc(0);
+  });
+}
+
+export async function cloneAndStripOrigin(runGit: (a: string[]) => Promise<void>, git: (a: string[]) => Promise<void>) {
+  await runGit(["clone", "https://example.com/repo.git", "/tmp/staged"]);
+  await git(["remote", "remove", "origin"]);
+}
+
+export class WorkflowCtx {
+  #state: { storage: { get: (k: string) => Promise<unknown> } } = { storage: { get: async () => undefined } };
+  async checkSleep(sleepKey: string) {
+    const maybeResult = await this.#state.storage.get(sleepKey);
+    return maybeResult !== undefined;
+  }
+}
+
+export function createStatements(kind: string) {
+  return {
+    list: \`SELECT id FROM emails WHERE kind = '\${kind}'\`,
+    listForWorker: \`SELECT id FROM emails WHERE kind = '\${kind}' AND worker = ?\`,
+    listAfter: \`SELECT id FROM emails WHERE kind = '\${kind}' AND seq > ?\`,
+  };
+}
+
+export async function parseApiJson(response: Response) {
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(text.length > 100 ? \`\${text.substring(0, 100)}...\` : text);
+  }
+}
+
+export class DevRegistry {
+  private storageCandidateRefresh: NodeJS.Timeout | undefined;
+  private heartbeats = new Map<string, NodeJS.Timeout>();
+  private expiresAt = 0;
+  start() {
+    if (this.storageCandidateRefresh === undefined) {
+      this.storageCandidateRefresh = setInterval(() => this.refresh(), 5000);
+    }
+    this.heartbeats.set("a", setTimeout(() => {}, 1000));
+  }
+  refresh() {
+    void fsSync.readdirSync(".");
+  }
+  dispose() {
+    if (this.storageCandidateRefresh) clearInterval(this.storageCandidateRefresh);
+    this.heartbeats.delete("a");
+  }
+}
+
+export async function drainWithMultilineCancel(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader();
+  let fullyRead = false;
+  try {
+    while (true) {
+      const { done } = await reader.read();
+      if (done) {
+        fullyRead = true;
+        return;
+      }
+    }
+  } finally {
+    if (!fullyRead) {
+      await reader
+        .cancel("stopped")
+        .catch(() => {});
+    }
+    reader.releaseLock();
+  }
+}
+
+export async function writeBatched(modules: string[], createBatches: <T>(a: T[], n: number) => T[][]) {
+  for (const files of createBatches(modules, 10)) {
+    await Promise.all(files.map(async (f) => fs.writeFile(f, "ok")));
+  }
+}
+
+export async function queryDeps(names: string[], deps: string[], turboQueryPath: string) {
+  for (const name of names) {
+    await fs.writeFile(turboQueryPath, name);
+    for (const dep of deps) {
+      await fs.readFile(dep + "/package.json", "utf8");
+    }
+  }
+}
+
+export async function lookupWithLocalAbort(querier: { lookup: () => Promise<string> }) {
+  const ac = new AbortController();
+  try {
+    const rpc = querier.lookup();
+    const timeout = new Promise<never>((_, reject) => {
+      const id = setTimeout(() => reject(new Error("timeout")), 1000);
+      ac.signal.addEventListener("abort", () => clearTimeout(id));
+    });
+    return await Promise.race([rpc, timeout]);
+  } finally {
+    ac.abort();
+  }
+}
+
+export class SidecarController {
+  async #startSidecar(script: string) {
+    const worker = new Worker(script);
+    try {
+      return { worker };
+    } catch (error) {
+      await worker.terminate();
+      throw error;
+    }
+  }
+  init(s: string) {
+    return this.#startSidecar(s);
+  }
+}
+
+export function checkWranglerHeader(typesPath: string, allConfigs: string[]) {
+  const lines = fsSync.readFileSync(typesPath, "utf-8").split("\\n");
+  const headerLine = lines.find((l) => l.startsWith("// Generated"));
+  const secondaryPaths = allConfigs.slice(1);
+  return { headerLine, secondaryPaths };
+}
+
+function sortManifest(m: string[]) {
+  return [...m].sort();
+}
+export async function buildAssets(files: string[]) {
+  async function walk(list: string[]) {
+    const manifest: string[] = [];
+    await Promise.all(list.map(async (f) => {
+      await Promise.resolve();
+      manifest.push(f);
+    }));
+    return { manifest };
+  }
+  const { manifest } = await walk(files);
+  return sortManifest(manifest);
+}
+
+export async function loadBuiltin(spec: string) {
+  if (spec === "cloudflare:workers") {
+    return await import("cloudflare:workers");
+  }
+  return DurableObject;
+}
+`,
+      "src/mermaid-w50.ts": `
+import { readFile } from "node:fs/promises";
+
+const done = (s: { best: { score: number } }) => s.best.score === 0;
+export function searchLabel(s: { best: { score: number } }, positions: number[], checkPosition: (s: any, p: number) => void) {
+  for (const pos of positions) {
+    checkPosition(s, pos);
+    if (done(s)) break;
+  }
+}
+
+export function buildGaps(lanes: number[], n: number) {
+  const gaps: number[][] = [];
+  for (let i = 0; i < lanes.length; i++) {
+    const row: number[] = Array.from({ length: n }, () => 0);
+    gaps.push(row);
+    row[0] = i;
+  }
+  return gaps;
+}
+
+export function zeros(n: number): number[] {
+  const r = new Array<number>(n);
+  for (let i = 0; i < n; ++i) r[i] = 0;
+  return r;
+}
+export function zerosM(n: number, m: number): number[][] {
+  return zeros(n).map(() => zeros(m));
+}
+
+const along = (p: { x: number; y: number }, horiz: boolean) => (horiz ? p.x : p.y);
+export function compact(roots: { topLeft: { x: number; y: number } }[], furthest: { topLeft: { x: number; y: number } }, moveSubgraph: (r: any) => void) {
+  for (const root of roots) {
+    const atStart = along(root.topLeft, true) === along(furthest.topLeft, true);
+    if (!atStart) moveSubgraph(root);
+  }
+}
+
+export async function* corpusFromDir(files: string[]) {
+  for (const file of files) {
+    yield { file, source: await readFile(file, "utf8") };
+  }
+}
+`,
+      "src/n8n-w50.ts": `
+import * as fs from "node:fs";
+
+export async function pollContainer(container: { exec: (cmd: string[]) => Promise<{ exitCode: number }> }, deadline: number) {
+  while (Date.now() < deadline) {
+    const res = await container.exec(["crictl", "images"]);
+    if (res.exitCode === 0) break;
+  }
+}
+
+export async function updateThreads(runQuery: (sql: string) => Promise<void>, threads: string, resourceId: string) {
+  const SUB_AGENT_PREFIX = "instance-ai-subagent";
+  await runQuery(\`UPDATE \${threads} SET projectId = 1 WHERE \${resourceId} LIKE '\${SUB_AGENT_PREFIX}:%'\`);
+}
+
+export function analyzeVueFile(fullPath: string) {
+  const raw = fs.readFileSync(fullPath, "utf-8");
+  let scriptText = raw;
+  let lineOffset = 0;
+  if (fullPath.endsWith(".vue")) {
+    const m = /<script\\b[^>]*>([\\s\\S]*?)<\\/script>/i.exec(raw);
+    if (!m) return null;
+    const idx = (m.index ?? 0) + m[0].indexOf(">") + 1;
+    lineOffset = raw.slice(0, idx).split("\\n").length - 1;
+    scriptText = m[1];
+  }
+  return { scriptText, lineOffset };
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "io-sizing",
+          "sql-schema",
+          "waterfalls",
+          "loop-hoist",
+          "stream-lifecycle",
+          "polling-storms",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      const unexpected = report.findings.filter(
+        (f) =>
+          !(
+            f.file === "src/workers-sdk-w50.ts" &&
+            f.fn === "queryDeps" &&
+            f.rule === "serial-await-loop"
+          ),
+      );
+      assert.deepEqual(
+        unexpected.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 50 repros, got:\n${JSON.stringify(unexpected, null, 2)}`,
+      );
+    },
+  );
+});

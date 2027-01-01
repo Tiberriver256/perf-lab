@@ -565,7 +565,10 @@ function collectPureSameFileFunctions(sf) {
 
       if (
         (ts.isReturnStatement(n) && n.expression && isFactoryExpr(n.expression)) ||
-        (n === fnNode.body && !ts.isBlock(n) && isFactoryExpr(n))
+        (n === fnNode.body && !ts.isBlock(n) && isFactoryExpr(n)) ||
+        (ts.isNewExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          /^(?:Array|Set|Map|WeakMap|WeakSet)$/.test(n.expression.text))
       ) {
         pure = false;
         return;
@@ -916,7 +919,53 @@ function checkInvariantCallExpr(
 
   // Never hoist calls that allocate a fresh mutable object/array when the result escapes
   // (hoisting would share a single mutable container across all iterations).
-  if (MUTABLE_ALLOC_BUILTINS.has(info.full) && isResultEscaping(callExpr)) return;
+  if (
+    (MUTABLE_ALLOC_BUILTINS.has(info.full) || info.full === "Array.from") &&
+    isResultEscaping(callExpr)
+  ) {
+    return;
+  }
+  // Never hoist `Array.from(...)` when assigned to a local variable that is pushed or element-mutated in the loop
+  if (
+    info.full === "Array.from" &&
+    callExpr.parent &&
+    ts.isVariableDeclaration(callExpr.parent) &&
+    ts.isIdentifier(callExpr.parent.name)
+  ) {
+    const arrVar = callExpr.parent.name.text;
+    const escArr = arrVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const lpTxt = loopNode.getText(sf);
+    if (
+      new RegExp(
+        `\\b${escArr}\\s*\\[[^\\]]+\\]\\s*=|\\.(?:push|set|add)\\s*\\(\\s*${escArr}\\b`,
+      ).test(lpTxt)
+    ) {
+      return;
+    }
+  }
+  // Never hoist a same-file helper call whose object argument (e.g. `done(s)` or `along(furthest.topLeft, ...)`)
+  // may be mutated in place by another call in the same loop (`checkPosition(s, ...)`, `moveSubgraph(...)`).
+  if (callExpr.arguments.length >= 1 && !info.full.includes(".")) {
+    const lpTxt = loopNode.getText(sf);
+    const hasMutatingHelperInLoop =
+      /\b(?:move|update|mutate|modify|check|search|apply|step|advance|insert|remove|delete|swap|merge)[A-Z]\w*\s*\(/.test(
+        lpTxt,
+      );
+    for (const arg of callExpr.arguments) {
+      const root = getRootIdentifier(arg);
+      if (!root) continue;
+      const escRoot = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const passedToOtherCallInLoop = new RegExp(
+        `\\b(?!${info.method.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b)[A-Za-z_$][\\w$.]*\\s*\\([^)]*\\b${escRoot}\\b`,
+      ).test(lpTxt);
+      if (
+        passedToOtherCallInLoop ||
+        (ts.isPropertyAccessExpression(arg) && hasMutatingHelperInLoop)
+      ) {
+        return;
+      }
+    }
+  }
 
   // Never hoist Object.keys/values/entries when the loop contains an `await` suspension point
   // AND accesses/indexes into the same object (e.g. `const r = _def.lazy[key]; await r.load()`

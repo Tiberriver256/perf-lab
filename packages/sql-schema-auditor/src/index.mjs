@@ -461,13 +461,14 @@ function auditSqlQuery(sqlText, relFile, line, fnName, schemaMap, findings, fnSe
   if (!whereClause) return;
 
   // Rule: leading-wildcard-like (even on indexed columns!)
+  // Exclude template interpolation placeholders (`'__EXPR__...'` whose leading `_` is NOT a SQL wildcard)
   const leadingWildcardCols = new Set();
   const leadingLikeRe =
-    /\b(?:([a-zA-Z_][\w$]*)\.)?([a-zA-Z_][\w$]*)\s+(?:NOT\s+)?I?LIKE\s+(?:'[%_][^']*'|'[%_]'\s*\|\|)/gi;
+    /\b(?:([a-zA-Z_][\w$]*)\.)?([a-zA-Z_][\w$]*)\s+(?:NOT\s+)?I?LIKE\s+(?:'%[^']*'|'_(?!_EXPR__)[^']*'|'[%_]'\s*\|\|)/gi;
   let lm;
   while ((lm = leadingLikeRe.exec(whereClause)) !== null) {
     const col = cleanIdent(lm[2]);
-    if (SQL_KEYWORDS.has(col)) continue;
+    if (SQL_KEYWORDS.has(col) || col === "__expr__") continue;
     leadingWildcardCols.add(col);
     findings.push({
       rule: "leading-wildcard-like",
@@ -553,6 +554,10 @@ function isSqlWriteCallExpr(expr, sf) {
   }
   const method = expr.expression.name.text;
   if (method === "exec") {
+    // Container/process exec taking an argv array (`container.exec(['wget', ...])`) is never SQL
+    if (expr.arguments.length >= 1 && ts.isArrayLiteralExpression(expr.arguments[0])) {
+      return false;
+    }
     const recvText = expr.expression.expression.getText(sf);
     // Avoid RegExp.exec(), Redis pipelines (`pipeline.exec()`), and Mongoose queries (`Model.findOneAndUpdate(...).exec()`)
     if (
@@ -624,7 +629,11 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
   function flushFunctionSelects(frame) {
     // Skip module-level SQL template constants (`<top-level>`) and migration descriptor builders
     if (frame.name === "<top-level>" || /(?:^|\/)migrations\//i.test(relFile)) return;
-    if (/^build[A-Z]\w*(?:Checks|Postchecks|Prechecks|Queries|Statements)$/i.test(frame.name))
+    if (
+      /^(?:build|create|make|define|init|prepare)(?:[A-Z]\w*)?(?:Checks|Postchecks|Prechecks|Queries|Statements)$/i.test(
+        frame.name,
+      )
+    )
       return;
     for (const [table, hits] of frame.selects.entries()) {
       // Skip dynamic template-expression placeholders (`SELECT ... FROM ${tableName}`)
