@@ -125,9 +125,12 @@ public static class IlConcurrencyAnalyzer
         List<Finding> findings)
     {
         var index = BuildIndex(peReader, mdReader);
-        if (index.ConcurrencyRelevantTokens.Count == 0) return;
-
         var ctx = new AnalysisSession(index, mdReader, pdbReader, rootDir, relDll);
+        var emitted = new HashSet<string>(StringComparer.Ordinal);
+
+        // Pure-IL structural verifiers that do not require explicit synchronization primitives to seed
+        VerifyNonVolatileSpinWaits(ctx, findings, emitted);
+        if (index.ConcurrencyRelevantTokens.Count == 0) return;
 
         // 1. Analyze explicit concurrency entrypoints (methods spawning tasks/threads,
         //    holding locks across waits, acquiring locks, locking .cctors, or using atomics/RWLock/SemaphoreSlim).
@@ -155,12 +158,13 @@ public static class IlConcurrencyAnalyzer
         }
 
         // 2. Emit verified findings from the high-precision Tier-1 rules
-        var emitted = new HashSet<string>(StringComparer.Ordinal);
         VerifySyncOverAsyncDeadlocks(ctx, findings, emitted);
         VerifySemaphoreReentryDeadlocks(ctx, findings, emitted);
         VerifyLockOrderCycles(ctx, findings, emitted);
         VerifyLockInFinally(ctx, findings, emitted);
         VerifySyncTcsUnderLock(ctx, findings, emitted);
+        VerifyThreadAffineLockAcrossAwait(ctx, findings, emitted);
+        VerifyInvalidLockObject(ctx, findings, emitted);
         VerifyWriteUnderReadLock(ctx, findings, emitted);
         VerifyMixedAtomicPlainRaces(ctx, findings, emitted);
         VerifyUnsyncSharedMutations(ctx, findings, emitted);
@@ -181,6 +185,8 @@ public static class IlConcurrencyAnalyzer
         public HashSet<string> PublicTypes { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, HashSet<string>> TypeExternalReferrers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> SyncTcsFields { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, int> LazyFieldFactories { get; } = new(StringComparer.Ordinal);
+        public HashSet<int> WrittenFieldTokens { get; } = [];
         public Dictionary<int, List<int>> CallersByCallee { get; } = [];
         public HashSet<int> ConcurrencyRelevantTokens { get; } = [];
         public HashSet<int> PInvokeTokens { get; } = [];
@@ -340,7 +346,10 @@ public static class IlConcurrencyAnalyzer
                 var hasUnmodeledSig = false;
                 var hasBackEdge = false;
                 var sawVolatilePrefix = false;
-                var isHashCodeOverride = mName == "GetHashCode" && isVirtual && !isStatic && paramCount == 0;
+                var isTornNullableCandidateOverride = isVirtual && !isStatic && (
+                    (mName == "GetHashCode" && paramCount == 0)
+                    || (mName == "ToString" && paramCount == 0)
+                    || (mName == "Equals" && paramCount == 1));
 
                 foreach (var ins in insns)
                 {
@@ -394,11 +403,15 @@ public static class IlConcurrencyAnalyzer
                         var fToken = ResolveLocalFieldToken(md, ins.MetadataToken);
                         if (fToken != 0 && idx.FieldsByToken.TryGetValue(fToken, out var fi))
                         {
+                            if (ins.OpCode == OpCodes.Stfld || ins.OpCode == OpCodes.Stsfld)
+                            {
+                                idx.WrittenFieldTokens.Add(fToken);
+                            }
                             if (fi.IsVolatile)
                             {
                                 hasPrim = true;
                             }
-                            if (isHashCodeOverride && ins.OpCode == OpCodes.Stfld && fi.IsNullableValueType)
+                            if (isTornNullableCandidateOverride && ins.OpCode == OpCodes.Stfld && fi.IsNullableValueType)
                             {
                                 hasPrim = true;
                             }
@@ -420,6 +433,36 @@ public static class IlConcurrencyAnalyzer
                 if (hasPrim)
                 {
                     seedTokens.Add(token);
+                }
+            }
+        }
+
+        // Link `AsyncTaskMethodBuilder*.Start<TStateMachine>` / `AsyncValueTaskMethodBuilder*.Start<TStateMachine>`
+        // to `TStateMachine.MoveNext` so async methods whose state machines acquire locks/tasks are always seeded.
+        if (idx.AsyncMoveNextByType.Count > 0)
+        {
+            foreach (var m in idx.MethodsByToken.Values)
+            {
+                if (m.Instructions == null) continue;
+                foreach (var ins in m.Instructions)
+                {
+                    if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.MetadataToken == 0) continue;
+                    var (decl, name) = IlBytecodeAnalyzer.ResolveMemberName(md, ins.MetadataToken);
+                    if (name == "Start" && decl != null
+                        && (decl.StartsWith("System.Runtime.CompilerServices.AsyncTaskMethodBuilder", StringComparison.Ordinal)
+                            || decl.StartsWith("System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder", StringComparison.Ordinal)))
+                    {
+                        var smType = DecodeFirstMethodSpecTypeArg(md, ins.MetadataToken);
+                        if (!string.IsNullOrEmpty(smType) && idx.AsyncMoveNextByType.TryGetValue(smType, out var mn))
+                        {
+                            if (!idx.CallersByCallee.TryGetValue(mn.Token, out var callers))
+                            {
+                                callers = [];
+                                idx.CallersByCallee[mn.Token] = callers;
+                            }
+                            callers.Add(m.Token);
+                        }
+                    }
                 }
             }
         }
@@ -564,6 +607,65 @@ public static class IlConcurrencyAnalyzer
             }
         }
         idx.SyncTcsFields.ExceptWith(asyncTcsFields);
+
+        // Detect `ExecutionAndPublication` `Lazy<T>` fields whose factory delegate touches concurrency primitives
+        // (NuGet/NuGet.Client#7681, akka.net#1977) and seed methods that access `.Value` on those fields.
+        foreach (var m in idx.MethodsByToken.Values)
+        {
+            var insns = m.Instructions;
+            if (insns == null) continue;
+            for (var i = 0; i + 1 < insns.Count; i++)
+            {
+                var ins = insns[i];
+                if (ins.OpCode != OpCodes.Newobj || ins.MetadataToken == 0) continue;
+                var (decl, _) = IlBytecodeAnalyzer.ResolveMemberName(md, ins.MetadataToken);
+                if (decl != "System.Lazy`1") continue;
+                var next = insns[i + 1];
+                if (next.OpCode != OpCodes.Stfld && next.OpCode != OpCodes.Stsfld) continue;
+                var fTok = ResolveLocalFieldToken(md, next.MetadataToken);
+                if (fTok == 0 || !idx.FieldsByToken.TryGetValue(fTok, out var fi)) continue;
+
+                var ctorParams = DecodeCallParamCount(md, ins.MetadataToken);
+                // ExecutionAndPublication is the default for 1-arg `Lazy(Func<T>)`, or 2-arg with `isThreadSafe == true` (1)
+                // or `LazyThreadSafetyMode.ExecutionAndPublication` (2). Skip `None` (0) and `PublicationOnly` (1 when mode enum).
+                var isSyncInit = ctorParams == 1
+                    || (ctorParams == 2 && i > 0 && insns[i - 1].HasIntOperand && insns[i - 1].IntOperand != 0);
+                if (!isSyncInit) continue;
+
+                var factoryToken = 0;
+                for (var back = i - 1; back >= Math.Max(0, i - 8); back--)
+                {
+                    if (insns[back].OpCode == OpCodes.Ldftn && insns[back].MetadataToken != 0)
+                    {
+                        factoryToken = ResolveLocalMethodToken(md, insns[back].MetadataToken);
+                        break;
+                    }
+                }
+                if (factoryToken != 0 && idx.ConcurrencyRelevantTokens.Contains(factoryToken))
+                {
+                    idx.LazyFieldFactories[fi.FullName] = factoryToken;
+                }
+            }
+        }
+        if (idx.LazyFieldFactories.Count > 0)
+        {
+            foreach (var m in idx.MethodsByToken.Values)
+            {
+                if (m.Instructions == null) continue;
+                foreach (var ins in m.Instructions)
+                {
+                    if ((ins.OpCode == OpCodes.Ldfld || ins.OpCode == OpCodes.Ldsfld) && ins.MetadataToken != 0)
+                    {
+                        var fTok = ResolveLocalFieldToken(md, ins.MetadataToken);
+                        if (fTok != 0 && idx.FieldsByToken.TryGetValue(fTok, out var fi) && idx.LazyFieldFactories.ContainsKey(fi.FullName))
+                        {
+                            idx.ConcurrencyRelevantTokens.Add(m.Token);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         return idx;
     }
@@ -827,7 +929,8 @@ public static class IlConcurrencyAnalyzer
             bool stopAtFirstAwait,
             SymVal[]? callerLocalsForByRef = null,
             SymVal[]? callerArgsForByRef = null,
-            string? currentTaskUnitId = null)
+            string? currentTaskUnitId = null,
+            int moveNextEntryLockCount = -1)
         {
             if (depth > MaxCallDepth || state.Budget.RemainingSteps <= 0) return SymVal.UnknownVal;
             var insns = method.Instructions;
@@ -1041,6 +1144,21 @@ public static class IlConcurrencyAnalyzer
                         idx++;
                         continue;
                     }
+                    if (op == OpCodes.Ldelema)
+                    {
+                        _ = PopSafe(eval);
+                        _ = PopSafe(eval);
+                        eval.Push(SymVal.UnknownVal);
+                        idx++;
+                        continue;
+                    }
+                    if (op == OpCodes.Ldlen)
+                    {
+                        _ = PopSafe(eval);
+                        eval.Push(SymVal.UnknownVal);
+                        idx++;
+                        continue;
+                    }
                     if (op == OpCodes.Stind_Ref || op == OpCodes.Stind_I4 || op == OpCodes.Stind_I8 || op == OpCodes.Stind_I)
                     {
                         var val = PopSafe(eval);
@@ -1164,7 +1282,10 @@ public static class IlConcurrencyAnalyzer
                             if (!isStaticOp
                                 && fInfo.IsNullableValueType
                                 && !isVolatileField
-                                && method.Name == "GetHashCode" && method.IsVirtual && !method.IsStatic && method.ParameterCount == 0
+                                && method.IsVirtual && !method.IsStatic
+                                && ((method.Name == "GetHashCode" && method.ParameterCount == 0)
+                                    || (method.Name == "ToString" && method.ParameterCount == 0)
+                                    || (method.Name == "Equals" && method.ParameterCount == 1))
                                 && curState.HeldLocks.All(h => !h.IsExclusive))
                             {
                                 TornNullableHashCodeWrites.Add((method.Handle, ins.Offset, curState.EntryRootName, fFullName));
@@ -1233,7 +1354,7 @@ public static class IlConcurrencyAnalyzer
                         var hitAwaitStop = HandleCallOrNewobj(
                             ins, method, eval, locals, args, curState, depth,
                             loopOffsets.Contains(ins.Offset), stopAtFirstAwait,
-                            callerLocalsForByRef, callerArgsForByRef, currentTaskUnitId);
+                            callerLocalsForByRef, callerArgsForByRef, currentTaskUnitId, moveNextEntryLockCount);
                         if (hitAwaitStop)
                         {
                             break;
@@ -1287,7 +1408,13 @@ public static class IlConcurrencyAnalyzer
                     {
                         if (!method.ReturnsVoid && eval.Count > 0)
                         {
-                            returnVal = eval.Pop();
+                            var retCandidate = eval.Pop();
+                            if (returnVal.Kind == SymValKind.Unknown
+                                || (returnVal.Kind != SymValKind.TaskObj && retCandidate.Kind != SymValKind.Unknown)
+                                || retCandidate.Kind == SymValKind.TaskObj)
+                            {
+                                returnVal = retCandidate;
+                            }
                         }
                         if (bestNormalRetLocks == null || curState.HeldLocks.Count < bestNormalRetLocks.Count)
                         {
@@ -1411,7 +1538,8 @@ public static class IlConcurrencyAnalyzer
             bool stopAtFirstAwait,
             SymVal[]? callerLocalsForByRef,
             SymVal[]? callerArgsForByRef,
-            string? currentTaskUnitId)
+            string? currentTaskUnitId,
+            int moveNextEntryLockCount = -1)
         {
             var isNewobj = ins.OpCode == OpCodes.Newobj;
             var (declType, memberName) = IlBytecodeAnalyzer.ResolveMemberName(Md, ins.MetadataToken);
@@ -1506,6 +1634,21 @@ public static class IlConcurrencyAnalyzer
                     return false;
                 }
 
+                // `new Lazy<T>(Func<T>, ...)` -> model ExecutionAndPublication exclusive initialization lock (NuGet#7681)
+                if (decl == "System.Lazy`1")
+                {
+                    var lazyId = NextAlloc("Lazy");
+                    var delArg = callArgs.FirstOrDefault(a => a.Kind == SymValKind.Delegate);
+                    var isSyncInit = callArgs.Length == 1
+                        || (callArgs.Length >= 2 && callArgs[1].Kind == SymValKind.ConstInt && callArgs[1].IntValue != 0);
+                    if (delArg != null && isSyncInit)
+                    {
+                        WriteHeapField(state.Heap, lazyId, "$factory", delArg);
+                    }
+                    eval.Push(SymVal.LazySym(lazyId, isSyncInit));
+                    return false;
+                }
+
                 // General allocation (object, Lock, Mutex, ReaderWriterLockSlim, DisplayClass, user class)
                 var objId = NextAlloc(ShortType(decl));
                 if (isInLoop)
@@ -1563,23 +1706,39 @@ public static class IlConcurrencyAnalyzer
                     ReleaseLock(callArgs[0].ToCanonicalLockKey(), LockKind.Monitor, state);
                     return false;
                 }
-                if (name == "Wait" && callArgs.Length >= 1)
+                if (name is "Wait" or "Pulse" or "PulseAll" && callArgs.Length >= 1)
                 {
-                    var isBlocking = callArgs.Length == 1 || (callArgs[1].Kind == SymValKind.ConstInt && callArgs[1].IntValue == -1);
-                    if (isBlocking && callArgs[0].IsDefiniteLockIdentity)
+                    if (callArgs[0].IsDefiniteLockIdentity)
                     {
-                        var waitKey = callArgs[0].ToCanonicalLockKey();
-                        var waitDisplay = callArgs[0].ToDisplayName();
-                        // Monitor.Wait(A) releases A, keeps all other locks B, and re-acquires A while holding B
-                        foreach (var held in state.HeldLocks)
+                        var targetKey = callArgs[0].ToCanonicalLockKey();
+                        var targetDisplay = callArgs[0].ToDisplayName();
+                        var heldMonitors = state.HeldLocks.Where(h => h.Kind == LockKind.Monitor).ToList();
+                        if (heldMonitors.Count > 0 && !heldMonitors.Any(h => h.LockKey == targetKey))
                         {
-                            if (!held.IsExclusive || held.LockKey == waitKey) continue;
-                            LockEdges.Add(new LockEdgeEvent(
-                                state.UnitId, state.EntryRootName, caller.Handle, ins.Offset,
-                                held.LockKey, held.LockDisplay, waitKey, waitDisplay,
-                                LockKind.Monitor, IsBlocking: true, IsMonitorWaitReacquire: true,
-                                state.HeldLocks.Where(h => h.IsExclusive && h.LockKey != waitKey).Select(h => h.LockKey).Distinct(StringComparer.Ordinal).ToList(),
-                                [.. state.Guards], state.IsOpenWorldUnit));
+                            InvalidLockObjectEvents.Add((
+                                caller.Handle,
+                                ins.Offset,
+                                state.EntryRootName,
+                                $"`Monitor.{name}({targetDisplay})` is called while holding a different monitor lock (`{heldMonitors[^1].LockDisplay}`), which throws `SynchronizationLockException` or causes a missed-signal deadlock"));
+                        }
+
+                        if (name == "Wait")
+                        {
+                            var isBlocking = callArgs.Length == 1 || (callArgs[1].Kind == SymValKind.ConstInt && callArgs[1].IntValue == -1);
+                            if (isBlocking)
+                            {
+                                // Monitor.Wait(A) releases A, keeps all other locks B, and re-acquires A while holding B
+                                foreach (var held in state.HeldLocks)
+                                {
+                                    if (!held.IsExclusive || held.LockKey == targetKey) continue;
+                                    LockEdges.Add(new LockEdgeEvent(
+                                        state.UnitId, state.EntryRootName, caller.Handle, ins.Offset,
+                                        held.LockKey, held.LockDisplay, targetKey, targetDisplay,
+                                        LockKind.Monitor, IsBlocking: true, IsMonitorWaitReacquire: true,
+                                        state.HeldLocks.Where(h => h.IsExclusive && h.LockKey != targetKey).Select(h => h.LockKey).Distinct(StringComparer.Ordinal).ToList(),
+                                        [.. state.Guards], state.IsOpenWorldUnit));
+                                }
+                            }
                         }
                     }
                     if (!sigReturnsVoid) eval.Push(SymVal.Const(1));
@@ -1888,22 +2047,40 @@ public static class IlConcurrencyAnalyzer
             }
 
             // --- 5. Blocking Waits (`Task.Wait`, `Task.Result`, `GetAwaiter().GetResult()`, `Task.WaitAll`, `Thread.Join`) ---
+            if ((name == "ConfigureAwait" || name == "AsTask") && callArgs.Length >= 1
+                && (decl.StartsWith("System.Threading.Tasks.Task", StringComparison.Ordinal)
+                    || decl.StartsWith("System.Threading.Tasks.ValueTask", StringComparison.Ordinal)))
+            {
+                eval.Push(callArgs[0]);
+                return false;
+            }
+
             if (name == "GetAwaiter" && callArgs.Length >= 1)
             {
                 eval.Push(SymVal.AwaiterSym(callArgs[0]));
                 return false;
             }
 
-            if (decl.StartsWith("System.Runtime.CompilerServices.TaskAwaiter", StringComparison.Ordinal)
-                || decl.StartsWith("System.Runtime.CompilerServices.ValueTaskAwaiter", StringComparison.Ordinal))
+            if (decl.StartsWith("System.Runtime.CompilerServices.", StringComparison.Ordinal)
+                && decl.Contains("Awaiter", StringComparison.Ordinal))
             {
                 if (name == "GetResult" && callArgs.Length >= 1)
                 {
-                    var awaiter = DerefContainer(callArgs[0], locals, args, callerLocalsForByRef, callerArgsForByRef);
+                    var awaiter = callArgs[0].Kind == SymValKind.ByRefField
+                        ? ReadByRef(callArgs[0], locals, args, callerLocalsForByRef, callerArgsForByRef, state.Heap)
+                        : DerefContainer(callArgs[0], locals, args, callerLocalsForByRef, callerArgsForByRef);
                     var taskVal = awaiter.Kind == SymValKind.Awaiter ? awaiter.TargetVal : awaiter;
-                    if (!caller.IsAsyncStateMachineMoveNext && taskVal != null && taskVal.Kind == SymValKind.TaskObj)
+                    if (taskVal != null && taskVal.Kind == SymValKind.TaskObj)
                     {
-                        RecordBlockingWait(taskVal.Id, hasTimeoutOrCancel: false, caller, ins.Offset, state);
+                        if (!caller.IsAsyncStateMachineMoveNext)
+                        {
+                            RecordBlockingWait(taskVal.Id, hasTimeoutOrCancel: false, caller, ins.Offset, state);
+                        }
+                        else
+                        {
+                            var joinStep = state.StepCounter.Next();
+                            HbEdges.Add(new HbEdge(taskVal.Id, int.MaxValue / 2, state.UnitId, joinStep));
+                        }
                     }
                     if (!sigReturnsVoid) eval.Push(SymVal.UnknownVal);
                     return false;
@@ -1948,12 +2125,14 @@ public static class IlConcurrencyAnalyzer
             if (decl == "System.Threading.Tasks.Task" && name == "WhenAll" && callArgs.Length >= 1)
             {
                 var whenAllUnit = NextUnit($"U_whenall_{caller.Name}", state.EntryRootName);
+                var joinedTasks = new List<string>();
                 foreach (var arg in callArgs)
                 {
                     if (arg.Kind == SymValKind.TaskObj)
                     {
                         AddTaskNeed(whenAllUnit, arg.Id);
                         HbEdges.Add(new HbEdge(arg.Id, int.MaxValue / 2, whenAllUnit, 0));
+                        joinedTasks.Add(arg.Id);
                     }
                     else if (arg.Kind == SymValKind.Alloc && state.Heap.TryGetValue(arg.Id, out var elems))
                     {
@@ -1963,9 +2142,14 @@ public static class IlConcurrencyAnalyzer
                             {
                                 AddTaskNeed(whenAllUnit, elem.Id);
                                 HbEdges.Add(new HbEdge(elem.Id, int.MaxValue / 2, whenAllUnit, 0));
+                                joinedTasks.Add(elem.Id);
                             }
                         }
                     }
+                }
+                if (joinedTasks.Count >= 2)
+                {
+                    foreach (var tid in joinedTasks) SpawnedUnits.Add(tid);
                 }
                 eval.Push(SymVal.TaskSym(whenAllUnit));
                 return false;
@@ -1979,6 +2163,47 @@ public static class IlConcurrencyAnalyzer
                 return false;
             }
 
+            // `Lazy<T>.Value` (`ExecutionAndPublication` exclusive lock around factory delegate — NuGet#7681 / akka.net#1977)
+            if (decl == "System.Lazy`1" && name == "get_Value" && callArgs.Length >= 1)
+            {
+                var lazyRecv = callArgs[0];
+                MethodMetadataInfo? factoryMethod = null;
+                SymVal? factoryTarget = null;
+                if (lazyRecv.Kind == SymValKind.LazyObj && lazyRecv.IntValue != 0)
+                {
+                    var fac = ReadHeapField(state.Heap, lazyRecv.Id, "$factory");
+                    if (fac.Kind == SymValKind.Delegate && Index.MethodsByToken.TryGetValue(fac.TargetToken, out var fm))
+                    {
+                        factoryMethod = fm;
+                        factoryTarget = fac.TargetVal;
+                    }
+                }
+                else if (lazyRecv.TargetToken != 0
+                    && Index.FieldsByToken.TryGetValue(lazyRecv.TargetToken, out var lazyField)
+                    && Index.LazyFieldFactories.TryGetValue(lazyField.FullName, out var facTok)
+                    && Index.MethodsByToken.TryGetValue(facTok, out var fm2))
+                {
+                    factoryMethod = fm2;
+                    factoryTarget = lazyRecv.BaseVal;
+                }
+
+                if (factoryMethod != null)
+                {
+                    var lockEntry = AcquireLock(lazyRecv, LockKind.LazyInit, isBlocking: true, isReentrant: true, isExclusive: true, caller, ins.Offset, state);
+                    var facArgs = BuildDelegateCallArgs(factoryMethod, factoryTarget);
+                    var facRet = ExecuteMethod(factoryMethod, facArgs, state, depth + 1, 0, stopAtFirstAwait: false, currentTaskUnitId: currentTaskUnitId);
+                    if (lockEntry.HasValue)
+                    {
+                        ReleaseLock(lockEntry.Value.LockKey, LockKind.LazyInit, state);
+                    }
+                    if (!sigReturnsVoid) eval.Push(facRet);
+                    return false;
+                }
+
+                if (!sigReturnsVoid) eval.Push(SymVal.UnknownVal);
+                return false;
+            }
+
             // --- 6. Async State Machine Kickoff (`AsyncTaskMethodBuilder.Start`) & Await Splitting ---
             if ((decl.StartsWith("System.Runtime.CompilerServices.AsyncTaskMethodBuilder", StringComparison.Ordinal)
                 || decl.StartsWith("System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder", StringComparison.Ordinal)))
@@ -1986,7 +2211,7 @@ public static class IlConcurrencyAnalyzer
                 if (name == "Start" && callArgs.Length >= 2)
                 {
                     var smObj = DerefContainer(callArgs[1], locals, args, callerLocalsForByRef, callerArgsForByRef);
-                    var smTypeName = DecodeFirstMethodSpecTypeArg(ins.MetadataToken);
+                    var smTypeName = DecodeFirstMethodSpecTypeArg(Md, ins.MetadataToken);
                     if (string.IsNullOrEmpty(smTypeName)) smTypeName = smObj.TypeName;
 
                     if (smObj.Kind == SymValKind.Alloc && !string.IsNullOrEmpty(smTypeName)
@@ -2001,7 +2226,7 @@ public static class IlConcurrencyAnalyzer
                         }
 
                         // Phase 1: Synchronous pre-await execution on caller's unit (inherits caller locks!)
-                        _ = ExecuteMethod(moveNext, [smObj], state, depth + 1, 0, stopAtFirstAwait: true, currentTaskUnitId: asyncUnitId);
+                        _ = ExecuteMethod(moveNext, [smObj], state, depth + 1, 0, stopAtFirstAwait: true, currentTaskUnitId: asyncUnitId, moveNextEntryLockCount: state.HeldLocks.Count);
 
                         // Phase 2: Post-await continuation on distinct ThreadPool unit (does NOT inherit caller locks!)
                         var postAwaitOffsets = FindPostAwaitResumeOffsets(moveNext);
@@ -2012,7 +2237,7 @@ public static class IlConcurrencyAnalyzer
                             var contState = state.SpawnChildUnit(asyncUnitId);
                             foreach (var resumeOff in postAwaitOffsets)
                             {
-                                _ = ExecuteMethod(moveNext, [smObj], contState, depth + 1, resumeOff, stopAtFirstAwait: false, currentTaskUnitId: asyncUnitId);
+                                _ = ExecuteMethod(moveNext, [smObj], contState, depth + 1, resumeOff, stopAtFirstAwait: false, currentTaskUnitId: asyncUnitId, moveNextEntryLockCount: 0);
                             }
                         }
                     }
@@ -2021,9 +2246,25 @@ public static class IlConcurrencyAnalyzer
 
                 if (name is "AwaitUnsafeOnCompleted" or "AwaitOnCompleted")
                 {
+                    if (caller.IsAsyncStateMachineMoveNext && moveNextEntryLockCount >= 0 && state.HeldLocks.Count > moveNextEntryLockCount)
+                    {
+                        for (var li = moveNextEntryLockCount; li < state.HeldLocks.Count; li++)
+                        {
+                            var held = state.HeldLocks[li];
+                            if (held.Kind is LockKind.Monitor or LockKind.DotNetLock
+                                or LockKind.ReaderWriterRead or LockKind.ReaderWriterWrite or LockKind.ReaderWriterUpgradeable
+                                or LockKind.Mutex)
+                            {
+                                ThreadAffineLockAcrossAwaitEvents.Add((caller.Handle, ins.Offset, state.EntryRootName, held.LockDisplay, held.Kind));
+                            }
+                        }
+                    }
+
                     if (callArgs.Length >= 2 && !string.IsNullOrEmpty(currentTaskUnitId))
                     {
-                        var awaiter = DerefContainer(callArgs[1], locals, args, callerLocalsForByRef, callerArgsForByRef);
+                        var awaiter = callArgs[1].Kind == SymValKind.ByRefField
+                            ? ReadByRef(callArgs[1], locals, args, callerLocalsForByRef, callerArgsForByRef, state.Heap)
+                            : DerefContainer(callArgs[1], locals, args, callerLocalsForByRef, callerArgsForByRef);
                         var awaitedTask = awaiter.Kind == SymValKind.Awaiter ? awaiter.TargetVal : awaiter;
                         if (awaitedTask != null && awaitedTask.Kind == SymValKind.TaskObj)
                         {
@@ -2114,6 +2355,20 @@ public static class IlConcurrencyAnalyzer
             var localToken = ResolveLocalMethodToken(Md, ins.MetadataToken);
             if (localToken != 0 && Index.MethodsByToken.TryGetValue(localToken, out var callee) && callee.Token != caller.Token)
             {
+                // Remap caller-frame ByRefLocal (IntValue 0 -> 1) and drop deeper frame refs so callee `stind`
+                // updates callerLocals rather than clobbering the callee's own locals[slot] (e.g. lockTaken).
+                for (var ci = 0; ci < callArgs.Length; ci++)
+                {
+                    var ca = callArgs[ci];
+                    if (ca.Kind == SymValKind.ByRefLocal)
+                    {
+                        callArgs[ci] = ca.IntValue == 0 ? ca with { IntValue = 1 } : SymVal.UnknownVal;
+                    }
+                    else if (ca.Kind == SymValKind.ByRefArg)
+                    {
+                        callArgs[ci] = ca.IntValue == 0 ? ca with { IntValue = 1 } : SymVal.UnknownVal;
+                    }
+                }
                 var calleeRet = ExecuteMethod(
                     callee, callArgs, state, depth + 1, 0, stopAtFirstAwait: false,
                     callerLocalsForByRef: locals, callerArgsForByRef: args, currentTaskUnitId: currentTaskUnitId);
@@ -2123,49 +2378,6 @@ public static class IlConcurrencyAnalyzer
 
             if (!sigReturnsVoid) eval.Push(SymVal.UnknownVal);
             return false;
-        }
-
-        private string DecodeFirstMethodSpecTypeArg(int token)
-        {
-            if (token == 0) return string.Empty;
-            try
-            {
-                var h = MetadataTokens.EntityHandle(token);
-                if (h.Kind != HandleKind.MethodSpecification) return string.Empty;
-                var ms = Md.GetMethodSpecification((MethodSpecificationHandle)h);
-                var reader = Md.GetBlobReader(ms.Signature);
-                var hdr = reader.ReadSignatureHeader();
-                if (hdr.Kind != SignatureKind.MethodSpecification) return string.Empty;
-                var argCount = reader.ReadCompressedInteger();
-                if (argCount < 1) return string.Empty;
-                var code = reader.ReadSignatureTypeCode();
-                if (code is SignatureTypeCode.TypeHandle)
-                {
-                    var th = reader.ReadTypeHandle();
-                    return th.Kind switch
-                    {
-                        HandleKind.TypeDefinition => IlBytecodeAnalyzer.FormatTypeDef(Md, (TypeDefinitionHandle)th),
-                        HandleKind.TypeReference => IlBytecodeAnalyzer.FormatTypeRef(Md, (TypeReferenceHandle)th),
-                        _ => string.Empty,
-                    };
-                }
-                if (code == SignatureTypeCode.GenericTypeInstance)
-                {
-                    _ = reader.ReadByte();
-                    var th = reader.ReadTypeHandle();
-                    return th.Kind switch
-                    {
-                        HandleKind.TypeDefinition => IlBytecodeAnalyzer.FormatTypeDef(Md, (TypeDefinitionHandle)th),
-                        HandleKind.TypeReference => IlBytecodeAnalyzer.FormatTypeRef(Md, (TypeReferenceHandle)th),
-                        _ => string.Empty,
-                    };
-                }
-            }
-            catch (Exception ex) when (ex is BadImageFormatException or ArgumentException)
-            {
-                // Ignore malformed MethodSpec signatures
-            }
-            return string.Empty;
         }
 
         private List<int> FindPostAwaitResumeOffsets(MethodMetadataInfo moveNext)
@@ -2888,12 +3100,11 @@ public static class IlConcurrencyAnalyzer
 
                     // Require both units to belong to the exact same entrypoint invocation (EntryRunId,
                     // preventing overloaded methods with identical names from cross-comparing units)
-                    // AND at least one spawned/async unit.
+                    // AND at least one genuinely concurrently spawned unit (Task.Run, Thread.Start, ContinueWith,
+                    // multi-task Task.WhenAll, or Parallel.* — not strictly sequential single-await continuations).
                     if (a1.EntryRunId != a2.EntryRunId) continue;
                     var involvesSpawned = ctx.SpawnedUnits.Contains(a1.UnitId)
-                        || ctx.SpawnedUnits.Contains(a2.UnitId)
-                        || ctx.AsyncContinuationUnits.Contains(a1.UnitId)
-                        || ctx.AsyncContinuationUnits.Contains(a2.UnitId);
+                        || ctx.SpawnedUnits.Contains(a2.UnitId);
                     if (!involvesSpawned) continue;
 
                     // Strict Signaling-Silence FP Gate: abstain if unmodeled signaling (`ManualResetEvent`, `Channel`,
@@ -3131,6 +3342,249 @@ public static class IlConcurrencyAnalyzer
                 Message: $"Deadlock / lock-inversion risk: `TaskCompletionSource.{methodName}()` is called while holding exclusive lock `{lockDisplay}` on a `TaskCompletionSource` constructed without `TaskCreationOptions.RunContinuationsAsynchronously`. Downstream `await` continuations run synchronously on this thread while the lock is still held.",
                 Fix: "Construct the `TaskCompletionSource` with `TaskCreationOptions.RunContinuationsAsynchronously`, or move the `TrySetResult`/`SetResult` call outside the `lock` block."));
         }
+    }
+
+    /// <summary>
+    /// Detects thread-affine locks (`Monitor`, `Lock`, `ReaderWriterLockSlim`, `Mutex`) acquired inside an
+    /// `IAsyncStateMachine.MoveNext()` and still held at an `await` suspension point (e.g. grpc-dotnet#2209, NLog#3758).
+    /// </summary>
+    private static void VerifyThreadAffineLockAcrossAwait(AnalysisSession ctx, List<Finding> findings, HashSet<string> emitted)
+    {
+        foreach (var (mh, ilOffset, rootName, lockDisplay, kind) in ctx.ThreadAffineLockAcrossAwaitEvents)
+        {
+            var (file, line) = ctx.ResolveLoc(mh, ilOffset);
+            var dedupKey = $"{RuleThreadAffineLockAcrossAwait}:{file}:{line}:{lockDisplay}";
+            if (!emitted.Add(dedupKey)) continue;
+
+            findings.Add(new Finding(
+                Tool: IlBytecodeAnalyzer.ToolId,
+                Rule: RuleThreadAffineLockAcrossAwait,
+                Severity: "critical",
+                Score: 97,
+                File: file,
+                Line: line,
+                Fn: rootName,
+                Message: $"Thread-affine lock held across `await`: `{kind}` (`{lockDisplay}`) is acquired inside an `async` method and still held when suspending at `await`. Because execution resumes on an arbitrary ThreadPool thread, releasing the lock throws `SynchronizationLockException` or permanently leaks/deadlocks the lock.",
+                Fix: "Release the thread-affine lock before `await`, or replace it with an async-compatible `SemaphoreSlim(1, 1)` (`await sem.WaitAsync()` / `sem.Release()`)."));
+        }
+    }
+
+    /// <summary>
+    /// Detects invalid Monitor lock targets: boxed value types (zero mutual exclusion), interned string literals
+    /// (process-wide contention/deadlock), and `Monitor.Wait`/`Pulse` called on an unheld monitor lock object
+    /// while holding a different monitor lock (e.g. NLog#3415).
+    /// </summary>
+    private static void VerifyInvalidLockObject(AnalysisSession ctx, List<Finding> findings, HashSet<string> emitted)
+    {
+        foreach (var (mh, ilOffset, rootName, reason) in ctx.InvalidLockObjectEvents)
+        {
+            var (file, line) = ctx.ResolveLoc(mh, ilOffset);
+            var dedupKey = $"{RuleInvalidLockObject}:{file}:{line}:{reason}";
+            if (!emitted.Add(dedupKey)) continue;
+
+            findings.Add(new Finding(
+                Tool: IlBytecodeAnalyzer.ToolId,
+                Rule: RuleInvalidLockObject,
+                Severity: "critical",
+                Score: 95,
+                File: file,
+                Line: line,
+                Fn: rootName,
+                Message: $"Invalid Monitor synchronization target: {reason}.",
+                Fix: "Lock on a dedicated private `readonly object` (or `.NET 9+ System.Threading.Lock`) field, and pass the exact same lock instance to `Monitor.Enter`, `Monitor.Wait`, `Monitor.Pulse`, and `Monitor.Exit`."));
+        }
+    }
+
+    /// <summary>
+    /// Detects tight busy-wait spin loops (`while (!flag) {}`) polling a non-volatile field with no `volatile.`
+    /// prefix, memory barrier, lock, write, or method call in the loop body — hoisted into an infinite hang by Release JIT.
+    /// </summary>
+    private static void VerifyNonVolatileSpinWaits(AnalysisSession ctx, List<Finding> findings, HashSet<string> emitted)
+    {
+        foreach (var method in ctx.Index.MethodsByToken.Values)
+        {
+            if (!method.HasLoopBackEdge || method.IsAsyncStateMachineMoveNext) continue;
+            if (method.Instructions == null || method.Instructions.Count == 0) continue;
+            if (ctx.Index.MethodsWithMemoryBarrier.Contains(method.Token)) continue;
+
+            var insns = method.Instructions;
+            for (var b = 0; b < insns.Count; b++)
+            {
+                var br = insns[b];
+                if (br.BranchTarget < 0 || br.BranchTarget >= br.Offset) continue;
+                if (!IsConditionalBranch(br.OpCode) && br.OpCode != OpCodes.Br && br.OpCode != OpCodes.Br_S) continue;
+
+                // Collect instructions strictly within the natural back-edge loop [br.BranchTarget, br.Offset]
+                var loopStartIdx = -1;
+                for (var k = 0; k <= b; k++)
+                {
+                    if (insns[k].Offset >= br.BranchTarget) { loopStartIdx = k; break; }
+                }
+                if (loopStartIdx < 0) continue;
+                var loopLen = b - loopStartIdx + 1;
+                if (loopLen < 2 || loopLen > 24) continue;
+
+                var hasDisqualifyingOp = false;
+                var hasConditionalExit = IsConditionalBranch(br.OpCode);
+                FieldMetadataInfo? polledField = null;
+                var polledOffset = br.Offset;
+                var sawVolatilePrefix = false;
+                HashSet<int>? loadedLocals = null;
+                HashSet<int>? writtenLocals = null;
+
+                for (var k = loopStartIdx; k <= b; k++)
+                {
+                    var li = insns[k];
+                    var op = li.OpCode;
+
+                    if (op == OpCodes.Volatile)
+                    {
+                        sawVolatilePrefix = true;
+                        hasDisqualifyingOp = true;
+                        break;
+                    }
+
+                    // Any argument store/address-take inside the loop means loop-carried state (e.g. `node = node.next`)
+                    if (op == OpCodes.Starg || op == OpCodes.Starg_S || op == OpCodes.Ldarga || op == OpCodes.Ldarga_S
+                        || op == OpCodes.Ldloca || op == OpCodes.Ldloca_S)
+                    {
+                        hasDisqualifyingOp = true;
+                        break;
+                    }
+
+                    if (IsLdloc(op) && li.VarIndex >= 0)
+                    {
+                        loadedLocals ??= [];
+                        loadedLocals.Add(li.VarIndex);
+                    }
+                    else if (IsStloc(op) && li.VarIndex >= 0)
+                    {
+                        // If this local was already loaded earlier in the loop body, it carries state across iterations
+                        // (e.g. linked-list pointer chasing `cur = cur.next`), NOT a pure spin loop.
+                        if (loadedLocals != null && loadedLocals.Contains(li.VarIndex))
+                        {
+                            hasDisqualifyingOp = true;
+                            break;
+                        }
+                        writtenLocals ??= [];
+                        writtenLocals.Add(li.VarIndex);
+                    }
+
+                    // Any call (Volatile.Read, Interlocked, SpinWait.SpinOnce, Thread.Yield/Sleep, property getter),
+                    // object creation, memory write, array/pointer load, or arithmetic/counter op disqualifies a pure field spin loop.
+                    if (op == OpCodes.Call || op == OpCodes.Callvirt || op == OpCodes.Calli || op == OpCodes.Newobj
+                        || op == OpCodes.Stfld || op == OpCodes.Stsfld || op == OpCodes.Stelem || op == OpCodes.Stelem_I
+                        || op == OpCodes.Stelem_I1 || op == OpCodes.Stelem_I2 || op == OpCodes.Stelem_I4 || op == OpCodes.Stelem_I8
+                        || op == OpCodes.Stelem_R4 || op == OpCodes.Stelem_R8 || op == OpCodes.Stelem_Ref
+                        || op == OpCodes.Stind_I || op == OpCodes.Stind_I1 || op == OpCodes.Stind_I2 || op == OpCodes.Stind_I4
+                        || op == OpCodes.Stind_I8 || op == OpCodes.Stind_R4 || op == OpCodes.Stind_R8 || op == OpCodes.Stind_Ref
+                        || op == OpCodes.Ldelem || op == OpCodes.Ldelem_I || op == OpCodes.Ldelem_I1 || op == OpCodes.Ldelem_I2
+                        || op == OpCodes.Ldelem_I4 || op == OpCodes.Ldelem_I8 || op == OpCodes.Ldelem_R4 || op == OpCodes.Ldelem_R8
+                        || op == OpCodes.Ldelem_Ref || op == OpCodes.Ldelem_U1 || op == OpCodes.Ldelem_U2 || op == OpCodes.Ldelem_U4
+                        || op == OpCodes.Ldind_I || op == OpCodes.Ldind_I1 || op == OpCodes.Ldind_I2 || op == OpCodes.Ldind_I4
+                        || op == OpCodes.Ldind_I8 || op == OpCodes.Ldind_R4 || op == OpCodes.Ldind_R8 || op == OpCodes.Ldind_Ref
+                        || op == OpCodes.Ldind_U1 || op == OpCodes.Ldind_U2 || op == OpCodes.Ldind_U4
+                        || op == OpCodes.Add || op == OpCodes.Sub || op == OpCodes.Mul || op == OpCodes.Div || op == OpCodes.Rem
+                        || op == OpCodes.And || op == OpCodes.Or || op == OpCodes.Xor || op == OpCodes.Shl || op == OpCodes.Shr || op == OpCodes.Shr_Un
+                        || op == OpCodes.Throw || op == OpCodes.Rethrow || op == OpCodes.Ldlen)
+                    {
+                        hasDisqualifyingOp = true;
+                        break;
+                    }
+
+                    if (IsConditionalBranch(op))
+                    {
+                        hasConditionalExit = true;
+                    }
+
+                    if ((op == OpCodes.Ldfld || op == OpCodes.Ldsfld) && li.MetadataToken != 0)
+                    {
+                        // Also reject if the immediately preceding instruction loaded a local that is written inside the loop
+                        if (op == OpCodes.Ldfld && k > loopStartIdx && IsLdloc(insns[k - 1].OpCode)
+                            && writtenLocals != null && writtenLocals.Contains(insns[k - 1].VarIndex))
+                        {
+                            hasDisqualifyingOp = true;
+                            break;
+                        }
+                        var fTok = ResolveLocalFieldToken(ctx.Md, li.MetadataToken);
+                        if (fTok != 0 && ctx.Index.FieldsByToken.TryGetValue(fTok, out var fi))
+                        {
+                            if (fi.IsVolatile)
+                            {
+                                hasDisqualifyingOp = true;
+                                break;
+                            }
+                            if (!fi.IsInitOnly && !fi.IsThreadStatic && ctx.Index.WrittenFieldTokens.Contains(fTok))
+                            {
+                                polledField = fi;
+                                polledOffset = li.Offset;
+                            }
+                        }
+                    }
+                }
+
+                if (hasDisqualifyingOp || sawVolatilePrefix || !hasConditionalExit || polledField == null)
+                    continue;
+
+                var (file, line) = ctx.ResolveLoc(method.Handle, polledOffset);
+                var dedupKey = $"{RuleNonVolatileSpinWait}:{file}:{line}:{polledField.FullName}";
+                if (!emitted.Add(dedupKey)) continue;
+
+                findings.Add(new Finding(
+                    Tool: IlBytecodeAnalyzer.ToolId,
+                    Rule: RuleNonVolatileSpinWait,
+                    Severity: "high",
+                    Score: 88,
+                    File: file,
+                    Line: line,
+                    Fn: method.FullName,
+                    Message: $"Non-volatile spin-wait hang risk: tight loop polls non-volatile field `{polledField.FullName}` with no `volatile.` load, `Volatile.Read`, `Interlocked`, lock, or call. Release JIT can hoist the field load into a register and turn the loop into an infinite hang.",
+                    Fix: "Mark the field `volatile`, poll with `Volatile.Read(ref field)`, or use `SpinWait` / `ManualResetEventSlim` / `TaskCompletionSource` instead of a busy loop."));
+            }
+        }
+    }
+
+    private static string DecodeFirstMethodSpecTypeArg(MetadataReader md, int token)
+    {
+        if (token == 0) return string.Empty;
+        try
+        {
+            var h = MetadataTokens.EntityHandle(token);
+            if (h.Kind != HandleKind.MethodSpecification) return string.Empty;
+            var ms = md.GetMethodSpecification((MethodSpecificationHandle)h);
+            var reader = md.GetBlobReader(ms.Signature);
+            var hdr = reader.ReadSignatureHeader();
+            if (hdr.Kind != SignatureKind.MethodSpecification) return string.Empty;
+            var argCount = reader.ReadCompressedInteger();
+            if (argCount < 1) return string.Empty;
+            var code = reader.ReadSignatureTypeCode();
+            if (code is SignatureTypeCode.TypeHandle)
+            {
+                var th = reader.ReadTypeHandle();
+                return th.Kind switch
+                {
+                    HandleKind.TypeDefinition => IlBytecodeAnalyzer.FormatTypeDef(md, (TypeDefinitionHandle)th),
+                    HandleKind.TypeReference => IlBytecodeAnalyzer.FormatTypeRef(md, (TypeReferenceHandle)th),
+                    _ => string.Empty,
+                };
+            }
+            if (code == SignatureTypeCode.GenericTypeInstance)
+            {
+                _ = reader.ReadByte();
+                var th = reader.ReadTypeHandle();
+                return th.Kind switch
+                {
+                    HandleKind.TypeDefinition => IlBytecodeAnalyzer.FormatTypeDef(md, (TypeDefinitionHandle)th),
+                    HandleKind.TypeReference => IlBytecodeAnalyzer.FormatTypeRef(md, (TypeReferenceHandle)th),
+                    _ => string.Empty,
+                };
+            }
+        }
+        catch (Exception ex) when (ex is BadImageFormatException or ArgumentException)
+        {
+            // Ignore malformed MethodSpec signatures
+        }
+        return string.Empty;
     }
 
     private static Dictionary<string, List<HbEdge>> BuildTransitiveHb(List<HbEdge> edges)
@@ -3461,17 +3915,24 @@ public static class IlConcurrencyAnalyzer
         SymVal[]? callerLocals,
         SymVal[]? callerArgs)
     {
-        if (val.Kind == SymValKind.ByRefLocal && val.SlotIndex >= 0 && val.SlotIndex < locals.Length)
+        if (val.Kind == SymValKind.ByRefLocal && val.SlotIndex >= 0)
         {
-            if (locals[val.SlotIndex].Kind == SymValKind.Unknown)
+            var targetLocals = val.IntValue == 0 ? locals : callerLocals;
+            if (targetLocals != null && val.SlotIndex < targetLocals.Length)
             {
-                locals[val.SlotIndex] = SymVal.AllocSym($"locStruct_{val.SlotIndex}", "Struct");
+                if (targetLocals[val.SlotIndex].Kind == SymValKind.Unknown)
+                {
+                    targetLocals[val.SlotIndex] = SymVal.AllocSym($"locStruct_{val.SlotIndex}", "Struct");
+                }
+                return targetLocals[val.SlotIndex];
             }
-            return locals[val.SlotIndex];
+            return SymVal.UnknownVal;
         }
-        if (val.Kind == SymValKind.ByRefArg && val.SlotIndex >= 0 && val.SlotIndex < args.Length)
+        if (val.Kind == SymValKind.ByRefArg && val.SlotIndex >= 0)
         {
-            var argVal = args[val.SlotIndex];
+            var targetArgs = val.IntValue == 0 ? args : callerArgs;
+            if (targetArgs == null || val.SlotIndex >= targetArgs.Length) return SymVal.UnknownVal;
+            var argVal = targetArgs[val.SlotIndex];
             if (argVal.Kind == SymValKind.ByRefLocal && callerLocals != null && argVal.SlotIndex >= 0 && argVal.SlotIndex < callerLocals.Length)
             {
                 if (callerLocals[argVal.SlotIndex].Kind == SymValKind.Unknown)
@@ -3498,24 +3959,33 @@ public static class IlConcurrencyAnalyzer
         SymVal[]? callerArgs,
         Dictionary<string, Dictionary<string, SymVal>> heap)
     {
-        if (addr.Kind == SymValKind.ByRefLocal && addr.SlotIndex >= 0 && addr.SlotIndex < locals.Length)
+        if (addr.Kind == SymValKind.ByRefLocal && addr.SlotIndex >= 0)
         {
-            locals[addr.SlotIndex] = val;
+            var targetLocals = addr.IntValue == 0 ? locals : callerLocals;
+            if (targetLocals != null && addr.SlotIndex < targetLocals.Length)
+            {
+                targetLocals[addr.SlotIndex] = val;
+            }
         }
-        else if (addr.Kind == SymValKind.ByRefArg && addr.SlotIndex >= 0 && addr.SlotIndex < args.Length)
+        else if (addr.Kind == SymValKind.ByRefArg && addr.SlotIndex >= 0)
         {
-            var existing = args[addr.SlotIndex];
+            var targetArgs = addr.IntValue == 0 ? args : callerArgs;
+            if (targetArgs == null || addr.SlotIndex >= targetArgs.Length) return;
+            var existing = targetArgs[addr.SlotIndex];
             if (existing.Kind == SymValKind.ByRefLocal && callerLocals != null && existing.SlotIndex >= 0 && existing.SlotIndex < callerLocals.Length)
                 callerLocals[existing.SlotIndex] = val;
             else if (existing.Kind == SymValKind.ByRefArg && callerArgs != null && existing.SlotIndex >= 0 && existing.SlotIndex < callerArgs.Length)
                 callerArgs[existing.SlotIndex] = val;
             else
-                args[addr.SlotIndex] = val;
+                targetArgs[addr.SlotIndex] = val;
         }
         else if (addr.Kind == SymValKind.ByRefField)
         {
-            var ownerKey = addr.BaseVal != null && addr.BaseVal.Kind == SymValKind.Alloc ? addr.BaseVal.Id : "$static";
-            WriteHeapField(heap, ownerKey, addr.Id, val);
+            var isInstanceAlloc = addr.BaseVal != null && addr.BaseVal.Kind == SymValKind.Alloc;
+            var ownerKey = isInstanceAlloc ? addr.BaseVal!.Id : "$static";
+            var dot = isInstanceAlloc ? addr.Id.LastIndexOf('.') : -1;
+            var fieldKey = dot >= 0 && dot + 1 < addr.Id.Length ? addr.Id[(dot + 1)..] : addr.Id;
+            WriteHeapField(heap, ownerKey, fieldKey, val);
         }
     }
 
@@ -3527,11 +3997,16 @@ public static class IlConcurrencyAnalyzer
         SymVal[]? callerArgs,
         Dictionary<string, Dictionary<string, SymVal>> heap)
     {
-        if (addr.Kind == SymValKind.ByRefLocal && addr.SlotIndex >= 0 && addr.SlotIndex < locals.Length)
-            return locals[addr.SlotIndex];
-        if (addr.Kind == SymValKind.ByRefArg && addr.SlotIndex >= 0 && addr.SlotIndex < args.Length)
+        if (addr.Kind == SymValKind.ByRefLocal && addr.SlotIndex >= 0)
         {
-            var existing = args[addr.SlotIndex];
+            var targetLocals = addr.IntValue == 0 ? locals : callerLocals;
+            return targetLocals != null && addr.SlotIndex < targetLocals.Length ? targetLocals[addr.SlotIndex] : SymVal.UnknownVal;
+        }
+        if (addr.Kind == SymValKind.ByRefArg && addr.SlotIndex >= 0)
+        {
+            var targetArgs = addr.IntValue == 0 ? args : callerArgs;
+            if (targetArgs == null || addr.SlotIndex >= targetArgs.Length) return SymVal.UnknownVal;
+            var existing = targetArgs[addr.SlotIndex];
             if (existing.Kind == SymValKind.ByRefLocal && callerLocals != null && existing.SlotIndex >= 0 && existing.SlotIndex < callerLocals.Length)
                 return callerLocals[existing.SlotIndex];
             if (existing.Kind == SymValKind.ByRefArg && callerArgs != null && existing.SlotIndex >= 0 && existing.SlotIndex < callerArgs.Length)
@@ -3540,8 +4015,11 @@ public static class IlConcurrencyAnalyzer
         }
         if (addr.Kind == SymValKind.ByRefField)
         {
-            var ownerKey = addr.BaseVal != null && addr.BaseVal.Kind == SymValKind.Alloc ? addr.BaseVal.Id : "$static";
-            return ReadHeapField(heap, ownerKey, addr.Id);
+            var isInstanceAlloc = addr.BaseVal != null && addr.BaseVal.Kind == SymValKind.Alloc;
+            var ownerKey = isInstanceAlloc ? addr.BaseVal!.Id : "$static";
+            var dot = isInstanceAlloc ? addr.Id.LastIndexOf('.') : -1;
+            var fieldKey = dot >= 0 && dot + 1 < addr.Id.Length ? addr.Id[(dot + 1)..] : addr.Id;
+            return ReadHeapField(heap, ownerKey, fieldKey);
         }
         return SymVal.UnknownVal;
     }

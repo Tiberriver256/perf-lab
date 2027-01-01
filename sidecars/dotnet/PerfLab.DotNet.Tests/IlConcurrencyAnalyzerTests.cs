@@ -1050,4 +1050,236 @@ public sealed class IlConcurrencyAnalyzerTests
             $"Expected 0 findings on post-fix Wave 1 PR code ({optLevel}), got {fixedFindings.Count}:\n"
                 + string.Join("\n", fixedFindings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
     }
+
+    [Theory]
+    [InlineData(OptimizationLevel.Debug)]
+    [InlineData(OptimizationLevel.Release)]
+    public void MinedRealPrs_Wave2_Rounds6To10_PreFixVsPostFix(OptimizationLevel optLevel)
+    {
+        var buggySrc = """
+        using System;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        // Round 6 (aspnetcore#70667 generalized): torn Nullable<T> write inside override Equals / ToString
+        public sealed class BuggyLazyEquals
+        {
+            private readonly int _id;
+            private int? _cachedRank;
+            public BuggyLazyEquals(int id) => _id = id;
+            public override bool Equals(object? obj)
+            {
+                if (_cachedRank == null) _cachedRank = _id * 31;
+                return obj is BuggyLazyEquals other && other._id == _id;
+            }
+            public override int GetHashCode() => _id;
+        }
+
+        // Round 7 (grpc-dotnet#2209 / NLog#3758): thread-affine Monitor/RWLock held across await
+        public sealed class BuggyLockAcrossAwait
+        {
+            private readonly object _gate = new();
+            private readonly ReaderWriterLockSlim _rw = new();
+
+            public async Task HoldMonitorAcrossAwaitAsync()
+            {
+                Monitor.Enter(_gate);
+                try
+                {
+                    await Task.Yield();
+                }
+                finally
+                {
+                    Monitor.Exit(_gate);
+                }
+            }
+
+            public async Task HoldRwLockAcrossAwaitAsync()
+            {
+                _rw.EnterWriteLock();
+                try
+                {
+                    await Task.Delay(1);
+                }
+                finally
+                {
+                    _rw.ExitWriteLock();
+                }
+            }
+        }
+
+        // Round 8 (NLog#3415): Monitor.Wait/Pulse on a different lock object than the held Monitor lock
+        public sealed class BuggyWrongMonitorWait
+        {
+            private readonly object _lockA = new();
+            private readonly object _lockB = new();
+            public void SignalWrongLock()
+            {
+                lock (_lockA)
+                {
+                    Monitor.Pulse(_lockB);
+                }
+            }
+        }
+
+        // Round 9 (NuGet#7681 / akka.net#1977): Lazy<T> ExecutionAndPublication lock cycle with explicit lock
+        public sealed class BuggyLazyLockCycle
+        {
+            private readonly object _sync = new();
+            private readonly Lazy<int> _lazy;
+
+            public BuggyLazyLockCycle()
+            {
+                _lazy = new Lazy<int>(CreateValue);
+            }
+
+            private int CreateValue()
+            {
+                lock (_sync)
+                {
+                    return 42;
+                }
+            }
+
+            public int PathA() => _lazy.Value; // LazyInit -> _sync
+
+            public int PathB()
+            {
+                lock (_sync)
+                {
+                    return _lazy.Value; // _sync -> LazyInit
+                }
+            }
+        }
+
+        // Round 10 (Release JIT infinite hang): tight spin-wait loop polling non-volatile field
+        public sealed class BuggyNonVolatileSpin
+        {
+            private bool _ready;
+            public void Signal() => _ready = true;
+            public void SpinUntilReady()
+            {
+                while (!_ready)
+                {
+                }
+            }
+        }
+        """;
+
+        var buggyFindings = CompileAndAnalyze(buggySrc, optLevel);
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleUnsyncSharedMutation && f.Fn.Contains("BuggyLazyEquals.Equals"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleThreadAffineLockAcrossAwait && f.Fn.Contains("HoldMonitorAcrossAwaitAsync"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleThreadAffineLockAcrossAwait && f.Fn.Contains("HoldRwLockAcrossAwaitAsync"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleInvalidLockObject && f.Fn.Contains("BuggyWrongMonitorWait.SignalWrongLock"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleLockOrderCycle && f.Fn.Contains("BuggyLazyLockCycle"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleNonVolatileSpinWait && f.Fn.Contains("BuggyNonVolatileSpin.SpinUntilReady"));
+
+        var fixedSrc = """
+        using System;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        // Post-fix Round 6: readonly eager int
+        public sealed class FixedLazyEquals
+        {
+            private readonly int _id;
+            private readonly int _rank;
+            public FixedLazyEquals(int id) { _id = id; _rank = id * 31; }
+            public override bool Equals(object? obj) => obj is FixedLazyEquals other && other._rank == _rank;
+            public override int GetHashCode() => _id;
+        }
+
+        // Post-fix Round 7: async-compatible SemaphoreSlim(1, 1) across await, OR release lock before await
+        public sealed class FixedLockAcrossAwait
+        {
+            private readonly object _gate = new();
+            private readonly SemaphoreSlim _sem = new(1, 1);
+
+            public async Task UseSemaphoreAsync()
+            {
+                await _sem.WaitAsync();
+                try
+                {
+                    await Task.Yield();
+                }
+                finally
+                {
+                    _sem.Release();
+                }
+            }
+
+            public async Task ReleaseBeforeAwaitAsync()
+            {
+                lock (_gate)
+                {
+                    _ = 1;
+                }
+                await Task.Yield();
+            }
+        }
+
+        // Post-fix Round 8: Monitor.Pulse on the SAME held lock
+        public sealed class FixedMonitorWait
+        {
+            private readonly object _lockA = new();
+            public void SignalRightLock()
+            {
+                lock (_lockA)
+                {
+                    Monitor.Pulse(_lockA);
+                }
+            }
+        }
+
+        // Post-fix Round 9: Lazy<T> with LazyThreadSafetyMode.PublicationOnly (no lock held) or consistent lock order
+        public sealed class FixedLazyNoLockCycle
+        {
+            private readonly object _sync = new();
+            private readonly Lazy<int> _lazy;
+
+            public FixedLazyNoLockCycle()
+            {
+                _lazy = new Lazy<int>(CreateValue, LazyThreadSafetyMode.None);
+            }
+
+            private int CreateValue()
+            {
+                lock (_sync) { return 42; }
+            }
+
+            public int PathA() => _lazy.Value;
+            public int PathB()
+            {
+                lock (_sync) { return _lazy.Value; }
+            }
+        }
+
+        // Post-fix Round 10: volatile field OR Volatile.Read OR SpinWait.SpinOnce
+        public sealed class FixedVolatileSpin
+        {
+            private volatile bool _ready;
+            private bool _ready2;
+            public void Signal() { _ready = true; Volatile.Write(ref _ready2, true); }
+            public void SpinVolatile()
+            {
+                while (!_ready) { }
+            }
+            public void SpinVolatileRead()
+            {
+                while (!Volatile.Read(ref _ready2)) { }
+            }
+            public void SpinWithSpinWait()
+            {
+                var sw = new SpinWait();
+                while (!_ready2) { sw.SpinOnce(); }
+            }
+        }
+        """;
+
+        var fixedFindings = CompileAndAnalyze(fixedSrc, optLevel).Where(f => ConcurrencyRules.Contains(f.Rule)).ToList();
+        Assert.True(
+            fixedFindings.Count == 0,
+            $"Expected 0 findings on post-fix Wave 2 PR code ({optLevel}), got {fixedFindings.Count}:\n"
+                + string.Join("\n", fixedFindings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
+    }
 }
