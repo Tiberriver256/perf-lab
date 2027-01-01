@@ -1734,4 +1734,121 @@ public sealed class IlConcurrencyAnalyzerTests
             $"Expected 0 findings on wild OSS FP patterns ({optLevel}), got {findings.Count}:\n"
                 + string.Join("\n", findings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
     }
+
+    [Theory]
+    [InlineData(OptimizationLevel.Debug)]
+    [InlineData(OptimizationLevel.Release)]
+    public void ContinueWithInLoop_PropertyBackedIList_DetectsUnsyncRaceAndAvoidsFalsePositives(OptimizationLevel optLevel)
+    {
+        const string src = """
+        using System;
+        using System.Collections.Concurrent;
+        using System.Collections.Generic;
+        using System.Threading.Tasks;
+
+        public sealed class ChangeSetBag
+        {
+            private readonly TaskCompletionSource<bool> _done = new();
+            public IList<Exception> Exceptions { get; private set; }
+
+            public ChangeSetBag()
+            {
+                Exceptions = new List<Exception>();
+            }
+        }
+
+        public static class RestierLikeBatch
+        {
+            // POSITIVE: loop-spawned ContinueWith mutating shared List<Exception> via IList<Exception> property
+            // even when a local TaskCompletionSource is allocated per iteration.
+            public static void BuggyContinueWithInLoop(IEnumerable<Func<Task>> items)
+            {
+                var bag = new ChangeSetBag();
+                var tasks = new List<Task>();
+                foreach (var item in items)
+                {
+                    var tcs = new TaskCompletionSource<bool>();
+                    var t = item().ContinueWith(prev =>
+                    {
+                        if (prev.Exception is not null)
+                        {
+                            bag.Exceptions.Add(prev.Exception);
+                            tcs.SetException(prev.Exception);
+                        }
+                        else
+                        {
+                            tcs.SetResult(true);
+                        }
+                        return tcs.Task;
+                    });
+                    tasks.Add(t);
+                }
+            }
+
+            // NEGATIVE 1: same pattern protected by a common lock
+            public static void SafeLockedContinueWithInLoop(IEnumerable<Func<Task>> items)
+            {
+                var bag = new ChangeSetBag();
+                var gate = new object();
+                foreach (var item in items)
+                {
+                    var tcs = new TaskCompletionSource<bool>();
+                    _ = item().ContinueWith(prev =>
+                    {
+                        if (prev.Exception is not null)
+                        {
+                            lock (gate)
+                            {
+                                bag.Exceptions.Add(prev.Exception);
+                            }
+                            tcs.SetException(prev.Exception);
+                        }
+                        else
+                        {
+                            tcs.SetResult(true);
+                        }
+                    });
+                }
+            }
+
+            // NEGATIVE 2: single non-loop ContinueWith (only one continuation writer)
+            public static void SafeSingleContinueWith(Func<Task> item)
+            {
+                var bag = new ChangeSetBag();
+                _ = item().ContinueWith(prev =>
+                {
+                    if (prev.Exception is not null)
+                    {
+                        bag.Exceptions.Add(prev.Exception);
+                    }
+                });
+            }
+
+            // NEGATIVE 3: ConcurrentBag<Exception> in loop-spawned ContinueWith
+            public static void SafeConcurrentBagInLoop(IEnumerable<Func<Task>> items)
+            {
+                var errors = new ConcurrentBag<Exception>();
+                foreach (var item in items)
+                {
+                    _ = item().ContinueWith(prev =>
+                    {
+                        if (prev.Exception is not null)
+                        {
+                            errors.Add(prev.Exception);
+                        }
+                    });
+                }
+            }
+        }
+        """;
+
+        var findings = CompileAndAnalyze(src, optLevel)
+            .Where(f => f.Rule == IlConcurrencyAnalyzer.RuleUnsyncSharedMutation)
+            .ToList();
+
+        Assert.Contains(findings, f => f.Fn.Contains("BuggyContinueWithInLoop", StringComparison.Ordinal));
+        Assert.DoesNotContain(findings, f => f.Fn.Contains("SafeLockedContinueWithInLoop", StringComparison.Ordinal));
+        Assert.DoesNotContain(findings, f => f.Fn.Contains("SafeSingleContinueWith", StringComparison.Ordinal));
+        Assert.DoesNotContain(findings, f => f.Fn.Contains("SafeConcurrentBagInLoop", StringComparison.Ordinal));
+    }
 }

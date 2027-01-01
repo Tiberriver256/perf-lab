@@ -65,6 +65,17 @@ public static class IlConcurrencyAnalyzer
         "get_Count", "IndexOf", "Find", "Peek", "GetEnumerator",
     };
 
+    private static readonly HashSet<string> CollectionInterfaceTypes = new(StringComparer.Ordinal)
+    {
+        "System.Collections.Generic.ICollection`1",
+        "System.Collections.Generic.IList`1",
+        "System.Collections.Generic.IDictionary`2",
+        "System.Collections.Generic.ISet`1",
+        "System.Collections.IList",
+        "System.Collections.IDictionary",
+        "System.Collections.ICollection",
+    };
+
     private static readonly HashSet<string> UnmodeledSignalingTypes = new(StringComparer.Ordinal)
     {
         "System.Threading.ManualResetEvent",
@@ -73,6 +84,12 @@ public static class IlConcurrencyAnalyzer
         "System.Threading.EventWaitHandle",
         "System.Threading.CountdownEvent",
         "System.Threading.Barrier",
+        "System.Threading.Tasks.TaskCompletionSource",
+        "System.Threading.Tasks.TaskCompletionSource`1",
+    };
+
+    private static readonly HashSet<string> TaskCompletionSourceTypes = new(StringComparer.Ordinal)
+    {
         "System.Threading.Tasks.TaskCompletionSource",
         "System.Threading.Tasks.TaskCompletionSource`1",
     };
@@ -352,6 +369,7 @@ public static class IlConcurrencyAnalyzer
                 // Quick linear scan for concurrency primitives, signaling, loops, and intra-assembly call edges
                 var hasPrim = isSync;
                 var hasUnmodeledSig = false;
+                var hasStrongUnmodeledSig = false;
                 var hasBackEdge = false;
                 var sawVolatilePrefix = false;
                 var isTornNullableCandidateOverride = isVirtual && !isStatic && (
@@ -386,6 +404,7 @@ public static class IlConcurrencyAnalyzer
                             if (idx.PInvokeTokens.Contains(targetToken))
                             {
                                 hasUnmodeledSig = true;
+                                hasStrongUnmodeledSig = true;
                             }
                         }
 
@@ -408,6 +427,10 @@ public static class IlConcurrencyAnalyzer
                             if (IsUnmodeledSignalingCall(decl, member))
                             {
                                 hasUnmodeledSig = true;
+                                if (!TaskCompletionSourceTypes.Contains(decl))
+                                {
+                                    hasStrongUnmodeledSig = true;
+                                }
                             }
                             if ((decl is "System.Threading.Thread" or "System.Threading.Interlocked") && member == "MemoryBarrier")
                             {
@@ -441,10 +464,12 @@ public static class IlConcurrencyAnalyzer
                 if (hasBackEdge && (sawVolatilePrefix || ContainsVolatileRead(md, insns)))
                 {
                     hasUnmodeledSig = true;
+                    hasStrongUnmodeledSig = true;
                 }
 
                 meta.HasConcurrencyPrimitives = hasPrim;
                 meta.HasUnmodeledSignaling = hasUnmodeledSig;
+                meta.HasStrongUnmodeledSignaling = hasStrongUnmodeledSig;
                 meta.HasLoopBackEdge = hasBackEdge;
 
                 if (hasPrim)
@@ -788,6 +813,7 @@ public static class IlConcurrencyAnalyzer
         public HashSet<string> SpawnedUnits { get; } = new(StringComparer.Ordinal);
         public HashSet<string> LoopAllocatedAllocs { get; } = new(StringComparer.Ordinal);
         public HashSet<int> RootsWithUnmodeledSignaling { get; } = [];
+        public HashSet<int> RootsWithStrongUnmodeledSignaling { get; } = [];
         public Dictionary<string, string> UnitToEntryRoot { get; } = new(StringComparer.Ordinal);
         public Dictionary<(string UnitId, string FieldFullName), int> EarliestCasStep { get; } = [];
         public int TotalRemainingSteps { get; private set; } = MaxTotalStepsPerAssembly;
@@ -1001,6 +1027,10 @@ public static class IlConcurrencyAnalyzer
             {
                 state.EnclosingHasUnmodeledSignaling = true;
                 RootsWithUnmodeledSignaling.Add(state.EntryRunId);
+            }
+            if (method.HasStrongUnmodeledSignaling)
+            {
+                RootsWithStrongUnmodeledSignaling.Add(state.EntryRunId);
             }
 
             // Acquire implicit CLR type-initializer lock for `.cctor` entrypoints
@@ -1595,20 +1625,28 @@ public static class IlConcurrencyAnalyzer
                             continue;
                         }
 
-                        // Fork both branches within budget so cold paths (e.g., `if (rareError)`) are explored
-                        if (targetIdx >= 0 && curState.Budget.RemainingBranches > 0 && targetIdx != fallIdx)
+                        // Fork both branches within budget so cold paths (e.g., `if (rareError)`) are explored.
+                        // Loop back-edges are already strictly bounded by `MaxLoopVisitsPerOffset` and `RemainingSteps`,
+                        // so do not let downstream post-loop branches starve a loop's 2nd iteration (e.g., spawning
+                        // concurrent `Task.Run`/`ContinueWith` callbacks inside a `foreach` loop).
+                        var isLoopBackEdge = targetIdx >= 0 && targetIdx < idx && loopOffsets.Contains(ins.BranchTarget);
+                        var backEdgeAllowed = isLoopBackEdge && visits.GetValueOrDefault(ins.BranchTarget) < MaxLoopVisitsPerOffset;
+                        if (targetIdx >= 0 && targetIdx != fallIdx && (curState.Budget.RemainingBranches > 0 || backEdgeAllowed))
                         {
                             // For acyclic uninterpreted branches (e.g., `if (!vt.IsCompletedSuccessfully) return Awaited(...);`),
                             // synthesize a fresh symbolic predicate `br_k` so GuardRefuter proves the taken and fallthrough
                             // paths (and any tasks/continuations spawned solely on one side) are mutually exclusive.
-                            if (!takenGuard.HasValue && !fallGuard.HasValue && !loopOffsets.Contains(ins.Offset))
+                            if (!takenGuard.HasValue && !fallGuard.HasValue && !loopOffsets.Contains(ins.Offset) && !isLoopBackEdge)
                             {
                                 var brVar = $"br_{++curState.Budget.NextBranchSplitId}";
                                 takenGuard = new GuardAtom(brVar, GuardOp.Eq, string.Empty, 1);
                                 fallGuard = new GuardAtom(brVar, GuardOp.Eq, string.Empty, 0);
                             }
 
-                            curState.Budget.RemainingBranches--;
+                            if (!backEdgeAllowed && curState.Budget.RemainingBranches > 0)
+                            {
+                                curState.Budget.RemainingBranches--;
+                            }
                             var takenState = curState.ForkBranch(takenGuard);
                             if (GuardRefuter.AreJointlySatisfiable(takenState.Guards))
                             {
@@ -2561,48 +2599,57 @@ public static class IlConcurrencyAnalyzer
             }
 
             // --- 7. Non-thread-safe BCL Collection Mutation/Read Summaries ---
-            if (NonThreadSafeCollectionTypes.Contains(decl) && callArgs.Length >= 1)
+            if (callArgs.Length >= 1)
             {
                 var recv = callArgs[0];
-                var targetKey = recv.IsDefiniteLockIdentity ? $"coll:{recv.ToCanonicalLockKey()}" : string.Empty;
-                if (!string.IsNullOrEmpty(targetKey))
+                var isNonThreadSafeDecl = NonThreadSafeCollectionTypes.Contains(decl);
+                var isNonThreadSafeIface = !isNonThreadSafeDecl
+                    && CollectionInterfaceTypes.Contains(decl)
+                    && !string.IsNullOrEmpty(recv.TypeName)
+                    && NonThreadSafeCollectionTypes.Contains(recv.TypeName);
+                if (isNonThreadSafeDecl || isNonThreadSafeIface)
                 {
-                    if (CollectionMutatorMethods.Contains(name))
+                    var effectiveDecl = isNonThreadSafeDecl ? decl : recv.TypeName;
+                    var targetKey = recv.IsDefiniteLockIdentity ? $"coll:{recv.ToCanonicalLockKey()}" : string.Empty;
+                    if (!string.IsNullOrEmpty(targetKey))
                     {
-                        RecordFieldAccess(
-                            state, caller, ins.Offset, targetKey, $"{ShortType(decl)}.{name}", $"{decl}.{name}",
-                            FieldAccessMode.CollectionMutate, isVolatile: false, isInLoop, isClosureField: false);
-                        if (!caller.IsConstructor && !caller.IsStaticConstructor
-                            && !state.HeldLocks.Any(h => h.Kind == LockKind.TypeInitializer))
+                        if (CollectionMutatorMethods.Contains(name))
                         {
-                            var pubLocks = state.HeldLocks.Where(h => h.IsExclusive).Select(h => h.LockKey).Distinct(StringComparer.Ordinal).ToList();
-                            if (recv.Kind == SymValKind.Alloc
-                                && state.PublishedAllocs.TryGetValue(recv.Id, out var pubAllocField))
+                            RecordFieldAccess(
+                                state, caller, ins.Offset, targetKey, $"{ShortType(effectiveDecl)}.{name}", $"{effectiveDecl}.{name}",
+                                FieldAccessMode.CollectionMutate, isVolatile: false, isInLoop, isClosureField: false);
+                            if (!caller.IsConstructor && !caller.IsStaticConstructor
+                                && !state.HeldLocks.Any(h => h.Kind == LockKind.TypeInitializer))
                             {
-                                PostPublicationMutations.Add((caller.Handle, ins.Offset, state.EntryRootName, state.EntryRunId, state.StepCounter.Next(), pubAllocField, $"{ShortType(decl)}.{name}", pubLocks));
-                            }
-                            else if (recv.Kind is SymValKind.InstanceField or SymValKind.StaticField
-                                && recv.TargetToken != 0
-                                && Index.FieldsByToken.TryGetValue(recv.TargetToken, out var ownerFi))
-                            {
-                                var ownerKey = BuildFieldTargetKey(ownerFi.IsStatic, recv.BaseVal, ownerFi.FullName);
-                                if (!string.IsNullOrEmpty(ownerKey)
-                                    && state.PublishedFields.TryGetValue(ownerKey, out var pubFldName))
+                                var pubLocks = state.HeldLocks.Where(h => h.IsExclusive).Select(h => h.LockKey).Distinct(StringComparer.Ordinal).ToList();
+                                if (recv.Kind == SymValKind.Alloc
+                                    && state.PublishedAllocs.TryGetValue(recv.Id, out var pubAllocField))
                                 {
-                                    PostPublicationMutations.Add((caller.Handle, ins.Offset, state.EntryRootName, state.EntryRunId, state.StepCounter.Next(), pubFldName, $"{ShortType(decl)}.{name}", pubLocks));
+                                    PostPublicationMutations.Add((caller.Handle, ins.Offset, state.EntryRootName, state.EntryRunId, state.StepCounter.Next(), pubAllocField, $"{ShortType(effectiveDecl)}.{name}", pubLocks));
+                                }
+                                else if (recv.Kind is SymValKind.InstanceField or SymValKind.StaticField
+                                    && recv.TargetToken != 0
+                                    && Index.FieldsByToken.TryGetValue(recv.TargetToken, out var ownerFi))
+                                {
+                                    var ownerKey = BuildFieldTargetKey(ownerFi.IsStatic, recv.BaseVal, ownerFi.FullName);
+                                    if (!string.IsNullOrEmpty(ownerKey)
+                                        && state.PublishedFields.TryGetValue(ownerKey, out var pubFldName))
+                                    {
+                                        PostPublicationMutations.Add((caller.Handle, ins.Offset, state.EntryRootName, state.EntryRunId, state.StepCounter.Next(), pubFldName, $"{ShortType(effectiveDecl)}.{name}", pubLocks));
+                                    }
                                 }
                             }
                         }
+                        else if (CollectionReaderMethods.Contains(name))
+                        {
+                            RecordFieldAccess(
+                                state, caller, ins.Offset, targetKey, $"{ShortType(effectiveDecl)}.{name}", $"{effectiveDecl}.{name}",
+                                FieldAccessMode.CollectionRead, isVolatile: false, isInLoop, isClosureField: false);
+                        }
                     }
-                    else if (CollectionReaderMethods.Contains(name))
-                    {
-                        RecordFieldAccess(
-                            state, caller, ins.Offset, targetKey, $"{ShortType(decl)}.{name}", $"{decl}.{name}",
-                            FieldAccessMode.CollectionRead, isVolatile: false, isInLoop, isClosureField: false);
-                    }
+                    if (!sigReturnsVoid) eval.Push(SymVal.UnknownVal);
+                    return false;
                 }
-                if (!sigReturnsVoid) eval.Push(SymVal.UnknownVal);
-                return false;
             }
 
             // --- 8. System.Type.GetTypeFromHandle (for `lock (typeof(T))`) ---
@@ -3396,19 +3443,32 @@ public static class IlConcurrencyAnalyzer
                         || ctx.SpawnedUnits.Contains(a2.UnitId);
                     if (!involvesSpawned) continue;
 
+                    // Require at least one unsynchronized mutation (plain write or BCL collection mutator)
+                    var a1Mut = a1.Mode is FieldAccessMode.PlainWrite or FieldAccessMode.CollectionMutate;
+                    var a2Mut = a2.Mode is FieldAccessMode.PlainWrite or FieldAccessMode.CollectionMutate;
+                    if (!a1Mut && !a2Mut) continue;
+
                     // Strict Signaling-Silence FP Gate: abstain if unmodeled signaling (`ManualResetEvent`, `Channel`,
-                    // `Monitor.Pulse`, P/Invoke syscalls, or volatile spin-wait) exists anywhere in the enclosing root
-                    if (a1.EnclosingHasUnmodeledSignaling
+                    // `Monitor.Pulse`, P/Invoke syscalls, or volatile spin-wait) exists anywhere in the enclosing root.
+                    // A `TaskCompletionSource` is a one-shot completion signal (not a mutual-exclusion lock), so it does
+                    // not serialize concurrent mutations of a shared non-thread-safe collection across spawned tasks.
+                    var isConcurrentCollectionMutate = a1.Mode == FieldAccessMode.CollectionMutate
+                        && a2.Mode == FieldAccessMode.CollectionMutate
+                        && ctx.SpawnedUnits.Contains(a1.UnitId)
+                        && ctx.SpawnedUnits.Contains(a2.UnitId);
+                    if (isConcurrentCollectionMutate)
+                    {
+                        if (ctx.RootsWithStrongUnmodeledSignaling.Contains(a1.EntryRunId))
+                        {
+                            continue;
+                        }
+                    }
+                    else if (a1.EnclosingHasUnmodeledSignaling
                         || a2.EnclosingHasUnmodeledSignaling
                         || ctx.RootsWithUnmodeledSignaling.Contains(a1.EntryRunId))
                     {
                         continue;
                     }
-
-                    // Require at least one unsynchronized mutation (plain write or BCL collection mutator)
-                    var a1Mut = a1.Mode is FieldAccessMode.PlainWrite or FieldAccessMode.CollectionMutate;
-                    var a2Mut = a2.Mode is FieldAccessMode.PlainWrite or FieldAccessMode.CollectionMutate;
-                    if (!a1Mut && !a2Mut) continue;
 
                     // Exclude mixed atomic/plain (already reported with a sharper message by Rule 5)
                     var a1Atomic = a1.Mode is FieldAccessMode.AtomicRead or FieldAccessMode.AtomicWrite or FieldAccessMode.AtomicRmw;

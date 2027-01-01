@@ -58,6 +58,7 @@ internal sealed class MethodMetadataInfo
     public List<IlExceptionClause>? ExceptionClauses { get; set; }
     public bool HasConcurrencyPrimitives { get; set; }
     public bool HasUnmodeledSignaling { get; set; }
+    public bool HasStrongUnmodeledSignaling { get; set; }
     public bool HasLoopBackEdge { get; set; }
 }
 
