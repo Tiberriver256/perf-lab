@@ -868,7 +868,7 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             /^[A-Z][A-Z0-9_]+$/.test(recvText) || recvText.endsWith(".options");
           const isStringNamed =
             !CALLBACK_SCAN_METHODS.has(methodName) &&
-            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query|Bounds|Rect|BBox|Viewport|Filename|FileName|Pathname|PathName)$/i.test(
+            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|ContentType|Description|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query|Bounds|Rect|BBox|Viewport|Filename|FileName|Pathname|PathName)$/i.test(
               recvText,
             ) ||
               /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName|bundle|characters|chars|flags|validFlags|modifiers|addModifiers|removeModifiers|alphabet)$/i.test(
@@ -1029,6 +1029,26 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             }
           }
 
+          // Skip inner linear scans where the receiver's length is explicitly bounded to <= 8 (`keys.length === 2 && ...`)
+          let isSmallLengthGuarded = false;
+          {
+            const escRecvLen = recvText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const lenGuardRe = new RegExp(`\\b${escRecvLen}\\.length\\s*(?:===?|<=)\\s*([0-8])\\b`);
+            let curL = node.parent;
+            while (
+              curL &&
+              !ts.isFunctionDeclaration(curL) &&
+              !ts.isMethodDeclaration(curL) &&
+              !ts.isSourceFile(curL)
+            ) {
+              if (ts.isIfStatement(curL) && lenGuardRe.test(curL.expression.getText(sf))) {
+                isSmallLengthGuarded = true;
+                break;
+              }
+              curL = curL.parent;
+            }
+          }
+
           if (
             isOuterScoped &&
             !isSmallConst &&
@@ -1037,7 +1057,8 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             !isStringUnionOrAsyncThenParam &&
             !inDevGuard &&
             !isSubstringSearchCallback &&
-            !isGuardedByUniqueIdShortCircuit
+            !isGuardedByUniqueIdShortCircuit &&
+            !isSmallLengthGuarded
           ) {
             const allLoopVars = getAllLoopVars();
             const arg0 = node.arguments[0];

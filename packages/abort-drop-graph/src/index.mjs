@@ -181,7 +181,7 @@ export function analyzeAbortDrops(options) {
             if (prop === "spawn" && /['"]taskkill['"]/i.test(argsText)) return;
 
             const forwardsSignal =
-              /\bsignal\b/.test(argsText) ||
+              /\b(?:signal|abortSignal)\b/.test(argsText) ||
               [...derivedCarriers].some((c) => new RegExp(`\\b${c}\\b`).test(argsText)) ||
               // Subprocess manually wired to AbortSignal via `signal.addEventListener("abort", ...)` in the same function
               (/\b(?:spawn|execFile|exec|fork)\b/.test(prop) &&

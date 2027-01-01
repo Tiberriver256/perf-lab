@@ -807,15 +807,26 @@ export function analyzeRedundantClones(options = {}) {
               );
 
               if (mutations.length === 0 && !escapes) {
-                findings.push({
-                  rule: "clone-without-mutation",
-                  severity: "high",
-                  score: nextInLoop ? 92 : 84,
-                  file: relFile,
-                  line: getLine(sf, cloneInfo.callNode),
-                  fn: fnName,
-                  message: `\`${copyVar}\` is deep-cloned via \`${cloneInfo.kind}\` but never mutated or returned in its lexical scope; read the original directly.`,
-                });
+                // Skip immutable backup snapshots (`const originalRoutes = structuredClone(routes)`)
+                // when the source object is mutated later in the same scope (e.g. a `reset()` closure).
+                const srcId = ts.isIdentifier(cloneInfo.arg) ? cloneInfo.arg.text : null;
+                const isBackupSnapshot =
+                  /^(?:original|initial|backup|snapshot|saved|baseline)[A-Z_]/.test(copyVar) ||
+                  (srcId !== null &&
+                    new RegExp(
+                      `\\b${srcId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\[[^\\]]+\\]|\\.[A-Za-z_$][\\w$]*)+\\s*=`,
+                    ).test(scopeBlock.getText(sf)));
+                if (!isBackupSnapshot) {
+                  findings.push({
+                    rule: "clone-without-mutation",
+                    severity: "high",
+                    score: nextInLoop ? 92 : 84,
+                    file: relFile,
+                    line: getLine(sf, cloneInfo.callNode),
+                    fn: fnName,
+                    message: `\`${copyVar}\` is deep-cloned via \`${cloneInfo.kind}\` but never mutated or returned in its lexical scope; read the original directly.`,
+                  });
+                }
               } else if (
                 mutations.length > 0 &&
                 areAllMutationsConditional(mutations, scopeBlock) &&

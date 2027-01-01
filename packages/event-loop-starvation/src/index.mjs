@@ -183,11 +183,61 @@ export function analyzeStarvationSpans(options) {
         return false;
       }
 
+      function getEqDispatchVar(expr) {
+        if (
+          ts.isBinaryExpression(expr) &&
+          (expr.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+            expr.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken)
+        ) {
+          if (
+            ts.isIdentifier(expr.left) &&
+            (ts.isStringLiteral(expr.right) || ts.isNumericLiteral(expr.right))
+          ) {
+            return { varName: expr.left.text, literal: expr.right.text };
+          }
+          if (
+            ts.isIdentifier(expr.right) &&
+            (ts.isStringLiteral(expr.left) || ts.isNumericLiteral(expr.left))
+          ) {
+            return { varName: expr.right.text, literal: expr.left.text };
+          }
+        }
+        return null;
+      }
+
       function walkStatements(stmts, startIdx, loopDepth) {
         let score = 0;
         const sinks = [];
         for (let i = startIdx; i < stmts.length; i++) {
           const st = stmts[i];
+          // Mutually exclusive `if (v === 'a') { ... } if (v === 'b') { ... }` dispatch chain:
+          // at most one branch can run, so take max rather than summing all branches.
+          if (ts.isIfStatement(st) && !st.elseStatement) {
+            const firstEq = getEqDispatchVar(st.expression);
+            if (firstEq) {
+              const seenLits = new Set([firstEq.literal]);
+              let j = i + 1;
+              while (j < stmts.length && ts.isIfStatement(stmts[j]) && !stmts[j].elseStatement) {
+                const nextEq = getEqDispatchVar(stmts[j].expression);
+                if (!nextEq || nextEq.varName !== firstEq.varName || seenLits.has(nextEq.literal)) {
+                  break;
+                }
+                seenLits.add(nextEq.literal);
+                j++;
+              }
+              if (j > i + 1) {
+                let best = { score: 0, sinks: [] };
+                for (let k = i; k < j; k++) {
+                  const res = walk(stmts[k], loopDepth);
+                  if (res.score > best.score) best = res;
+                }
+                score += best.score;
+                sinks.push(...best.sinks);
+                i = j - 1;
+                continue;
+              }
+            }
+          }
           if (ts.isIfStatement(st) && !st.elseStatement && stmtAlwaysExits(st.thenStatement)) {
             const cond = walk(st.expression, loopDepth);
             const thenRes = walk(st.thenStatement, loopDepth);

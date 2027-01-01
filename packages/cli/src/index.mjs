@@ -1754,11 +1754,57 @@ export async function runFullPerfLabScan(options) {
   const isBoundedCurveMath = (r) =>
     /\b(?:decasteljau|bezier|splitCurve)/i.test(String(r.exportName ?? "")) &&
     (r.globalAlpha ?? 0) < 2.2;
-  const isExplicitlySequential = (r) =>
-    /^(?:synchronously|create\w*Router$)/i.test(String(r.exportName ?? "")) ||
-    /(?:middleware|guard|interceptor|lifecycle|chain|activity|pipeline|codemod|migrations?|transforms?|tracing|tracer|observability|telemetry)/i.test(
-      `${r.exportName ?? ""} ${r.relPath ?? ""}`,
-    );
+  const isExplicitlySequential = (r) => {
+    if (
+      /^(?:synchronously|create\w*Router$)/i.test(String(r.exportName ?? "")) ||
+      /(?:middleware|guard|interceptor|lifecycle|chain|activity|pipeline|codemod|migrations?|transforms?|tracing|tracer|observability|telemetry)/i.test(
+        `${r.exportName ?? ""} ${r.relPath ?? ""}`,
+      )
+    ) {
+      return true;
+    }
+    try {
+      const fullPath = path.join(rootDir, r.relPath);
+      const fileText = fs.readFileSync(fullPath, "utf8");
+      const lines = fileText.split("\n");
+      const start = Math.max(0, (r.line ?? 1) - 1);
+      const fnSnippet = lines.slice(start, Math.min(lines.length, start + 120)).join("\n");
+      // 1. Zero-loop function already running fixed parallel requests via Promise.all
+      if (
+        /\bPromise\.all(?:Settled)?\s*\(/.test(fnSnippet) &&
+        !/\b(?:for|while)\s*\(/.test(fnSnippet)
+      ) {
+        return true;
+      }
+      // 2. Ordered AsyncIterable / cursor-pagination `for await` stream consumption
+      if (
+        /\bfor\s+await\s*\(/.test(fnSnippet) ||
+        (/\bfor\s+await\s*\(/.test(fileText) &&
+          /\b(?:AsyncIterable|pagesAfterId|readSegment)\b/.test(fileText))
+      ) {
+        return true;
+      }
+      // 3. Explicit caller-configurable concurrency parameter (`concurrency: number = 1`)
+      if (/\bconcurrency\s*(?::\s*number)?\s*=/.test(fnSnippet)) {
+        return true;
+      }
+      // 4. Parent-first topological entity creation (`parentFolderId` / `parentId`)
+      if (/\b(?:parentFolderId|targetParentFolderId|parentId)\b/.test(fnSnippet)) {
+        return true;
+      }
+      // 5. Shared DB transaction OperationContext (`OperationContext` / `context.ctx` / `checkNameTaken`)
+      if (
+        /\bOperationContext\b/.test(fnSnippet) ||
+        /\bcontext\.ctx\b/.test(fnSnippet) ||
+        /\bcheckNameTaken\b/.test(fnSnippet)
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
   const isStubbedDependencyNoise = (r) => {
     if (!r.isSuperlinear || r.isAsync !== false || (r.totalIoOps ?? 0) === 0) return false;
     try {
@@ -1818,8 +1864,25 @@ export async function runFullPerfLabScan(options) {
       }
       // 5. Linear evaluation/report `.map()` over nested arrays with no inner linear search (co-scaling outer & inner arrays)
       if (
-        (r.globalAlpha ?? 0) < 1.85 &&
+        (r.globalAlpha ?? 0) < 2.25 &&
         /\/evaluations?\//i.test(r.relPath) &&
+        !/\.(?:find|findIndex|includes|indexOf|some|splice|shift|unshift)\s*\(/.test(fnSnippet)
+      ) {
+        return true;
+      }
+      // 6. Single linear `.map(helper)` with no loops or inner linear scans (co-scaling array length and element byte length)
+      if (
+        (r.globalAlpha ?? 0) < 2.15 &&
+        !/\b(?:for|while)\s*\(/.test(fnSnippet) &&
+        /\.map\s*\(\s*[A-Za-z_$][\w$]*\s*\)/.test(fnSnippet) &&
+        !/\.(?:find|findIndex|includes|indexOf|some|splice|shift|unshift)\s*\(/.test(fnSnippet)
+      ) {
+        return true;
+      }
+      // 7. Linear pass with small provider-options key loop (`for (const name of providerOptionsNames)`)
+      if (
+        (r.globalAlpha ?? 0) < 2.15 &&
+        /\bfor\s*\(\s*const\s+\w+\s+of\s+\w*OptionsNames\b/.test(fnSnippet) &&
         !/\.(?:find|findIndex|includes|indexOf|some|splice|shift|unshift)\s*\(/.test(fnSnippet)
       ) {
         return true;

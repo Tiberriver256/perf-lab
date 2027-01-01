@@ -589,13 +589,21 @@ export function analyzeAsyncWaterfalls(options) {
               const decl = info.stmt.declarationList.declarations[0];
               return Boolean(decl?.initializer && ts.isConditionalExpression(decl.initializer));
             });
+          const hasSharedTxContextWrites =
+            eligible.length >= 2 &&
+            eligible.every(
+              (info) =>
+                ts.isExpressionStatement(info.stmt) &&
+                /,\s*(?:ctx|tx|trx|transaction)\s*\)/.test(info.stmt.getText(sf)),
+            );
           if (
             eligible.length >= minIndependentAwaits &&
             !hasOrderedDbBarrier &&
             !hasParallelSiblingElse &&
             !isWrappedInTransaction &&
             !allConditionalTernaries &&
-            !hasVoidSetupExpr
+            !hasVoidSetupExpr &&
+            !hasSharedTxContextWrites
           ) {
             const anyMut = eligible.some((e) => e.isMutating);
             const isLocalFsMetaPair =

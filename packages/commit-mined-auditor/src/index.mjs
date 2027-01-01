@@ -1802,9 +1802,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const isStoredArrayPrefix = new RegExp(
           `[A-Za-z_$][\\w$]*\\s*:\\s*${escapedBuf}\\.slice\\(\\s*0\\s*,\\s*${escapedCur}\\s*\\)`,
         ).test(bodyText);
-        // Skip one-shot latch guards (`if (contentIndent === undefined) { ... lines.slice(i)...; contentIndent = ...; }`)
+        // Skip one-shot latch guards (`if (contentIndent === undefined && ...) { ... lines.slice(i)...; contentIndent = ...; }`)
         const latchMatch22 = bodyText.match(
-          /\bif\s*\(\s*([A-Za-z_$][\w$]*)\s*===?\s*(?:undefined|null|""|'')\s*\)\s*\{/,
+          /\bif\s*\([^)]*\b([A-Za-z_$][\w$]*)\s*===?\s*(?:undefined|null|""|'')(?![\w$])/,
         );
         const isOneShotLatch22 =
           latchMatch22 !== null &&
@@ -4235,6 +4235,42 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             isLocalTailBookmarkSplice = true;
           }
         }
+        // Skip truncating a variable that was freshly assigned inside the same loop
+        // (`responseData = await fetchAll(...); responseData = responseData.splice(0, qs.limit);`)
+        let isFreshReassignTruncate = false;
+        if (
+          ts.isIdentifier(recv) &&
+          n.arguments.length === 2 &&
+          ts.isNumericLiteral(n.arguments[0]) &&
+          n.arguments[0].text === "0" &&
+          n.parent &&
+          ts.isBinaryExpression(n.parent) &&
+          n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          ts.isIdentifier(n.parent.left) &&
+          n.parent.left.text === recv.text
+        ) {
+          let lpAnc48 = n.parent;
+          while (
+            lpAnc48 &&
+            !ts.isForStatement(lpAnc48) &&
+            !ts.isForOfStatement(lpAnc48) &&
+            !ts.isWhileStatement(lpAnc48) &&
+            !ts.isSourceFile(lpAnc48)
+          ) {
+            lpAnc48 = lpAnc48.parent;
+          }
+          if (lpAnc48 && !ts.isSourceFile(lpAnc48)) {
+            const lpTxt48 = lpAnc48.getText(sf);
+            const escR48 = recv.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            if (
+              new RegExp(`\\b${escR48}\\s*=\\s*(?:await\\s+)?(?!${escR48}\\.splice\\b)`).test(
+                lpTxt48,
+              )
+            ) {
+              isFreshReassignTruncate = true;
+            }
+          }
+        }
         if (
           !isDeclaredInsideLoop &&
           !isPropOnLoopLocal &&
@@ -4244,6 +4280,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           !isTailSplice &&
           !isSmallCappedEviction &&
           !isLocalTailBookmarkSplice &&
+          !isFreshReassignTruncate &&
           !hasExitInSameBlock(n)
         ) {
           push(
@@ -14014,6 +14051,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const walk = (n) => {
         if (found) return;
         if (ts.isFunctionLike(n)) return;
+        if (ts.isTryStatement(n)) {
+          const cleanupTxt =
+            (n.finallyBlock ? n.finallyBlock.getText(sf) : "") +
+            (n.catchClause ? n.catchClause.getText(sf) : "");
+          if (/\.(?:release|releaseConnection|destroy|close|end)\s*\(/.test(cleanupTxt)) {
+            return;
+          }
+        }
         if (ts.isAwaitExpression(n)) {
           if (!isSwallowedAwait(n)) {
             found = true;
@@ -17214,34 +17259,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const sliceCall = node.expression.expression;
         const sliceReceiver = sliceCall.expression.expression;
         const isFullCopy = sliceCall.arguments.length === 0;
-        // Skip one-shot latch guards (`if (pattern === "") ... pattern += ...` or `if (contentIndent === undefined) ... contentIndent = ...`)
+        // Skip one-shot latch guards (`if (pattern === "") ... pattern += ...` or `if (contentIndent === undefined && ...) ... contentIndent = ...`)
         let isOneShotEmptyLatch = false;
         if (inLoop && !isFullCopy) {
           let anc = node.parent;
           while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
-            if (
-              ts.isIfStatement(anc) &&
-              ts.isBinaryExpression(anc.expression) &&
-              (anc.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-                anc.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) &&
-              ts.isIdentifier(anc.expression.left) &&
-              ((ts.isStringLiteral(anc.expression.right) && anc.expression.right.text === "") ||
-                (ts.isIdentifier(anc.expression.right) &&
-                  anc.expression.right.text === "undefined") ||
-                anc.expression.right.kind === ts.SyntaxKind.NullKeyword)
-            ) {
-              const latchVar = anc.expression.left.text;
-              let lpAnc = anc.parent;
-              while (lpAnc && !isLoopStatement(lpAnc) && !ts.isSourceFile(lpAnc))
-                lpAnc = lpAnc.parent;
-              if (
-                lpAnc &&
-                isLoopStatement(lpAnc) &&
-                new RegExp(`\\b${latchVar}\\s*(?:\\+=|=(?!=))`).test(lpAnc.statement.getText(sf))
-              ) {
-                isOneShotEmptyLatch = true;
+            if (ts.isIfStatement(anc)) {
+              const latchM163 = anc.expression
+                .getText(sf)
+                .match(/\b([A-Za-z_$][\w$]*)\s*===?\s*(?:undefined|null|""|'')(?![\w$])/);
+              if (latchM163) {
+                const latchVar = latchM163[1];
+                let lpAnc = anc.parent;
+                while (lpAnc && !isLoopStatement(lpAnc) && !ts.isSourceFile(lpAnc))
+                  lpAnc = lpAnc.parent;
+                if (
+                  lpAnc &&
+                  isLoopStatement(lpAnc) &&
+                  new RegExp(`\\b${latchVar}\\s*(?:\\+=|=(?!=))`).test(lpAnc.statement.getText(sf))
+                ) {
+                  isOneShotEmptyLatch = true;
+                }
+                break;
               }
-              break;
             }
             anc = anc.parent;
           }
@@ -20305,10 +20345,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               isSmallConstLitArr200 ||
               /^[A-Z][A-Z0-9_]+$/.test(incRecv) ||
               /\bprocess\.listeners\s*\(/.test(sourceText) ||
-              /(?:^|[._])(?:group|groups|keys|items|list|arr|array|entries|modifiers|values|tags|names|ids|fields|props|attrs|tokens|nodes|elements|children|args|params|options|types|kinds|roles|events|handlers|listeners|results|errors|warnings|existing)$/i.test(
+              /(?:^|[._])(?:group|groups|keys|items|list|arr|array|entries|modifiers|values|tags|names|ids|fields|props|attrs|tokens|nodes|elements|children|args|params|options|types|kinds|roles|events|handlers|listeners|results|errors|warnings|existing|inputs|inputsWithData|outputs|ports|indices|indexes|numbers|nums|codes|statuses)$/i.test(
                 incRecv,
               ) ||
-              (incRecv !== "" && new RegExp(`\\b${escRecv}\\.push\\s*\\(`).test(bodyText));
+              (incRecv !== "" &&
+                (new RegExp(`\\b${escRecv}\\.push\\s*\\(`).test(bodyText) ||
+                  new RegExp(`\\b${escRecv}\\s*:\\s*(?:readonly\\s+)?[^=;,\n]+\\[\\]`).test(
+                    sourceText,
+                  ) ||
+                  new RegExp(`\\b(?:const|let|var)\\s+${escRecv}\\b[^=]*=\\s*\\[`).test(
+                    sourceText,
+                  )));
             if (incMatch && !isArrayCollection) {
               push(
                 "nested-string-includes-over-collection",
@@ -20801,9 +20848,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const hasSleep = /\bawait\s+(?:sleep|delay)\s*\(\s*\d+/.test(bodyText);
         const hasOtherAwait = (bodyText.match(/\bawait\b/g) ?? []).length >= 2;
         const hasDeadlineOrCap =
-          /\b(?:deadline|timeout|maxAttempts|maxRetries|attempt\s*>=?|retries\s*>=?|Date\.now|performance\.now|AbortSignal\.timeout)\b/i.test(
+          /\b(?:deadline|timeout|maxAttempts|maxRetries|Date\.now|performance\.now|AbortSignal\.timeout|abortSignal)\b/i.test(
             bodyText,
-          );
+          ) ||
+          /\b(?:attempt|retries|retryCount)\s*(?:>=?|>)\s*\d+/.test(bodyText) ||
+          /\b2\s*\*\*/.test(bodyText);
         if (hasSleep && hasOtherAwait && !hasDeadlineOrCap) {
           push(
             "unbounded-async-poll-without-deadline",
@@ -21909,6 +21958,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /\boffset\s*\+=/i.test(bodyText) &&
           /\bawait\b[\s\S]*\boffset\b/.test(bodyText) &&
           /(?:\bSELECT\s|\bLIMIT\b|\b(?:db|sql|prisma|drizzle|knex|repo|query|findMany|fetchPage|listPage|paginate)\b)/i.test(
+            bodyText,
+          ) &&
+          !/\bfor\s*\(\s*let\s+offset\s*=\s*0\s*;\s*offset\s*<\s*[\w$.]+\.length\b/i.test(
             bodyText,
           ) &&
           !/\bbucket\.list\s*\(/.test(bodyText) &&
@@ -24708,14 +24760,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
           curLoop = curLoop.parent;
         }
+        // Also walk past enclosing arrow/closure factories (`if (hasProto) { return (rowValues) => { for (...) { Object.defineProperty(...) } } }`)
+        if (!inProtoGuard) {
+          let outerProto = node.parent;
+          while (outerProto && !ts.isSourceFile(outerProto)) {
+            if (ts.isIfStatement(outerProto) && /proto/i.test(outerProto.expression.getText(sf))) {
+              inProtoGuard = true;
+              break;
+            }
+            outerProto = outerProto.parent;
+          }
+        }
         const defTarget287 = node.arguments[0]?.getText(sf) ?? "";
+        const escDefTarget287 = defTarget287.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const isCallableOrProtoTarget287 =
           Boolean(defTarget287) &&
-          (new RegExp(
-            `\\bObject\\.setPrototypeOf\\s*\\(\\s*${defTarget287.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
-          ).test(sourceText) ||
+          (new RegExp(`\\bObject\\.setPrototypeOf\\s*\\(\\s*${escDefTarget287}\\b`).test(
+            sourceText,
+          ) ||
+            new RegExp(`\\bconst\\s+${escDefTarget287}\\s*=\\s*Object\\.create\\s*\\(`).test(
+              sourceText,
+            ) ||
             new RegExp(
-              `\\bconst\\s+${defTarget287.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=\\s*(?:async\\s*)?\\([^)]*\\)\\s*=>`,
+              `\\bconst\\s+${escDefTarget287}\\s*=\\s*(?:async\\s*)?\\([^)]*\\)\\s*=>`,
             ).test(sourceText));
         const defPropCommentIntentional287 =
           /\/\/[^\n]*(?:defineProperty|prototype|own\s+name|pollution)|\/\*[\s\S]*?(?:defineProperty|prototype|own\s+name|pollution)[\s\S]*?\*\//i.test(
@@ -24727,7 +24794,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /\bwritable\s*:\s*true\b/.test(descText) &&
           /\bvalue\b/.test(descText) &&
           !/\b(?:get|set)\b/.test(descText) &&
-          !/__proto__|['"]prototype['"]|hasOwnProperty/i.test(loopBodyText) &&
+          !/__proto__|['"]prototype['"]|hasOwnProperty|Object\.hasOwn/i.test(loopBodyText) &&
           !inObjectEntriesLoop &&
           !inTryCatch &&
           !inProtoGuard &&
@@ -24791,8 +24858,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             }
             if (ts.isFunctionLike(anc)) {
               const fnTxt = anc.getText(sf);
-              if (/\.flags\.replace\s*\(/.test(fnTxt)) return true;
-              break;
+              const fnName288 = anc.name ? anc.name.getText(sf) : "";
+              if (
+                /\.flags\.replace\s*\(/.test(fnTxt) ||
+                /deserialize/i.test(fnName288) ||
+                /\{\s*source\s*:\s*string\s*;\s*flags\s*:\s*string\s*\}/.test(fnTxt)
+              ) {
+                return true;
+              }
             }
             anc = anc.parent;
           }
@@ -26245,7 +26318,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags `for (const socket of ...) { socket.send(...); }` fan-out loops
   // where `bufferedAmount` is never checked in the enclosing function.
   // -------------------------------------------------------------------------
-  if (sourceText.includes(".send(") && !sourceText.includes("bufferedAmount")) {
+  if (
+    sourceText.includes(".send(") &&
+    !sourceText.includes("bufferedAmount") &&
+    !/(?:BufferDrain|waitFor\w*Drain|backpressure)/i.test(sourceText)
+  ) {
     const scanWsBroadcast = (node, inForOf) => {
       const nextInForOf = ts.isFunctionLike(node) ? false : inForOf || ts.isForOfStatement(node);
       if (

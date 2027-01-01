@@ -8092,3 +8092,274 @@ export function makePng() {
     },
   );
 });
+
+test("Blind Wave 45 FPs (Effect, n8n, Vercel AI): compound latch slice, string contentType/description includes, length===2 guard, outer hasProto/Object.hasOwn/Object.create defineProperty, abortSignal spawn, backup clone, uint8 offset chunking, attempt>=3 backoff, deserialize RegExp, BufferDrain ws, nested try/catch release, mutually exclusive if dispatch, fresh splice truncate, typed array includes, shared ctx tx writes", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-45-repro",
+        private: true,
+      }),
+      "src/effect-w45.ts": `
+export function parseBlockScalar(lines: { raw: string; indent: number }[], parentIndent: number) {
+  let contentIndent: number | undefined = undefined;
+  let end = 0;
+  while (end < lines.length) {
+    const line = lines[end];
+    if (/[^ ]/.test(line.raw)) {
+      if (contentIndent === undefined && line.indent > parentIndent) {
+        const deeper = lines.slice(0, end).find((empty) => empty.indent > line.indent);
+        if (deeper) throw new Error("bad indent");
+        contentIndent = line.indent;
+      }
+    }
+    end++;
+  }
+  return contentIndent;
+}
+
+export function matchMime(mimeTypes: string[], info: { contentType: string }) {
+  return !mimeTypes.some((m) => info.contentType.includes(m));
+}
+
+export function refineError(error: { description: string }, refinements: [string, string][]) {
+  for (const [needle, detail] of refinements) {
+    if (error.description.includes(needle)) return detail;
+  }
+  return null;
+}
+
+export function checkTwoKeys(required: string[], keys: string[]) {
+  if (required.length === 2) {
+    if (keys.length === 2 && required.every((k) => keys.includes(k))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function makeRowDecoder(fields: { name: string }[]) {
+  let hasProto = false;
+  const names = fields.map((f) => {
+    if (f.name === "__proto__") hasProto = true;
+    return f.name;
+  });
+  if (hasProto) {
+    return (rowValues: unknown[]) => {
+      const row: Record<string, unknown> = {};
+      for (let i = 0; i < names.length; i++) {
+        Object.defineProperty(row, names[i], {
+          value: rowValues[i],
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+      return row;
+    };
+  }
+  return (rowValues: unknown[]) => {
+    const row: Record<string, unknown> = {};
+    for (let i = 0; i < names.length; i++) row[names[i]] = rowValues[i];
+    return row;
+  };
+}
+
+export function extractFields(fields: [string, string][], input: Record<string, string>) {
+  const out: Record<string, string> = {};
+  for (const [id] of fields) {
+    const value = Object.hasOwn(input, id) ? input[id] : "";
+    Object.defineProperty(out, id, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+`,
+      "src/vercel-ai-w45.ts": `
+export async function runWithAbortSignal(
+  session: { spawn: (opts: { command: string; abortSignal: AbortSignal }) => Promise<void> },
+  abortSignal: AbortSignal,
+) {
+  const limitController = new AbortController();
+  const readAbortSignal = AbortSignal.any([abortSignal, limitController.signal]);
+  await session.spawn({ command: "ls", abortSignal: readAbortSignal });
+}
+
+export function createTestServer(routes: Record<string, { response: string }>) {
+  const originalRoutes = structuredClone(routes);
+  const reset = () => {
+    Object.entries(originalRoutes).forEach(([url, handler]) => {
+      routes[url].response = handler.response;
+    });
+  };
+  return { urls: routes, reset };
+}
+
+export async function streamAudio(reader: { read: () => Promise<{ done: boolean; value: Uint8Array }> }, socket: { send: (b: Uint8Array) => void }) {
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const limit = 64 * 1024;
+    for (let offset = 0; offset < value.length; offset += limit) {
+      socket.send(value.subarray(offset, offset + limit));
+    }
+  }
+}
+
+export async function retryStream(
+  request: () => Promise<string>,
+  delay: (ms: number, opts: { abortSignal: AbortSignal }) => Promise<void>,
+  backoff: AbortController,
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request();
+    } catch (error) {
+      if (attempt >= 3) throw error;
+      await delay(100 * 2 ** attempt, { abortSignal: backoff.signal });
+    }
+  }
+}
+
+const WORKFLOW_DESERIALIZE = Symbol("deserialize");
+export class Model {
+  static [WORKFLOW_DESERIALIZE](options: {
+    supportedUrls?: Record<string, Array<{ source: string; flags: string }>>;
+  }) {
+    return Object.values(options.supportedUrls ?? {}).map((patterns) =>
+      patterns.map((pattern) => new RegExp(pattern.source, pattern.flags)),
+    );
+  }
+}
+
+export async function sendFrames(
+  frames: object[],
+  socket: { send: (s: string) => void },
+  waitForWebSocketBufferDrain: (s: unknown) => Promise<void>,
+) {
+  for (const frame of frames) {
+    socket.send(JSON.stringify(frame));
+    await waitForWebSocketBufferDrain(socket);
+  }
+}
+
+export function decodeObject(payload: { nullPrototype: boolean; entries: [string, unknown][] }) {
+  const result = Object.create(payload.nullPrototype ? null : Object.prototype) as Record<string, unknown>;
+  for (const entry of payload.entries) {
+    Object.defineProperty(result, entry[0], {
+      configurable: true,
+      enumerable: true,
+      value: entry[1],
+      writable: true,
+    });
+  }
+  return result;
+}
+`,
+      "src/n8n-w45.ts": `
+export async function finalizeUserDeletion(
+  userId: string,
+  personalProjectId: string,
+  ctx: object,
+  repoA: { shareUserSessionHistory: (id: string, ctx: object) => Promise<void> },
+  repoB: { completeDeletion: (id: string, ctx: object) => Promise<void> },
+) {
+  await repoA.shareUserSessionHistory(userId, ctx);
+  await repoB.completeDeletion(userId, ctx);
+  await repoB.completeDeletion(personalProjectId, ctx);
+}
+
+export async function acquireMaster(
+  master: { connect: () => Promise<{ release: (err?: unknown) => void }> },
+  applySessionSettings: (c: unknown) => Promise<void>,
+  perConnection: boolean,
+) {
+  const connection = await master.connect();
+  if (!perConnection) {
+    try {
+      await applySessionSettings(connection);
+    } catch (error) {
+      connection.release(error);
+      throw error;
+    }
+  }
+  return [connection, (err?: Error) => connection.release(err)];
+}
+
+export function paddleDispatch(resource: string, operation: string, rawJson: string) {
+  const body: Record<string, unknown> = {};
+  if (resource === "coupon") {
+    if (operation === "create") Object.assign(body, JSON.parse(rawJson));
+    if (operation === "update") Object.assign(body, JSON.parse(rawJson));
+  }
+  if (resource === "payment") {
+    if (operation === "getAll") Object.assign(body, JSON.parse(rawJson));
+  }
+  if (resource === "user") {
+    if (operation === "getAll") Object.assign(body, JSON.parse(rawJson));
+  }
+  return body;
+}
+
+export async function fetchHelpScout(items: string[], limit: number, fetchAll: (id: string) => Promise<unknown[]>) {
+  let responseData: unknown[] = [];
+  for (const id of items) {
+    responseData = await fetchAll(id);
+    responseData = responseData.splice(0, limit);
+  }
+  return responseData;
+}
+
+export function checkMissingInputs(nodes: number[][], inputsWithData: number[]) {
+  for (const requiredInputs of nodes) {
+    for (const requiredInput of requiredInputs) {
+      if (!inputsWithData.includes(requiredInput)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "abort-drop",
+          "redundant-clone",
+          "waterfalls",
+          "quadratic-scans",
+          "starvation",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      const unexpected = report.findings.filter(
+        (f) =>
+          !(
+            f.file === "src/n8n-w45.ts" &&
+            f.tool === "quadratic-scans" &&
+            f.rule === "nested-linear-scan" &&
+            f.fn === "checkMissingInputs"
+          ),
+      );
+      assert.deepEqual(
+        unexpected.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 45 repros, got:\n${JSON.stringify(unexpected, null, 2)}`,
+      );
+    },
+  );
+});
