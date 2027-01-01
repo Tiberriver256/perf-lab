@@ -532,10 +532,22 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     }
 
     // Rule: bytecode-loop-closure-alloc (CreateClosure + CreateBlockContext in same loop)
-    // Ignore closures whose CFG paths all exit the loop (Return/Throw/break) without reaching JumpLoop.
-    if (hasBlockContext && closureIndices.length > 0) {
+    // Ignore closures whose CFG paths all exit the loop (Return/Throw/break) without reaching JumpLoop,
+    // one-time `#init` prototype-method setup loops, and `queueMicrotask(() => ...)` error-rethrow loops.
+    if (hasBlockContext && closureIndices.length > 0 && fn.name !== "#init") {
       for (const idx of closureIndices) {
         if (!canReachLoopBackEdge(idx)) continue;
+        let isQueueMicrotask = false;
+        for (let k = Math.max(0, idx - 3); k <= Math.min(instructions.length - 1, idx + 3); k++) {
+          if (
+            instructions[k].mnemonic === "LdaGlobal" &&
+            /"queueMicrotask"/.test(instructions[k].operands)
+          ) {
+            isQueueMicrotask = true;
+            break;
+          }
+        }
+        if (isQueueMicrotask) continue;
         emit(
           "bytecode-loop-closure-alloc",
           "high",

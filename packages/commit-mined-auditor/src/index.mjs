@@ -4371,7 +4371,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.expression.expression.text === "Object" &&
         (n.expression.name.text === "defineProperties" || n.expression.name.text === "create") &&
         n.arguments.length >= 2 &&
-        containsGetOwnPropDescs(n.arguments[1])
+        containsGetOwnPropDescs(n.arguments[1]) &&
+        // Skip `Object.defineProperties(existingInstance, Object.getOwnPropertyDescriptors(src))`
+        // mutating an existing target object in place (e.g. HMR getter/setter preservation) rather than cloning into `{}`
+        !(n.expression.name.text === "defineProperties" && ts.isIdentifier(n.arguments[0]))
       ) {
         push(
           "descriptor-roundtrip-clone",
@@ -4946,6 +4949,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         for (let i = 1; i < n.arguments.length; i++) {
           scanCanvasInLoop(n.arguments[i], loopStack);
         }
+        return;
+      }
+      // Do NOT inherit loopStack across nested async/event callbacks (`img.onload = () => { document.createElement('canvas') }`)
+      if (ts.isFunctionLike(n)) {
+        ts.forEachChild(n, (c) => scanCanvasInLoop(c, []));
         return;
       }
       if (loopStack.length > 0 && isCanvasCreateExpr(n)) {
@@ -6133,13 +6141,42 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           (ts.isPropertyAccessExpression(inner.expression) &&
             inner.expression.name.text === "createRoot");
         if (isCreateRootCall && !isDomRootLookup(inner.arguments[0])) {
-          push(
-            "unmounted-react-create-root",
-            "high",
-            n,
-            "Chaining `createRoot(el).render(...)` discards the React 18 `Root` handle so `root.unmount()` can never be called, leaking a React fiber tree and detached DOM node on every mount.",
-            "Store `const root = createRoot(el)` and call `root.unmount()` in the teardown/destroy lifecycle hook.",
-          );
+          // Skip non-exported top-level page-bootstrap functions (`function init(...)`, `function start(...)`)
+          // unless the `createRoot` call sits inside an event listener (`addEventListener('click', ...)`)
+          let isTopLevelBootstrap = false;
+          let insideEventListener = false;
+          let curCr = n.parent;
+          while (curCr && !ts.isSourceFile(curCr)) {
+            if (
+              ts.isCallExpression(curCr) &&
+              ts.isPropertyAccessExpression(curCr.expression) &&
+              curCr.expression.name.text === "addEventListener"
+            ) {
+              insideEventListener = true;
+              break;
+            }
+            if (ts.isFunctionDeclaration(curCr) && curCr.name) {
+              const isExported = Boolean(
+                curCr.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword),
+              );
+              if (
+                !isExported &&
+                /^(?:init|start|mount|bootstrap|renderApp|main)$/i.test(curCr.name.text)
+              ) {
+                isTopLevelBootstrap = true;
+              }
+            }
+            curCr = curCr.parent;
+          }
+          if (!isTopLevelBootstrap || insideEventListener) {
+            push(
+              "unmounted-react-create-root",
+              "high",
+              n,
+              "Chaining `createRoot(el).render(...)` discards the React 18 `Root` handle so `root.unmount()` can never be called, leaking a React fiber tree and detached DOM node on every mount.",
+              "Store `const root = createRoot(el)` and call `root.unmount()` in the teardown/destroy lifecycle hook.",
+            );
+          }
         }
       }
       ts.forEachChild(n, (c) => scanUnmountedCreateRoot(c, nextInFn));
@@ -11965,6 +12002,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       "[object AsyncFunction]",
       "[object GeneratorFunction]",
       "[object AsyncGeneratorFunction]",
+      "[object HTMLAllCollection]",
     ]);
 
     const isObjectToStringCall = (node) => {
@@ -19358,20 +19396,30 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     sourceText.includes("await")
   ) {
     const scanReadAfterWriteLoop = (node) => {
-      if (ts.isForOfStatement(node) || ts.isForStatement(node)) {
-        const bodyText = node.statement.getText(sf);
-        const writeIdx = bodyText.search(/\bawait\s+(?:[\w$.]+\.)?writeFile\s*\(/);
-        if (writeIdx !== -1) {
-          const afterWrite = bodyText.slice(writeIdx + 10);
-          if (/\bawait\s+(?:[\w$.]+\.)?readFile\s*\(/.test(afterWrite)) {
-            push(
-              "redundant-read-after-write-in-loop",
-              "medium",
-              node,
-              "Loop awaits `writeFile(...)` and immediately awaits `readFile(...)` on the written file, doubling remote/disk I/O round-trips.",
-              "Compute hashes/metadata directly from the written content buffer instead of re-reading the file back from disk/RPC.",
-            );
+      if ((ts.isForOfStatement(node) || ts.isForStatement(node)) && ts.isBlock(node.statement)) {
+        // Require `await writeFile(...)` and `await readFile(...)` to be in SEPARATE statements
+        // (`writeIdx < readIdx`), NOT `readFile` nested inside `writeFile`'s argument expression.
+        let writeStmtIdx = -1;
+        let readAfterWriteIdx = -1;
+        for (let i = 0; i < node.statement.statements.length; i++) {
+          const stText = node.statement.statements[i].getText(sf);
+          const hasWrite = /\bawait\s+(?:[\w$.]+\.)?writeFile\s*\(/.test(stText);
+          const hasRead = /\bawait\s+(?:[\w$.]+\.)?readFile\s*\(/.test(stText);
+          if (writeStmtIdx === -1 && hasWrite) {
+            writeStmtIdx = i;
+          } else if (writeStmtIdx !== -1 && i > writeStmtIdx && hasRead) {
+            readAfterWriteIdx = i;
+            break;
           }
+        }
+        if (writeStmtIdx !== -1 && readAfterWriteIdx !== -1) {
+          push(
+            "redundant-read-after-write-in-loop",
+            "medium",
+            node,
+            "Loop awaits `writeFile(...)` and immediately awaits `readFile(...)` on the written file, doubling remote/disk I/O round-trips.",
+            "Compute hashes/metadata directly from the written content buffer instead of re-reading the file back from disk/RPC.",
+          );
         }
       }
       ts.forEachChild(node, scanReadAfterWriteLoop);

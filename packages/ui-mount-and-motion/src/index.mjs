@@ -203,6 +203,17 @@ function isBooleanGatedJsx(jsxNode) {
       ts.isIfStatement(parent) &&
       (parent.thenStatement === cur || parent.elseStatement === cur)
     ) {
+      // Skip equality-discriminant type switches (`if (typeName === 'array') return <ZodArrayEditor />`),
+      // which select between union branches rather than gating a modal behind a boolean open flag.
+      if (
+        ts.isBinaryExpression(parent.expression) &&
+        (parent.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          parent.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) &&
+        (ts.isStringLiteral(parent.expression.right) || ts.isStringLiteral(parent.expression.left))
+      ) {
+        cur = parent;
+        continue;
+      }
       return true;
     }
     // Check early-return guard inside same block ONLY when the modal is the direct returned JSX

@@ -2852,3 +2852,108 @@ export function capturePreview(element: HTMLElement) {
     },
   );
 });
+
+test("Blind Wave 12 FPs (Hono, React, Svelte, Remotion)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave12-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/hono-fps.ts": `
+const ENCODING_TYPES = ["gzip", "deflate"] as const;
+type Encoding = (typeof ENCODING_TYPES)[number];
+export function selectEncoding(accepts: { type: string; q: number }[], candidates: readonly Encoding[]) {
+  for (const enc of candidates) {
+    const explicit = accepts.find((a) => a.type.toLowerCase() === enc);
+    if (explicit && explicit.q === 1) return enc;
+  }
+  return undefined;
+}
+`,
+      "src/react-fps.tsx": `
+declare const createRoot: any;
+export function checkHtmlAll(data: any) {
+  const type = typeof data;
+  switch (type) {
+    case "undefined":
+      if (Object.prototype.toString.call(data) === "[object HTMLAllCollection]") return "all";
+      return "undefined";
+    default:
+      return type;
+  }
+}
+function init(container: HTMLElement) {
+  createRoot(container).render(<div />);
+}
+init(document.getElementById("root")!);
+`,
+      "src/svelte-fps.ts": `
+const modifiers = ["stopPropagation", "preventDefault", "self", "trusted", "once"] as const;
+export function applyModifiers(node: { modifiers: string[] }) {
+  let count = 0;
+  for (const modifier of modifiers) {
+    if (node.modifiers.includes(modifier)) count++;
+  }
+  return count;
+}
+export function hmrPreserve(instance: Record<string, any>, result: Record<string, any>) {
+  Object.defineProperties(instance, Object.getOwnPropertyDescriptors(result));
+}
+`,
+      "src/remotion-fps.tsx": `
+import { writeFile, readFile } from "node:fs/promises";
+import { ZodArrayEditor } from "./ZodArrayEditor";
+export async function captureShots(shots: { id: string }[]) {
+  for (const shot of shots) {
+    await writeFile(
+      shot.id + ".json",
+      JSON.stringify({ version: JSON.parse(await readFile("package.json", "utf8")).version }),
+    );
+  }
+}
+export function remapMutations(mutations: { files: { remappings: { oldNodePath: any }[] }[] }[]) {
+  return mutations.map((mutation) =>
+    mutation.files.map((file) => {
+      const byOldPath = new Map<string, any>();
+      for (const remapping of file.remappings) {
+        byOldPath.set(JSON.stringify(remapping.oldNodePath), remapping);
+      }
+      return byOldPath;
+    }),
+  );
+}
+export function loadAssets(urls: Record<string, string>) {
+  return Object.entries(urls).map(([key, url]) => {
+    const img = new Image();
+    img.onload = () => {
+      if (key !== "endcard") return;
+      const canvas = document.createElement("canvas");
+      canvas.getContext("2d")?.drawImage(img, 0, 0);
+    };
+    img.src = url;
+    return img;
+  });
+}
+export function ZodSwitch({ typeName }: { typeName: string }) {
+  if (typeName === "array") {
+    return <ZodArrayEditor />;
+  }
+  return <div />;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["quadratic-scans", "react-render", "ui-mount-motion", "commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 12 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

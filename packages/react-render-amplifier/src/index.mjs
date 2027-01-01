@@ -187,12 +187,25 @@ export function analyzeRenderAmplifiers(options) {
           if (!isMapCb) return;
         }
 
+        const hasJsxNode = (root) => {
+          let found = false;
+          const scan = (x) => {
+            if (found || !x) return;
+            if (ts.isJsxElement(x) || ts.isJsxSelfClosingElement(x) || ts.isJsxFragment(x)) {
+              found = true;
+              return;
+            }
+            ts.forEachChild(x, scan);
+          };
+          scan(root);
+          return found;
+        };
         let nextMapItemParam = mapItemParam;
         if (
           ts.isCallExpression(n) &&
           ts.isPropertyAccessExpression(n.expression) &&
           n.expression.name.text === "map" &&
-          (ts.isJsxExpression(n.parent) || /<[A-Za-z]/.test(n.getText(sf)))
+          (ts.isJsxExpression(n.parent) || hasJsxNode(n))
         ) {
           const cb = n.arguments[0];
           const names = new Set();

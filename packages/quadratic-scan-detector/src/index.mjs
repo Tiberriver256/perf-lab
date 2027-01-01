@@ -320,6 +320,47 @@ function analyzeFile(relFile, sf, findings) {
       });
       const kind = ts.isForOfStatement(node) ? "for..of" : "for..in";
       walk(node.expression, fnName);
+      // Skip `for..of` loops over small constant arrays (<= 12 items) or params typed as arrays of small const unions
+      let isSmallConstForOf = false;
+      if (ts.isForOfStatement(node)) {
+        const iter = unwrapExpr(node.expression);
+        if (ts.isArrayLiteralExpression(iter) && iter.elements.length <= 12) {
+          isSmallConstForOf = true;
+        } else if (ts.isIdentifier(iter)) {
+          if (smallConstArrays.has(iter.text)) {
+            isSmallConstForOf = true;
+          } else {
+            // Check if `iter` is a parameter typed `readonly Encoding[]` where `type Encoding = (typeof SMALL_CONST)[number]`
+            let curFn = node.parent;
+            while (curFn && !ts.isSourceFile(curFn)) {
+              if (ts.isFunctionLike(curFn)) {
+                const param = curFn.parameters.find(
+                  (p) => ts.isIdentifier(p.name) && p.name.text === iter.text,
+                );
+                if (param?.type) {
+                  const typeText = param.type.getText(sf);
+                  const elemMatch = typeText.match(/^(?:readonly\s+)?([A-Z]\w*)\[\]$/);
+                  if (elemMatch) {
+                    const aliasRe = new RegExp(
+                      `\\btype\\s+${elemMatch[1]}\\s*=\\s*\\(?\\s*typeof\\s+([A-Za-z_$][\\w$]*)\\s*\\)?\\s*\\[\\s*number\\s*\\]`,
+                    );
+                    const am = text.match(aliasRe);
+                    if (am && smallConstArrays.has(am[1])) {
+                      isSmallConstForOf = true;
+                    }
+                  }
+                }
+                break;
+              }
+              curFn = curFn.parent;
+            }
+          }
+        }
+      }
+      if (isSmallConstForOf) {
+        walk(node.statement, fnName);
+        return;
+      }
       loopStack.push({ kind, vars, locals: new Set(vars), variantVars, node });
       walk(node.statement, fnName);
       loopStack.pop();
@@ -551,7 +592,7 @@ function analyzeFile(relFile, sf, findings) {
               const topLoopForExit = loopStack[loopStack.length - 1];
               const isStatementLoop =
                 topLoopForExit &&
-                /^(?:for|for-of|for-in|while|do-while)$/.test(topLoopForExit.kind);
+                /^(?:for|for\.\.of|for\.\.in|while|do-while)$/.test(topLoopForExit.kind);
               let exitsLoopAfterScan = false;
               let stmtCur = node;
               while (stmtCur && stmtCur.parent && !ts.isBlock(stmtCur.parent)) {
