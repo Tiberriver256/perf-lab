@@ -116,7 +116,9 @@ export function analyzeIoSizing(options) {
           : /(?:readFileSync?|response\.text)\([^)]*\)(?:\.toString\([^)]*\))?\.(?:slice|subarray)\s*\(/.test(
               fnText,
             );
-        const hasPreStatCap = /\b(stat|statSync|fstat|content-length)\b/i.test(fnText);
+        const hasPreStatCap =
+          /\b(stat|statSync|fstat|content-length)\b/i.test(fnText) ||
+          (/\bfetch\s*\(/.test(fnText) && /\bsize\s*:/.test(fnText));
         // Skip read-modify-write helpers that splice a middle section and write the whole file back
         const isReadModifyWrite = /\b(?:writeFile|writeFileSync)\s*\(/.test(fnText);
         if (hasUnboundedRead && hasPostReadCap && !hasPreStatCap && !isReadModifyWrite) {

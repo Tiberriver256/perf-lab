@@ -535,7 +535,7 @@ export function analyzeAsyncWaterfalls(options) {
           const hasOrderedDbBarrier = run.some((info) => {
             const t = info.stmt.getText(sf);
             return (
-              /\b(?:SET\s+LOCAL|CREATE\s+EXTENSION|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|ALTER\s+TABLE|FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+SHARE)\b/i.test(
+              /\b(?:SET\s+LOCAL|CREATE\s+EXTENSION|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+(?:INDEX|TABLE)|CREATE\s+(?:UNLOGGED\s+|TEMP(?:ORARY)?\s+)?TABLE|ALTER\s+TABLE|FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+SHARE)\b/i.test(
                 t,
               ) ||
               /\b(?:transaction|dbTransaction)\b/.test(t) ||
@@ -626,6 +626,9 @@ export function analyzeAsyncWaterfalls(options) {
           const carriesState = hasLoopCarriedState(node);
           const isOrderedDdlLoop =
             /(?:statements?ToExecute|sqlStatements|ddl|migrations?)/i.test(iterText) ||
+            /getSortedPlugin(?:sByHook|Hooks)/i.test(iterText) ||
+            /\bLOCK\.(?:NO_KEY_UPDATE|UPDATE|SHARE|KEY_SHARE)\b/.test(bodyText) ||
+            /\bmergeConfig\s*\(/.test(bodyText) ||
             (/(?:dStmnt|statement)\b/i.test(bodyText) &&
               /(?:push|migrate|schema|apply)/i.test(currentFn));
           let inTransaction = false;

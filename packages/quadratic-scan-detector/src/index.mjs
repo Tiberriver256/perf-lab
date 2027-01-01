@@ -307,6 +307,15 @@ function collectLocalConstTables(sf) {
           smallConstArrays.add(name);
         } else if (
           isConst &&
+          ts.isCallExpression(init) &&
+          ts.isPropertyAccessExpression(init.expression) &&
+          /^(?:filter|map|slice)$/.test(init.expression.name.text) &&
+          ts.isArrayLiteralExpression(unwrapExpr(init.expression.expression)) &&
+          unwrapExpr(init.expression.expression).elements.length <= SMALL_ARRAY_LIMIT
+        ) {
+          smallConstArrays.add(name);
+        } else if (
+          isConst &&
           ts.isNewExpression(init) &&
           ts.isIdentifier(init.expression) &&
           (init.expression.text === "Map" || init.expression.text === "Set") &&

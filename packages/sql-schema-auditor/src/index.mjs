@@ -264,9 +264,9 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
     }
   }
 
-  // 2. Parse CREATE [UNIQUE] INDEX ... ON table (col1, col2, ...)
+  // 2. Parse CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] name ON table [USING method] (col1, col2, ...)
   const createIndexRe =
-    /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s+ON\s+([`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s*\(/gi;
+    /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:[`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s+ON\s+([`"[]?(?:[a-zA-Z_][\w$]*\.)?[a-zA-Z_][\w$]*[`"\]]?)\s*(?:USING\s+[a-zA-Z_][\w$]*\s*)?\(/gi;
   while ((m = createIndexRe.exec(cleaned)) !== null) {
     const tableName = cleanIdent(m[1]);
     const openIdx = m.index + m[0].length - 1;
@@ -457,7 +457,8 @@ function auditSqlQuery(sqlText, relFile, line, fnName, schemaMap, findings, fnSe
     });
   }
 
-  // Rule: unindexed-where-column (only for tables known from repo schema)
+  // Rule: unindexed-where-column (only for tables known from repo schema; skip one-off migration scripts)
+  if (/(?:^|\/)migrations\//i.test(relFile)) return;
   const orBranches = splitTopLevel(whereClause, /^OR\b/i);
   const reportedUnindexed = new Set();
 

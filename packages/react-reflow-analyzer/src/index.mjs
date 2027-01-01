@@ -217,7 +217,35 @@ export function analyzeReactReflows(options) {
       // 2. Forced Synchronous Reflow: DOM write followed by DOM layout read in the SAME straight-line Block
       if (ts.isBlock(node)) {
         let firstWrite = null;
+        const detachedVars = new Set();
         for (const stmt of node.statements) {
+          // Track freshly created detached elements (`const el = doc.createElement(...)` / `cloneNode(...)`)
+          // until they are appended/inserted into the live document.
+          if (ts.isVariableStatement(stmt)) {
+            for (const decl of stmt.declarationList.declarations) {
+              if (
+                ts.isIdentifier(decl.name) &&
+                decl.initializer &&
+                /\.\s*(?:createElement|createElementNS|cloneNode)\s*\(/.test(
+                  decl.initializer.getText(sf),
+                )
+              ) {
+                detachedVars.add(decl.name.text);
+              }
+            }
+          }
+          if (detachedVars.size > 0) {
+            const stmtTxt = stmt.getText(sf);
+            if (
+              /\.(?:appendChild|append|prepend|insertBefore|replaceChild|replaceWith)\s*\(/.test(
+                stmtTxt,
+              )
+            ) {
+              for (const v of detachedVars) {
+                if (new RegExp(`\\b${v}\\b`).test(stmtTxt)) detachedVars.delete(v);
+              }
+            }
+          }
           // Do not merge across branching control-flow statements (eliminates if/else-if FPs)
           if (ts.isIfStatement(stmt) || ts.isSwitchStatement(stmt)) {
             continue;
@@ -235,7 +263,12 @@ export function analyzeReactReflows(options) {
             }
             if (!stmtWrite) {
               const w = isDomWrite(n, sf);
-              if (w) stmtWrite = { prop: w, line: getLine(sf, n), target: getWriteTarget(n, sf) };
+              if (w) {
+                const target = getWriteTarget(n, sf);
+                if (!detachedVars.has(target)) {
+                  stmtWrite = { prop: w, line: getLine(sf, n), target };
+                }
+              }
             }
             ts.forEachChild(n, (c) => {
               scanStmt(c);

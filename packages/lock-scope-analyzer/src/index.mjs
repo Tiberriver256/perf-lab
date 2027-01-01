@@ -161,15 +161,30 @@ export function analyzeLockScopes(options) {
     }
     indexFns(sf);
 
-    function scanBody(body, isSqliteTx, depth, visited, out) {
+    function scanBody(body, isSqliteTx, depth, visited, out, reusesOuterTx = false) {
       function walk(n) {
         const hit = classifyCrossing(sf, n, isSqliteTx);
-        if (hit) out.push({ ...hit, line: getLine(sf, n), hop: depth });
+        if (hit && !(reusesOuterTx && hit.kind === "nested-lock")) {
+          out.push({ ...hit, line: getLine(sf, n), hop: depth });
+        }
         if (depth < 2 && ts.isCallExpression(n) && ts.isIdentifier(n.expression)) {
           const name = n.expression.text;
           if (localFns.has(name) && !visited.has(name)) {
             visited.add(name);
-            scanBody(localFns.get(name), isSqliteTx, depth + 1, visited, out);
+            const helperBody = localFns.get(name);
+            const passesTx = n.arguments.some((a) =>
+              /\b(?:transaction|trx|tx)\b/.test(a.getText(sf)),
+            );
+            const helperReusesTx =
+              passesTx && /\bif\s*\([^)]*\b(?:transaction|trx|tx)\b/.test(helperBody.getText(sf));
+            scanBody(
+              helperBody,
+              isSqliteTx,
+              depth + 1,
+              visited,
+              out,
+              reusesOuterTx || helperReusesTx,
+            );
           }
         }
         ts.forEachChild(n, walk);

@@ -896,6 +896,7 @@ function checkInvariantCallExpr(
     if (
       hasAwaitInLoop &&
       (loopText.includes(`${argText}[`) ||
+        /\.current\b/.test(argText) ||
         (argRoot && new RegExp(`\\bawait\\s+[^;\\n]*\\b${argRoot}\\b`).test(loopText)))
     ) {
       return;

@@ -17,6 +17,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
   ".github",
   "fixtures",
   "testing",
+  "migrations",
   "cli",
   "scripts",
   "tools",

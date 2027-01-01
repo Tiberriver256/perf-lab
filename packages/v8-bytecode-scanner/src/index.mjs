@@ -522,6 +522,7 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
 
     let hasBlockContext = false;
     let hasConstruct = false;
+    let hasSuspendGenerator = false;
     const regExpGlobalIndices = [];
     const closureIndices = [];
     const heavyAllocIndices = [];
@@ -529,7 +530,10 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     for (const { inst, idx } of loopInsts) {
       const m = inst.mnemonic;
 
-      // Track CreateBlockContext + CreateClosure
+      // Track CreateBlockContext + CreateClosure + SuspendGenerator (async await in loop)
+      if (m === "SuspendGenerator") {
+        hasSuspendGenerator = true;
+      }
       if (m === "CreateBlockContext") {
         hasBlockContext = true;
       }
@@ -637,7 +641,9 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
           for (let k = Math.max(0, idx - 6); k < idx; k++) {
             if (
               instructions[k].mnemonic === "GetNamedProperty" &&
-              /"(?:tap|tapAsync|tapPromise)"/.test(instructions[k].operands)
+              /"(?:tap|tapAsync|tapPromise|resource|registerResource|tool|registerTool|get|post|put|patch|delete|use|all|route)"/.test(
+                instructions[k].operands,
+              )
             ) {
               isKeyedMethodInstall = true;
               break;
@@ -645,6 +651,36 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
           }
         }
         if (isKeyedMethodInstall) continue;
+        // Skip async backoff sleep closures (`await new Promise((resolve) => setTimeout(resolve, delay))`)
+        // and non-capturing pure inline arrow functions like `.reduce((total, d) => total + d, 0)`.
+        const codeText = typeof sourceEntry === "string" ? sourceEntry : sourceEntry?.code;
+        const cOff = findNearestCharOffset(instructions, idx);
+        if (codeText && cOff != null && cOff >= 0) {
+          const lineStart = codeText.lastIndexOf("\n", cOff) + 1;
+          const lineEndIdx = codeText.indexOf("\n", cOff);
+          const srcLine = codeText.slice(
+            lineStart,
+            lineEndIdx === -1 ? codeText.length : lineEndIdx,
+          );
+          if (hasSuspendGenerator && /\bsetTimeout\s*\(/.test(srcLine)) continue;
+          const pureArrowMatch = srcLine.match(
+            /\(\s*([A-Za-z_$][\w$]*)(?:\s*,\s*([A-Za-z_$][\w$]*))?\s*\)\s*=>\s*([A-Za-z0-9_$.\s+\-*/%()?:!&|<>='"[\]]+)/,
+          );
+          if (pureArrowMatch && !/\{/.test(pureArrowMatch[3])) {
+            const params = new Set([pureArrowMatch[1], pureArrowMatch[2]].filter(Boolean));
+            const bodyIds = pureArrowMatch[3].match(/\b[A-Za-z_$][\w$]*\b/g) ?? [];
+            if (
+              bodyIds.length > 0 &&
+              bodyIds.every(
+                (id) =>
+                  params.has(id) ||
+                  /^(?:true|false|null|undefined|Math|Number|String|Boolean)$/.test(id),
+              )
+            ) {
+              continue;
+            }
+          }
+        }
         emit(
           "bytecode-loop-closure-alloc",
           "high",
@@ -684,7 +720,7 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     const loopingHeavyAllocs = heavyAllocIndices.filter(
       (allocIdx) => canReachLoopBackEdge(allocIdx) && !isErrorPayloadAlloc(allocIdx),
     );
-    if (loop.size < 250 && loopingHeavyAllocs.length >= 3) {
+    if (!hasSuspendGenerator && loop.size < 250 && loopingHeavyAllocs.length >= 3) {
       const allocSet = new Set(loopingHeavyAllocs);
       const maxPathMemo = new Map();
       const maxAllocsFrom = (curIdx, visiting = new Set()) => {

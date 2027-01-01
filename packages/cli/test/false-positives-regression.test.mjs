@@ -4197,3 +4197,232 @@ export function unwrapPromises(stack: unknown[], checker: { getTypeArguments: (t
     },
   );
 });
+
+test("Blind Wave 24 FPs (tRPC, Vite, Outline, Excalidraw): ternary template spread, polling setTimeout stat, HotChannel send({...}), sorted plugin hooks, Postgres USING btree/CONCURRENTLY indexes, shared tx reuse, non-recursive z.lazy, detached ownerDocument.createElement, debounced pointermove, local Map, small tuple Math.min/max", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-24-repro",
+        private: true,
+        dependencies: { react: "^19.0.0" },
+      }),
+      "server/migrations/baseline/schema.sql": `
+CREATE TABLE documents (id text PRIMARY KEY, "teamId" text, "deletedAt" timestamp);
+CREATE INDEX documents_team_id ON documents USING btree ("teamId", "deletedAt");
+CREATE TABLE comments (id text PRIMARY KEY, "parentCommentId" text);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "comments_parent_comment_id" ON "comments" ("parentCommentId");
+`,
+      "server/migrations/20260104-baseline.js": `
+import { readFileSync } from "node:fs";
+export async function up() {
+  return readFileSync("schema.sql", "utf8");
+}
+`,
+      "src/trpc-vite-w24.ts": `
+import { promises as fsp } from "node:fs";
+export function emitClient(items: boolean[], exported: (c: string) => unknown[]) {
+  const statements: unknown[] = [];
+  for (const cfg of items) {
+    statements.push(...exported(cfg ? \`export const a = 1;\` : \`export const b = 2;\`));
+  }
+  return statements;
+}
+export async function readModifiedFile(file: string) {
+  const content = await fsp.readFile(file, "utf-8");
+  if (!content) {
+    const mtime = (await fsp.stat(file)).mtimeMs;
+    for (let n = 0; n < 10; n++) {
+      await new Promise((r) => setTimeout(r, 10));
+      if ((await fsp.stat(file)).mtimeMs !== mtime) break;
+    }
+    return await fsp.readFile(file, "utf-8");
+  }
+  return content;
+}
+export function notifyClients(clients: { send: (m: unknown) => void }[]) {
+  for (const client of clients) {
+    client.send({ type: "full-reload", path: "*" });
+  }
+}
+export async function initEnvs(config: any) {
+  return Promise.all(
+    Object.entries(config.environments).map(async ([name, opts]: any) => {
+      return await opts.dev.createEnvironment(name, config);
+    }),
+  );
+}
+export async function runHooks(config: any, server: any, builder: any) {
+  const postHooks: unknown[] = [];
+  for (const hook of config.getSortedPluginHooks("configureServer")) {
+    postHooks.push(await hook.call(config, server));
+  }
+  for (const env of Object.values(builder.environments)) {
+    await builder.build(env);
+  }
+  return postHooks;
+}
+`,
+      "src/outline-w24.ts": `
+import crypto from "node:crypto";
+const clientLocales = new Map<string, string>();
+export function setLocale(lng: string, val: string) {
+  clientLocales.set(lng, val);
+}
+export function queryDocs(db: any, teamId: string) {
+  return db.query('SELECT * FROM documents WHERE "teamId" = :teamId', { teamId });
+}
+export async function fetchBounded(url: string) {
+  const response = await fetch(url, { size: 65536 } as any);
+  const text = await response.text();
+  return text.slice(0, 1000);
+}
+async function subscribeOne(sequelize: any, options: { transaction?: any }) {
+  const run = async (t: any) => t;
+  if (options.transaction) {
+    await run(options.transaction);
+    return;
+  }
+  return sequelize.transaction(run);
+}
+export async function subscribeMany(sequelize: any, users: string[]) {
+  await sequelize.transaction(async (transaction: any) => {
+    for (const u of users) {
+      await subscribeOne(sequelize, { transaction });
+    }
+  });
+}
+export function loadEnv(parseEnv: (e: string) => Record<string, string>) {
+  const environments = ["production", "development", "local", "test"];
+  let environment: Record<string, string> = {};
+  for (const env of environments) {
+    environment = { ...environment, ...parseEnv(env) };
+  }
+  return environment;
+}
+export const pluginBodies = (z: any, schemas: any[]) => {
+  const s = z.lazy(() => (schemas.length ? z.union(schemas) : z.never()));
+  return s;
+};
+export async function removeFromChildren(children: any[], id: string): Promise<any[]> {
+  return Promise.all(
+    children.map(async (c) => ({ ...c, children: await removeFromChildren(c.children, id) })),
+  );
+}
+export async function rebuildScore(sequelize: any, table: string) {
+  await sequelize.query(\`DROP TABLE IF EXISTS \${table} CASCADE\`);
+  await sequelize.query(\`CREATE UNLOGGED TABLE \${table} (id text)\`);
+}
+export async function lockTwo(Document: any, id1: string, id2: string, transaction: any) {
+  const a = await Document.findByPk(id1, { transaction });
+  const b = await Document.findByPk(id2, { transaction });
+  return [a, b];
+}
+export async function retryFind(Document: any, id: string) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const doc = await Document.findOne({ where: { id } });
+    if (doc) return doc;
+  }
+  return null;
+}
+export function stripUndefined(node: { toJSON: () => unknown }) {
+  return JSON.parse(JSON.stringify(node.toJSON()));
+}
+let cachedSkills: string[] | null = null;
+export function loadSkills(files: string[]) {
+  if (cachedSkills) return cachedSkills;
+  cachedSkills = files.map((f) => crypto.createHash("sha256").update(f).digest("hex"));
+  return cachedSkills;
+}
+`,
+      "src/excalidraw-w24.tsx": `
+export function createGhost(ownerDocument: Document, sourceEl: HTMLElement) {
+  const tile = ownerDocument.createElement("div");
+  tile.style.borderStyle = "solid";
+  tile.style.width = "100px";
+  const rect = sourceEl.getBoundingClientRect();
+  return { content: tile, rect };
+}
+export function Hyperlink({ ownerWindow, setAppState }: any) {
+  let timeoutId: number | null = null;
+  const handlePointerMove = () => {
+    if (timeoutId) ownerWindow.clearTimeout(timeoutId);
+    timeoutId = ownerWindow.setTimeout(() => {
+      setAppState({ show: false });
+    }, 200);
+  };
+  return <div onPointerMove={handlePointerMove} />;
+}
+export function bucketAdj(edges: [number, number][]) {
+  const adjacency = new Map<number, number[]>();
+  for (const [u, v] of edges) {
+    const listU = adjacency.get(u);
+    listU?.splice(listU.indexOf(v), 1);
+  }
+}
+export async function loadMore(ref: { current: Record<string, { loadMore: () => Promise<void> }> }) {
+  for (let page = 0; page < 3; page++) {
+    const next = Object.entries(ref.current ?? {}).find(([, p]) => Boolean(p.loadMore));
+    if (!next) break;
+    await next[1].loadMore();
+  }
+}
+export function findBindable(elements: { id: string }[], a: string, b?: string, c?: string) {
+  const bindableIds = [a, b, c].filter(Boolean) as string[];
+  return elements.findIndex((el) => bindableIds.includes(el.id));
+}
+export function pickStart(a: number, b: number, c: number) {
+  return [a, b, c].filter((x) => x > 0).sort((x, y) => x - y)[0] ?? null;
+}
+function solveQuadratic(a: number, b: number) {
+  return [a + b, a - b];
+}
+export function boundsQuad(a: number, b: number) {
+  const solX = solveQuadratic(a, b);
+  const xs = solX.filter((x) => Number.isFinite(x));
+  return [Math.min(0, ...xs), Math.max(0, ...xs)];
+}
+export function reducePure(groups: number[][]) {
+  let out = 0;
+  for (let i = 0; i < groups.length; i++) {
+    const avg = groups[i].reduce((total, d) => total + d, 0) / groups[i].length;
+    out += avg;
+  }
+  return out;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        include: ["src", "server"],
+        only: [
+          "sql-schema",
+          "subprocess-redundancy",
+          "waterfalls",
+          "locks",
+          "starvation",
+          "io-sizing",
+          "react-reflow",
+          "ast-paths",
+          "loop-hoist",
+          "quadratic-scans",
+          "v8-bytecode",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 24 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

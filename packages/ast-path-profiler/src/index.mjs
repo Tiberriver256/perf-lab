@@ -338,6 +338,21 @@ function detectSink(sf, node) {
     if (prop === "createHash" || prop === "createHmac") {
       const recvText = expr.expression.getText(sf);
       if (recvText === "crypto" || recvText.endsWith("crypto")) {
+        // Skip process-lifetime memoized loaders (`if (cachedSkills) return cachedSkills; ... createHash(...)`)
+        let curFn = node.parent;
+        while (curFn && !ts.isSourceFile(curFn)) {
+          if (ts.isFunctionLike(curFn)) {
+            if (
+              /\bif\s*\(\s*cached[A-Z]\w*\s*\)\s*\{?\s*return\s+cached[A-Z]\w*/.test(
+                curFn.getText(sf),
+              )
+            ) {
+              return null;
+            }
+            break;
+          }
+          curFn = curFn.parent;
+        }
         return { category: "CPU", sinkName: prop, snippet: node.getText(sf).slice(0, 100) };
       }
       return null;

@@ -848,21 +848,64 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const isSmallGeometryIntersection =
             geomArgName !== null &&
             new RegExp(`\\b${geomArgName}\\s*=\\s*intersect[A-Z]\\w*\\s*\\(`).test(sourceText);
+          const isStringOrTemplateTree = (e) => {
+            if (!e) return false;
+            if (
+              ts.isStringLiteral(e) ||
+              ts.isNoSubstitutionTemplateLiteral(e) ||
+              ts.isTemplateExpression(e)
+            ) {
+              return true;
+            }
+            if (ts.isParenthesizedExpression(e)) return isStringOrTemplateTree(e.expression);
+            if (ts.isConditionalExpression(e)) {
+              return isStringOrTemplateTree(e.whenTrue) && isStringOrTemplateTree(e.whenFalse);
+            }
+            return false;
+          };
           const isLiteralSnippetCall =
             ts.isCallExpression(arg.expression) &&
             arg.expression.arguments.length === 1 &&
-            (ts.isStringLiteral(arg.expression.arguments[0]) ||
-              ts.isNoSubstitutionTemplateLiteral(arg.expression.arguments[0]) ||
-              ts.isTemplateExpression(arg.expression.arguments[0]));
+            isStringOrTemplateTree(arg.expression.arguments[0]);
           const isTypeArgsCall =
             ts.isCallExpression(arg.expression) &&
             ts.isPropertyAccessExpression(arg.expression.expression) &&
             arg.expression.expression.name.text === "getTypeArguments";
+          // Skip paginated API page spreads (limit=100 / per_page=100), small chunk(..., N) batches,
+          // and indexed spreads from a local array of small literals (`corners[i % corners.length]`).
+          let isBoundedBatchOrSmallTupleSpread = false;
+          {
+            let fnAnc = node.parent;
+            while (fnAnc && !ts.isFunctionLike(fnAnc) && !ts.isSourceFile(fnAnc)) {
+              fnAnc = fnAnc.parent;
+            }
+            const fnTxt = fnAnc && !ts.isSourceFile(fnAnc) ? fnAnc.getText(sf) : "";
+            if (
+              /\b(?:per_page|limit)\s*[:=]\s*(?:[1-9]\d?|[12]\d\d)\b/.test(fnTxt) ||
+              /\bchunk\s*\([^,]+,\s*(?:[A-Z0-9_]+|\d+)\s*\)/.test(fnTxt)
+            ) {
+              isBoundedBatchOrSmallTupleSpread = true;
+            } else if (
+              ts.isElementAccessExpression(arg.expression) &&
+              ts.isIdentifier(arg.expression.expression)
+            ) {
+              const arrName = arg.expression.expression.text;
+              const pushMatches = [
+                ...fnTxt.matchAll(
+                  new RegExp(`\\b${arrName}\\.push\\s*\\(\\s*\\[([^\\]]*)\\]`, "g"),
+                ),
+              ];
+              if (pushMatches.length > 0 && pushMatches.every((m) => m[1].split(",").length <= 8)) {
+                isBoundedBatchOrSmallTupleSpread = true;
+              }
+            }
+          }
           if (
             !isTerminalExitOrTinyLoop &&
             !isSmallGeometryIntersection &&
             !isLiteralSnippetCall &&
-            !isTypeArgsCall
+            !isTypeArgsCall &&
+            !isBoundedBatchOrSmallTupleSpread
           ) {
             const rawArg = arg.expression.getText(sf).replace(/\s+/g, " ");
             const argSnippet = rawArg.length > 60 ? `${rawArg.slice(0, 57)}...` : rawArg;
@@ -1566,9 +1609,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (!PURE_READ_CALL_RE.test(call1Text) || !PURE_READ_CALL_RE.test(call2Text)) continue;
         if (SIDE_EFFECT_RE.test(call1Text) || SIDE_EFFECT_RE.test(call2Text)) continue;
         // Skip interactive CLI TTY prompt resolvers (`resolveProfileName(..., 'Name the ...', ctx)`)
+        // and queries sharing an explicit DB `transaction` (serialized on one DB connection / lock order).
         const isCliPromptCall = (t) =>
           /\bresolve[A-Z]\w*\s*\(/.test(t) && /\b(?:prompt|provide|name\s+the|--[a-z])/i.test(t);
         if (isCliPromptCall(call1Text) || isCliPromptCall(call2Text)) continue;
+        if (/\btransaction\b/.test(call1Text) && /\btransaction\b/.test(call2Text)) continue;
 
         // Collect all bound identifier names from d1.name
         const boundNames = [];
@@ -1644,6 +1689,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const bodyText = node.statement.getText(sf);
       const isSmallLiteralIter =
         ts.isArrayLiteralExpression(node.expression) && node.expression.elements.length <= 4;
+      const isBuildEnvironmentsLoop =
+        /\.environments\b/.test(iterText) && /\bbuilder\.build\s*\(/.test(bodyText);
       const hasSerialReadOrBuild =
         /\bawait\s+(?:[\w$.]+\.)?(?:readFile|esbuildBuild|build|transform|bundle)\s*\(/.test(
           bodyText,
@@ -1656,6 +1703,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const carriesState = hasForOfLoopCarriedState(node);
       if (
         !isSmallLiteralIter &&
+        !isBuildEnvironmentsLoop &&
         hasSerialReadOrBuild &&
         !alreadyBatched &&
         !hasEarlyExit &&
@@ -2575,6 +2623,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         /^(?:reported|warned|logged|notified|printed|emitted|seen|loaded|imported|registered)[A-Z]/.test(
           name,
         ) ||
+        /(?:Locales?|Languages?|Translations?)$/.test(name) ||
         !/(?:session|thread|request|client|connection|stats|fallback|trace|socket|peer)/i.test(name)
       )
         continue;
@@ -4874,7 +4923,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (spreadsSelf && growsKeySet) {
           const declaredInLoop = loopStack.some((lp) => collectLoopDecls(lp).has(accName));
           const exprStmt = n.parent && ts.isExpressionStatement(n.parent) ? n.parent : null;
-          if (!declaredInLoop && !isSingleShotBranch(exprStmt)) {
+          const allSmallConstLoops = loopStack.every((lp) => {
+            if (!ts.isForOfStatement(lp)) return false;
+            const it = lp.expression;
+            return (
+              (ts.isArrayLiteralExpression(it) && it.elements.length <= 8) ||
+              (ts.isIdentifier(it) && smallConstArrays.has(it.text))
+            );
+          });
+          if (!declaredInLoop && !isSingleShotBranch(exprStmt) && !allSmallConstLoops) {
             push(
               "object-spread-accumulate-in-loop",
               "high",
@@ -6022,6 +6079,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ts.isForOfStatement(n) &&
       ts.isArrayLiteralExpression(n.expression) &&
       n.expression.elements.length <= 3;
+    const isSmallRetryForLoop = (n) =>
+      ts.isForStatement(n) &&
+      n.condition &&
+      ts.isBinaryExpression(n.condition) &&
+      (n.condition.operatorToken.kind === ts.SyntaxKind.LessThanToken ||
+        n.condition.operatorToken.kind === ts.SyntaxKind.LessThanEqualsToken) &&
+      ts.isNumericLiteral(n.condition.right) &&
+      Number(n.condition.right.text) <= 5;
 
     const scanSequelizeInLoop = (n, enclosingLoop) => {
       if (!n) return;
@@ -6035,7 +6100,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         return;
       }
       if (isForLoop(n)) {
-        if (!isSmallLiteralForOf(n) && n.statement) {
+        if (!isSmallLiteralForOf(n) && !isSmallRetryForLoop(n) && n.statement) {
           scanSequelizeInLoop(n.statement, n);
         }
         return;
@@ -16424,11 +16489,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                   // For splice, ensure it is a removal (2-arg splice(idx, 1) without replacement args)
                   if (method === "splice" && n.arguments.length > 2) return;
                   const escaped = mapExpr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                  // Skip DI containers like Angular `injector.get(TOKEN)` and `WeakMap` (which has no `.size`)
+                  // Skip DI containers like Angular `injector.get(TOKEN)`, `WeakMap` (which has no `.size`),
+                  // and short-lived function-local `new Map()` instances that are GC'd when the function returns.
                   if (/\binjector\b/i.test(mapExpr)) return;
                   if (
                     new RegExp(`\\b${varName}\\s*=\\s*new\\s+WeakMap\\b`).test(bodyText) ||
-                    /new\s+WeakMap\b/.test(bodyText)
+                    /new\s+WeakMap\b/.test(bodyText) ||
+                    new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*=\\s*new\\s+Map\\b`).test(
+                      bodyText,
+                    )
                   ) {
                     return;
                   }
@@ -18282,6 +18351,28 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 continue;
               }
             }
+            // Skip small fixed-tuple returns from same-file math/solver helpers (`const sol = solveQuadratic(...); const xs = sol.filter(...); Math.min(...xs)`)
+            if (ts.isIdentifier(inner)) {
+              const idName = inner.text;
+              const filterMatch = sourceText.match(
+                new RegExp(`\\bconst\\s+${idName}\\s*=\\s*([A-Za-z_$][\\w$]*)\\.filter\\s*\\(`),
+              );
+              const srcVar = filterMatch ? filterMatch[1] : idName;
+              const callMatch = sourceText.match(
+                new RegExp(`\\bconst\\s+${srcVar}\\s*=\\s*([A-Za-z_$][\\w$]*)\\s*\\(`),
+              );
+              if (callMatch) {
+                const helperName = callMatch[1];
+                const fnBodyMatch = sourceText.match(
+                  new RegExp(
+                    `\\bfunction\\s+${helperName}\\b[\\s\\S]{0,1200}?\\breturn\\s*\\[([^\\]]*)\\]`,
+                  ),
+                );
+                if (fnBodyMatch && fnBodyMatch[1].split(",").length <= 8) {
+                  continue;
+                }
+              }
+            }
             push(
               "math-minmax-spread-array",
               "medium",
@@ -18549,8 +18640,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
       ) {
         const bodyText = node.arguments[0].body.getText(sf);
+        // Require self-recursion (a non-recursive `z.lazy(() => z.union(pluginSchemas))` is only
+        // deferred registration, not recursive JSON-value union backtracking).
+        const assignedName =
+          node.parent && ts.isVariableDeclaration(node.parent) && ts.isIdentifier(node.parent.name)
+            ? node.parent.name.text
+            : null;
+        const isSelfRecursive =
+          !assignedName ||
+          new RegExp(`\\b${assignedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(bodyText);
         // Skip schemas with `.transform(` / `.refine(` / `.pipe(` where replacing with `z.custom(...)` drops coercion/validation
         if (
+          isSelfRecursive &&
           /\bz\.union\s*\(/.test(bodyText) &&
           !/\.(?:transform|refine|superRefine|pipe|preprocess)\s*\(/.test(bodyText)
         ) {
@@ -19775,8 +19876,34 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           // Skip small literal arrays or bounded .slice(...)
           if (!ts.isArrayLiteralExpression(recv) && !/\.slice\s*\(/.test(recv.getText(sf))) {
             const cbText = arg.arguments[0].getText(sf);
+            // Skip local environment creation (`createEnvironment(...)`) and pure recursive
+            // in-memory tree traversals (`await selfFn(child.children, ...)`) with no network/DB calls.
+            let enclosingFnName = null;
+            let fnAnc = node.parent;
+            while (fnAnc && !ts.isSourceFile(fnAnc)) {
+              if (ts.isFunctionDeclaration(fnAnc) && fnAnc.name) {
+                enclosingFnName = fnAnc.name.text;
+                break;
+              }
+              if (
+                ts.isVariableDeclaration(fnAnc) &&
+                ts.isIdentifier(fnAnc.name) &&
+                fnAnc.initializer &&
+                ts.isFunctionLike(fnAnc.initializer)
+              ) {
+                enclosingFnName = fnAnc.name.text;
+                break;
+              }
+              fnAnc = fnAnc.parent;
+            }
+            const isRecursiveSelfMap =
+              enclosingFnName !== null &&
+              new RegExp(`\\bawait\\s+${enclosingFnName}\\s*\\(`).test(cbText);
+            const isLocalEnvInit = /\bcreateEnvironment\s*\(/.test(cbText);
             if (
               MUTATION_OR_FETCH_RE.test(cbText) &&
+              !isRecursiveSelfMap &&
+              !isLocalEnvInit &&
               !/\b(?:\w*limiter|limit|semaphore|pLimit|concurrency)\b/i.test(cbText)
             ) {
               push(
@@ -21161,6 +21288,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (
             isSocketVar &&
             new RegExp(`\\b${sockVar}\\.send\\s*\\(`).test(bodyText) &&
+            !new RegExp(`\\b${sockVar}\\.send\\s*\\(\\s*\\{`).test(bodyText) &&
             !/\btry\s*\{/.test(bodyText) &&
             !/bufferedAmount/.test(bodyText)
           ) {
@@ -22135,9 +22263,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.arguments[0].arguments.length === 1
       ) {
         // Skip `try { JSON.parse(JSON.stringify(x)); } catch { ... }` (cycle/JSON validation),
-        // `structuredClone` polyfill fallbacks, and one-shot constructor schema normalization.
+        // `structuredClone` polyfill fallbacks, explicit `.toJSON()` undefined-stripping normalization,
+        // and one-shot constructor schema normalization.
+        const innerArgText = node.arguments[0].arguments[0].getText(sf);
+        const callsToJson = /\.toJSON\s*\(\s*\)\s*$/.test(innerArgText);
         let inTryBlock = false;
-        let isPolyfillOrCtorSchema = false;
+        let isPolyfillOrCtorSchema = callsToJson;
         let cur = node.parent;
         while (cur && !ts.isSourceFile(cur)) {
           if (ts.isTryStatement(cur) && cur.catchClause) {
@@ -24574,8 +24705,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "send" &&
         /^(?:socket|ws|client|peer|conn)$/i.test(node.expression.expression.getText(sf)) &&
-        // Skip AWS SDK v3 `client.send(new ...Command(...))` and awaited RPC `await client.send(...)`
+        // Skip AWS SDK v3 `client.send(new ...Command(...))`, awaited RPC `await client.send(...)`,
+        // and abstract HotChannel/RPC wrappers `client.send({ type: ... })` (raw WebSockets only accept string/Buffer).
         !(node.parent && ts.isAwaitExpression(node.parent)) &&
+        !(node.arguments.length >= 1 && ts.isObjectLiteralExpression(node.arguments[0])) &&
         !(
           node.arguments.length >= 1 &&
           ts.isNewExpression(node.arguments[0]) &&
@@ -26993,6 +27126,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           !text.includes("requestAnimationFrame") &&
           !text.includes("rafRef") &&
           !text.includes("rafId") &&
+          !(text.includes("setTimeout") && text.includes("clearTimeout")) &&
           !/\b\w*(?:Throttle|Throttled|RAF|Raf)\w*\s*\(/.test(text) &&
           !/\b(?:Date|performance)\.now\s*\(/.test(text)
         ) {
@@ -27824,13 +27958,27 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         (node.expression.expression.name.text === "toSorted" ||
           node.expression.expression.name.text === "sort")
       ) {
-        push(
-          "sort-to-pick-first-element",
-          "medium",
-          node,
-          "`.toSorted(...)[0]` / `.sort(...)[0]` runs a full O(N log N) sort and array allocation solely to pick the first/best element.",
-          "Replace with a single O(N) linear min/max scan loop with zero intermediate array allocation.",
-        );
+        // Skip sorting small fixed inline array literals (`[a, b, c].filter(...).sort(...)[0]`)
+        let sortRoot = node.expression.expression.expression;
+        while (
+          ts.isCallExpression(sortRoot) &&
+          ts.isPropertyAccessExpression(sortRoot.expression) &&
+          /^(?:filter|map|slice)$/.test(sortRoot.expression.name.text)
+        ) {
+          sortRoot = sortRoot.expression.expression;
+        }
+        const isSmallSortRoot =
+          (ts.isArrayLiteralExpression(sortRoot) && sortRoot.elements.length <= 8) ||
+          (ts.isIdentifier(sortRoot) && smallConstArrays.has(sortRoot.text));
+        if (!isSmallSortRoot) {
+          push(
+            "sort-to-pick-first-element",
+            "medium",
+            node,
+            "`.toSorted(...)[0]` / `.sort(...)[0]` runs a full O(N log N) sort and array allocation solely to pick the first/best element.",
+            "Replace with a single O(N) linear min/max scan loop with zero intermediate array allocation.",
+          );
+        }
       }
       ts.forEachChild(node, scanSortPickFirst);
     };

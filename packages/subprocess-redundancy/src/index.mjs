@@ -628,6 +628,15 @@ function analyzeFnDuplicatePathOps(fnNode, fnName, relFile, sf, findings) {
       return;
     }
 
+    if (ts.isAwaitExpression(node)) {
+      ts.forEachChild(node, (c) => walk(c, branchStack));
+      // An awaited sleep/setTimeout/delay polling barrier intentionally waits for external FS changes
+      if (seenPaths.size > 0 && /\b(?:setTimeout|sleep|delay|wait)\b/i.test(node.getText(sf))) {
+        bumpAllEpochs();
+      }
+      return;
+    }
+
     if (ts.isCallExpression(node)) {
       const op = classifyPathOp(node, sf);
       if (op) {
