@@ -415,6 +415,33 @@ export function isUninvokedPreparedStmtProp(callNode) {
 }
 
 /**
+ * Pure AST check: true if `node` is inside the iterable header expression of a
+ * `for..of` or `for..in` statement (`for (const x of <HERE>)`) without being
+ * enclosed inside an outer loop's body.
+ */
+export function isOnlyInLoopHeaderIterable(node) {
+  let cur = node;
+  let inHeader = false;
+  while (cur && cur.parent && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
+    const p = cur.parent;
+    if (ts.isForOfStatement(p) || ts.isForInStatement(p)) {
+      if (p.expression === cur) {
+        inHeader = true;
+      } else if (p.statement === cur) {
+        return false; // inside an outer loop body
+      }
+    } else if (
+      (ts.isForStatement(p) || ts.isWhileStatement(p) || ts.isDoStatement(p)) &&
+      p.statement === cur
+    ) {
+      return false; // inside an outer loop body
+    }
+    cur = p;
+  }
+  return inHeader;
+}
+
+/**
  * Pure AST check: true if `callNode` is the TypeScript CJS dynamic-import escape hatch
  * `eval(\`import(...)\`)` or `eval("import(...)")`.
  */

@@ -176,9 +176,22 @@ export function analyzeAbortDrops(options) {
             extraSinks.has(prop)
           ) {
             const argsText = n.arguments.map((a) => a.getText(sf)).join(" ");
-            // Explicitly detached cleanup (signal: undefined) or kill-tree helper (taskkill) is intentional
+            // Explicitly detached cleanup (signal: undefined), detached watchdog (`{ detached: true }`),
+            // or kill-tree helper (taskkill) is intentional.
             if (/\bsignal\s*:\s*undefined\b/.test(argsText)) return;
             if (prop === "spawn" && /['"]taskkill['"]/i.test(argsText)) return;
+            const hasDetachedTrue = n.arguments.some(
+              (arg) =>
+                ts.isObjectLiteralExpression(arg) &&
+                arg.properties.some(
+                  (p) =>
+                    ts.isPropertyAssignment(p) &&
+                    ts.isIdentifier(p.name) &&
+                    p.name.text === "detached" &&
+                    p.initializer.kind === ts.SyntaxKind.TrueKeyword,
+                ),
+            );
+            if (hasDetachedTrue) return;
 
             const forwardsSignal =
               /\b(?:signal|abortSignal)\b/.test(argsText) ||

@@ -218,33 +218,57 @@ export function analyzeReactReflows(options) {
       if (ts.isBlock(node)) {
         let firstWrite = null;
         const detachedVars = new Set();
+        const isDetachedCreateCall = (expr) => {
+          if (!expr) return false;
+          let cur = expr;
+          while (
+            ts.isParenthesizedExpression(cur) ||
+            ts.isAsExpression(cur) ||
+            ts.isNonNullExpression(cur)
+          ) {
+            cur = cur.expression;
+          }
+          if (!ts.isCallExpression(cur) || !ts.isPropertyAccessExpression(cur.expression)) {
+            return false;
+          }
+          const m = cur.expression.name.text;
+          return m === "createElement" || m === "createElementNS" || m === "cloneNode";
+        };
         for (const stmt of node.statements) {
           // Track freshly created detached elements (`const el = doc.createElement(...)` / `cloneNode(...)`)
-          // until they are appended/inserted into the live document.
+          // until they are appended/inserted into a live (non-detached) document node.
           if (ts.isVariableStatement(stmt)) {
             for (const decl of stmt.declarationList.declarations) {
-              if (
-                ts.isIdentifier(decl.name) &&
-                decl.initializer &&
-                /\.\s*(?:createElement|createElementNS|cloneNode)\s*\(/.test(
-                  decl.initializer.getText(sf),
-                )
-              ) {
+              if (ts.isIdentifier(decl.name) && isDetachedCreateCall(decl.initializer)) {
                 detachedVars.add(decl.name.text);
               }
             }
           }
           if (detachedVars.size > 0) {
-            const stmtTxt = stmt.getText(sf);
-            if (
-              /\.(?:appendChild|append|prepend|insertBefore|replaceChild|replaceWith)\s*\(/.test(
-                stmtTxt,
-              )
-            ) {
-              for (const v of detachedVars) {
-                if (new RegExp(`\\b${v}\\b`).test(stmtTxt)) detachedVars.delete(v);
+            const markAttached = (n) => {
+              if (!n || ts.isFunctionLike(n)) return;
+              if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+                const m = n.expression.name.text;
+                if (
+                  m === "appendChild" ||
+                  m === "append" ||
+                  m === "prepend" ||
+                  m === "insertBefore" ||
+                  m === "replaceChild" ||
+                  m === "replaceWith"
+                ) {
+                  const recv = n.expression.expression;
+                  const recvIsDetached = ts.isIdentifier(recv) && detachedVars.has(recv.text);
+                  if (!recvIsDetached) {
+                    for (const arg of n.arguments) {
+                      if (ts.isIdentifier(arg)) detachedVars.delete(arg.text);
+                    }
+                  }
+                }
               }
-            }
+              ts.forEachChild(n, markAttached);
+            };
+            markAttached(stmt);
           }
           // Do not merge across branching control-flow statements (eliminates if/else-if FPs)
           if (ts.isIfStatement(stmt) || ts.isSwitchStatement(stmt)) {
@@ -257,6 +281,13 @@ export function analyzeReactReflows(options) {
           let stmtWrite = null;
           function scanStmt(n) {
             if (ts.isFunctionLike(n)) return;
+            if (
+              ts.isVariableDeclaration(n) &&
+              ts.isIdentifier(n.name) &&
+              isDetachedCreateCall(n.initializer)
+            ) {
+              detachedVars.add(n.name.text);
+            }
             if (!stmtRead) {
               const r = isLayoutRead(n, sf);
               if (r) stmtRead = { prop: r, line: getLine(sf, n), target: getReadTarget(n, sf) };

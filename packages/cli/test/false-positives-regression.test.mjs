@@ -9792,3 +9792,69 @@ export function splitBatchOutput(output: Buffer, entries: Array<{ path: string; 
     },
   );
 });
+
+test("Blind Wave 52 FPs: detached spawn, yargs/helpers, for..of Intl header, detached reflow in nested loop", async () => {
+  await withTempRepo(
+    {
+      "src/cli.ts": `
+import { hideBin } from "yargs/helpers";
+export function runCli() {
+  return hideBin(process.argv);
+}
+`,
+      "src/workers-w52.ts": `
+import { spawn } from "node:child_process";
+
+export function spawnWatchdog(watchdogPath: string, abortSignal: AbortSignal) {
+  void abortSignal;
+  const p = spawn(process.execPath, [watchdogPath], {
+    stdio: "ignore",
+    detached: true,
+  });
+  p.unref();
+  return p;
+}
+`,
+      "src/playwright-w52.ts": `
+export function stringWidth(v: string) {
+  let width = 0;
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(v)) {
+    width += segment.length;
+  }
+  return width;
+}
+
+export function showActionMenu(doc: Document, actions: Array<{ title: string }>, anchor: Element) {
+  const listElement = doc.createElement("x-pw-action-list");
+  listElement.setAttribute("role", "list");
+  for (const action of actions) {
+    const actionElement = doc.createElement("x-pw-action-item");
+    actionElement.setAttribute("role", "listitem");
+    actionElement.textContent = action.title;
+    listElement.appendChild(actionElement);
+  }
+  return anchor.getBoundingClientRect();
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["abort-drops", "react-reflow", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 52 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

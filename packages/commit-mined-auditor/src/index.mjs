@@ -17,6 +17,7 @@ import {
   isIndexedDbAccessExpr,
   isIndexedDbType,
   isLocalEmptyObjectLiteral,
+  isOnlyInLoopHeaderIterable,
   isPlainValueOrFallbackExpr,
   isReadBeforeWriteInLoop,
   isRegExpType,
@@ -788,7 +789,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (ts.isNewExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
         const recv = node.expression.expression;
         const ctor = node.expression.name.text;
-        if (ts.isIdentifier(recv) && recv.text === "Intl" && INTL_CTORS.has(ctor)) {
+        if (
+          ts.isIdentifier(recv) &&
+          recv.text === "Intl" &&
+          INTL_CTORS.has(ctor) &&
+          !isOnlyInLoopHeaderIterable(node)
+        ) {
           push(
             "intl-hot-alloc",
             "high",
@@ -19265,7 +19271,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             `CLI entrypoint eagerly imports heavy SDK \`${mod}\` at top level, inflating cold-start parse/load time before any command or tool runs.`,
             `Lazy-load \`${mod}\` inside the command or tool handler via dynamic \`await import("${mod}")\` (or use \`import type\` for types).`,
           );
-        } else if (HEAVY_CLI_UTILITY_RE.test(mod)) {
+        } else if (HEAVY_CLI_UTILITY_RE.test(mod) && mod !== "yargs/helpers") {
           push(
             "cli-heavy-startup-utility-import",
             "medium",

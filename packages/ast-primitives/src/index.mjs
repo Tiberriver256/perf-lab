@@ -18,6 +18,7 @@ export {
   isInsideCatchClause,
   isLocalEmptyObjectLiteral,
   isLoopNode,
+  isOnlyInLoopHeaderIterable,
   isPlainValueOrFallbackExpr,
   isReadBeforeWriteInLoop,
   isRootBoundInLoop,
