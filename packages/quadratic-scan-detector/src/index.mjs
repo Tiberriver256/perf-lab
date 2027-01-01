@@ -328,6 +328,25 @@ function collectLocalConstTables(sf) {
         } else if (
           ts.isCallExpression(init) &&
           ts.isPropertyAccessExpression(init.expression) &&
+          init.expression.name.text === "split" &&
+          init.arguments.length === 1 &&
+          ts.isStringLiteral(init.arguments[0]) &&
+          init.arguments[0].text === "" &&
+          (isConst || isNeverGrownVar(name)) &&
+          (() => {
+            const initText = init.getText(sf);
+            // Match `const chars = "0123456789".split("")` or `var hanidecChars = numberingSystems.hanidec[0].replace(...).split("")`
+            if (ts.isStringLiteral(unwrapExpr(init.expression.expression))) {
+              return unwrapExpr(init.expression.expression).text.length <= SMALL_ARRAY_LIMIT;
+            }
+            const propM = initText.match(/\.([A-Za-z_$][\w$]*)\s*\[\s*0\s*\]/);
+            return Boolean(propM && smallTableProps.has(propM[1]));
+          })()
+        ) {
+          smallConstArrays.add(name);
+        } else if (
+          ts.isCallExpression(init) &&
+          ts.isPropertyAccessExpression(init.expression) &&
           /^(?:reverse|slice|filter|map)$/.test(init.expression.name.text) &&
           (() => {
             let root = unwrapExpr(init.expression.expression);

@@ -5447,3 +5447,281 @@ export function ModalLayout({ props, keywords, library }: { props: any; keywords
     },
   );
 });
+
+test("Blind Wave 32 FPs (nuxt/nuxt, grafana/grafana, adobe/react-spectrum, calcom/cal.com)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave32-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/nuxt-w32.ts": `
+// 1. bytecode-loop-regexp-alloc building a RegExp[] array
+export function buildRegexList(items: string[]) {
+  const paths: RegExp[] = [];
+  for (const item of items) {
+    paths.push(new RegExp(item));
+  }
+  return paths;
+}
+
+// 2. array-splice-in-loop & spread-push-in-loop on per-item non-null array + splice(idx, 1)
+export function reorderPlugins(bundlerConfigs: { plugins?: any[] }[]) {
+  for (const config of bundlerConfigs) {
+    const index = config.plugins?.findIndex((p) => p?.name === "VueLoaderPlugin") ?? -1;
+    if (index > 0) {
+      config.plugins!.unshift(...config.plugins!.splice(index, 1));
+    }
+  }
+}
+
+// 3. array-splice-in-loop on destructured for..of loop variable
+export function discardAdded(added: Array<{ items: any[]; start: number; count: number }>) {
+  for (const { items, start, count } of added) {
+    items.splice(start, count);
+  }
+}
+`,
+      "src/registry.ts": `
+export const columnTransformations = {
+  columnVisibility: { read: () => ({ hiddenColumns: [] }) },
+  columnOrder: { read: () => ({ columnOrder: [] }) },
+};
+`,
+      "src/grafana-w32.tsx": `
+import React, { useEffect, useRef, useState } from "react";
+import { columnTransformations } from "./registry";
+import { RawEditor } from "./RawEditor";
+import { VisualEditor } from "./VisualEditor";
+
+enum EditorMode {
+  Code = "code",
+  Builder = "builder",
+}
+
+// 4. json-parse-stringify-deep-clone for undefined-stripping before isNonEmptyObject
+function isNonEmptyObject(v: unknown) {
+  return typeof v === "object" && v !== null && Object.keys(v).length > 0;
+}
+export function mapSettings(data: { jsonData?: Record<string, unknown> }) {
+  const result: Record<string, unknown> = {};
+  const jsonData: unknown =
+    data.jsonData === undefined ? undefined : JSON.parse(JSON.stringify(data.jsonData));
+  if (isNonEmptyObject(jsonData)) {
+    result.jsonData = jsonData;
+  }
+  return result;
+}
+
+// 5. write-then-getcomputedstyle-thrash on Map-cached CSS color resolver
+const resolvedColors = new Map<string, string>();
+export function resolveCssColor(expression: string, probe: HTMLElement) {
+  const cached = resolvedColors.get(expression);
+  if (cached !== undefined) {
+    return cached;
+  }
+  probe.style.color = expression;
+  const resolved = getComputedStyle(probe).color || expression;
+  resolvedColors.set(expression, resolved);
+  return resolved;
+}
+
+// 6. sync-set-state-in-effect with functional updater returning previous state on bailout
+export function useNestedWidths(configuredWidths: number[]) {
+  const [widths, setWidths] = useState(() => configuredWidths);
+  const prevRef = useRef(configuredWidths);
+  useEffect(() => {
+    const prev = prevRef.current;
+    prevRef.current = configuredWidths;
+    setWidths((current) => {
+      if (current.length !== configuredWidths.length) return configuredWidths;
+      let changed = false;
+      const next = current.map((w, i) => {
+        if (configuredWidths[i] !== prev[i]) {
+          changed = changed || w !== configuredWidths[i];
+          return configuredWidths[i]!;
+        }
+        return w;
+      });
+      return changed ? next : current;
+    });
+  }, [configuredWidths]);
+  return widths;
+}
+
+// 7. nested-linear-scan on fixed 10-char split("") constant array
+const numberingSystems = { hanidec: ["[0123456789]"] };
+var hanidecChars = numberingSystems.hanidec[0]!.replace(/[\\[\\]]/g, "").split("");
+export function parseHanidec(str: string) {
+  let out = "";
+  for (let i = 0; i < str.length; i++) {
+    out += hanidecChars.indexOf(str[i]!);
+  }
+  return out;
+}
+
+// 8. spread-in-reduce on imported 2-key const object literal
+export function readColumnProps() {
+  return Object.values(columnTransformations).reduce<Record<string, unknown>>(
+    (acc, t) => ({ ...acc, ...t.read() }),
+    {},
+  );
+}
+
+// 9. static-import-gated-modal on mutually-exclusive enum discriminant
+export function QueryEditor({ mode }: { mode: EditorMode }) {
+  return (
+    <div>
+      {mode !== EditorMode.Code && <VisualEditor />}
+      {mode === EditorMode.Code && <RawEditor />}
+    </div>
+  );
+}
+`,
+      "src/eslint-plugin-local/rules/imports.js": `
+import fs from "node:fs";
+export default {
+  create() {
+    return {
+      ImportDeclaration() {
+        return {
+          fix() {
+            if (!fs.existsSync("package.json")) return null;
+            return JSON.parse(fs.readFileSync("package.json", "utf8"));
+          },
+        };
+      },
+    };
+  },
+};
+`,
+      "src/codemods/specifiers.ts": `
+import fs from "node:fs";
+export function getSpecifiers(dirs: string[]) {
+  for (const dir of dirs) {
+    for (const entry of fs.readdirSync(dir)) {
+      fs.readFileSync(dir + "/" + entry, "utf8");
+    }
+  }
+}
+`,
+      "src/react-spectrum-w32.tsx": `
+import React, { useLayoutEffect, useRef } from "react";
+
+// 10. locale-compare-on-object-keys inside cold throw block
+export function getPropDef(all: Record<string, unknown>, name: string) {
+  const def = all[name];
+  if (!def) {
+    const available = Object.keys(all).sort((a, b) => a.localeCompare(b));
+    throw new Error(\`Unknown property '\${name}'. Available: \${available.join(", ")}\`);
+  }
+  return def;
+}
+
+// 11. interprocedural-rescan-in-loop with monotonic cursor jump i = end
+function findMatchingDelimiter(text: string, start: number) {
+  for (let i = start; i < text.length; i++) {
+    if (text[i] === ")") return i;
+  }
+  return -1;
+}
+export function stripParens(text: string) {
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "(") {
+      const end = findMatchingDelimiter(text, i);
+      if (end !== -1) {
+        i = end;
+        continue;
+      }
+    }
+    out += text[i];
+  }
+  return out;
+}
+
+// 12. layout-effect-no-deps-dom-read-write on ref-only generator stepper
+export function useValueEffect(value: number, nextFn: () => void) {
+  const currRef = useRef(value);
+  const activeRef = useRef(false);
+  const nextRef = useRef(nextFn);
+  useLayoutEffect(() => {
+    currRef.current = value;
+    if (activeRef.current) {
+      nextRef.current();
+    }
+  });
+}
+
+// 13. filter-predicate-at-last on 2-element array literal
+export function pickMinDate(a: number, b: number, target: number) {
+  return [a, b].filter((ms) => ms >= target)[0];
+}
+`,
+      "src/calcom-w32.tsx": `
+import React from "react";
+
+// 14. hot-render-param-serialization inside throw new Error(...)
+export function FormBuilder({ field, config }: { field: { variant?: string }; config: any }) {
+  const variant = field.variant;
+  if (!variant) {
+    throw new Error(\`Missing variant: \${JSON.stringify(config)}\`);
+  }
+  return <div>{variant}</div>;
+}
+`,
+      "src/salesforce/CrmService.ts": `
+export async function findAccount(conn: any, domains: string) {
+  return conn.query(\`SELECT Id, Website FROM Account WHERE Website IN (\${domains}) LIMIT 1\`);
+}
+`,
+      "src/event-types.controller.e2e-spec.ts": `
+export async function cleanup(a: any, b: any) {
+  try {
+    await a.delete();
+  } catch (e) {
+    console.log(e);
+  }
+  try {
+    await b.delete();
+  } catch (e) {
+    console.log(e);
+  }
+}
+`,
+      "prisma/schema.prisma": `
+model Account {
+  id String @id
+  userId String
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "v8-bytecode",
+          "starvation",
+          "ui-mount-motion",
+          "react-render",
+          "sql-schema",
+          "quadratic-scans",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 32 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

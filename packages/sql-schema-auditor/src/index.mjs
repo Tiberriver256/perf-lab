@@ -457,8 +457,8 @@ function auditSqlQuery(sqlText, relFile, line, fnName, schemaMap, findings, fnSe
     });
   }
 
-  // Rule: unindexed-where-column (only for tables known from repo schema; skip one-off migration scripts)
-  if (/(?:^|\/)migrations\//i.test(relFile)) return;
+  // Rule: unindexed-where-column (only for tables known from repo schema; skip one-off migration scripts & Salesforce SOQL)
+  if (/(?:^|\/)(?:migrations|salesforce)\//i.test(relFile)) return;
   const orBranches = splitTopLevel(whereClause, /^OR\b/i);
   const reportedUnindexed = new Set();
 

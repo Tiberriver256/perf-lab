@@ -182,7 +182,22 @@ function isBooleanGatedJsx(jsxNode, sf) {
       parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
       parent.right === cur
     ) {
-      if (RESPONSIVE_GATE_RE.test(parent.left.getText(sf))) {
+      const leftText = parent.left.getText(sf);
+      if (RESPONSIVE_GATE_RE.test(leftText)) {
+        cur = parent;
+        continue;
+      }
+      // Skip mutually-exclusive mode/enum discriminants (`editorMode !== EditorMode.Code && <VisualEditor />`)
+      if (
+        ts.isBinaryExpression(parent.left) &&
+        (parent.left.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          parent.left.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          parent.left.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+          parent.left.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken) &&
+        (ts.isPropertyAccessExpression(parent.left.right) ||
+          ts.isStringLiteral(parent.left.right) ||
+          ts.isStringLiteral(parent.left.left))
+      ) {
         cur = parent;
         continue;
       }

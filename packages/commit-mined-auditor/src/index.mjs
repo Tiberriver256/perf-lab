@@ -27,7 +27,7 @@ const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
 const MINIFIED_FILE_RE = /\.min\.[cm]?js$/i;
 const CSS_EXT_RE = /\.css$/i;
 const TEST_FILE_RE =
-  /(?:\.(?:test|spec|e2e|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|testing|fixtures|__fixtures__|e2e|\.ladle)\/)/i;
+  /(?:\.(?:test|spec|e2e|e2e-spec|e2e-test|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|testing|fixtures|__fixtures__|e2e|\.ladle)\/)/i;
 
 const INTL_CTORS = new Set([
   "Collator",
@@ -1015,12 +1015,21 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               }
             }
           }
+          // Skip `...arr.splice(idx, 1)` (constant small deleteCount <= 4 cannot overflow call stack)
+          const isTinySpliceSpread =
+            ts.isCallExpression(arg.expression) &&
+            ts.isPropertyAccessExpression(arg.expression.expression) &&
+            arg.expression.expression.name.text === "splice" &&
+            arg.expression.arguments.length >= 2 &&
+            ts.isNumericLiteral(arg.expression.arguments[1]) &&
+            Number(arg.expression.arguments[1].text) <= 4;
           if (
             !isTerminalExitOrTinyLoop &&
             !isSmallGeometryIntersection &&
             !isLiteralSnippetCall &&
             !isTypeArgsCall &&
-            !isBoundedBatchOrSmallTupleSpread
+            !isBoundedBatchOrSmallTupleSpread &&
+            !isTinySpliceSpread
           ) {
             const rawArg = arg.expression.getText(sf).replace(/\s+/g, " ");
             const argSnippet = rawArg.length > 60 ? `${rawArg.slice(0, 57)}...` : rawArg;
@@ -1522,10 +1531,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       node.expression.expression.text === "JSON" &&
       node.expression.name.text === "stringify"
     ) {
-      // Skip dev-only guards (`if (process.env.NODE_ENV !== 'production')`)
+      // Skip dev-only guards (`if (process.env.NODE_ENV !== 'production')`) and cold `throw new Error(...)` branches
       let inDevGuard = false;
       let curDev = node.parent;
       while (curDev && !ts.isSourceFile(curDev)) {
+        if (ts.isThrowStatement(curDev)) {
+          inDevGuard = true;
+          break;
+        }
         if (
           ts.isIfStatement(curDev) &&
           /NODE_ENV\s*!==?\s*['"]production['"]/.test(curDev.expression.getText(sf))
@@ -2252,9 +2265,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const isFreshEmptyInit =
         (ts.isObjectLiteralExpression(initVal) && initVal.properties.length === 0) ||
         (ts.isArrayLiteralExpression(initVal) && initVal.elements.length === 0);
-      // Skip `.reduce(...)` on tiny constant array literals (inline or `const FOO = ['a', 'b', ...] as const` with <= 12 elements)
+      // Skip `.reduce(...)` on tiny constant array literals or `Object.values/keys/entries(smallConstObj)` (<= 12 entries)
       let isTinyConstReduceInput = false;
       const reduceRecv = node.expression.expression;
+      const isSmallObjLiteralInText = (text, objName) => {
+        const escObj = objName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const m = text.match(new RegExp(`\\bconst\\s+${escObj}\\b[^=]*=\\s*\\{([^}]*)\\}`));
+        return Boolean(
+          m &&
+          !m[1].includes("...") &&
+          m[1].split(",").filter((s) => s.trim().length > 0).length <= 12,
+        );
+      };
       if (ts.isArrayLiteralExpression(reduceRecv) && reduceRecv.elements.length <= 12) {
         isTinyConstReduceInput = true;
       } else if (ts.isIdentifier(reduceRecv)) {
@@ -2264,6 +2286,46 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         );
         if (arrMatch && arrMatch[1].split(",").filter((s) => s.trim().length > 0).length <= 12) {
           isTinyConstReduceInput = true;
+        }
+      } else if (
+        ts.isCallExpression(reduceRecv) &&
+        ts.isPropertyAccessExpression(reduceRecv.expression) &&
+        ts.isIdentifier(reduceRecv.expression.expression) &&
+        reduceRecv.expression.expression.text === "Object" &&
+        /^(?:values|keys|entries)$/.test(reduceRecv.expression.name.text) &&
+        reduceRecv.arguments.length === 1 &&
+        ts.isIdentifier(reduceRecv.arguments[0])
+      ) {
+        const objName = reduceRecv.arguments[0].text;
+        if (isSmallObjLiteralInText(sourceText, objName)) {
+          isTinyConstReduceInput = true;
+        } else if (filePath) {
+          const escObj = objName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const impM = sourceText.match(
+            new RegExp(`import\\s+\\{[^}]*\\b${escObj}\\b[^}]*\\}\\s+from\\s+["'](\\.[^"']+)["']`),
+          );
+          if (impM) {
+            const base = path.resolve(path.dirname(filePath), impM[1]);
+            for (const cand of [
+              base,
+              `${base}.ts`,
+              `${base}.tsx`,
+              `${base}.js`,
+              `${base}.mjs`,
+              path.join(base, "index.ts"),
+            ]) {
+              try {
+                if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+                  if (isSmallObjLiteralInText(fs.readFileSync(cand, "utf8"), objName)) {
+                    isTinyConstReduceInput = true;
+                  }
+                  break;
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
         }
       }
       if (
@@ -3787,7 +3849,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isVariableDeclarationList(n.initializer)
         ) {
           for (const d of n.initializer.declarations) {
-            if (ts.isIdentifier(d.name)) locals.add(d.name.text);
+            for (const bName of collectBindingNames(d.name)) {
+              locals.add(bName);
+            }
           }
         }
         loopLocalsStack.push(locals);
@@ -3802,7 +3866,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.expression.name.text === "splice" &&
         n.arguments.length >= 2
       ) {
-        const recv = n.expression.expression;
+        const rawRecv = n.expression.expression;
+        const recv = ts.isNonNullExpression(rawRecv) ? rawRecv.expression : rawRecv;
         // Skip distinct per-iteration indexed receivers like `data[i].splice(0, count)`
         if (ts.isElementAccessExpression(recv)) return;
         const rootId = ts.isIdentifier(recv) ? recv.text : null;
@@ -7454,7 +7519,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.arguments.length >= 2 &&
         ts.isIdentifier(n.arguments[0])
       ) {
-        const recv = n.expression.expression;
+        const rawRecv = n.expression.expression;
+        const recv = ts.isNonNullExpression(rawRecv) ? rawRecv.expression : rawRecv;
         let mapName = null;
         if (ts.isIdentifier(recv) && weakMapNames.has(recv.text)) {
           mapName = recv.text;
@@ -9464,7 +9530,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const isFixedPrefixLength =
           /^(?:[A-Z][A-Z0-9_]*|prefix\w*)\.length$/.test(sliceArgText) ||
           ts.isNumericLiteral(sliceArg);
-        const recv = n.expression.expression;
+        const rawRecv = n.expression.expression;
+        const recv = ts.isNonNullExpression(rawRecv) ? rawRecv.expression : rawRecv;
         const recvText = recv.getText(sf);
         const isDbOrChildProc =
           /\b(?:stmt|statement|db|sql|sqlite|pg|pool|conn|connection|client|child_process|cp|execFile)\b/i.test(
@@ -11499,7 +11566,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             (n.arguments.length === 0 ||
               (n.arguments.length === 1 && ts.isStringLiteral(n.arguments[0])))
           ) {
-            const recv = n.expression.expression;
+            const rawRecv = n.expression.expression;
+            const recv = ts.isNonNullExpression(rawRecv) ? rawRecv.expression : rawRecv;
             let rootId = null;
             if (ts.isIdentifier(recv)) {
               rootId = recv.text;
@@ -16237,7 +16305,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               n.expression.name.text === "sort" &&
               n.arguments.length === 0
             ) {
-              const recv = n.expression.expression;
+              const rawRecv = n.expression.expression;
+              const recv = ts.isNonNullExpression(rawRecv) ? rawRecv.expression : rawRecv;
               if (isObjectKeysCall(recv) || (ts.isIdentifier(recv) && keyVars.has(recv.text))) {
                 sortCalls.push(n);
               }
@@ -16605,9 +16674,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /^(?:forEach|size|paths|nodes|remove|replaceWith|insertAfter|insertBefore|get)$/.test(
             node.parent.name.text,
           );
+        // Skip fixed small array literals (`[a, b].filter(...)[0]`)
+        const filterRecv = filterCall.expression.expression;
+        const isSmallLitFilter =
+          ts.isArrayLiteralExpression(filterRecv) && filterRecv.elements.length <= 4;
         const pred = filterCall.arguments[0];
         if (
           !isJscodeshiftCollection &&
+          !isSmallLitFilter &&
           (ts.isArrowFunction(pred) || ts.isFunctionExpression(pred))
         ) {
           const replacement = wantLast ? "findLast(fn)" : "find(fn)";
@@ -17064,7 +17138,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               n.arguments.length >= 1 &&
               (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
             ) {
-              const recv = n.expression.expression;
+              const rawRecv = n.expression.expression;
+              const recv = ts.isNonNullExpression(rawRecv) ? rawRecv.expression : rawRecv;
               let fieldName = getThisFieldFromIterated(recv);
               if (
                 !fieldName &&
@@ -17535,7 +17610,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               n.arguments.length >= 1 &&
               exprUsesParam(n.arguments[0], paramName)
             ) {
-              const recv = n.expression.expression;
+              const rawRecv = n.expression.expression;
+              const recv = ts.isNonNullExpression(rawRecv) ? rawRecv.expression : rawRecv;
               let targetLabel = null;
               if (
                 ts.isIdentifier(recv) &&
@@ -19970,10 +20046,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                   const idxDecl = lpAnc.initializer.declarations[0];
                   if (idxDecl && ts.isIdentifier(idxDecl.name)) {
                     const idxName = idxDecl.name.text;
+                    const loopBodyText = lpAnc.statement.getText(sf);
+                    const assignedResVar =
+                      node.parent &&
+                      ts.isVariableDeclaration(node.parent) &&
+                      ts.isIdentifier(node.parent.name)
+                        ? node.parent.name.text
+                        : null;
                     if (
                       new RegExp(`\\b${idxName}\\s*=\\s*[A-Za-z_$][\\w$]*\\.index\\b`).test(
-                        lpAnc.statement.getText(sf),
-                      )
+                        loopBodyText,
+                      ) ||
+                      (assignedResVar !== null &&
+                        new RegExp(`\\b${idxName}\\s*=\\s*${assignedResVar}\\b`).test(loopBodyText))
                     ) {
                       isAmortizedScan = true;
                     }
@@ -22647,9 +22732,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.arguments.length === 1
       ) {
         const cbText = node.arguments[0].getText(sf);
-        if (
-          /\b(?:getBoundingClientRect|getComputedStyle|set[A-Z]\w*|\w+\.current)\s*\(/.test(cbText)
-        ) {
+        const hasDomOrSetState =
+          /\b(?:getBoundingClientRect|getComputedStyle|set[A-Z]\w*)\s*\(/.test(cbText);
+        const hasUnguardedRefCall =
+          /\b\w+\.current\s*\(/.test(cbText) && !/\bif\s*\([^)]*\.current\b/.test(cbText);
+        if (hasDomOrSetState || hasUnguardedRefCall) {
           push(
             "layout-effect-no-deps-dom-read-write",
             "high",
@@ -22858,8 +22945,32 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         // and one-shot constructor schema normalization.
         const innerArgText = node.arguments[0].arguments[0].getText(sf);
         const callsToJson = /\.toJSON\s*\(\s*\)\s*$/.test(innerArgText);
+        // Skip intentional JSON undefined-stripping before an emptiness/key check (`isNonEmptyObject(jsonData)` / `Object.keys(jsonData)`)
+        let isUndefinedStrippingNorm = callsToJson;
+        if (!isUndefinedStrippingNorm) {
+          let declAnc = node.parent;
+          while (declAnc && !ts.isVariableDeclaration(declAnc) && !ts.isStatement(declAnc)) {
+            declAnc = declAnc.parent;
+          }
+          if (declAnc && ts.isVariableDeclaration(declAnc) && ts.isIdentifier(declAnc.name)) {
+            const varName = declAnc.name.text;
+            let blkAnc = declAnc.parent;
+            while (blkAnc && !ts.isBlock(blkAnc) && !ts.isSourceFile(blkAnc))
+              blkAnc = blkAnc.parent;
+            if (blkAnc) {
+              const blkText = blkAnc.getText(sf);
+              if (
+                new RegExp(
+                  `\\b(?:isNonEmptyObject|isEmpty|Object\\.keys)\\s*\\(\\s*${varName}\\b`,
+                ).test(blkText)
+              ) {
+                isUndefinedStrippingNorm = true;
+              }
+            }
+          }
+        }
         let inTryBlock = false;
-        let isPolyfillOrCtorSchema = callsToJson;
+        let isPolyfillOrCtorSchema = isUndefinedStrippingNorm;
         let cur = node.parent;
         while (cur && !ts.isSourceFile(cur)) {
           if (ts.isTryStatement(cur) && cur.catchClause) {
@@ -22907,13 +23018,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         /^Object\.keys\s*\(/.test(node.expression.expression.getText(sf)) &&
         node.arguments[0].getText(sf).includes("localeCompare(")
       ) {
-        push(
-          "locale-compare-on-object-keys",
-          "medium",
-          node,
-          "Sorting `Object.keys(...)` with `localeCompare()` invokes expensive ICU collation on every object in canonical serialization/hashing.",
-          "Use code-unit ordering (`Object.keys(obj).sort()` or `(a, b) => (a < b ? -1 : a > b ? 1 : 0)`) for deterministic key ordering.",
-        );
+        // Skip cold error-formatting blocks (`if (!def) { const available = Object.keys(...).sort(...); throw new Error(...); }`)
+        let isColdErrorFormat = false;
+        let blk = node.parent;
+        while (blk && !ts.isBlock(blk) && !ts.isSourceFile(blk)) blk = blk.parent;
+        if (blk && ts.isBlock(blk) && blk.statements.some((s) => ts.isThrowStatement(s))) {
+          isColdErrorFormat = true;
+        }
+        if (!isColdErrorFormat) {
+          push(
+            "locale-compare-on-object-keys",
+            "medium",
+            node,
+            "Sorting `Object.keys(...)` with `localeCompare()` invokes expensive ICU collation on every object in canonical serialization/hashing.",
+            "Use code-unit ordering (`Object.keys(obj).sort()` or `(a, b) => (a < b ? -1 : a > b ? 1 : 0)`) for deterministic key ordering.",
+          );
+        }
       }
       ts.forEachChild(node, scanObjectKeysLocaleSort);
     };
@@ -26196,7 +26316,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.forEachChild(n, walkOwn);
         };
         walkOwn(node.body);
-        if (matchedEl) {
+        // Skip memoized probe helpers that return early from a Map cache (`const cached = cache.get(expr); if (cached !== undefined) return cached;`)
+        const fnBodyText = node.body.getText(sf);
+        const isMapCachedProbe =
+          /\b(?:cached|memo)\b[\s\S]{0,80}\.get\s*\(/.test(fnBodyText) &&
+          /\bif\s*\([^)]*(?:cached|memo)[^)]*\)\s*\{?\s*return\b/.test(fnBodyText) &&
+          /\.set\s*\(/.test(fnBodyText);
+        if (matchedEl && !isMapCachedProbe) {
           push(
             "write-then-getcomputedstyle-thrash",
             "high",

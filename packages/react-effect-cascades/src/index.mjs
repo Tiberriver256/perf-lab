@@ -175,7 +175,26 @@ export function analyzeEffectCascades(options) {
                     ts.isIdentifier(st.expression.expression)
                   ) {
                     const name = st.expression.expression.text;
-                    if (stateVars.has(name)) syncSetters.push(name);
+                    // Skip functional updaters that return their own previous-state param unchanged on bailout (`setX((prev) => changed ? next : prev)`)
+                    let hasIdentityBailout = false;
+                    if (
+                      st.expression.arguments.length >= 1 &&
+                      ts.isFunctionLike(st.expression.arguments[0]) &&
+                      st.expression.arguments[0].parameters.length >= 1 &&
+                      ts.isIdentifier(st.expression.arguments[0].parameters[0].name)
+                    ) {
+                      const prevParam = st.expression.arguments[0].parameters[0].name.text;
+                      const escPrev = prevParam.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                      const updaterBody = st.expression.arguments[0].body.getText(sf);
+                      if (
+                        new RegExp(
+                          `(?:\\breturn\\s+${escPrev}\\b|:\\s*${escPrev}\\b|\\?\\s*${escPrev}\\b)`,
+                        ).test(updaterBody)
+                      ) {
+                        hasIdentityBailout = true;
+                      }
+                    }
+                    if (stateVars.has(name) && !hasIdentityBailout) syncSetters.push(name);
                   }
                 }
                 if (guardedByEarlyReturn) syncSetters.length = 0;

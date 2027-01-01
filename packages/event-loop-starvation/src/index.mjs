@@ -24,6 +24,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "generator",
   "generators",
   "codegen",
+  "codemods",
   "test",
   "tests",
   "bench",
@@ -32,8 +33,8 @@ const DEFAULT_IGNORE_DIRS = new Set([
 ]);
 
 const SKIP_FILE_RE =
-  /(migrate|migration|seed|smoke|fixture|fake-|mock|cli\.|bin\.|\.config\.|build-|generate[.-]|codegen)/i;
-const SKIP_FN_RE = /^(migrate|init|setup|shutdown|teardown|pruneRotated|closeAll)/i;
+  /(migrate|migration|seed|smoke|fixture|fake-|mock|cli\.|bin\.|\.config\.|build-|generate[.-]|codegen|jestResolver)/i;
+const SKIP_FN_RE = /^(?:migrate|init|setup|shutdown|teardown|pruneRotated|closeAll|fix$)/i;
 
 const SYNC_WEIGHTS = {
   spawnSync: 100,
@@ -63,7 +64,12 @@ function collectFiles(dir, ignoreDirs, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (ignoreDirs.has(entry.name) || entry.name.startsWith("create-")) continue;
+      if (
+        ignoreDirs.has(entry.name) ||
+        entry.name.startsWith("create-") ||
+        entry.name.startsWith("eslint-plugin-")
+      )
+        continue;
       collectFiles(full, ignoreDirs, out);
     } else if (entry.isFile()) {
       if (!/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry.name)) continue;

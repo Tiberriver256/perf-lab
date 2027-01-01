@@ -1277,7 +1277,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:[._](?:test|spec|tst|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:TestHelpers|-harness)\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
+    /(?:[._-](?:test|spec|tst|e2e|e2e-spec|e2e-test|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:TestHelpers|-harness)\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -1628,7 +1628,7 @@ export async function runFullPerfLabScan(options) {
         if (
           !options.includeTests &&
           !options.testsOnly &&
-          /(?:\.(?:test|spec|tst|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
+          /(?:\.(?:test|spec|tst|e2e|e2e-spec|e2e-test|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
             String(f.file ?? "").replaceAll("\\", "/"),
           )
         ) {
@@ -1760,6 +1760,24 @@ export async function runFullPerfLabScan(options) {
     /(?:middleware|guard|interceptor|lifecycle|chain|activity|pipeline)/i.test(
       `${r.exportName ?? ""} ${r.relPath ?? ""}`,
     );
+  const isMultiDimOutputBound = (r) => {
+    if ((r.globalAlpha ?? 0) >= 2.1 || (r.predictedCpuMs ?? 0) >= 25) return false;
+    try {
+      const fullPath = path.join(rootDir, r.relPath);
+      const lines = fs.readFileSync(fullPath, "utf8").split("\n");
+      const start = Math.max(0, (r.line ?? 1) - 1);
+      const fnSnippet = lines.slice(start, Math.min(lines.length, start + 35)).join("\n");
+      const arrayParamCount = (
+        fnSnippet.match(/:\s*(?:readonly\s+)?[A-Za-z_$][\w$.<>]*\[\]/g) ?? []
+      ).length;
+      if (arrayParamCount < 2) return false;
+      return !/\.(?:find|findIndex|includes|indexOf|some|filter|splice|shift|unshift)\s*\(|\bwhile\s*\(/.test(
+        fnSnippet,
+      );
+    } catch {
+      return false;
+    }
+  };
   const actionableSymbolic = symResult.ranked.filter(
     (r) =>
       (r.isSuperlinear &&
@@ -1767,7 +1785,8 @@ export async function runFullPerfLabScan(options) {
         (r.predictedCpuMs ?? 0) >= 1 &&
         (r.globalAlpha ?? 0) >= 1.65 &&
         !isProxyOverheadDominated(r) &&
-        !isBoundedCurveMath(r)) ||
+        !isBoundedCurveMath(r) &&
+        !isMultiDimOutputBound(r)) ||
       (r.isSerialWaterfall && r.isAsync !== false && !isExplicitlySequential(r)),
   );
 
