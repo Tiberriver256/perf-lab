@@ -25,7 +25,7 @@ const JSX_EXT_RE = /\.(tsx|jsx)$/;
 const STYLE_EXT_RE = /\.(css|scss)$/;
 const SKIP_FILE_RE = /(\.test\.|\.spec\.|\.d\.ts$)/;
 
-const MODAL_COMPONENT_RE = /(Modal|Dialog|Drawer|Lightbox|Sheet|Popover|Player|Editor|Picker)$/;
+const MODAL_COMPONENT_RE = /(Modal|Dialog|Drawer|Lightbox|Sheet|Popover|Editor|Picker)$/;
 const PRIMITIVE_IMPORT_RE =
   /^(?:@radix-ui\/|@base-ui\/|lucide-react(?:\/|$)|@headlessui\/|@floating-ui\/)/;
 const UI_PRIMITIVE_PATH_RE =

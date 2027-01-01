@@ -117,7 +117,9 @@ export function analyzeIoSizing(options) {
               fnText,
             );
         const hasPreStatCap = /\b(stat|statSync|fstat|content-length)\b/i.test(fnText);
-        if (hasUnboundedRead && hasPostReadCap && !hasPreStatCap) {
+        // Skip read-modify-write helpers that splice a middle section and write the whole file back
+        const isReadModifyWrite = /\b(?:writeFile|writeFileSync)\s*\(/.test(fnText);
+        if (hasUnboundedRead && hasPostReadCap && !hasPreStatCap && !isReadModifyWrite) {
           findings.push({
             kind: "unbounded-read-then-slice",
             score: /response\.text/.test(fnText) ? 90 : 82,

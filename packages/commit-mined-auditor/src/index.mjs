@@ -703,7 +703,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             "high",
             appendStmt,
             `Streaming buffer \`${appendedBuf} += ${appendedChunk}\` rescans from index 0 on every chunk (O(N^2) on large partial lines/SSE events).`,
-            `Guard with \`if (!${appendedChunk}.includes("\\n")) return;\` or pass a tracked \`searchFrom\` offset to \`${appendedBuf}.indexOf(..., searchFrom)\`.`,
+            `Store the decoded chunk once, append to \`${appendedBuf}\`, and skip rescanning when \`!chunk.includes("\\n")\` (or pass a tracked \`searchFrom\` offset to \`${appendedBuf}.indexOf(..., searchFrom)\`).`,
           );
         }
       }
@@ -830,7 +830,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ) {
         const arrName = cond.left.expression.getText(sf);
         const bodyText = node.statement.getText(sf);
-        if (bodyText.includes(`${arrName}.shift()`)) {
+        const escArr = arrName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        // Skip when the shifted element is captured and used for cleanup/callbacks (`const evicted = arr.shift(); onEvict(evicted);`)
+        const isShiftedValueUsed = new RegExp(`=\\s*${escArr}\\.shift\\s*\\(\\s*\\)`).test(
+          bodyText,
+        );
+        if (bodyText.includes(`${arrName}.shift()`) && !isShiftedValueUsed) {
           push(
             "while-shift-trim",
             "high",
@@ -1265,7 +1270,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         }
         curDev = curDev.parent;
       }
-      if (!inDevGuard) {
+      // Skip pretty-printed visual display (`JSON.stringify(val, null, 2)` inside JSX `<pre>`/`<code>`)
+      const isPrettyDisplay = node.arguments.length >= 3;
+      if (!inDevGuard && !isPrettyDisplay) {
         push(
           "hot-render-param-serialization",
           "medium",
@@ -1871,7 +1878,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.forEachChild(n, scanLoopDom);
         };
         scanLoopDom(loopBody);
-        if (layoutRead && domWrite) {
+        // Skip reading live `getComputedStyle(source)` while writing to a detached `cloneNode(true)` target
+        let enclosingFnText = "";
+        let curDom = node.parent;
+        while (curDom && !ts.isSourceFile(curDom)) {
+          if (ts.isFunctionLike(curDom)) {
+            enclosingFnText = curDom.getText(sf);
+            break;
+          }
+          curDom = curDom.parent;
+        }
+        const isDetachedCloneCopy =
+          layoutRead === "getComputedStyle" && /\bcloneNode\s*\(/.test(enclosingFnText);
+        if (layoutRead && domWrite && !isDetachedCloneCopy) {
           push(
             "dom-read-write-in-loop",
             "high",
@@ -2873,6 +2892,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (!hasTopLevelAwait(n.statements[i - 1])) continue;
           const cbText = expr.arguments[0].getText(sf);
           if (DOM_DEFER_RE.test(cbText)) continue;
+          // Skip intentional post-return / lock-release deferrals (`setTimeout(..., 0); return ...;`)
+          if (i + 1 < n.statements.length && ts.isReturnStatement(n.statements[i + 1])) continue;
           push(
             "post-await-settimeout-zero",
             "medium",
@@ -3348,14 +3369,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const isDeclaredInsideLoop = rootId
           ? loopLocalsStack.some((set) => set.has(rootId))
           : false;
-        // Skip `splice(0, arr.length)` full-clear idioms
+        // Skip `splice(0, arr.length)` full-clear idioms and `splice(0, batch.length)` snapshot-drain batches
         const isFullClear =
           ts.isNumericLiteral(n.arguments[0]) &&
           Number(n.arguments[0].text) === 0 &&
           n.arguments.length === 2 &&
           ts.isPropertyAccessExpression(n.arguments[1]) &&
           n.arguments[1].name.text === "length" &&
-          n.arguments[1].expression.getText(sf) === recv.getText(sf);
+          (n.arguments[1].expression.getText(sf) === recv.getText(sf) ||
+            (ts.isIdentifier(n.arguments[1].expression) &&
+              loopLocalsStack.some((set) => set.has(n.arguments[1].expression.text))));
         // Skip pure insertions `arr.splice(idx, 0, item)` and 1-for-1 in-place replacements `arr.splice(idx, 1, item)` (O(1), 0 shifts)
         const isPureInsert =
           ts.isNumericLiteral(n.arguments[1]) && Number(n.arguments[1].text) === 0;
@@ -3690,7 +3713,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags `new TextEncoder()` allocated inside a function body instead of
   // hoisted to module scope (TextEncoder is stateless per WHATWG spec).
   // -------------------------------------------------------------------------
-  if (/\bnew\s+TextEncoder\s*\(/.test(sourceText)) {
+  if (/\bnew\s+TextEncoder\s*\(/.test(sourceText) && !/\btypeof\s+TextEncoder\b/.test(sourceText)) {
     const scanTextEncoder = (n, inFn, inCtor) => {
       const isCtor = ts.isConstructorDeclaration(n);
       const isFn =
@@ -12240,12 +12263,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             };
             checkAwait(node.statement);
             if (!hasAwaitInBody) {
+              const isCallRecv = ts.isCallExpression(recv);
+              const fixHint = isCallRecv
+                ? `Store \`const items = ${recvText};\` and use an indexed \`for (let ${idxName} = 0; ${idxName} < items.length; ${idxName}++)\` loop to avoid per-iteration iterator and tuple allocations.`
+                : `Use an indexed \`for (let ${idxName} = 0; ${idxName} < ${recvText}.length; ${idxName}++)\` loop to avoid per-iteration iterator and tuple allocations.`;
               push(
                 "array-entries-destructure-in-for-of",
                 "low",
                 node,
                 `\`for (const [${idxName}, ...] of ${recvText}.entries())\` allocates an iterator and a 2-element tuple per element.`,
-                `Use an indexed \`for (let ${idxName} = 0; ${idxName} < ${recvText}.length; ${idxName}++)\` loop to avoid per-iteration iterator and tuple allocations.`,
+                fixHint,
               );
             }
           }
@@ -18018,7 +18045,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
       ) {
         const bodyText = node.arguments[0].body.getText(sf);
-        if (/\bz\.union\s*\(/.test(bodyText)) {
+        // Skip schemas with `.transform(` / `.refine(` / `.pipe(` where replacing with `z.custom(...)` drops coercion/validation
+        if (
+          /\bz\.union\s*\(/.test(bodyText) &&
+          !/\.(?:transform|refine|superRefine|pipe|preprocess)\s*\(/.test(bodyText)
+        ) {
           push(
             "zod-lazy-union-json-value",
             "medium",
@@ -18501,13 +18532,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             const incMatch = bodyText.match(
               new RegExp(`([A-Za-z_$][\\w$.]*)\\.includes\\s*\\(\\s*${escVar}\\s*\\)`),
             );
-            // Skip Array.prototype.includes on ALL_CAPS constant arrays or plural collection names
+            // Skip Array.prototype.includes on ALL_CAPS constant arrays, plural collection names, or variables mutated with `.push(`
             const incRecv = incMatch?.[1] ?? "";
+            const escRecv = incRecv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
             const isArrayCollection =
               /^[A-Z][A-Z0-9_]+$/.test(incRecv) ||
               /(?:^|[._])(?:keys|items|list|arr|array|entries|modifiers|values|tags|names|ids|fields|props|attrs|tokens|nodes|elements|children|args|params|options|types|kinds|roles|events|handlers|results|errors|warnings)$/i.test(
                 incRecv,
-              );
+              ) ||
+              (incRecv !== "" && new RegExp(`\\b${escRecv}\\.push\\s*\\(`).test(bodyText));
             if (incMatch && !isArrayCollection) {
               push(
                 "nested-string-includes-over-collection",
@@ -19346,7 +19379,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           /\bfor\s*\([\s\S]*?\)\s*\{[\s\S]*?\+=\s*String\.fromCharCode\s*\(/.test(bodyText) &&
           /\bbtoa\s*\(/.test(bodyText) &&
-          !/\.toString\s*\(\s*["']base64["']\s*\)/.test(bodyText)
+          !/\.toString\s*\(\s*["']base64["']\s*\)/.test(bodyText) &&
+          // Skip loops that already chunk via `.subarray(` / `.slice(` + spread or `String.fromCharCode.apply(`
+          !/String\.fromCharCode\s*\(\s*\.\.\./.test(bodyText) &&
+          !/String\.fromCharCode\.apply\s*\(/.test(bodyText)
         ) {
           push(
             "byte-loop-charcode-base64",
@@ -22225,7 +22261,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 inLoop ? "medium" : "low",
                 n,
                 `Running \`delete\` on freshly cloned object \`${n.expression.expression.text}\` transitions it permanently to V8 slow dictionary mode (\`NameDictionary\`).`,
-                "Omit the excluded key while constructing the new object (or assign `undefined` / use a `Map`) so the object keeps V8 fast properties.",
+                "Omit the excluded key while constructing the new object (or use a `Map`) so the object keeps V8 fast properties.",
               );
             } else if (
               ts.isCallExpression(n) &&
@@ -24088,11 +24124,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const scanPrefixSliceLoop = (node) => {
       if (ts.isWhileStatement(node)) {
         const bodyText = node.statement.getText(sf);
-        const m = bodyText.match(/\.slice\s*\(\s*0\s*,\s*([A-Za-z_$][\w$]*)\s*\)/);
+        const m = bodyText.match(
+          /\.slice\s*\(\s*0\s*,\s*([A-Za-z_$][\w$]*)\s*\)(?!\s*\.join\s*\()/,
+        );
         if (
           m &&
           new RegExp(`\\b${m[1]}\\s*(?:\\+\\+|\\+=\\s*1)`).test(bodyText) &&
-          node.expression.getText(sf).includes(m[1])
+          node.expression.getText(sf).includes(m[1]) &&
+          // Skip one-shot guarded slices (`if (frag === undefined) { ... frag = ...slice(0, t) }`)
+          !/===\s*undefined/.test(bodyText)
         ) {
           push(
             "progressive-prefix-slice-in-while-loop",
@@ -25232,13 +25272,40 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           node.arguments[0].getText(sf),
         )
       ) {
-        push(
-          "set-spread-object-keys-in-recursive-diff",
-          "medium",
-          node,
-          "`new Set([...Object.keys(a), ...Object.keys(b)])` allocates two key arrays plus a Set at every object node.",
-          "Compare `Object.keys(a)` directly against `b` using `Object.hasOwn(b, k)` and check `Object.keys(b).length` (with a separate numeric loop for `Array.isArray`).",
-        );
+        // Only flag inside recursive or diff/equality functions where Object.hasOwn comparison applies
+        let isDiffOrRecursive = false;
+        let curFn = node.parent;
+        while (curFn && !ts.isSourceFile(curFn)) {
+          if (ts.isFunctionLike(curFn)) {
+            let fnName = "";
+            if ((ts.isFunctionDeclaration(curFn) || ts.isMethodDeclaration(curFn)) && curFn.name) {
+              fnName = curFn.name.getText(sf);
+            } else if (
+              curFn.parent &&
+              ts.isVariableDeclaration(curFn.parent) &&
+              ts.isIdentifier(curFn.parent.name)
+            ) {
+              fnName = curFn.parent.name.text;
+            }
+            if (
+              /(?:diff|equal|compare|match|patch|check)/i.test(fnName) ||
+              (fnName && new RegExp(`\\b${fnName}\\s*\\(`).test(curFn.body?.getText(sf) ?? ""))
+            ) {
+              isDiffOrRecursive = true;
+            }
+            break;
+          }
+          curFn = curFn.parent;
+        }
+        if (isDiffOrRecursive) {
+          push(
+            "set-spread-object-keys-in-recursive-diff",
+            "medium",
+            node,
+            "`new Set([...Object.keys(a), ...Object.keys(b)])` allocates two key arrays plus a Set at every object node.",
+            "Compare `Object.keys(a)` directly against `b` using `Object.hasOwn(b, k)` and check `Object.keys(b).length` (with a separate numeric loop for `Array.isArray`).",
+          );
+        }
       }
       ts.forEachChild(node, scanSetObjectKeys);
     };

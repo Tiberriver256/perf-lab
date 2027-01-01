@@ -413,7 +413,17 @@ function getStatementInfo(stmt, sf) {
   }
 
   const text = stmt.getText(sf);
-  const isMutating = awaits.some((a) => MUTATING_RE.test(getAwaitCalleeText(a.expression, sf)));
+  // Treat Bun/zx shell tagged templates (`await $\`git clone ...\``) as mutating shell commands
+  const hasShellTemplateAwait = awaits.some((a) => {
+    let cur = a.expression;
+    while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+      cur = cur.expression.expression;
+    }
+    return ts.isTaggedTemplateExpression(cur) && cur.tag.getText(sf) === "$";
+  });
+  const isMutating =
+    hasShellTemplateAwait ||
+    awaits.some((a) => MUTATING_RE.test(getAwaitCalleeText(a.expression, sf)));
   const isIoBoundary = awaits.some((a) =>
     IO_BOUNDARY_RE.test(getAwaitCalleeText(a.expression, sf)),
   );

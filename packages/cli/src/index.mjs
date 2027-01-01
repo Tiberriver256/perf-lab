@@ -355,7 +355,8 @@ export function detectRepoProfile(rootDir) {
     }
   };
   checkPkg(path.join(absRoot, "package.json"));
-  for (const parent of ["apps", "packages"]) {
+  checkPkg(path.join(absRoot, "code", "package.json"));
+  for (const parent of ["apps", "packages", "libs", "code"]) {
     const pDir = path.join(absRoot, parent);
     if (!fs.existsSync(pDir)) continue;
     for (const entry of fs.readdirSync(pDir, { withFileTypes: true })) {
@@ -1272,7 +1273,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:\.(?:test|spec|tst|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
+    /(?:\.(?:test|spec|tst|e2e|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|tests?|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);

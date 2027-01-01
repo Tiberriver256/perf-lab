@@ -248,9 +248,28 @@ export function analyzeBoundaryClones(options) {
             ts.isTemplateExpression(node.parent.parent) &&
             /data:[^;]*;base64,/i.test(node.parent.parent.getText(sf));
           const isCryptoDigest = /\.digest\s*\([^)]*\)\s*\.toString\s*\(/.test(callText);
+          // Skip upstream HTTP/LLM JSON API payloads that mandate base64-encoded strings (Anthropic, OpenAI, Bedrock, Google, Ollama)
+          let enclosingStmtText = "";
+          let curStmt = node.parent;
+          while (curStmt && !ts.isBlock(curStmt) && !ts.isSourceFile(curStmt)) {
+            if (ts.isStatement(curStmt)) {
+              enclosingStmtText = curStmt.getText(sf);
+              break;
+            }
+            curStmt = curStmt.parent;
+          }
+          const isApiBase64Payload =
+            !inLoop &&
+            (/(?:media_type|mimeType|mime_type|inlineData|image_url|type:\s*["']base64["'])/i.test(
+              enclosingStmtText,
+            ) ||
+              /(?:anthropic|openai|bedrock|ollama|gemini|google|vertex|mistral|xai|cohere|groq|content_?part|message_?input)/i.test(
+                relFile,
+              ));
           if (
             !isDataUriTemplate &&
             !isCryptoDigest &&
+            !isApiBase64Payload &&
             (inLoop ||
               /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(
                 callText + " " + currentFn,

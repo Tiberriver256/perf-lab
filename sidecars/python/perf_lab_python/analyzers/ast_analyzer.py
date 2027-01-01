@@ -447,7 +447,20 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
             elif isinstance(value.func, ast.Attribute):
                 attr = value.func.attr
                 recv = value.func.value
-                if isinstance(recv, ast.Name) and recv.id in {"pd", "pandas"} and attr in {
+                if attr in {
+                    "read_text",
+                    "decode",
+                    "strip",
+                    "lstrip",
+                    "rstrip",
+                    "lower",
+                    "upper",
+                    "replace",
+                    "join",
+                    "format",
+                }:
+                    scope.str_vars.add(name)
+                elif isinstance(recv, ast.Name) and recv.id in {"pd", "pandas"} and attr in {
                     "DataFrame",
                     "read_csv",
                     "read_parquet",

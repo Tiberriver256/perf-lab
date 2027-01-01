@@ -81,6 +81,11 @@ function classifyCrossing(sf, node, isSqliteTx) {
       prop,
     )
   ) {
+    // Skip double-checked file-lock marker/pid/sentinel files inside a non-SQLite lock
+    const arg0Text = node.arguments[0]?.getText(sf) ?? "";
+    if (!isSqliteTx && /\b(?:marker|lock|pid|stamp|sentinel|flag)\w*/i.test(arg0Text)) {
+      return null;
+    }
     return {
       kind: isSqliteTx ? "sync-fs-in-sqlite-tx" : "sync-fs-in-lock",
       severity: isSqliteTx ? 95 : 75,
@@ -93,11 +98,19 @@ function classifyCrossing(sf, node, isSqliteTx) {
     return { kind: "async-fs-in-lock", severity: 65, detail: exprText.slice(0, 80) };
   }
 
-  // Nested lock — skip serializer helpers (`serializeLazy`) and bare calls to a callback param (`transaction(tx)`)
+  // Nested lock — skip serializer helpers (`serializeLazy`), bare calls to a callback param (`transaction(tx)`),
+  // and synchronous in-memory AST/editor transactions (`csf.transaction(...)`) whose receiver is not a DB/store
+  const isNonDbTransaction =
+    prop === "transaction" &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    !/(?:db|sql|sqlite|prisma|knex|trx|tx|pool|client|conn|store|repo|session|manager|orm|em|uow|sequelize|drizzle|mongo)/i.test(
+      node.expression.expression.getText(sf),
+    );
   if (
     LOCK_CALL_RE.test(prop) &&
     !SINGLETON_LOCK_RE.test(prop) &&
     prop !== "serializeLazy" &&
+    !isNonDbTransaction &&
     !(ts.isIdentifier(node.expression) && prop === "transaction")
   ) {
     return { kind: "nested-lock", severity: 70, detail: exprText.slice(0, 80) };

@@ -232,6 +232,14 @@ function hasExportModifier(node) {
 function detectSink(sf, node) {
   if (ts.isNewExpression(node)) {
     if (ts.isIdentifier(node.expression) && node.expression.text === "RegExp") {
+      // Skip dynamically interpolated template patterns (`new RegExp(\`...${ident}...\`, 'g')`) that cannot be hoisted
+      if (
+        node.arguments &&
+        node.arguments.length >= 1 &&
+        ts.isTemplateExpression(node.arguments[0])
+      ) {
+        return null;
+      }
       return { category: "CPU", sinkName: "new RegExp", snippet: node.getText(sf).slice(0, 100) };
     }
     return null;

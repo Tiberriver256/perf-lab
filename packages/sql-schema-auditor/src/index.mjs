@@ -756,6 +756,21 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
         ts.isTemplateExpression(node)) &&
       !visitedSqlLiterals.has(node)
     ) {
+      // Skip static LLM few-shot / prompt example data objects (`{ input: "...", query: "SELECT ..." }`)
+      const isExampleDataProp =
+        node.parent &&
+        ts.isPropertyAssignment(node.parent) &&
+        node.parent.parent &&
+        ts.isObjectLiteralExpression(node.parent.parent) &&
+        node.parent.parent.properties.some(
+          (p) =>
+            ts.isPropertyAssignment(p) &&
+            /^(?:input|question|prompt|example|answer|expected)$/i.test(p.name.getText(sf)),
+        );
+      if (isExampleDataProp) {
+        ts.forEachChild(node, visit);
+        return;
+      }
       const text = extractStringFromNode(node);
       if (text && looksLikeSqlStatement(text)) {
         visitedSqlLiterals.add(node);

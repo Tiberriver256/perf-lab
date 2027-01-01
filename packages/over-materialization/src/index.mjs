@@ -639,7 +639,7 @@ export function analyzeOverMaterialization(options = {}) {
           for (const decl of stmt.declarationList.declarations) {
             if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
             const vName = decl.name.text;
-            const deps = collectIdentifiers(decl.initializer);
+            const deps = collectIdentifiers(decl.initializer, false);
             varDeps.set(vName, deps);
 
             for (const ev of expensiveVars) {
@@ -832,16 +832,22 @@ export function analyzeOverMaterialization(options = {}) {
                 });
               }
             } else if (outerMethod === "find" || outerMethod === "findIndex") {
-              const score = inLoop ? 92 : 87;
-              findings.push({
-                rule: "map-before-slice",
-                severity: "high",
-                score,
-                file: relFile,
-                line: getLine(sf, node),
-                fn: currentFn,
-                message: `Non-trivial \`.map()\` (${mapInfo.reason}) transforms the entire array before \`.${outerMethod}()\` stops at the first match; find before mapping.`,
-              });
+              // Skip tiny literal arrays (e.g. `['.tsx', '/index.tsx', ''].map(...).find(...)`)
+              const mapRecv = unwrapExpr(receiver.expression.expression);
+              if (ts.isArrayLiteralExpression(mapRecv) && mapRecv.elements.length <= 8) {
+                // Tiny fixed candidate list
+              } else {
+                const score = inLoop ? 92 : 87;
+                findings.push({
+                  rule: "map-before-slice",
+                  severity: "high",
+                  score,
+                  file: relFile,
+                  line: getLine(sf, node),
+                  fn: currentFn,
+                  message: `Non-trivial \`.map()\` (${mapInfo.reason}) transforms the entire array before \`.${outerMethod}()\` stops at the first match; use a \`for...of\` loop or find before mapping.`,
+                });
+              }
             }
           }
         }

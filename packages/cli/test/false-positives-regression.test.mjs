@@ -2037,3 +2037,210 @@ export function makeChannel(currentPull: any, toTransform: any) {
     },
   );
 });
+
+test("Blind Batch 10 FPs (Supabase, LangChain, Storybook, Remotion)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "batch10-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/supabase-fps.ts": `
+export class LockDrain {
+  pendingInLock: Promise<void>[] = [];
+  async drain() {
+    while (this.pendingInLock.length) {
+      const waitOn = [...this.pendingInLock];
+      await Promise.all(waitOn);
+      this.pendingInLock.splice(0, waitOn.length);
+    }
+  }
+  async init(session: any) {
+    await this._saveSession(session);
+    setTimeout(async () => {
+      await this._notify(session);
+    }, 0);
+    return { error: null };
+  }
+  async _saveSession(_s: any) {}
+  async _notify(_s: any) {}
+}
+export async function trimPkce(index: string[], onEvict: (id: string) => void) {
+  while (index.length > 5) {
+    const evicted = index.shift()!;
+    onEvict(evicted);
+  }
+}
+export function safeEncode(input: string) {
+  if (typeof TextEncoder === "undefined") return new Uint8Array();
+  const enc = new TextEncoder();
+  return enc.encode(input);
+}
+`,
+      "src/supabase-display.tsx": `
+export function SessionPreview({ session }: { session: any }) {
+  return <pre>{JSON.stringify(session, null, 2)}</pre>;
+}
+`,
+      "src/langchain-fps.ts": `
+declare const z: any;
+export class ConnectionPool {
+  #identities: any[] = [];
+  identity(options: any) {
+    const headers = JSON.stringify(options.headers);
+    const existing = this.#identities.find((key) => key.headers === headers);
+    if (existing) return existing;
+    return { headers };
+  }
+}
+export function patchCheck(keys: string[], doc: any) {
+  let existingPathFragment: string | undefined;
+  let t = 0;
+  while (t < keys.length) {
+    if (existingPathFragment === undefined) {
+      existingPathFragment = keys.slice(0, t).join("/");
+    }
+    t++;
+  }
+  return existingPathFragment ?? doc;
+}
+export function chunkedBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+export const stateSchema = z.lazy(() =>
+  z.union([z.string(), z.date().transform((v: Date) => v.toISOString())]),
+);
+export const fewShotSqlExamples = [
+  { input: "a", query: "SELECT * FROM Track WHERE id = 1;" },
+  { input: "b", query: "SELECT * FROM Track WHERE id = 2;" },
+  { input: "c", query: "SELECT * FROM Track WHERE id = 3;" },
+];
+`,
+      "src/anthropic/message_inputs.ts": `
+export function encodeImagePayload(dataBuffer: Buffer, mimeType: string) {
+  return { type: "base64", media_type: mimeType, data: dataBuffer.toString("base64") };
+}
+`,
+      "src/storybook-fps.ts": `
+import { writeFileSync } from "node:fs";
+export function resolveComponentDocs(components: Record<string, any>, docs: Record<string, any>) {
+  const allIds = new Set([...Object.keys(components), ...Object.keys(docs)]);
+  return [...allIds];
+}
+export function collectEntries(groups: string[][]) {
+  const directCommitEntries: string[] = [];
+  for (const entries of groups) {
+    for (const entry of entries) {
+      if (!directCommitEntries.includes(entry)) {
+        directCommitEntries.push(entry);
+      }
+    }
+  }
+  return directCommitEntries;
+}
+export function collectScriptWrites(idents: string[], code: string) {
+  const out: string[] = [];
+  for (const ident of idents) {
+    const re = new RegExp(\`const \${ident} = (\\\\w+)\`, "g");
+    if (re.test(code)) out.push(ident);
+  }
+  return out;
+}
+export function editAst(csf: any) {
+  const attempt = (fn: () => boolean) => csf.transaction(() => fn());
+  return csf.transaction(() => attempt(() => true));
+}
+export async function withLockMarker(withLock: any, markerPath: string, runId: string) {
+  return withLock(async () => {
+    writeFileSync(markerPath, runId);
+  });
+}
+`,
+      "src/remotion-fps.ts": `
+import fs from "node:fs";
+import path from "node:path";
+declare const $: any;
+declare const Bun: any;
+export async function publishTemplate(workingDir: string) {
+  await $\`git clone repo \${workingDir}\`;
+  const branch = await $\`git branch --show-current\`.cwd(workingDir).text();
+  const files = await $\`git ls-files\`.cwd(workingDir).quiet();
+  return { branch, files };
+}
+export function runWithAbort(command: string[], signal?: AbortSignal) {
+  const proc = Bun.spawn(command);
+  const onAbort = () => proc.kill();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  proc.exited.finally(() => signal?.removeEventListener("abort", onAbort));
+  return proc;
+}
+export function cloneWithStyles(element: HTMLElement) {
+  const target = element.cloneNode(true) as HTMLElement;
+  const computed = getComputedStyle(element);
+  for (const prop of computed) {
+    target.style.setProperty(prop, computed.getPropertyValue(prop), "important");
+  }
+  return target;
+}
+export function measureBadge(dimensions: HTMLElement) {
+  dimensions.style.display = "grid";
+  return dimensions.getBoundingClientRect();
+}
+export function updateSkillSection(skillPath: string) {
+  const content = fs.readFileSync(skillPath, "utf8");
+  const idx = content.indexOf("## Section");
+  fs.writeFileSync(skillPath, content.slice(0, idx) + "## Updated");
+}
+export function resolveExt(sourcePath: string, importPath: string) {
+  return [".tsx", "/index.tsx", ""]
+    .map((ext) => path.resolve(path.dirname(sourcePath), importPath + ext))
+    .find((p) => fs.existsSync(p));
+}
+`,
+      "src/MediaPlayer.tsx": `
+import { Player } from "./Player";
+export function MediaPlayer({ videoSourceUrl }: { videoSourceUrl?: string }) {
+  return videoSourceUrl ? <Player src={videoSourceUrl} /> : <div />;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: [
+          "over-materialization",
+          "io-sizing",
+          "lock-scope",
+          "react-reflow",
+          "ui-mount-motion",
+          "boundary-clones",
+          "waterfalls",
+          "ast-paths",
+          "sql-schema",
+          "abort-drops",
+          "commit-mined",
+        ],
+      });
+      const unexpected = report.findings
+        .filter(
+          (f) =>
+            !(
+              f.file === "src/storybook-fps.ts" &&
+              (f.rule === "array-includes-dedup-push-in-loop" ||
+                f.rule === "regexp-compile-replace-in-loop")
+            ),
+        )
+        .map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`);
+      assert.deepEqual(
+        unexpected,
+        [],
+        `Expected 0 false positives across Blind Batch 10 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

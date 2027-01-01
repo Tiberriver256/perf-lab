@@ -60,6 +60,29 @@ function getLine(sf, node) {
   return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 }
 
+function getReadTarget(node, sf) {
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    return node.expression.expression.getText(sf);
+  }
+  if (ts.isPropertyAccessExpression(node)) {
+    return node.expression.getText(sf);
+  }
+  return "";
+}
+
+function getWriteTarget(node, sf) {
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    const recv = node.expression.expression.getText(sf);
+    return recv.replace(/\.(?:style|classList)$/, "");
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    const leftText = node.left.getText(sf);
+    const idx = leftText.indexOf(".style.");
+    if (idx > 0) return leftText.slice(0, idx);
+  }
+  return "";
+}
+
 function isLayoutRead(node, sf) {
   if (ts.isCallExpression(node)) {
     const prop = ts.isPropertyAccessExpression(node.expression)
@@ -197,11 +220,11 @@ export function analyzeReactReflows(options) {
             if (ts.isFunctionLike(n)) return;
             if (!stmtRead) {
               const r = isLayoutRead(n, sf);
-              if (r) stmtRead = { prop: r, line: getLine(sf, n) };
+              if (r) stmtRead = { prop: r, line: getLine(sf, n), target: getReadTarget(n, sf) };
             }
             if (!stmtWrite) {
               const w = isDomWrite(n, sf);
-              if (w) stmtWrite = { prop: w, line: getLine(sf, n) };
+              if (w) stmtWrite = { prop: w, line: getLine(sf, n), target: getWriteTarget(n, sf) };
             }
             ts.forEachChild(n, (c) => {
               scanStmt(c);
@@ -210,15 +233,34 @@ export function analyzeReactReflows(options) {
           scanStmt(stmt);
 
           if (firstWrite && stmtRead) {
-            findings.push({
-              kind: "forced-sync-reflow",
-              severity: "high",
-              score: 92,
-              file: relFile,
-              fn: currentFn,
-              line: stmtRead.line,
-              detail: `DOM write \`${firstWrite.prop}\` (L${firstWrite.line}) followed by layout read \`${stmtRead.prop}\` (L${stmtRead.line}) forces synchronous reflow`,
-            });
+            // Measuring the exact same element immediately after updating its own display/visibility/size
+            // outside a loop (e.g. `badge.style.display = 'grid'; const rect = badge.getBoundingClientRect();`)
+            // is semantically required and cannot be moved before the write.
+            const inLoopBlock =
+              node.parent &&
+              (ts.isForStatement(node.parent) ||
+                ts.isForOfStatement(node.parent) ||
+                ts.isForInStatement(node.parent) ||
+                ts.isWhileStatement(node.parent) ||
+                ts.isDoStatement(node.parent));
+            const sameElementDisplayMeasure =
+              !inLoopBlock &&
+              firstWrite.target &&
+              firstWrite.target === stmtRead.target &&
+              /^style\.(?:display|visibility|width|height|fontSize|padding|margin)$/.test(
+                firstWrite.prop,
+              );
+            if (!sameElementDisplayMeasure) {
+              findings.push({
+                kind: "forced-sync-reflow",
+                severity: "high",
+                score: 92,
+                file: relFile,
+                fn: currentFn,
+                line: stmtRead.line,
+                detail: `DOM write \`${firstWrite.prop}\` (L${firstWrite.line}) followed by layout read \`${stmtRead.prop}\` (L${stmtRead.line}) forces synchronous reflow`,
+              });
+            }
             firstWrite = null; // report once per block
           }
           if (stmtWrite && !firstWrite) firstWrite = stmtWrite;

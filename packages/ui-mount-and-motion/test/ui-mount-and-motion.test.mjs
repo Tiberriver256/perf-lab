@@ -81,7 +81,8 @@ test("static-import-gated-modal: flags statically imported gated modals, skips p
     {
       "src/App.tsx": `
         import HeavySettingsModal from "./HeavySettingsModal";
-        import { ImageLightbox, VideoPlayer } from "./media";
+        import { ImageLightbox } from "./media";
+        import { VideoPlayer } from "./player";
         import { Dialog } from "@radix-ui/react-dialog";
         import { Popover } from "@base-ui/react/popover";
         import { Sheet } from "../components/ui/dialog";

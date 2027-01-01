@@ -177,7 +177,10 @@ export function analyzeAbortDrops(options) {
 
             const forwardsSignal =
               /\bsignal\b/.test(argsText) ||
-              [...derivedCarriers].some((c) => new RegExp(`\\b${c}\\b`).test(argsText));
+              [...derivedCarriers].some((c) => new RegExp(`\\b${c}\\b`).test(argsText)) ||
+              // Subprocess manually wired to AbortSignal via `signal.addEventListener("abort", ...)` in the same function
+              (/\b(?:spawn|execFile|exec|fork)\b/.test(prop) &&
+                /\baddEventListener\s*\(\s*["']abort["']/.test(bodyText));
 
             if (!forwardsSignal) {
               const category =
