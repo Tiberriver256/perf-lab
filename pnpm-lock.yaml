@@ -64,6 +64,12 @@ importers:
         specifier: ^6.0.3
         version: 6.0.3
 
+  packages/ast-primitives:
+    dependencies:
+      typescript:
+        specifier: ^6.0.3
+        version: 6.0.3
+
   packages/async-causal-profiler: {}
 
   packages/async-waterfall-dag:
