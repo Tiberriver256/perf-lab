@@ -774,17 +774,29 @@ function scanCodeFile(file, relFile, text, findings) {
       if (spawnFn) {
         const meta = detectMetadataCommand(node);
         if (meta) {
+          // Skip error-path diagnostic spawns inside `catch (...) { ... }` blocks
+          let inCatch = false;
+          let anc = node.parent;
+          while (anc && !ts.isSourceFile(anc)) {
+            if (ts.isCatchClause(anc)) {
+              inCatch = true;
+              break;
+            }
+            if (ts.isFunctionLike(anc)) break;
+            anc = anc.parent;
+          }
           const isSync = SYNC_SPAWN_FNS.has(spawnFn);
           const inLoop = nextCtx.loopDepth > 0;
           const inHandler = nextCtx.isHandler;
           const inHotPath =
             nextCtx.inFn &&
             !nextCtx.isCold &&
+            !inCatch &&
             isSync &&
             meta.kind !== "git-status" &&
             !/(?:^|\/)(?:codemod|migrations?|cli|upgrade)\//i.test(relFile);
 
-          if (inLoop || inHandler || inHotPath) {
+          if ((inLoop || inHandler || inHotPath) && !inCatch) {
             const where = inLoop
               ? `inside a loop (depth ${nextCtx.loopDepth})`
               : inHandler

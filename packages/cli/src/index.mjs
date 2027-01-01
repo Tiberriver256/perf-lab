@@ -1277,7 +1277,7 @@ function runPerfLabScanImpl(options) {
   }
 
   const isTestFile = (relFile) =>
-    /(?:[._-](?:test|tests|test-d|spec|specs|spec-d|tst|e2e|e2e-spec|e2e-test|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:TestHelpers|-harness)\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|[^/]*test-utils|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
+    /(?:[._-](?:test|tests|test-d|spec|specs|spec-d|tst|e2e|e2e-spec|e2e-test|story|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:TestHelpers|-harness)\.[cm]?[jt]sx?$|(?:^|\/)(?:test-setup|bench-[^/]+)\.[cm]?[jt]sx?$|(?:Tests?|Benchmarks?)\.cs$|(?:^|\/)test_[^/]+\.py$|_tests?\.py$|(?:^|\/)karma[^/]*\.conf\.[cm]?[jt]s$|(?:^|\/)[^/]+\.(?:test|spec)\/|(?:^|\/)(?:__tests__|__mocks__|__fixtures__|__e2e__|tests?|integration[_-]tests|type-tests|typetest|typeperf|runtimeperf|testassets|test-fixtures|[^/]*test-utils|e2e|fixtures|jest\/mocks|vitest|stories|example|examples|graveyard|bench|benchmarks?|microbenchmarks|\.yarn\/releases)\/)/i.test(
       String(relFile ?? "").replaceAll("\\", "/"),
     );
   const includeTests = Boolean(options.includeTests);
@@ -1801,6 +1801,17 @@ export async function runFullPerfLabScan(options) {
         /\bcheckNameTaken\b/.test(fnSnippet) ||
         /\byieldToEventLoop\b|\bcreateEventLoopYielder\b/.test(fnSnippet) ||
         (/\bdriver\.query\s*\(/.test(fnSnippet) && /\bbreak\b/.test(fnSnippet))
+      ) {
+        return true;
+      }
+      // 6. Ordered UI / keyboard input typing (`for (const char of text) { await this._press(...); }`, `Keyboard.type` / `Keyboard.apiType`)
+      if (
+        /\bKeyboard\.(?:api)?(?:type|press|insertText|down|up)\b/i.test(
+          String(r.exportName ?? ""),
+        ) ||
+        /\bfor\s*\(\s*const\s+char\s+of\b/.test(fnSnippet) ||
+        (/\b(?:this\._?press|this\.insertText|this\.type)\s*\(/.test(fnSnippet) &&
+          /\bdelay\b/.test(fnSnippet))
       ) {
         return true;
       }

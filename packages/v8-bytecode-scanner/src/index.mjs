@@ -376,13 +376,25 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
       inst.mnemonic === "CallRuntime" &&
       extractRuntimeName(inst.operands) === "ResolvePossiblyDirectEval"
     ) {
-      emit(
-        "bytecode-loop-eval-or-with",
-        "high",
-        i,
-        "CallRuntime [ResolvePossiblyDirectEval] forces dynamic scope chain and blocks TurboFan",
-        { mnemonic: inst.mnemonic, runtimeFn: "ResolvePossiblyDirectEval" },
-      );
+      // Skip the TypeScript CJS dynamic-import escape hatch: `eval(\`import(...)\`)` / `eval('import(...)')`
+      const code = typeof sourceEntry === "string" ? sourceEntry : sourceEntry?.code;
+      const charOff = findNearestCharOffset(instructions, i);
+      const isDynamicImportEval =
+        Boolean(code) &&
+        charOff != null &&
+        charOff >= 0 &&
+        /\beval\s*\(\s*[`'"]import\s*\(/.test(
+          code.slice(Math.max(0, charOff - 40), Math.min(code.length, charOff + 120)),
+        );
+      if (!isDynamicImportEval) {
+        emit(
+          "bytecode-loop-eval-or-with",
+          "high",
+          i,
+          "CallRuntime [ResolvePossiblyDirectEval] forces dynamic scope chain and blocks TurboFan",
+          { mnemonic: inst.mnemonic, runtimeFn: "ResolvePossiblyDirectEval" },
+        );
+      }
     }
   }
 

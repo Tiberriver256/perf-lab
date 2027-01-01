@@ -393,7 +393,21 @@ export function analyzeBoundaryClones(options) {
             }
           }
         }
-        if (isHot && !exitsImmediatelyAfterClone) {
+        // Skip `structuredClone` of a `using` / `await using` Disposable resource outside a loop
+        // (must be cloned before scope exit disposes the RPC stub/resource)
+        let isDisposableClone = false;
+        if (!inLoop && node.arguments[0] && ts.isIdentifier(node.arguments[0])) {
+          const cloneArgName = node.arguments[0].text;
+          let curBlk = node.parent;
+          while (curBlk && !ts.isBlock(curBlk) && !ts.isSourceFile(curBlk)) curBlk = curBlk.parent;
+          if (curBlk && ts.isBlock(curBlk)) {
+            const escArg = cloneArgName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            if (new RegExp(`\\busing\\s+${escArg}\\b`).test(curBlk.getText(sf))) {
+              isDisposableClone = true;
+            }
+          }
+        }
+        if (isHot && !exitsImmediatelyAfterClone && !isDisposableClone) {
           const isConstructor = currentFn === "constructor" || currentFn.endsWith(".constructor");
           const isOneShotSetup =
             !inLoop && /^(?:init|setup|configure|bootstrap|register|create)\b/i.test(currentFn);

@@ -967,6 +967,38 @@ function checkInvariantCallExpr(
     }
   }
 
+  // Never hoist a call whose identifier argument is a mutable outer/closure variable
+  // (`let code = ...;`) that is reassigned elsewhere in the file while the loop calls another
+  // function (e.g., `while (digit(next())) { consume(); repr += stringFromCode(code); }` where
+  // `consume()` mutates closure variable `code`).
+  if (callExpr.arguments.length >= 1) {
+    let hasOtherCallInLoop = false;
+    const scanOtherCalls = (n) => {
+      if (hasOtherCallInLoop || !n) return;
+      if (n !== loopNode && ts.isFunctionLike(n)) return;
+      if (ts.isCallExpression(n) && n !== callExpr) {
+        hasOtherCallInLoop = true;
+        return;
+      }
+      ts.forEachChild(n, scanOtherCalls);
+    };
+    scanOtherCalls(loopNode);
+    if (hasOtherCallInLoop) {
+      const fileText = sf.getFullText();
+      for (const arg of callExpr.arguments) {
+        const root = getRootIdentifier(arg);
+        if (!root) continue;
+        const escRoot = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (
+          new RegExp(`\\b(?:let|var)\\s+${escRoot}\\b`).test(fileText) &&
+          new RegExp(`\\b${escRoot}\\s*(?:=(?!=)|\\+\\+|--)`).test(fileText)
+        ) {
+          return;
+        }
+      }
+    }
+  }
+
   // Never hoist Object.keys/values/entries when the loop contains an `await` suspension point
   // AND accesses/indexes into the same object (e.g. `const r = _def.lazy[key]; await r.load()`
   // mutating `_def.lazy` between iterations).

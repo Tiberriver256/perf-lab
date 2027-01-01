@@ -188,7 +188,18 @@ export function analyzePollingStorms(options) {
           for (const [k, v] of localFns) {
             if (bodyText.includes(`${k}(`)) bodyText += " " + v;
           }
-          if (!/\b(setTimeout|debounce|throttle)\b/i.test(bodyText)) {
+          // Skip wrapper helpers whose callback delegates to a passed-in handler (`onEvent(...)`)
+          // when the same file already debounces/throttles watcher events (`clearTimeout` + `setTimeout`).
+          const delegatesToParamWithFileDebounce =
+            /\bclearTimeout\b/.test(text) &&
+            /\bsetTimeout\b/.test(text) &&
+            /\bonEvent\s*\(|\bthis\._?(?:collect|schedule|enqueue|debounce|throttle)\w*\s*\(/.test(
+              bodyText,
+            );
+          if (
+            !/\b(setTimeout|debounce|throttle)\b/i.test(bodyText) &&
+            !delegatesToParamWithFileDebounce
+          ) {
             findings.push({
               kind: "undebounced-fs-watch",
               score: 80,

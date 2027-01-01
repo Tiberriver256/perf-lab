@@ -630,7 +630,7 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
     // Skip module-level SQL template constants (`<top-level>`) and migration descriptor builders
     if (frame.name === "<top-level>" || /(?:^|\/)migrations\//i.test(relFile)) return;
     if (
-      /^(?:build|create|make|define|init|prepare)(?:[A-Z]\w*)?(?:Checks|Postchecks|Prechecks|Queries|Statements)$/i.test(
+      /^(?:(?:build|create|make|define|init|prepare)(?:[A-Z]\w*)?(?:Checks|Postchecks|Prechecks|Queries|Statements|Stmts)|(?:sql|db)?Stmts)$/i.test(
         frame.name,
       )
     )
@@ -753,6 +753,12 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
         const sqlText = extractStringFromNode(arg0);
         if (sqlText && !visitedSqlLiterals.has(arg0)) {
           visitedSqlLiterals.add(arg0);
+          // Prepared-statement factories (`return { get: db.stmt("SELECT ..."), list: db.prepare("SELECT ...") }`)
+          // define statements once rather than executing repeated SELECTs in one call.
+          const isUninvokedPreparedStmtDef =
+            (method === "stmt" || method === "prepare") &&
+            node.parent &&
+            ts.isPropertyAssignment(node.parent);
           auditSqlQuery(
             sqlText,
             relFile,
@@ -760,7 +766,7 @@ function analyzeCodeFile(relFile, sf, schemaMap, findings) {
             currentFrame().name,
             schemaMap,
             findings,
-            currentFrame().selects,
+            isUninvokedPreparedStmtDef ? null : currentFrame().selects,
           );
         }
       }

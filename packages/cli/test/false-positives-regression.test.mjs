@@ -9404,3 +9404,391 @@ export function analyzeVueFile(fullPath: string) {
     },
   );
 });
+
+test("Blind Wave 51 FPs: workers-sdk, mermaid, playwright, and n8n false positives", async () => {
+  await withTempRepo(
+    {
+      "__e2e__/ignored.ts": `
+export function ignoredE2e(items: number[]) {
+  const out: number[] = [];
+  for (const x of items) out.push(...[x]);
+  return out;
+}
+`,
+      "src/workers-sdk-w51.ts": `
+export async function getStatus(instance: { status: () => Promise<{ ok: boolean } & Disposable> }) {
+  using res = await instance.status();
+  return structuredClone(res);
+}
+
+export function sqlStmts(db: { stmt: (s: string) => any }) {
+  return {
+    getA: db.stmt("SELECT id FROM items WHERE id = ?"),
+    getB: db.stmt("SELECT name FROM items WHERE name = ?"),
+    getC: db.stmt("SELECT value FROM items WHERE value = ?"),
+  };
+}
+
+export function decodeVarint64(buf: Uint8Array): bigint {
+  let result = 0n;
+  let shift = 0n;
+  let pos = 0;
+  while (pos < buf.length) {
+    const byte = buf[pos++];
+    result |= BigInt(byte & 0x7f) << shift;
+    if (byte < 0x80) return result;
+    shift += 7n;
+  }
+  return result;
+}
+
+export class TraceWriter {
+  #owners = new Map<string, { expiresAt: number }>();
+  async track(owner: string, fn: () => Promise<void>) {
+    this.#owners.set(owner, { expiresAt: Date.now() + 1000 });
+    try {
+      await fn();
+    } finally {
+      this.#owners.delete(owner);
+    }
+  }
+}
+
+export async function lookupZone(host: string, cache: Map<string, string>) {
+  const hostPieces = host.split(".");
+  while (hostPieces.length > 1) {
+    const cached = await Promise.resolve(cache.get(hostPieces.join(".")));
+    if (cached) return cached;
+    hostPieces.shift();
+  }
+  return undefined;
+}
+`,
+      "src/mermaid-w51.ts": `
+function newDecorationGroup(children: number[]) {
+  let sum = 0;
+  for (const c of children) sum += c;
+  return sum;
+}
+
+export function findFirstGroup(children: number[]) {
+  let res = 0;
+  for (const c of children) {
+    if (c > 0) {
+      res = newDecorationGroup(children);
+      break;
+    }
+  }
+  return res;
+}
+
+function mergeRuns(values: number[], left: number, mid: number, right: number) {
+  for (let i = left; i < Math.min(right, values.length); i++) {
+    if (values[i] < mid) values[i] = values[i];
+  }
+}
+
+export function bottomUpSort(values: number[]) {
+  for (let width = 1; width < values.length; ) {
+    mergeRuns(values, 0, width, width * 2);
+    width *= 2;
+  }
+}
+`,
+      "src/playwright-w51.ts": `
+import * as fs from "node:fs";
+import * as childProcess from "node:child_process";
+
+let code = 0;
+function consume() {
+  code = (code + 1) & 0xff;
+}
+function stringFromCode(c: number) {
+  return String.fromCharCode(c);
+}
+export function consumeANumber(limit: number) {
+  let repr = "";
+  let n = 0;
+  while (n++ < limit) {
+    consume();
+    repr += stringFromCode(code);
+  }
+  return repr;
+}
+
+function substitutionEnd(source: string, index: number): number {
+  for (let i = index; i < source.length; i++) {
+    if (source[i] === "}") return i;
+  }
+  return source.length;
+}
+function templateEnd(source: string, index: number): number {
+  for (let i = index + 1; i < source.length; i++) {
+    if (source[i] === "\`") return i;
+    else if (source[i] === "$" && source[i + 1] === "{") i = substitutionEnd(source, i + 2) - 1;
+  }
+  return source.length;
+}
+function quotedString(source: string, index: number): number {
+  for (let i = index; i < source.length; i++) {
+    if (source[i] === "'") return i;
+  }
+  return index;
+}
+export function scanSource(source: string, index: number) {
+  for (let i = index; i < source.length; ) {
+    const end = Math.max(templateEnd(source, i), quotedString(source, i));
+    if (end > i) {
+      i = end;
+      continue;
+    }
+    i++;
+  }
+}
+
+export function waitForEvent(page: any, event: string, timeoutPromise: Promise<void>) {
+  const disposables: Array<() => void> = [];
+  const eventPromise = new Promise((resolve) => {
+    page.on(event, resolve);
+    disposables.push(() => page.off(event, resolve));
+  });
+  return Promise.race([eventPromise, timeoutPromise]).finally(() =>
+    disposables.forEach((dispose) => dispose()),
+  );
+}
+
+export function encodeForm(entries: Array<[string, string]>) {
+  const searchParams = new URLSearchParams();
+  for (const [k, v] of entries) searchParams.append(k, v);
+  return Buffer.from(searchParams.toString(), "utf8");
+}
+
+export async function readJsonWithBom(filePath: string) {
+  const raw = await fs.promises.readFile(filePath, "utf8");
+  const data = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  return JSON.parse(data);
+}
+
+export function countTransitions(id: string) {
+  let lastCharacterType = "";
+  let transitionCount = 0;
+  for (let i = 0; i < id.length; i++) {
+    const characterType = id[i] >= "0" && id[i] <= "9" ? "d" : "a";
+    if (lastCharacterType && lastCharacterType !== characterType) ++transitionCount;
+    lastCharacterType = characterType;
+  }
+  return transitionCount >= id.length / 4;
+}
+
+export class DebouncedWatcher {
+  private _timer: ReturnType<typeof setTimeout> | undefined;
+  watch(dir: string, onEvent: (p: string) => void) {
+    return fs.watch(dir, (eventType, filename) => {
+      onEvent(filename ? dir + "/" + filename : dir);
+    });
+  }
+  _collect() {
+    if (this._timer) clearTimeout(this._timer);
+    this._timer = setTimeout(() => {}, 250);
+  }
+}
+
+export class CRConnection {
+  _sessions = new Map<string, CRSession>();
+  close() {
+    for (const session of [...this._sessions.values()]) session.dispose();
+  }
+}
+class CRSession {
+  constructor(private _connection: CRConnection, private _id: string) {}
+  dispose() {
+    this._connection._sessions.delete(this._id);
+  }
+}
+
+export function parseRetries(data: Array<{ condition?: { source: string; flags: string } }>) {
+  return data.map((entry) => ({
+    ...(entry.condition ? { condition: new RegExp(entry.condition.source, entry.condition.flags) } : {}),
+  }));
+}
+
+export class BrowserCtx {
+  private _originToPermissions = new Map<string, string[]>();
+  readonly _pageBindings = new Map<string, () => void>();
+  expiresAt = 0;
+  grant(origin: string, perms: string[]) {
+    this._originToPermissions.set(origin, perms);
+    this._pageBindings.set(origin, () => {});
+  }
+}
+
+export async function readIndexedDb(db: any) {
+  const transaction = db.transaction(db.objectStoreNames, "readonly");
+  return await Promise.all(
+    [...db.objectStoreNames].map(async (storeName: string) => {
+      const objectStore = transaction.objectStore(storeName);
+      const keys = await objectStore.getAllKeys();
+      return await Promise.all(keys.map(async (key: any) => objectStore.get(key)));
+    }),
+  );
+}
+
+export function resolveGlobBase(tokenMap: Map<string, string>, result: { caseInsensitivePart?: string }) {
+  for (const [token] of tokenMap) {
+    if (result.caseInsensitivePart?.includes(token)) return token;
+  }
+  return null;
+}
+
+export function trimNestedParts(parts: Array<{ name: string; body: string }>, n: number) {
+  const out = [];
+  for (const part of parts) {
+    const nested = { body: { parsed: { parts: [part.name, part.body, "c"] } } };
+    if (n > 0) nested.body.parsed.parts.splice(0, n);
+    out.push(nested);
+  }
+  return out;
+}
+
+export function buildSnippets(highlightedLines: string[], steps: Array<{ line: number }>) {
+  const out: string[] = [];
+  for (const step of steps) {
+    const snippetLines = highlightedLines.slice(step.line - 2, step.line + 1);
+    snippetLines.splice(2, 0, ">>>");
+    out.push(snippetLines.join("\\n"));
+  }
+  return out;
+}
+
+export async function dynamicEsmImport(fileName: string) {
+  const esmImport = () => eval(\`import(\${JSON.stringify(fileName)})\`);
+  return await esmImport();
+}
+
+export async function shutdownProcess(processRunner: { gracefullyClose: () => Promise<void> }) {
+  const heartbeat = setInterval(() => {}, 1000);
+  heartbeat.unref();
+  await processRunner.gracefullyClose().catch(() => {});
+  clearInterval(heartbeat);
+}
+
+export function gitInfo(configDir: string) {
+  try {
+    return configDir;
+  } catch {
+    return childProcess.execFileSync("git", ["rev-parse", "--is-shallow-repository"], {
+      encoding: "utf-8",
+      cwd: configDir,
+    });
+  }
+}
+
+export function syncAnimations(shouldSync: boolean) {
+  if (shouldSync) {
+    const style = document.createElement("style");
+    style.textContent = "body {}";
+    document.head.appendChild(style);
+    document.documentElement.getBoundingClientRect();
+    style.remove();
+  }
+}
+`,
+      "src/playwright-ui-w51.tsx": `
+import React from "react";
+
+export function ErrorView({ code }: { code: string }) {
+  const html = React.useMemo(() => code.toUpperCase(), [code]);
+  return <div dangerouslySetInnerHTML={{ __html: html || "" }} />;
+}
+
+export function runQueued(commandQueue: { current: Promise<void> }, xtermDataSource: { write: (s: string) => void }) {
+  commandQueue.current = commandQueue.current.then(async () => {
+    xtermDataSource.write("running");
+  });
+}
+`,
+      "src/webServerPlugin.ts": `
+export function onStdout(result: RegExpExecArray | null, resolveStdioPromise: () => void) {
+  if (result) {
+    for (const [key, value] of Object.entries(result.groups || {})) {
+      process.env[key.toUpperCase()] = value;
+    }
+    resolveStdioPromise();
+  }
+}
+`,
+      "src/n8n-w51.ts": `
+export function buildDefaults(fields: Array<{ name: string; value: string }>) {
+  const defaults: Record<string, unknown> = {};
+  for (const field of fields) {
+    Object.defineProperty(defaults, field.name, {
+      value: field.value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return defaults;
+}
+
+export function formatIsoTimestamp() {
+  return new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+}
+
+class S3Client {
+  constructor(private endpoint: string) {}
+  async createBucket(name: string) {
+    return this.endpoint + "/" + name;
+  }
+}
+
+export class LocalStackService {
+  async start(endpoint: string, bucket?: string) {
+    if (bucket) {
+      await new S3Client(endpoint).createBucket(bucket);
+    }
+  }
+}
+
+export function splitBatchOutput(output: Buffer, entries: Array<{ path: string; size: number }>) {
+  const files = new Map<string, Buffer>();
+  let offset = 0;
+  for (const { path: entryPath, size } of entries) {
+    const contentStart = output.indexOf("\\n", offset) + 1;
+    files.set(entryPath, output.subarray(contentStart, contentStart + size));
+    offset = contentStart + size + 1;
+  }
+  return files;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "boundary-clones",
+          "sql-schema",
+          "loop-hoist",
+          "quadratic-scans",
+          "polling-storms",
+          "subprocess-redundancy",
+          "v8-bytecode",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 51 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

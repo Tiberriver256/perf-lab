@@ -27,7 +27,7 @@ const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
 const MINIFIED_FILE_RE = /\.min\.[cm]?js$/i;
 const CSS_EXT_RE = /\.css$/i;
 const TEST_FILE_RE =
-  /(?:\.(?:test|spec|e2e|e2e-spec|e2e-test|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|testing|fixtures|__fixtures__|e2e|\.ladle)\/)/i;
+  /(?:\.(?:test|spec|e2e|e2e-spec|e2e-test|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|__e2e__|tests?|testing|fixtures|__fixtures__|e2e|\.ladle)\/)/i;
 
 const INTL_CTORS = new Set([
   "Collator",
@@ -1062,11 +1062,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const arrName = cond.left.expression.getText(sf);
         const bodyText = node.statement.getText(sf);
         const escArr = arrName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        // Skip when the shifted element is captured and used for cleanup/callbacks (`const evicted = arr.shift(); onEvict(evicted);`)
+        // Skip when the shifted element is captured and used for cleanup/callbacks (`const evicted = arr.shift(); onEvict(evicted);`),
+        // or when the loop performs async I/O / early-return prefix/DNS label walks (`while (hostPieces.length > 1) { ... await ...; if (hit) return hit; hostPieces.shift(); }`)
         const isShiftedValueUsed = new RegExp(`=\\s*${escArr}\\.shift\\s*\\(\\s*\\)`).test(
           bodyText,
         );
-        if (bodyText.includes(`${arrName}.shift()`) && !isShiftedValueUsed) {
+        const isAsyncOrEarlyReturnWalk = /\b(?:await|return)\b/.test(bodyText);
+        if (
+          bodyText.includes(`${arrName}.shift()`) &&
+          !isShiftedValueUsed &&
+          !isAsyncOrEarlyReturnWalk
+        ) {
           push(
             "while-shift-trim",
             "high",
@@ -1713,13 +1719,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const isDeclaredInLoop = new RegExp(`\\b(?:const|let|var)\\s+${varName}\\b`).test(
             bodyText,
           );
+          // Skip loops that read `varName` before overwriting it (e.g. tracking previous state to count transitions)
+          const assignIdx = bodyText.indexOf(lastAssignMatch[0]);
+          const beforeAssign = assignIdx >= 0 ? bodyText.slice(0, assignIdx) : "";
+          const readsVarBeforeAssign = new RegExp(`\\b${varName}\\b`).test(beforeAssign);
           const buildsForwardAccumulator =
             /\b\w+\s*\+=|\?\?=|\.\s*(?:push|print|write|emit|append|add|set)\s*\(/.test(bodyText) ||
+            /(?:\+\+|--)\s*[A-Za-z_$][\w$]*|[A-Za-z_$][\w$]*\s*(?:\+\+|--)/.test(bodyText) ||
             /\bfirst[A-Z]\w*\s*=/.test(bodyText) ||
             /\bwhile\s*\(/.test(bodyText) ||
             /\b[A-Za-z_$][\w$]*\s*\[[^\]]+\]\s*=/.test(bodyText);
           if (
             !isDeclaredInLoop &&
+            !readsVarBeforeAssign &&
             !new RegExp(`\\b${varName}\\b`).test(rhs) &&
             !buildsForwardAccumulator
           ) {
@@ -3632,10 +3644,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             new RegExp(
               `\\bconst\\s+${escSubRecv}\\s*=\\s*new\\s+(?:Uint|Int|Float|BigUint|BigInt)\\d+Array\\s*\\(`,
             ).test(enclosingFn.getText(sf));
+          // Skip contiguous full-buffer partitioning into a local returned Map (e.g. `splitBatchOutput`
+          // slicing a `git cat-file --batch` Buffer into non-overlapping entries covering the entire buffer).
+          const mapRecvMatch = targetLabel.match(/^([A-Za-z_$][\w$]*)\.set\(\.\.\.\)$/);
+          const isFullBufferPartitionMap =
+            Boolean(mapRecvMatch) &&
+            Boolean(enclosingFn) &&
+            (() => {
+              const fnTxt = enclosingFn.getText(sf);
+              const mName = mapRecvMatch[1];
+              return (
+                new RegExp(`\\bconst\\s+${mName}\\s*=\\s*new\\s+Map\\b`).test(fnTxt) &&
+                new RegExp(`\\breturn\\s+${mName}\\b`).test(fnTxt) &&
+                /\boffset\s*(?:=|\+=)/.test(fnTxt)
+              );
+            })();
           if (
             !clearsTargetInMethod &&
             !hasAmortizedBackingCompaction &&
-            !isLocalFreshExactFitBuffer
+            !isLocalFreshExactFitBuffer &&
+            !isFullBufferPartitionMap
           ) {
             push(
               "typed-array-subarray-retention",
@@ -4272,12 +4300,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           idxArgText === "-1" ||
           idxArgText === `${recv.getText(sf)}.length - 1` ||
           (idxArgText.startsWith("-") && n.arguments.length === 2);
-        // Skip splicing a property on a loop-local item (`for (const op of ops) { op.conditions.splice(...); }`)
+        // Skip splicing a property on a loop-local item (`for (const op of ops) { op.conditions.splice(...); }`
+        // or `const nested = { ... }; nested.body.parsed.parts.splice(...)`)
         // because each iteration operates on a distinct object's array at most once.
+        let recvPropRoot = recv;
+        while (
+          ts.isPropertyAccessExpression(recvPropRoot) ||
+          ts.isNonNullExpression(recvPropRoot)
+        ) {
+          recvPropRoot = recvPropRoot.expression;
+        }
         const isPropOnLoopLocal =
           ts.isPropertyAccessExpression(recv) &&
-          ts.isIdentifier(recv.expression) &&
-          loopLocalsStack.some((set) => set.has(recv.expression.text));
+          ts.isIdentifier(recvPropRoot) &&
+          loopLocalsStack.some((set) => set.has(recvPropRoot.text));
         // Skip small constant-cap eviction loops (`while (this.outbox.length > MAX_OUTBOX)` where MAX_OUTBOX <= 64)
         let isSmallCappedEviction = false;
         {
@@ -6024,11 +6060,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               // React DOM & Preact compare `prev.__html !== next.__html` by string value on host elements,
               // so `{ __html: plainVar }` does NOT replace DOM nodes. Only flag when `__html` computes a
               // non-trivial expression inline (e.g. `DOMPurify.sanitize(...)` / `marked(...)` / template) on every render.
+              const isPlainExpr = (e) =>
+                ts.isStringLiteral(e) ||
+                ts.isNoSubstitutionTemplateLiteral(e) ||
+                ts.isIdentifier(e) ||
+                ts.isPropertyAccessExpression(e);
               const isPlainValueOrLiteral =
-                ts.isStringLiteral(init) ||
-                ts.isNoSubstitutionTemplateLiteral(init) ||
-                ts.isIdentifier(init) ||
-                ts.isPropertyAccessExpression(init);
+                isPlainExpr(init) ||
+                (ts.isBinaryExpression(init) &&
+                  (init.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+                    init.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) &&
+                  isPlainExpr(init.left) &&
+                  isPlainExpr(init.right));
               if (!isPlainValueOrLiteral) {
                 push(
                   "dangerously-set-inner-html-inline-object",
@@ -7344,7 +7387,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 sawUnprotectedAwait = true;
               }
             } else if (containsAwaitSameFn(s)) {
-              sawUnprotectedAwait = true;
+              // Skip awaits whose promise already handles rejections via `.catch(...)` (cannot skip `clearInterval`)
+              const stmtText76 = s.getText(sf);
+              if (!/\bawait\b[\s\S]*\.catch\s*\(/.test(stmtText76)) {
+                sawUnprotectedAwait = true;
+              }
             }
           }
         }
@@ -9088,7 +9135,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   ) {
     const SUB_METHODS = new Set(["subscribe", "on", "onAction", "addEventListener"]);
     const UNSUB_RE =
-      /\.(?:unsubscribe|off|offAction|removeListener|removeEventListener|abort)\s*\(|\bcleanups?\b/;
+      /\.(?:unsubscribe|off|offAction|removeListener|removeEventListener|abort|dispose)\s*\(|\b(?:cleanups?|disposables?|dispose)\b/;
 
     const isSubscribingPromise = (expr) => {
       if (!expr || !ts.isNewExpression(expr)) return false;
@@ -15076,7 +15123,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               }
             }
             if (ts.isFunctionLike(curFn)) {
-              if (/\bnew\s+BigUint64Array\s*\(\s*\d+\s*\)/.test(curFn.getText(sf))) {
+              const fnTxt142 = curFn.getText(sf);
+              if (
+                /\bnew\s+BigUint64Array\s*\(\s*\d+\s*\)/.test(fnTxt142) ||
+                (/\b0x7f\b/i.test(fnTxt142) && /\+=\s*7n\b/.test(fnTxt142))
+              ) {
                 isFixedWidthBitset = true;
               }
               break;
@@ -17883,7 +17934,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                     ts.isIdentifier(s.expression.expression.expression) &&
                     s.expression.expression.expression.text === paramName,
                 );
-                if (disposes && !methodClearsThisField(node.body, fieldName)) {
+                const escField167 = fieldName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                const deletedByDisposedItem = new RegExp(`\\.${escField167}\\.delete\\s*\\(`).test(
+                  sourceText,
+                );
+                if (
+                  disposes &&
+                  !methodClearsThisField(node.body, fieldName) &&
+                  !deletedByDisposedItem
+                ) {
                   flaggedFields.add(fieldName);
                   push(
                     "disposed-collection-not-cleared",
@@ -19912,7 +19971,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           (inner.expression.name.text === "replaceAll" ||
             (ts.isRegularExpressionLiteral(inner.arguments[0]) &&
               inner.arguments[0].text.endsWith("g"))) &&
-          !/\.(?:slice|substring|substr)\s*\(/.test(inner.expression.expression.getText(sf))
+          !/\.(?:slice|substring|substr|toISOString|toUTCString|toDateString|toTimeString)\s*\(/.test(
+            inner.expression.expression.getText(sf),
+          )
         ) {
           const searchArg = inner.arguments[0];
           const replArg = inner.arguments[1];
@@ -20816,6 +20877,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               }
               exitCur = exitCur.parent;
             }
+            // Skip calls followed unconditionally by `break` / `return` / `throw` in the same block (runs at most once)
+            if (!inExitStmt) {
+              let stmtCur203 = node;
+              while (stmtCur203 && stmtCur203.parent && !ts.isBlock(stmtCur203.parent)) {
+                stmtCur203 = stmtCur203.parent;
+              }
+              if (stmtCur203 && stmtCur203.parent && ts.isBlock(stmtCur203.parent)) {
+                const stmts203 = stmtCur203.parent.statements;
+                const sIdx203 = stmts203.indexOf(stmtCur203);
+                if (sIdx203 >= 0) {
+                  for (let k = sIdx203 + 1; k < stmts203.length; k++) {
+                    if (
+                      ts.isBreakStatement(stmts203[k]) ||
+                      ts.isReturnStatement(stmts203[k]) ||
+                      ts.isThrowStatement(stmts203[k])
+                    ) {
+                      inExitStmt = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
             if (!inExitStmt && !isSelfRecursive) {
               // Skip amortized O(N) monotonic cursor-advancing loops (`i = trailing.index`) and
               // one-shot block-latch guards (`if (!ledByComment) { const led = ...; } ... ledByComment = true`).
@@ -20841,6 +20925,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 if (ts.isForStatement(lpAnc)) {
                   const loopBodyText = lpAnc.statement.getText(sf);
                   const condText = lpAnc.condition ? lpAnc.condition.getText(sf) : "";
+                  const incText203 = lpAnc.incrementor ? lpAnc.incrementor.getText(sf) : "";
                   const idxNames = new Set();
                   if (lpAnc.initializer && ts.isVariableDeclarationList(lpAnc.initializer)) {
                     const idxDecl = lpAnc.initializer.declarations[0];
@@ -20850,18 +20935,44 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                     /\b([A-Za-z_$][\w$]*)\s*<\s*[A-Za-z_$][\w$.]*\.length\b/,
                   );
                   if (condCursorMatch) idxNames.add(condCursorMatch[1]);
+                  // Skip logarithmic loops (`width *= 2`, `step <<= 1`, `n >>= 1`, `n /= 2`, e.g. bottom-up merge sort O(N log N))
+                  for (const idxName of idxNames) {
+                    const escIdx = idxName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                    if (
+                      new RegExp(`\\b${escIdx}\\s*(?:\\*=|/=|<<=|>>=)\\s*\\d+`).test(
+                        incText203 + "\n" + loopBodyText,
+                      )
+                    ) {
+                      isAmortizedScan = true;
+                      break;
+                    }
+                  }
+                  if (isAmortizedScan) break;
+                  // Walk up through arithmetic / Math.max / Math.min wrappers to find the assigned target
+                  // (`i = substitutionEnd(source, i + 2) - 1;` or `const end = Math.max(templateEnd(source, i), ...); i = end;`)
+                  let assignAnc = node.parent;
+                  while (
+                    assignAnc &&
+                    (ts.isParenthesizedExpression(assignAnc) ||
+                      (ts.isBinaryExpression(assignAnc) &&
+                        assignAnc.operatorToken.kind !== ts.SyntaxKind.EqualsToken) ||
+                      (ts.isCallExpression(assignAnc) &&
+                        /^Math\.(?:max|min)$/.test(assignAnc.expression.getText(sf))))
+                  ) {
+                    assignAnc = assignAnc.parent;
+                  }
                   const assignedResVar =
-                    node.parent &&
-                    ts.isVariableDeclaration(node.parent) &&
-                    ts.isIdentifier(node.parent.name)
-                      ? node.parent.name.text
+                    assignAnc &&
+                    ts.isVariableDeclaration(assignAnc) &&
+                    ts.isIdentifier(assignAnc.name)
+                      ? assignAnc.name.text
                       : null;
                   const directAssignTarget =
-                    node.parent &&
-                    ts.isBinaryExpression(node.parent) &&
-                    node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-                    ts.isIdentifier(node.parent.left)
-                      ? node.parent.left.text
+                    assignAnc &&
+                    ts.isBinaryExpression(assignAnc) &&
+                    assignAnc.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    ts.isIdentifier(assignAnc.left)
+                      ? assignAnc.left.text
                       : null;
                   for (const idxName of idxNames) {
                     if (
@@ -21632,8 +21743,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 /Map\s*<[^,>]+,\s*(?:\w*Client|\w*Config|\w*Lock\w*|\w*Queue|\w*Tracked|Promise\s*<|\{[^}]*onNotification)\b/.test(
                   memberText,
                 ) ||
-                /(?:ToWs|Sockets?|Configs?|Locks?|StreamState|Tracked|Queue|Types|Heartbeats?|Timers?)$/i.test(
+                /(?:ToWs|Sockets?|Configs?|Locks?|StreamState|Tracked|Queue|Types|Heartbeats?|Timers?|Permissions|Bindings|Owners|Handlers|Listeners|Callbacks|Routes|Pages|Frames)$/i.test(
                   propName,
+                ) ||
+                new RegExp(`\\bfinally\\s*\\{[\\s\\S]{0,200}this\\.${esc}\\.delete\\s*\\(`).test(
+                  classText,
                 ) ||
                 (/^(?:_?pending|.*Inflight)/i.test(propName) &&
                   new RegExp(`this\\.${esc}\\.delete\\s*\\(`).test(classText));
@@ -22843,6 +22957,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           rhsText.startsWith(`${lhsText}.then(`) &&
           /\.write\s*\(/.test(rhsText) &&
+          !/\b(?:command|task|run|action|ui)Queue\b/i.test(lhsText) &&
+          !/\b(?:xterm|term|terminal|console|stdout|stderr)\w*\.write\s*\(/i.test(rhsText) &&
           !/desiredSize|pendingBytes|maxPending|MAX_PENDING|highWater/i.test(
             node.parent?.parent?.getText(sf) ?? "",
           )
@@ -22934,6 +23050,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           new RegExp(`\\b${escInner247}\\s*:\\s*(?:bigint|number|boolean|URLSearchParams)\\b`).test(
             sourceText,
           ) ||
+          new RegExp(`\\b${escInner247}\\s*=\\s*new\\s+URLSearchParams\\b`).test(sourceText) ||
           new RegExp(`\\b${escInner247}\\s+instanceof\\s+URLSearchParams\\b`).test(sourceText) ||
           (innerCalleeName !== null &&
             new RegExp(
@@ -23652,6 +23769,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const probeText = node.getText(sf);
         const isCaretRangeMeasure =
           /\bcreateRange\s*\(/.test(probeText) ||
+          /\bcreateElement\s*\(\s*['"]style['"]\s*\)/.test(probeText) ||
           (node.parent &&
             ts.isVariableDeclaration(node.parent) &&
             ts.isIdentifier(node.parent.name) &&
@@ -24468,11 +24586,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (
         ts.isForOfStatement(node) &&
         node.expression.getText(sf).includes("Object.entries(") &&
-        !/^(?:init|boot|load\w*Env|setup|configure|buildStart|configResolved|setProcessEnvFromBindings|sync_?process_?env)/i.test(
+        !/^(?:init|boot|load\w*Env|setup|configure|buildStart|configResolved|setProcessEnvFromBindings|sync_?process_?env|start|launch)/i.test(
           nextFnName,
         ) &&
-        !/(?:config|cli|build)\.[cm]?[jt]s$/i.test(relPath) &&
-        !/\breadFileSync\s*\(/.test(sourceText) &&
+        !/(?:config|cli|build|webServerPlugin)\.[cm]?[jt]s$/i.test(relPath) &&
+        !/\b(?:readFileSync|resolveStdioPromise)\s*\(/.test(sourceText) &&
         /process\.env\[[^\]]+\]\s*=/.test(node.statement.getText(sf))
       ) {
         push(
@@ -25086,6 +25204,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               sourceText,
             ) ||
             new RegExp(
+              `\\bconst\\s+${escDefTarget287}(?:\\s*:\\s*[^=\\n]+)?\\s*=\\s*\\{\\s*\\}`,
+            ).test(sourceText) ||
+            new RegExp(
               `\\bconst\\s+${escDefTarget287}\\s*=\\s*(?:async\\s*)?\\([^)]*\\)\\s*=>`,
             ).test(sourceText));
         const defPropCommentIntentional287 =
@@ -25165,6 +25286,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               const fnName288 = anc.name ? anc.name.getText(sf) : "";
               if (
                 /\.flags\.replace\s*\(/.test(fnTxt) ||
+                /^(?:parse|deserialize|decode|revive|fromJson)/i.test(fnName288) ||
                 /deserialize/i.test(fnName288) ||
                 /\{\s*source\s*:\s*string\s*;\s*flags\s*:\s*string\s*\}/.test(fnTxt)
               ) {
@@ -25508,7 +25630,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               ts.isWhileStatement(lpCur)
             ) {
               if (
-                new RegExp(`\\b(?:const|let|var)\\s+${idName}\\s*=\\s*\\[`).test(
+                new RegExp(`\\b(?:const|let|var)\\s+${idName}\\s*=`).test(
                   lpCur.statement.getText(sf),
                 )
               ) {
@@ -25622,7 +25744,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         );
         if (
           m &&
-          !/constructor|init|singleton|pool|cache|fromConfig|fromEnv/i.test(fnName) &&
+          !/constructor|init|singleton|pool|cache|fromConfig|fromEnv|^start$/i.test(fnName) &&
+          !new RegExp(`\\bclass\\s+${m[1]}\\b`).test(sourceText) &&
           !(
             /^(?:create|make|build)\w*Client$/i.test(fnName) &&
             new RegExp(`\\breturn\\s+new\\s+${m[1]}\\s*\\(`).test(bodyText)
@@ -26924,9 +27047,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 new RegExp(`\\b${varName}\\.slice\\s*\\([^)]*\\.(?:start|end|pos|range)\\b`).test(
                   afterText,
                 );
+              const isBomStrip326 =
+                /0xfeff|\\ufeff/i.test(afterText) &&
+                new RegExp(`\\b${varName}\\.slice\\s*\\(\\s*1\\s*\\)`).test(afterText);
               if (
                 !/\bstat\s*\(/.test(beforeText) &&
                 !isAstSourceSlice326 &&
+                !isBomStrip326 &&
                 new RegExp(`\\b${varName}\\.slice\\s*\\(`).test(afterText)
               ) {
                 push(
@@ -29168,6 +29295,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const argText = node.arguments[0].getText(sf);
         if (
           /\.map\s*\([\s\S]*Promise\.all\s*\([\s\S]*(?:\bfetch\s*\(|(?:env|bucket|r2|storage|kv|store|cache|media|blob|s3|client)\w*\.get\s*\()/i.test(
+            argText,
+          ) &&
+          !/\b(?:objectStoreNames|objectStore|getAllKeys|indexedDB|_idbRequestToPromise)\b/.test(
             argText,
           )
         ) {
