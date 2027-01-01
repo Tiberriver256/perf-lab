@@ -85,7 +85,7 @@ jobs:
           - os: ubuntu-24.04-arm
             platform: linux
             arch: arm64
-          - os: macos-14
+          - os: macos-15
             platform: darwin
             arch: arm64
           - os: macos-15-intel
@@ -115,14 +115,15 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           docker run --rm -v "${{ github.workspace }}:/work" -w /work almalinux:8 bash -euo pipefail -c '
-            dnf install -q -y clang curl gzip tar zlib-devel binutils
-            export DOTNET_ROOT=/usr/share/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+            dnf install -q -y clang curl gzip tar zlib-devel binutils libicu
+            export DOTNET_ROOT=/usr/share/dotnet DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false
             curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0 --install-dir "$DOTNET_ROOT"
             export PATH="$DOTNET_ROOT:$PATH"
             dotnet publish sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj \
               -c Release -r linux-${{ matrix.arch }} -o /tmp/dotnet-aot \
               -p:PublishAot=true -p:StripSymbols=true -p:CopyOutputSymbolsToPublishDirectory=false \
-              -p:OptimizationPreference=Size -p:InvariantGlobalization=true -p:IlcFoldIdenticalMethodBodies=true \
+              -p:OptimizationPreference=Size -p:InvariantGlobalization=true -p:SatelliteResourceLanguages=en \
+              -p:IlcFoldIdenticalMethodBodies=true \
               -p:DebuggerSupport=false -p:StackTraceSupport=false -p:EventSourceSupport=false \
               -p:HttpActivityPropagationSupport=false -p:MetadataUpdaterSupport=false \
               -p:TreatWarningsAsErrors=false --nologo -v minimal
@@ -140,11 +141,13 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           docker run --rm -v "${{ github.workspace }}:/work" -w /work mcr.microsoft.com/dotnet/sdk:8.0-alpine sh -eu -c '
-            apk add --no-cache clang build-base zlib-dev binutils
+            apk add --no-cache clang build-base zlib-dev binutils icu-libs
+            export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false
             dotnet publish sidecars/dotnet/PerfLab.DotNet/PerfLab.DotNet.csproj \
               -c Release -r linux-musl-${{ matrix.arch }} -o /tmp/dotnet-aot \
               -p:PublishAot=true -p:StripSymbols=true -p:CopyOutputSymbolsToPublishDirectory=false \
-              -p:OptimizationPreference=Size -p:InvariantGlobalization=true -p:IlcFoldIdenticalMethodBodies=true \
+              -p:OptimizationPreference=Size -p:InvariantGlobalization=true -p:SatelliteResourceLanguages=en \
+              -p:IlcFoldIdenticalMethodBodies=true \
               -p:DebuggerSupport=false -p:StackTraceSupport=false -p:EventSourceSupport=false \
               -p:HttpActivityPropagationSupport=false -p:MetadataUpdaterSupport=false \
               -p:TreatWarningsAsErrors=false --nologo -v minimal
