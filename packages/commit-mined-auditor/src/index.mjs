@@ -2611,13 +2611,32 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         }
       }
       if (objMethod) {
-        push(
-          "object-keys-length-in-loop",
-          "medium",
-          node,
-          `\`Object.${objMethod}(...).length\` emptiness check inside a loop allocates an array of all keys on every iteration.`,
-          "Use a zero-allocation `for (const _ in obj) return false; return true;` (`isObjectEmpty`) helper instead.",
-        );
+        // Skip single-key equality guards inside `for..in` loops (`for (const key in config) { if (key === 'experimental') { ... } }`)
+        let isForInSingleKey = false;
+        let cur33 = node.parent;
+        let sawLitEqIf = false;
+        while (cur33 && !ts.isFunctionLike(cur33) && !ts.isSourceFile(cur33)) {
+          if (
+            ts.isIfStatement(cur33) &&
+            /===\s*["'][^"']+["']|["'][^"']+["']\s*===/.test(cur33.expression.getText(sf))
+          ) {
+            sawLitEqIf = true;
+          }
+          if (ts.isForInStatement(cur33)) {
+            if (sawLitEqIf) isForInSingleKey = true;
+            break;
+          }
+          cur33 = cur33.parent;
+        }
+        if (!isForInSingleKey) {
+          push(
+            "object-keys-length-in-loop",
+            "medium",
+            node,
+            `\`Object.${objMethod}(...).length\` emptiness check inside a loop allocates an array of all keys on every iteration.`,
+            "Use a zero-allocation `for (const _ in obj) return false; return true;` (`isObjectEmpty`) helper instead.",
+          );
+        }
       }
     }
 
@@ -3155,6 +3174,33 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         continue;
       }
       if (/\.(?:splice|disconnect|dispose)\s*\(/.test(cbText)) {
+        continue;
+      }
+      // Skip `new Promise((resolve) => { signal.addEventListener('abort', () => resolve(), { once: true }); })`
+      // where the `{ once: true }` abort listener is the SOLE resolution path of the Promise.
+      if (
+        hasOnceOption &&
+        /\bresolve\s*\(/.test(cbText) &&
+        addNode.parent &&
+        ts.isExpressionStatement(addNode.parent) &&
+        addNode.parent.parent &&
+        ts.isBlock(addNode.parent.parent) &&
+        addNode.parent.parent.statements.length === 1 &&
+        ts.isFunctionLike(addNode.parent.parent.parent) &&
+        addNode.parent.parent.parent.parent &&
+        ts.isNewExpression(addNode.parent.parent.parent.parent) &&
+        addNode.parent.parent.parent.parent.expression.getText(sf) === "Promise"
+      ) {
+        continue;
+      }
+      // Skip synchronous void-returning listener setup functions (`listenOutside(..., signal, ...): void`)
+      // where `signal` is the sole lifetime teardown handle shared with other listeners in the same function.
+      if (
+        enclosingTopFn &&
+        !enclosingTopFn.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+        /\bclearTimeout\s*\(|\bclearInterval\s*\(/.test(cbText) &&
+        /\{\s*[^}]*\bsignal\b[^}]*\}/.test(enclosingFnBody)
+      ) {
         continue;
       }
       let isRegisterUnregisterHook = false;
@@ -8233,6 +8279,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         }
       }
       if (isLoopNode(n)) {
+        // Skip constant-bounded tiny loops (`while (buffered.length < 2)`) where the loop runs <= 8 iterations
+        const isTinyBoundedWhile =
+          ts.isWhileStatement(n) && /\.length\s*<\s*[1-8]\b/.test(n.expression.getText(sf));
+        if (isTinyBoundedWhile) return;
         const loopLocalDecls = collectDeclaredNamesInSubtree(n);
         const loopMeta = { node: n, outerDecls: nextOuter, localDecls: loopLocalDecls };
         ts.forEachChild(n, (c) => scanPromiseRaceLoop(c, nextOuter, loopMeta));
@@ -20000,6 +20050,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
           guardCur = guardCur.parent;
         }
+        // Skip constant-bounded tiny `while (parts.length < 3) parts.unshift(0)` padding loops
+        const isTinyLengthPadWhile =
+          ts.isWhileStatement(topLoop.node) &&
+          /\.length\s*<\s*[1-8]\b/.test(topLoop.node.expression.getText(sf));
         // Skip constant-bounded geometric arc loops (`for (let theta = 0; theta <= Math.PI; theta += Math.PI / 16)`)
         const isConstBoundedTrigFor =
           ts.isForStatement(topLoop.node) &&
@@ -20007,7 +20061,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           topLoop.node.incrementor &&
           /\bMath\.PI\b/.test(topLoop.node.condition.getText(sf)) &&
           /\bMath\.PI\s*\/\s*\d+/.test(topLoop.node.incrementor.getText(sf));
-        if (!exitsBlock && !isSingleKeyLiteralGuard && !isConstBoundedTrigFor) {
+        if (
+          !exitsBlock &&
+          !isSingleKeyLiteralGuard &&
+          !isTinyLengthPadWhile &&
+          !isConstBoundedTrigFor
+        ) {
           push(
             "array-unshift-in-loop",
             "high",
@@ -21957,9 +22016,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           /\boffset\s*\+=/i.test(bodyText) &&
           /\bawait\b[\s\S]*\boffset\b/.test(bodyText) &&
-          /(?:\bSELECT\s|\bLIMIT\b|\b(?:db|sql|prisma|drizzle|knex|repo|query|findMany|fetchPage|listPage|paginate)\b)/i.test(
+          /(?:\bSELECT\s|\bLIMIT\b|\b(?:db|sql|prisma|drizzle|knex|repo|findMany|fetchPage|listPage|paginate)\b|\.\s*query\s*\()/i.test(
             bodyText,
           ) &&
+          !/ApiRequest\b/i.test(bodyText) &&
           !/\bfor\s*\(\s*let\s+offset\s*=\s*0\s*;\s*offset\s*<\s*[\w$.]+\.length\b/i.test(
             bodyText,
           ) &&
@@ -23717,13 +23777,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           cur = cur.parent;
         }
         if (!inTryBlock && !isPolyfillOrCtorSchema) {
-          push(
-            "json-parse-stringify-deep-clone",
-            "high",
-            node,
-            "`JSON.parse(JSON.stringify(...))` performs a full string serialization and re-parse just to clone an object, causing heavy CPU and GC churn.",
-            "Use `structuredClone(...)` or a lightweight recursive plain-JSON clone helper (and skip cloning immutable/read-only values altogether).",
-          );
+          // Skip intentional JSON round-trip validation documented by an adjacent comment (e.g. `-0` -> `0`)
+          let stmt265 = node.parent;
+          while (stmt265 && !ts.isStatement(stmt265) && !ts.isSourceFile(stmt265)) {
+            stmt265 = stmt265.parent;
+          }
+          const stmtFull265 = stmt265 ? stmt265.getFullText(sf) : "";
+          const isCommentedRoundtripValidation =
+            /\/\/[^\n]*(?:round-?trip|validate|-0|serialization)|\/\*[\s\S]*?(?:round-?trip|validate|-0|serialization)[\s\S]*?\*\//i.test(
+              stmtFull265,
+            );
+          if (!isCommentedRoundtripValidation) {
+            push(
+              "json-parse-stringify-deep-clone",
+              "high",
+              node,
+              "`JSON.parse(JSON.stringify(...))` performs a full string serialization and re-parse just to clone an object, causing heavy CPU and GC churn.",
+              "Use `structuredClone(...)` or a lightweight recursive plain-JSON clone helper (and skip cloning immutable/read-only values altogether).",
+            );
+          }
         }
       }
       ts.forEachChild(node, scanJsonRoundtripClone);
@@ -24187,7 +24259,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       if (
         ts.isForOfStatement(node) &&
         node.expression.getText(sf).includes("Object.entries(") &&
-        !/^(?:init|boot|load\w*Env|setup|configure|buildStart|configResolved|setProcessEnvFromBindings)/i.test(
+        !/^(?:init|boot|load\w*Env|setup|configure|buildStart|configResolved|setProcessEnvFromBindings|sync_?process_?env)/i.test(
           nextFnName,
         ) &&
         !/(?:config|cli|build)\.[cm]?[jt]s$/i.test(relPath) &&
@@ -24430,7 +24502,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (/\buseEffect\s*\(/.test(bodyText)) {
             return;
           }
-          if (bodyText.includes("new Worker(") && bodyText.includes(".terminate(")) {
+          // Verify `.terminate(` is an actual AST CallExpression (not text inside a comment)
+          let hasNewWorkerAst = false;
+          let hasTerminateCallAst = false;
+          const checkWorkerAst = (sub) => {
+            if (hasNewWorkerAst && hasTerminateCallAst) return;
+            if (
+              ts.isNewExpression(sub) &&
+              ts.isIdentifier(sub.expression) &&
+              sub.expression.text === "Worker"
+            ) {
+              hasNewWorkerAst = true;
+            }
+            if (
+              ts.isCallExpression(sub) &&
+              ts.isPropertyAccessExpression(sub.expression) &&
+              sub.expression.name.text === "terminate"
+            ) {
+              hasTerminateCallAst = true;
+            }
+            ts.forEachChild(sub, checkWorkerAst);
+          };
+          checkWorkerAst(node.body);
+          if (hasNewWorkerAst && hasTerminateCallAst) {
             push(
               "cold-worker-spawn-terminate-per-call",
               "high",
@@ -28361,11 +28455,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         let cur = node.parent;
         while (cur && !ts.isBlock(cur) && !ts.isSourceFile(cur)) cur = cur.parent;
         const scopeText = cur ? cur.getText(sf) : "";
-        const onlyRemovesRanges =
-          scopeText.includes("removeAllRanges(") &&
-          !/\b(?:getRangeAt|rangeCount|createTreeWalker|getBoundingClientRect|getClientRects)\b/.test(
-            scopeText,
+        const listenerArgText = node.arguments[1].getText(sf).trim();
+        let listenerOnlyRemovesRanges = false;
+        if (ts.isIdentifier(node.arguments[1])) {
+          const escL = listenerArgText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const declMatch = scopeText.match(
+            new RegExp(`\\b(?:const|let|var)\\s+${escL}\\s*=\\s*([^;\\n]+)`),
           );
+          if (
+            declMatch &&
+            declMatch[1].includes("removeAllRanges(") &&
+            !/\b(?:getRangeAt|rangeCount|createTreeWalker|getBoundingClientRect|getClientRects)\b/.test(
+              declMatch[1],
+            )
+          ) {
+            listenerOnlyRemovesRanges = true;
+          }
+        }
+        const onlyRemovesRanges =
+          listenerOnlyRemovesRanges ||
+          (scopeText.includes("removeAllRanges(") &&
+            !/\b(?:getRangeAt|rangeCount|createTreeWalker|getBoundingClientRect|getClientRects)\b/.test(
+              scopeText,
+            ));
         if (
           !onlyRemovesRanges &&
           (scopeText.includes("getSelection(") || scopeText.includes("createTreeWalker(")) &&

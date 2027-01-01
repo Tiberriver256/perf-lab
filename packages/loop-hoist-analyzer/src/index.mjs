@@ -535,9 +535,10 @@ function collectPureSameFileFunctions(sf) {
             (ret.properties.length >= 4 ||
               ret.properties.some(
                 (p) =>
-                  ts.isPropertyAssignment(p) &&
-                  (ts.isObjectLiteralExpression(p.initializer) ||
-                    ts.isArrayLiteralExpression(p.initializer)),
+                  ts.isSpreadAssignment(p) ||
+                  (ts.isPropertyAssignment(p) &&
+                    (ts.isObjectLiteralExpression(p.initializer) ||
+                      ts.isArrayLiteralExpression(p.initializer))),
               ))) ||
           ts.isArrayLiteralExpression(ret) ||
           ts.isArrowFunction(ret) ||

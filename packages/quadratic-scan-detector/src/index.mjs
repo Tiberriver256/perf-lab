@@ -1125,7 +1125,11 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
                     if (
                       ts.isBreakStatement(stmts[k]) ||
                       ts.isReturnStatement(stmts[k]) ||
-                      ts.isThrowStatement(stmts[k])
+                      ts.isThrowStatement(stmts[k]) ||
+                      (ts.isExpressionStatement(stmts[k]) &&
+                        /^(?:e\.[a-z_][a-z0-9_]*|throw_error|throwError|fatal|fail)\s*\(/.test(
+                          stmts[k].expression.getText(sf),
+                        ))
                     ) {
                       exitsLoopAfterScan = true;
                       break;

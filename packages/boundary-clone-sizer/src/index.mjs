@@ -339,7 +339,7 @@ export function analyzeBoundaryClones(options) {
             /=\?UTF-8\?B\?/i.test(enclosingStmtText) ||
             /rfc2047|email-?address|mime-?header/i.test(currentFn + " " + relFile);
           const isBuildTimeBundlerFallback =
-            /(?:^|\/)(?:bundler|codegen|compiler)\//i.test(relFile) ||
+            /(?:^|\/)(?:bundler|codegen|compiler|scripts)\//i.test(relFile) ||
             /\bisUtf8\s*\(/.test(enclosingStmtText);
           if (
             !isDataUriTemplate &&

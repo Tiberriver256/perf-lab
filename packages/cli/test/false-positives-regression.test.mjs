@@ -8363,3 +8363,247 @@ export function checkMissingInputs(nodes: number[][], inputsWithData: number[]) 
     },
   );
 });
+
+test("Blind Wave 46 FPs (SvelteKit, Vercel AI, Effect, n8n): side-effect/bound-computing map.slice, else-if consumed fetch & options-obj fetch error helper, spread factory loop-hoist, scripts base64, registerHooks/NativeMetro starvation, error-throwing helper linear scan, for..in single-key guard, init?.() waterfall, sync_process_env, bounded while Promise.race/unshift, comment .terminate(), signal-scoped teardown & once-resolve Promise, removeAllRanges selectionchange, roundtrip comment, HTTP API query.offset", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-46-repro",
+        private: true,
+      }),
+      "src/sveltekit-w46.ts": `
+import { Worker } from "node:worker_threads";
+
+export function writeManifest(manifestNodes: string[], write_if_changed: (p: string, c: string) => void, clientRouting: boolean) {
+  const indices = new Map<string, number>();
+  const nodes = manifestNodes
+    .map((node, i) => {
+      indices.set(node, i);
+      write_if_changed(\`nodes/\${i}.js\`, node);
+      return \`() => import('./nodes/\${i}')\`;
+    })
+    .slice(0, clientRouting ? manifestNodes.length : 2);
+  return { nodes, indices };
+}
+
+export function traceStack(stack: string) {
+  let end = 0;
+  return stack
+    .split("\\n")
+    .map((line, i) => {
+      if (!line.includes("node_modules")) end = i + 1;
+      return line.trim();
+    })
+    .slice(0, end);
+}
+
+export async function submitForm(action: string) {
+  const response = await fetch(action);
+  const text = await response.text();
+  if (response.status === 200) {
+    return JSON.parse(text);
+  } else if (!response.ok) {
+    throw new Error(\`HTTP \${response.status}\`);
+  }
+  return null;
+}
+
+export function sync_process_env(vars: Record<string, string>) {
+  for (const [key, value] of Object.entries(vars)) {
+    if (key in process.env) continue;
+    process.env[key] = value;
+  }
+}
+
+export async function readBuffered(reader: { read: () => Promise<{ done: boolean; value: Uint8Array }> }) {
+  const buffered: Uint8Array[] = [];
+  const deadline = new Promise<undefined>((fulfil) => setImmediate(() => fulfil(undefined)));
+  while (buffered.length < 2) {
+    const result = await Promise.race([reader.read(), deadline]);
+    if (!result || result.done) break;
+    buffered.push(result.value);
+  }
+  return buffered;
+}
+
+export function forked(moduleUrl: string) {
+  // Unlike worker.terminate(), this runs synchronous process.on('exit') handlers.
+  return function () {
+    return new Worker(moduleUrl);
+  };
+}
+
+export function analyseRoutes(routes: { id: string; prerender: boolean }[], e: { route_prerender_page_and_endpoint: (o: unknown) => never }) {
+  for (const route of routes) {
+    if (route.prerender) {
+      const match = routes.find((r) => r.id === route.id);
+      e.route_prerender_page_and_endpoint({ id: route.id, match });
+    }
+  }
+}
+
+export function splitConfig(config: Record<string, any>) {
+  const out: Record<string, any> = {};
+  for (const key in config) {
+    if (key === "experimental") {
+      const kit_experimental: Record<string, any> = {};
+      const vps_experimental: Record<string, any> = {};
+      if (Object.keys(kit_experimental).length > 0) out.kit = kit_experimental;
+      if (Object.keys(vps_experimental).length > 0) out.vps = vps_experimental;
+    }
+  }
+  return out;
+}
+`,
+      "src/vercel-ai-w46.ts": `
+export async function postToApi(
+  url: string,
+  failedResponseHandler: (opts: { response: Response; url: string }) => Promise<Error>,
+) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw await failedResponseHandler({ response, url });
+  }
+  return response.json();
+}
+
+function nextContext(context: { depth: number; expansions: number }) {
+  return { ...context, depth: context.depth + 1 };
+}
+export function expandFields(entries: [string, string][], context: { depth: number; expansions: number }) {
+  const lines: string[] = [];
+  for (const [name, val] of entries) {
+    const child = nextContext(context);
+    lines.push(name + val + child.depth);
+  }
+  return lines;
+}
+
+export function padClock(clock: string) {
+  const parts = clock.split(":").map(Number);
+  while (parts.length < 3) parts.unshift(0);
+  return parts;
+}
+`,
+      "scripts/templates.ts": `
+import * as Fs from "node:fs";
+export function bundleTemplates(filesList: string[]) {
+  const files: Record<string, unknown> = {};
+  for (const file of filesList) {
+    const bytes = Fs.readFileSync(file);
+    files[file] = bytes.includes(0) ? { base64: bytes.toString("base64") } : bytes.toString("utf8");
+  }
+  return files;
+}
+`,
+      "src/effect-w46.ts": `
+import * as Fs from "node:fs";
+import Module from "node:module";
+
+export function registerLoader() {
+  const compile = (file: string) => {
+    const stat = Fs.statSync(file);
+    const src = Fs.readFileSync(file, "utf8");
+    Fs.writeFileSync(file + ".cache", src);
+    return src + stat.size;
+  };
+  Module.registerHooks({ load(url: string) { return { source: compile(url) }; } });
+}
+
+export const listenOutside = (node: HTMLElement, signal: AbortSignal): void => {
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  const captured = { capture: true, signal };
+  node.addEventListener("pointerdown", () => { settle = setTimeout(() => {}, 10); }, captured);
+  signal.addEventListener("abort", () => clearTimeout(settle));
+};
+
+export function startDrag(el: HTMLElement, view: Window, signal: AbortSignal) {
+  const rect = el.getBoundingClientRect();
+  const unselect = () => view.getSelection()?.removeAllRanges();
+  unselect();
+  document.addEventListener("selectionchange", unselect, { signal });
+  return rect;
+}
+
+export function validateJsonRoundtrip(candidate: unknown) {
+  // Validate the JSON round-trip too: serialization turns -0 into 0.
+  return JSON.parse(JSON.stringify(candidate));
+}
+`,
+      "src/n8n-w46.ts": `
+export async function mailchimpAll(
+  mailchimpApiRequest: (endpoint: string, query: { offset: number; count: number }) => Promise<{ items: unknown[] }>,
+) {
+  const query = { offset: 0, count: 500 };
+  const returnData: unknown[] = [];
+  let responseData: { items: unknown[] };
+  do {
+    responseData = await mailchimpApiRequest("/lists", query);
+    returnData.push(...responseData.items);
+    query.offset += query.count;
+  } while (responseData.items.length !== 0);
+  return returnData;
+}
+
+export async function waitAbort(signal: AbortSignal) {
+  if (signal.aborted) return;
+  return await new Promise<void>((resolve) => {
+    signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
+export async function initModules(
+  modules: [string, any][],
+  Container: { get: (c: any) => { init?: () => Promise<void>; systemTasks?: () => Promise<any[]>; settings?: () => Promise<any> } },
+  register: (t: any) => void,
+) {
+  for (const [, ModuleClass] of modules) {
+    await Container.get(ModuleClass).init?.();
+    const tasks = await Container.get(ModuleClass).systemTasks?.();
+    for (const t of tasks ?? []) register(t);
+    const settings = await Container.get(ModuleClass).settings?.();
+    if (settings) register(settings);
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        include: ["src", "scripts"],
+        only: [
+          "over-materialization",
+          "stream-lifecycle",
+          "loop-hoist",
+          "boundary-clone",
+          "starvation",
+          "quadratic-scans",
+          "waterfalls",
+          "v8-bytecode",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      const unexpected = report.findings.filter(
+        (f) =>
+          !(
+            f.file === "src/n8n-w46.ts" &&
+            f.tool === "commit-mined" &&
+            f.rule === "spread-push-in-loop"
+          ),
+      );
+      assert.deepEqual(
+        unexpected.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 46 repros, got:\n${JSON.stringify(unexpected, null, 2)}`,
+      );
+    },
+  );
+});

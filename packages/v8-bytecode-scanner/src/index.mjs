@@ -744,9 +744,20 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
           instructions[idx]?.mnemonic ?? "",
         ),
       );
+    // Skip single-key equality guards inside `for..in` loops (`for (const key in config) { if (key === 'experimental') { ... } }`)
+    // where each property key is visited at most once.
+    const isForInSingleKeyGuard =
+      loopInsts.some(({ inst }) => inst.mnemonic === "ForInNext") &&
+      loopInsts.some(
+        ({ inst }) => inst.mnemonic === "TestEqualStrict" || inst.mnemonic === "TestEqual",
+      ) &&
+      loopInsts.some(
+        ({ inst }) => inst.mnemonic === "JumpIfFalse" || inst.mnemonic === "JumpIfFalseConstant",
+      );
     if (
       !hasSuspendGenerator &&
       !isGuardedOutputPushLoop &&
+      !isForInSingleKeyGuard &&
       loop.size < 250 &&
       loopingHeavyAllocs.length >= 3
     ) {

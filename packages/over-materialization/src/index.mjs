@@ -831,8 +831,27 @@ export function analyzeOverMaterialization(options = {}) {
                 node.arguments.length === 1 &&
                 ts.isNumericLiteral(unwrapExpr(node.arguments[0])) &&
                 Number(unwrapExpr(node.arguments[0]).text) === 0;
+              // Skip when `.map()` callback performs mandatory side effects (mutating outer variables,
+              // populating Maps/Sets, or writing files) or computes the slice bounds themselves.
+              const mapCbText = receiver.arguments[0] ? receiver.arguments[0].getText(sf) : "";
+              const sliceArgsText = node.arguments.map((a) => a.getText(sf)).join(" ");
+              const hasSideEffectInMap =
+                /\.(?:set|add|delete|push|splice|write\w*)\s*\(|\bwrite\w*\s*\(|(?<![=!<>])=(?!=)/.test(
+                  mapCbText,
+                ) &&
+                (/\.(?:set|add|write\w*)\s*\(|\bwrite\w*\s*\(/.test(mapCbText) ||
+                  (() => {
+                    const assignedIds = [
+                      ...mapCbText.matchAll(/\b([A-Za-z_$][\w$]*)\s*(?:\+=|=(?!=))/g),
+                    ].map((m) => m[1]);
+                    return assignedIds.some((id) =>
+                      new RegExp(`\\b${id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(
+                        sliceArgsText,
+                      ),
+                    );
+                  })());
 
-              if (!isNoOpSlice) {
+              if (!isNoOpSlice && !hasSideEffectInMap) {
                 const score = inLoop ? 93 : 88;
                 findings.push({
                   rule: "map-before-slice",

@@ -1863,10 +1863,11 @@ export async function runFullPerfLabScan(options) {
         }
       }
       // 5. Linear evaluation/report `.map()` over nested arrays with no inner linear search (co-scaling outer & inner arrays)
+      const evalSnippet = lines.slice(start, Math.min(lines.length, start + 35)).join("\n");
       if (
         (r.globalAlpha ?? 0) < 2.25 &&
         /\/evaluations?\//i.test(r.relPath) &&
-        !/\.(?:find|findIndex|includes|indexOf|some|splice|shift|unshift)\s*\(/.test(fnSnippet)
+        !/\.(?:find|findIndex|includes|indexOf|some|splice|shift|unshift)\s*\(/.test(evalSnippet)
       ) {
         return true;
       }

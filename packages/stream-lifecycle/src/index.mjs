@@ -558,6 +558,17 @@ function analyzeBranchResponseUsage(branchNode, varName, sf) {
           a.name.text === "body"
         ) {
           escaped = true;
+        } else if (
+          ts.isObjectLiteralExpression(a) &&
+          a.properties.some(
+            (p) =>
+              (ts.isShorthandPropertyAssignment(p) && p.name.text === varName) ||
+              (ts.isPropertyAssignment(p) &&
+                ts.isIdentifier(unwrapParens(p.initializer)) &&
+                unwrapParens(p.initializer).text === varName),
+          )
+        ) {
+          escaped = true;
         }
       }
     }
@@ -635,10 +646,15 @@ function checkFetchLifecycle(decl, fnBody, fnName, relFile, sf, findings) {
       }
     }
 
-    const parentBlock = ifNode.parent;
+    // Walk up `else if (...)` chains to find the enclosing Block and top-level `if` statement
+    let topIf = ifNode;
+    while (topIf.parent && ts.isIfStatement(topIf.parent) && topIf.parent.elseStatement === topIf) {
+      topIf = topIf.parent;
+    }
+    const parentBlock = topIf.parent;
     let consumedBeforeBranch = false;
     if (parentBlock && ts.isBlock(parentBlock)) {
-      const idx = parentBlock.statements.indexOf(ifNode);
+      const idx = parentBlock.statements.indexOf(topIf);
       if (idx > 0) {
         const priorText = parentBlock.statements
           .slice(0, idx)

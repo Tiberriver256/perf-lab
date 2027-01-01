@@ -141,6 +141,14 @@ export function analyzeStarvationSpans(options) {
   for (const file of files) {
     const text = fs.readFileSync(file, "utf8");
     if (isStandaloneCliScript(text)) continue;
+    // Skip Node Module.registerHooks (sync-only loader hook API) and synchronous metro.config helpers
+    if (
+      /\bregisterHooks\s*\(/.test(text) ||
+      /\bmetro\.config\b/i.test(text) ||
+      /NativeMetro\.[cm]?[jt]s$/i.test(file)
+    ) {
+      continue;
+    }
     if (!/(Sync\b|JSON\.stringify|JSON\.parse|getBoundingClientRect|getComputedStyle)/.test(text))
       continue;
     const sf = getCachedSourceFile(

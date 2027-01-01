@@ -571,7 +571,7 @@ export function analyzeAsyncWaterfalls(options) {
             if (!ts.isExpressionStatement(info.stmt)) return false;
             const stmtText = info.stmt.getText(sf);
             return (
-              /\b(?:load|init|setup|register|configure|prepare|validate)\w*(?:\.\w+)?\s*\(/i.test(
+              /\b(?:load|init|setup|register|configure|prepare|validate)\w*(?:(?:\?\.|\.)\w+)?(?:\?\.)?\s*\(/i.test(
                 stmtText,
               ) ||
               /\brequest\s*\([^,]+,\s*\{/.test(stmtText) ||
@@ -690,6 +690,7 @@ export function analyzeAsyncWaterfalls(options) {
             /getSortedPlugin(?:sByHook|Hooks)/i.test(iterText) ||
             /\bLOCK\.(?:NO_KEY_UPDATE|UPDATE|SHARE|KEY_SHARE)\b/.test(bodyText) ||
             /\bmergeConfig\s*\(/.test(bodyText) ||
+            /\.\s*(?:init|initialize)(?:\?\.)?\s*\(/.test(bodyText) ||
             (/\bdriver\.query\b/.test(bodyText) &&
               (/control-adapter/i.test(relFile) || /\bPRAGMA\s+/i.test(bodyText))) ||
             (/(?:dStmnt|statement)\b/i.test(bodyText) &&
