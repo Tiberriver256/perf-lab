@@ -177,19 +177,24 @@ export function analyzeBoundaryClones(options) {
             // Skip `JSON.parse(JSON.stringify(err, Object.getOwnPropertyNames(err)))` (custom replacer) or `catch` error serialization
             const hasStringifyReplacer =
               ts.isCallExpression(arg0) && arg0.arguments && arg0.arguments.length >= 2;
-            let inCatchClause = false;
+            let inCatchOrTryValidate = false;
             let curC = node.parent;
             while (curC && !ts.isFunctionLike(curC)) {
-              if (ts.isCatchClause(curC)) {
-                inCatchClause = true;
+              if (ts.isCatchClause(curC) || (ts.isTryStatement(curC) && curC.catchClause)) {
+                inCatchOrTryValidate = true;
                 break;
               }
               curC = curC.parent;
             }
             const line = getLine(sf, node);
             const nearbyContext = fileLines.slice(Math.max(0, line - 6), line).join("\n");
-            // Skip structuredClone polyfill fallbacks (only reached when globalThis.structuredClone is unavailable)
-            let isStructuredClonePolyfill = /structuredClone/i.test(currentFn);
+            // Skip structuredClone polyfill fallbacks, JSON-safety validators (`isJsonSafe`),
+            // and explicit `cloneJson` undefined-stripping helpers (`differsFromJson` / comment mentioning `undefined`).
+            let isStructuredClonePolyfill =
+              /structuredClone|isJsonSafe/i.test(currentFn) ||
+              (/^cloneJson$/i.test(currentFn) &&
+                (/\bdiffersFromJson\b/.test(text) ||
+                  /drops?\s+`?undefined`?/i.test(nearbyContext)));
             if (!isStructuredClonePolyfill) {
               let ancF = node.parent;
               while (ancF && !ts.isSourceFile(ancF)) {
@@ -207,7 +212,7 @@ export function analyzeBoundaryClones(options) {
             }
             if (
               hasStringifyReplacer ||
-              inCatchClause ||
+              inCatchOrTryValidate ||
               isStructuredClonePolyfill ||
               (!inLoop && /\btoJSON\b/.test(nearbyContext))
             ) {

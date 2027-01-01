@@ -130,9 +130,11 @@ function classifyCrossing(sf, node, isSqliteTx) {
     !/(?:db|sql|sqlite|prisma|knex|trx|tx|pool|client|conn|store|repo|session|manager|orm|em|uow|sequelize|drizzle|mongo)/i.test(
       node.expression.expression.getText(sf),
     );
-  // SQL row-locking helpers (`lockPlannedRelease`, `lockRow`, etc.) use `SELECT ... FOR UPDATE`,
-  // which MUST be called inside an active database transaction.
-  const isSqlRowLockHelper = ts.isIdentifier(node.expression) && /^lock[A-Z]\w*$/.test(prop);
+  // SQL row-locking / advisory-lock helpers (`lockPlannedRelease`, `acquirePostgresLock`, etc.) use `SELECT ... FOR UPDATE`
+  // or `pg_advisory_xact_lock`, which MUST be called inside an active database transaction.
+  const isSqlRowLockHelper =
+    (ts.isIdentifier(node.expression) && /^lock[A-Z]\w*$/.test(prop)) ||
+    /^acquire(?:Postgres|Advisory|Row|Table|Db|Sql)Lock$/i.test(prop);
   if (
     LOCK_CALL_RE.test(prop) &&
     !SINGLETON_LOCK_RE.test(prop) &&

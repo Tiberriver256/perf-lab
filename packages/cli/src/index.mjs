@@ -1756,7 +1756,7 @@ export async function runFullPerfLabScan(options) {
     (r.globalAlpha ?? 0) < 2.2;
   const isExplicitlySequential = (r) =>
     /^(?:synchronously|create\w*Router$)/i.test(String(r.exportName ?? "")) ||
-    /(?:middleware|guard|interceptor|lifecycle|chain|activity|pipeline|codemod|migrations?|transforms?)/i.test(
+    /(?:middleware|guard|interceptor|lifecycle|chain|activity|pipeline|codemod|migrations?|transforms?|tracing|tracer|observability|telemetry)/i.test(
       `${r.exportName ?? ""} ${r.relPath ?? ""}`,
     );
   const isStubbedDependencyNoise = (r) => {
@@ -1815,6 +1815,14 @@ export async function runFullPerfLabScan(options) {
         ) {
           return true;
         }
+      }
+      // 5. Linear evaluation/report `.map()` over nested arrays with no inner linear search (co-scaling outer & inner arrays)
+      if (
+        (r.globalAlpha ?? 0) < 1.85 &&
+        /\/evaluations?\//i.test(r.relPath) &&
+        !/\.(?:find|findIndex|includes|indexOf|some|splice|shift|unshift)\s*\(/.test(fnSnippet)
+      ) {
+        return true;
       }
       if ((r.globalAlpha ?? 0) >= 2.1 || (r.predictedCpuMs ?? 0) >= 25) return false;
       const headSnippet = lines.slice(start, Math.min(lines.length, start + 35)).join("\n");

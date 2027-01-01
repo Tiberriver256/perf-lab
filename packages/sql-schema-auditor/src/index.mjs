@@ -291,6 +291,18 @@ export function parseSchemaDdl(sqlText, schemaMap = new Map()) {
       tableSchema.indexedLeadingCols.add(cols[0]);
       for (const c of cols) tableSchema.allIndexedCols.add(c);
     }
+    // Recognize partial index predicates (`CREATE INDEX ... ON tbl (col) WHERE fired = 0`)
+    const afterIdx = cleaned.slice(balanced.endIdx + 1, balanced.endIdx + 160);
+    const partialWhere = afterIdx.match(/^\s*WHERE\s+([^;]+)/i);
+    if (partialWhere) {
+      for (const wm of partialWhere[1].matchAll(/\b([a-zA-Z_][\w$]*)\s*(?:=|IS\b|<|>)/gi)) {
+        const wCol = cleanIdent(wm[1]);
+        if (wCol && !/^(?:AND|OR|NOT|NULL|TRUE|FALSE)$/i.test(wCol)) {
+          tableSchema.indexedLeadingCols.add(wCol);
+          tableSchema.allIndexedCols.add(wCol);
+        }
+      }
+    }
   }
 
   return schemaMap;

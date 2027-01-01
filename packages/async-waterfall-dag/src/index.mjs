@@ -540,7 +540,8 @@ export function analyzeAsyncWaterfalls(options) {
                 t,
               ) ||
               /\.\s*forUpdate\s*\(/.test(t) ||
-              /\.\s*transacting\s*\(|\(\s*(?:trx|tx)\b/.test(t) ||
+              /\.\s*transacting\s*\(|\(\s*(?:trx|tx)\b|\b(?:trx|tx)\.\w+\s*\(/.test(t) ||
+              /\bgit\.(?:fetch|raw|checkout|reset|clean|pull|push|merge|rebase)\s*\(/.test(t) ||
               /\b(?:serviceRegistry|container|injector)\s*\.\s*get\s*\(/.test(t) ||
               /\b(?:transaction|dbTransaction)\b/.test(t) ||
               (/\bdriver\b/.test(t) && /control-adapter/i.test(relFile)) ||
@@ -573,6 +574,7 @@ export function analyzeAsyncWaterfalls(options) {
               /\b(?:load|init|setup|register|configure|prepare|validate)\w*(?:\.\w+)?\s*\(/i.test(
                 stmtText,
               ) ||
+              /\brequest\s*\([^,]+,\s*\{/.test(stmtText) ||
               /\bmethod\s*:\s*["'](?:POST|PUT|PATCH|DELETE)["']/i.test(stmtText) ||
               /\.\s*(?:cancel|invalidate|reset|flush)\s*\(/i.test(stmtText)
             );

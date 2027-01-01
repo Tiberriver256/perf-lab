@@ -479,7 +479,11 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
         for (const arg of node.arguments) {
           const argRoot = getRootIdentifier(arg);
           if (argRoot && aliases.has(argRoot)) {
-            if (MUTATING_HELPER_RE.test(fnName)) {
+            const hasCallbackArg = node.arguments.some((a) => ts.isFunctionLike(a));
+            if (
+              MUTATING_HELPER_RE.test(fnName) ||
+              (/^(?:visit|walk|traverse)/i.test(fnName) && hasCallbackArg)
+            ) {
               mutations.push({ node, reason: `passed to mutating helper \`${fnName}()\`` });
             } else if (!READONLY_CALLEES.has(fnName)) {
               // Unknown function call may mutate `copy` (e.g. `change(copy)`) -> treat as escape

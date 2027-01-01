@@ -33,7 +33,6 @@ const CANCELLABLE_SINKS = new Set([
   "execa",
   "readFile",
   "writeFile",
-  "readdir",
 ]);
 const CANCELLABLE_SINK_RE = /^(call\w*Rpc|run\w*Process)$/i;
 
@@ -177,8 +176,9 @@ export function analyzeAbortDrops(options) {
             extraSinks.has(prop)
           ) {
             const argsText = n.arguments.map((a) => a.getText(sf)).join(" ");
-            // Explicitly detached cleanup (signal: undefined) is intentional
+            // Explicitly detached cleanup (signal: undefined) or kill-tree helper (taskkill) is intentional
             if (/\bsignal\s*:\s*undefined\b/.test(argsText)) return;
+            if (prop === "spawn" && /['"]taskkill['"]/i.test(argsText)) return;
 
             const forwardsSignal =
               /\bsignal\b/.test(argsText) ||

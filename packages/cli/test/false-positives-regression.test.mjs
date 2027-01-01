@@ -7853,3 +7853,242 @@ export function makeComp(proto: object, fields: Record<string, any>) {
     },
   );
 });
+
+test("Blind Wave 44 FPs (Backstage, Effect, n8n): isJsonSafe/cloneJson, partial SQL index, latch slice, HTTP drain, hasProto defineProperty, entriesOf(this), readdir/taskkill, SQLite writes, InMemory, URLSearchParams, toPlainError, 2-elem Ajv fallback, MAX_CELLS diff, dirent helper, PNG fixture deflateSync", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-44-repro",
+        private: true,
+      }),
+      "src/backstage-w44.ts": `
+export function isJsonSafe(value: unknown): boolean {
+  try {
+    JSON.parse(JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function differsFromJson(a: unknown, b: unknown) {
+  return a !== b;
+}
+export function cloneJson<T>(value: T): T {
+  const cloned = JSON.parse(JSON.stringify(value));
+  if (differsFromJson(value, cloned)) return cloned;
+  return cloned;
+}
+`,
+      "src/effect-w44.ts": `
+import type { ServerResponse } from "node:http";
+export const CREATE_PARTIAL_INDEX_SQL = \`
+CREATE TABLE jobs (id INTEGER PRIMARY KEY, fired INTEGER NOT NULL, resume_at INTEGER);
+CREATE INDEX idx_jobs_pending ON jobs (resume_at) WHERE fired = 0;
+SELECT id FROM jobs WHERE fired = 0 AND resume_at <= 100;
+\`;
+
+export function parseIndentedBlock(lines: string[]) {
+  let contentIndent: number | undefined = undefined;
+  for (let i = 0; i < lines.length; i++) {
+    if (contentIndent === undefined) {
+      const rest = lines.slice(i).some((l) => l.trim().length > 0);
+      if (rest) contentIndent = 2;
+    }
+  }
+  return contentIndent;
+}
+
+export function pipeToNodeResponse(nodeResponse: ServerResponse, chunks: string[]) {
+  nodeResponse.on("drain", () => {
+    nodeResponse.write(chunks.shift() ?? "");
+  });
+}
+
+export function mergeWithProto(target: Record<string, unknown>, src: Record<string, unknown>, hasProto: boolean) {
+  for (const key of Object.keys(src)) {
+    if (hasProto) {
+      Object.defineProperty(target, key, {
+        value: src[key],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      target[key] = src[key];
+    }
+  }
+}
+
+function entriesOf(obj: object) {
+  return Object.entries(obj);
+}
+export class Registry {
+  items: Record<string, number> = {};
+  clearMatching(keys: string[]) {
+    for (const k of keys) {
+      if (entriesOf(this).length > 0) {
+        delete this.items[k];
+      }
+    }
+  }
+}
+`,
+      "src/n8n-w44.ts": `
+import { readdir } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import Ajv from "ajv";
+import { diffWords } from "diff";
+
+export async function listAndKill(dir: string, pid: number, signal: AbortSignal) {
+  const entries = await readdir(dir, { withFileTypes: true });
+  const dirs = collectDirs(entries);
+  if (signal.aborted) {
+    spawn("taskkill", ["/pid", String(pid), "/T", "/F"]);
+  }
+  return dirs;
+}
+function collectDirs(entries: { isDirectory: () => boolean; name: string }[]) {
+  return entries.filter((e) => e.isDirectory()).map((e) => e.name);
+}
+
+export function copyOwnProps(target: Record<string, unknown>, src: Record<string, unknown>) {
+  for (const key of Object.keys(src)) {
+    // Use defineProperty to avoid prototype pollution on own name copies
+    Object.defineProperty(target, key, {
+      value: src[key],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+}
+
+export async function deduplicateJob(requests: Map<string, Promise<unknown>>, jobId: string, getJob: () => Promise<unknown>) {
+  const request = getJob().catch(() => undefined);
+  requests.set(jobId, request);
+  await request;
+  requests.delete(jobId);
+}
+
+export async function queryWithSafeDestroy(pool: { getConnection: () => Promise<any> }, safeDestroy: (c: any) => Promise<void>) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.query("SELECT 1");
+    await conn.release();
+  } catch (err) {
+    await safeDestroy(conn);
+    throw err;
+  }
+}
+
+function findMatching(source: string, start: number) {
+  return source.indexOf("}", start);
+}
+export function scanBlocks(source: string) {
+  let i = 0;
+  const out: number[] = [];
+  while (i < source.length) {
+    const end = findMatching(source, i);
+    if (end < 0) break;
+    out.push(end);
+    i = end + 1;
+  }
+  return out;
+}
+
+export async function deleteInChunks(db: { query: (sql: string) => Promise<void> }, ids: number[]) {
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const chunk = ids.slice(offset, offset + 100);
+    await db.query(\`DELETE FROM items WHERE id IN (SELECT id FROM tmp WHERE id IN (\${chunk.join(",")}))\`);
+  }
+}
+
+export class InMemoryMemory {
+  entries = new Map<string, { value: string; expiresAt: number }>();
+  set(k: string, value: string, ttlMs: number) {
+    this.entries.set(k, { value, expiresAt: Date.now() + ttlMs });
+  }
+}
+
+export function encodeBody(body: unknown) {
+  if (body instanceof URLSearchParams) {
+    return Buffer.from(body.toString());
+  }
+  return Buffer.alloc(0);
+}
+
+export function toPlainError(err: unknown) {
+  return JSON.parse(JSON.stringify(err));
+}
+
+export function buildValidator(schema: object) {
+  for (const strict of [true, false]) {
+    try {
+      const ajv = new Ajv({ strict });
+      return ajv.compile(schema);
+    } catch {
+      // fallback
+    }
+  }
+  return null;
+}
+
+const MAX_DIFF_CELLS = 50000;
+export function computeDiff(a: string, b: string) {
+  if (a.length * b.length > MAX_DIFF_CELLS) return [];
+  return diffWords(a, b);
+}
+
+export async function runTxQueries(trx: { query: (s: string) => Promise<void> }) {
+  await trx.query("BEGIN");
+  await trx.query("INSERT INTO t VALUES (1)");
+  await trx.query("COMMIT");
+}
+
+export async function runGitSteps(git: { fetch: () => Promise<void>; raw: (args: string[]) => Promise<void> }) {
+  await git.fetch();
+  await git.raw(["checkout", "main"]);
+}
+
+export async function withAdvisoryLock(trx: { acquirePostgresLock: (k: string) => Promise<void> }, fetchRemote: () => Promise<void>) {
+  await trx.acquirePostgresLock("sync");
+  await fetchRemote();
+}
+`,
+      "src/sample-files/png-fixture.ts": `
+import { deflateSync } from "node:zlib";
+const PNG_SIZE = 16;
+export function makePng() {
+  return deflateSync(Buffer.alloc(PNG_SIZE));
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "low",
+        only: [
+          "boundary-clone",
+          "sql-schema",
+          "loop-hoist",
+          "abort-drop",
+          "waterfalls",
+          "lock-scope",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 44 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

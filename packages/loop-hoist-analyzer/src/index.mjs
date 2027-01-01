@@ -972,7 +972,9 @@ function checkInvariantCallExpr(
   let argUsesThisProp = false;
   for (const arg of callExpr.arguments) {
     if (!isExpressionInvariant(arg, variantVars, sf)) return;
-    if (/\bthis\.[A-Za-z_$]/.test(arg.getText(sf))) argUsesThisProp = true;
+    if (arg.kind === ts.SyntaxKind.ThisKeyword || /\bthis\.[A-Za-z_$]/.test(arg.getText(sf))) {
+      argUsesThisProp = true;
+    }
   }
 
   // Skip same-file state predicates (`is_destroyed(owner)`, `hasError(ctx)`), zero-arg
