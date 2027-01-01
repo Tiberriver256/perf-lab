@@ -21,6 +21,8 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "cli",
   "scripts",
   "tools",
+  "tooling",
+  "release-tooling",
   "generator",
   "generators",
   "codegen",

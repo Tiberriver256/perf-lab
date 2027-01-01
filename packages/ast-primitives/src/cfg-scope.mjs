@@ -212,16 +212,45 @@ export function classifyLoopInduction(loopNode, callNode = null) {
   let isLogarithmic = false;
   let advancesCursorFromCall = false;
 
-  // Check if any index variable is updated logarithmically in incrementor or loop body
+  // Check if any index variable is updated logarithmically in incrementor or loop body:
+  // `width *= 2`, `length >>= 8`, `v = Math.floor(v / 256)`, `v = Math.trunc(v / 2)`, `v = v >> 8`, `v = v >>> 8`
+  const isLogarithmicRhs = (rhsNode, varName) => {
+    const r = unwrapExpr(rhsNode);
+    if (!r) return false;
+    if (
+      ts.isBinaryExpression(r) &&
+      (r.operatorToken.kind === ts.SyntaxKind.SlashToken ||
+        r.operatorToken.kind === ts.SyntaxKind.GreaterThanGreaterThanToken ||
+        r.operatorToken.kind === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken ||
+        r.operatorToken.kind === ts.SyntaxKind.AsteriskToken ||
+        r.operatorToken.kind === ts.SyntaxKind.LessThanLessThanToken) &&
+      ts.isIdentifier(unwrapExpr(r.left)) &&
+      unwrapExpr(r.left).text === varName
+    ) {
+      return true;
+    }
+    if (
+      ts.isCallExpression(r) &&
+      ts.isPropertyAccessExpression(r.expression) &&
+      ts.isIdentifier(r.expression.expression) &&
+      r.expression.expression.text === "Math" &&
+      (r.expression.name.text === "floor" || r.expression.name.text === "trunc") &&
+      r.arguments.length >= 1
+    ) {
+      return isLogarithmicRhs(r.arguments[0], varName);
+    }
+    return false;
+  };
   const scanUpdates = (n) => {
     if (!n || ts.isFunctionLike(n)) return;
-    if (
-      ts.isBinaryExpression(n) &&
-      LOGARITHMIC_UPDATE_OPS.has(n.operatorToken.kind) &&
-      ts.isIdentifier(n.left) &&
-      indexNames.has(n.left.text)
-    ) {
-      isLogarithmic = true;
+    if (ts.isBinaryExpression(n) && ts.isIdentifier(n.left) && indexNames.has(n.left.text)) {
+      if (
+        LOGARITHMIC_UPDATE_OPS.has(n.operatorToken.kind) ||
+        (n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+          isLogarithmicRhs(n.right, n.left.text))
+      ) {
+        isLogarithmic = true;
+      }
     }
     ts.forEachChild(n, scanUpdates);
   };

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import {
+  inspectFileImportsAndClasses,
   isInMemoryMapOrSearchParamsType,
   isInsideOneShotLatch,
 } from "../../ast-primitives/src/index.mjs";
@@ -527,7 +528,11 @@ function detectSink(sf, node) {
       const looksLikeFs =
         /^(fs|fsp|fsPromises|promises|nodeFs|fs\.promises)$/.test(recvText) ||
         /\bfs\b/i.test(recvText);
-      if (looksLikeFs) {
+      // Require actual Node `fs` import in the file (skip Emscripten/WASM virtual `pglUtils.FS` parameters)
+      const fileImportsFs = [...inspectFileImportsAndClasses(sf).imports.values()].some((imp) =>
+        /^(?:node:)?fs(?:\/promises|-extra)?$/.test(imp.moduleSpecifier),
+      );
+      if (looksLikeFs && (fileImportsFs || /\brequire\s*\(\s*["'](?:node:)?fs/.test(sf.text))) {
         return {
           category: "IO_FS",
           sinkName: `fs.${prop}`,

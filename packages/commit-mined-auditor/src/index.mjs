@@ -2020,7 +2020,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /\.\s*(?:transacting|forUpdate)\s*\(|\(\s*(?:trx|tx)\b/.test(call1Text) ||
           /\.\s*(?:transacting|forUpdate)\s*\(|\(\s*(?:trx|tx)\b/.test(call2Text) ||
           /\b(?:serviceRegistry|container|injector)\s*\.\s*get\s*\(/.test(call1Text) ||
-          /\b(?:serviceRegistry|container|injector)\s*\.\s*get\s*\(/.test(call2Text);
+          /\b(?:serviceRegistry|container|injector)\s*\.\s*get\s*\(/.test(call2Text) ||
+          /\b(?:getCurrent[A-Z]\w*|getOAuthState)\s*\(|\b\w*State\.get\s*\(\s*\)/.test(call1Text) ||
+          /\b(?:getCurrent[A-Z]\w*|getOAuthState)\s*\(|\b\w*State\.get\s*\(\s*\)/.test(call2Text);
         // Skip when a leading comment explicitly documents intentional serialization (e.g. cursor-before-payload invariant)
         const leadingComments24 =
           s1.getFullText(sf).slice(0, s1.getStart(sf) - s1.getFullStart()) +
@@ -20288,11 +20290,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           topLoop.node.incrementor &&
           /\bMath\.PI\b/.test(topLoop.node.condition.getText(sf)) &&
           /\bMath\.PI\s*\/\s*\d+/.test(topLoop.node.incrementor.getText(sf));
+        // Skip logarithmic bit-shift / base-conversion loops (`length >>= 8`, `v = Math.floor(v / 256)` — O(log N) <= 7 iterations)
+        const isLogarithmicLoop195 = classifyLoopInduction(topLoop.node).isLogarithmic;
         if (
           !exitsBlock &&
           !isSingleKeyLiteralGuard &&
           !isTinyLengthPadWhile &&
-          !isConstBoundedTrigFor
+          !isConstBoundedTrigFor &&
+          !isLogarithmicLoop195
         ) {
           push(
             "array-unshift-in-loop",
@@ -20893,8 +20898,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             let inExitStmt = false;
             let isSelfRecursive = false;
             let exitCur = node.parent;
+            let passedLoop = false;
             while (exitCur && !ts.isSourceFile(exitCur)) {
-              if (ts.isReturnStatement(exitCur) || ts.isThrowStatement(exitCur)) {
+              if (!passedLoop && (ts.isReturnStatement(exitCur) || ts.isThrowStatement(exitCur))) {
                 inExitStmt = true;
               }
               if (ts.isFunctionDeclaration(exitCur) && exitCur.name?.text === calleeName) {
@@ -20908,7 +20914,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 ts.isWhileStatement(exitCur) ||
                 ts.isDoStatement(exitCur)
               ) {
-                break;
+                passedLoop = true;
               }
               exitCur = exitCur.parent;
             }

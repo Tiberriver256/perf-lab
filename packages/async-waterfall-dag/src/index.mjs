@@ -53,6 +53,10 @@ function getLine(sf, node) {
 }
 
 function collectIdentifiers(node, out = new Set()) {
+  if (node.kind === ts.SyntaxKind.ThisKeyword) {
+    out.add("this");
+    return;
+  }
   if (ts.isIdentifier(node)) {
     const parent = node.parent;
     if (parent && ts.isPropertyAccessExpression(parent) && parent.name === node) return;
@@ -397,12 +401,13 @@ function getStatementInfo(stmt, sf) {
       if (ts.isIdentifier(expr.left)) {
         writes.add(expr.left.text);
       } else {
-        // Property/element assignment (`rawSnapshot.file = await ...`) mutates the root object
+        // Property/element assignment (`rawSnapshot.file = await ...` or `this.#root = await ...`) mutates the root object
         let root = expr.left;
         while (ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)) {
           root = root.expression;
         }
         if (ts.isIdentifier(root)) writes.add(root.text);
+        else if (root.kind === ts.SyntaxKind.ThisKeyword) writes.add("this");
         collectIdentifiers(expr.left, reads);
       }
       collectIdentifiers(expr.right, reads);

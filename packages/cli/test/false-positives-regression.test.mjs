@@ -10113,3 +10113,103 @@ export async function loadTraceWithPermission(traceURL: string, fetchTrace: (u: 
     },
   );
 });
+
+test("Blind Wave 55 FPs: logarithmic unshift, self-recursive parser, this.#field waterfall, Emscripten FS, release-tooling, AsyncLocalStorage getters", async () => {
+  await withTempRepo(
+    {
+      "packages/release-tooling/src/git.ts": `
+import { execFileSync } from "node:child_process";
+export function runGit(args: string[]): string {
+  return execFileSync("git", args, { encoding: "utf-8" });
+}
+`,
+      "src/w55.ts": `
+export function encodeLength(length: number): Buffer {
+  const lengthBytes: number[] = [];
+  while (length > 0) {
+    lengthBytes.unshift(length & 0xff);
+    length >>= 8;
+  }
+  return Buffer.from(lengthBytes);
+}
+
+export function encodeUint(value: number): Buffer {
+  const bytes: number[] = [];
+  let v = value;
+  while (v > 0) {
+    bytes.unshift(v & 0xff);
+    v = Math.floor(v / 256);
+  }
+  return Buffer.from(bytes);
+}
+
+function arrayParserLoop(s: { i: number }, x: string): any[] {
+  const xs: any[] = [];
+  for (; s.i < x.length; s.i++) {
+    if (x[s.i] === "{") {
+      s.i++;
+      xs.push(arrayParserLoop(s, x));
+    } else if (x[s.i] === "}") {
+      break;
+    }
+  }
+  return xs;
+}
+export function parsePgArray(x: string) {
+  return arrayParserLoop({ i: 0 }, x);
+}
+
+export class OpfsFs {
+  #root: any;
+  #dir: any;
+  async init() {
+    this.#root = await navigator.storage.getDirectory();
+    this.#dir = await this.#resolveDir("data");
+    return this.#dir;
+  }
+  async #resolveDir(name: string) {
+    return await this.#root.getDirectoryHandle(name);
+  }
+}
+
+export function copyToEmscriptenFS(fs: { writeFile: (p: string, d: Uint8Array) => void }, entries: Array<{ p: string; d: Uint8Array }>) {
+  for (const e of entries) {
+    fs.writeFile(e.p, e.d);
+  }
+}
+
+export async function readContextState(
+  adapter: { findPendingInvitations: (o: any) => Promise<any> },
+  getCurrentAdapter: (a: any) => Promise<any>,
+  oAuthState: { get: () => Promise<any> },
+  getOAuthState: () => Promise<any>,
+) {
+  const pending = await adapter.findPendingInvitations({ id: "1" });
+  const trx = await getCurrentAdapter(adapter);
+  const req = await oAuthState.get();
+  const st = await getOAuthState();
+  return { pending, trx, req, st };
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["waterfalls", "ast-paths", "starvation", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 55 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
