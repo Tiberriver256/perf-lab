@@ -217,8 +217,13 @@ export function analyzeLockScopes(options) {
             const passesTx = n.arguments.some((a) =>
               /\b(?:transaction|trx|tx)\b/.test(a.getText(sf)),
             );
+            const passesTrueFlag = n.arguments.some((a) => a.kind === ts.SyntaxKind.TrueKeyword);
             const helperReusesTx =
-              passesTx && /\bif\s*\([^)]*\b(?:transaction|trx|tx)\b/.test(helperBody.getText(sf));
+              passesTx &&
+              (/\bif\s*\([^)]*\b(?:transaction|inTransaction|isInTransaction|trx|tx)\b/i.test(
+                helperBody.getText(sf),
+              ) ||
+                (passesTrueFlag && /\binTransaction\b/i.test(helperBody.getText(sf))));
             scanBody(
               helperBody,
               isSqliteTx,

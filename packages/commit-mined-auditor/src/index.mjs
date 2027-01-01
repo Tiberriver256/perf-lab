@@ -5161,7 +5161,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         n.initializer &&
         ts.isCallExpression(n.initializer) &&
         ts.isPropertyAccessExpression(n.initializer.expression) &&
-        ALL_DOM_COLLECTION_METHODS.has(n.initializer.expression.name.text)
+        LIVE_COLLECTION_METHODS.has(n.initializer.expression.name.text)
       ) {
         const ownerFn = (() => {
           let cur = n?.parent;

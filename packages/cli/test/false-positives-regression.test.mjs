@@ -10049,3 +10049,67 @@ export function createDrizzleAdapter(db: { transaction: (cb: (tx: any) => any) =
     },
   );
 });
+
+test("Blind Wave 54 FPs: static querySelectorAll, inTransaction helper flag, void HEAD preflight", async () => {
+  await withTempRepo(
+    {
+      "src/w54.ts": `
+export function matchHydratedLinks(tags: Array<{ tag: string; href: string }>) {
+  const hydratedLinks = document.head.querySelectorAll("link");
+  const matched = new Set<Element>();
+  for (const tag of tags) {
+    for (const el of hydratedLinks) {
+      if (!matched.has(el) && el.getAttribute("href") === tag.href) {
+        matched.add(el);
+        break;
+      }
+    }
+  }
+  return matched;
+}
+
+export function createDrizzleWithFlag(db: { transaction: (cb: (tx: any) => any) => any }) {
+  const createCustomAdapter = (tx: any, inTransaction = false) => ({
+    runQuery() {
+      if (inTransaction) return tx;
+      return db.transaction((inner) => inner);
+    },
+  });
+  return {
+    transaction(cb: (a: any) => any) {
+      return db.transaction((tx: any) => cb(createCustomAdapter(tx, true)));
+    },
+  };
+}
+
+export async function loadTraceWithPermission(traceURL: string, fetchTrace: (u: string) => Promise<string | null>) {
+  let error = await fetchTrace(traceURL);
+  if (error?.includes("permission")) {
+    await fetch(traceURL, { method: "HEAD", headers: { "x-skip": "1" } });
+    error = await fetchTrace(traceURL);
+  }
+  return error;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["waterfalls", "lock-scope", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 54 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

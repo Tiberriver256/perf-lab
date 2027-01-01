@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { hasObjectArgStringProp } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -588,7 +589,17 @@ export function analyzeAsyncWaterfalls(options) {
           const hasVoidSetupExpr = eligible.some((info) => {
             if (!ts.isExpressionStatement(info.stmt)) return false;
             const stmtText = info.stmt.getText(sf);
+            const isVoidHeadPreflight = info.awaits.some((a) => {
+              const call = unwrapExpr(a.expression);
+              return (
+                ts.isCallExpression(call) &&
+                ts.isIdentifier(call.expression) &&
+                call.expression.text === "fetch" &&
+                hasObjectArgStringProp(call, "method", "HEAD")
+              );
+            });
             return (
+              isVoidHeadPreflight ||
               /\b(?:load|init|setup|register|configure|prepare|validate)\w*(?:(?:\?\.|\.)\w+)?(?:\?\.)?\s*\(/i.test(
                 stmtText,
               ) ||
