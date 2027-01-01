@@ -1735,9 +1735,19 @@ export async function runFullPerfLabScan(options) {
 
   const minSevRank = SEVERITY_RANK[options.minSeverity ?? "low"] ?? 0;
   const baselineSet = new Set(options.baselineFingerprints ?? []);
+  const isProxyOverheadDominated = (r) => {
+    const hotspots = Array.isArray(r.hotspots) ? r.hotspots : r.topHotspot ? [r.topHotspot] : [];
+    const internalPct = hotspots
+      .filter((h) => /symbolic-profiler\/src\/slice-bundler/i.test(String(h?.url ?? "")))
+      .reduce((sum, h) => sum + Number(h?.selfPct ?? 0), 0);
+    return internalPct >= 30;
+  };
   const actionableSymbolic = symResult.ranked.filter(
     (r) =>
-      (r.isSuperlinear && (r.globalR2 ?? 0) >= 0.85 && (r.predictedCpuMs ?? 0) >= 1) ||
+      (r.isSuperlinear &&
+        (r.globalR2 ?? 0) >= 0.94 &&
+        (r.predictedCpuMs ?? 0) >= 1 &&
+        !isProxyOverheadDominated(r)) ||
       (r.isSerialWaterfall && r.isAsync !== false),
   );
 

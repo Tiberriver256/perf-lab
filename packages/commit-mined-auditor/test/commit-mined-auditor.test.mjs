@@ -1354,8 +1354,8 @@ test("tldraw-mined rules (Rules 62-66): positive detections and zero false posit
 import React, { memo, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 // Rule 62: dangerously-set-inner-html-inline-object
-export function RichLabelBad({ html }: { html: string }) {
-  return <div dangerouslySetInnerHTML={{ __html: html }} />;
+export function RichLabelBad({ html, sanitize }: { html: string; sanitize: (s: string) => string }) {
+  return <div dangerouslySetInnerHTML={{ __html: sanitize(html) }} />;
 }
 
 // Rule 63: math-sqrt-in-distance-compare

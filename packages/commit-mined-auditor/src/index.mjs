@@ -1891,7 +1891,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
           curDom = curDom.parent;
         }
-        const isDetachedCloneCopy = /\bcloneNode\s*\(/.test(enclosingFnText);
+        const isDetachedCloneCopy =
+          /\bcloneNode\s*\(/.test(enclosingFnText) ||
+          (/\bcloneNode\s*\(/.test(sourceText) &&
+            /\b(?:copy|copies|clone|cloned|copied)\w*(?:\[[^\]]+\])?\.style\b/i.test(
+              loopBody.getText(sf),
+            ));
         if (layoutRead && domWrite && !isDetachedCloneCopy) {
           push(
             "dom-read-write-in-loop",
@@ -4997,15 +5002,21 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             );
             if (htmlProp && ts.isPropertyAssignment(htmlProp)) {
               const init = htmlProp.initializer;
-              const isStaticLiteral =
-                ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init);
-              if (!isStaticLiteral) {
+              // React DOM & Preact compare `prev.__html !== next.__html` by string value on host elements,
+              // so `{ __html: plainVar }` does NOT replace DOM nodes. Only flag when `__html` computes a
+              // non-trivial expression inline (e.g. `DOMPurify.sanitize(...)` / `marked(...)` / template) on every render.
+              const isPlainValueOrLiteral =
+                ts.isStringLiteral(init) ||
+                ts.isNoSubstitutionTemplateLiteral(init) ||
+                ts.isIdentifier(init) ||
+                ts.isPropertyAccessExpression(init);
+              if (!isPlainValueOrLiteral) {
                 push(
                   "dangerously-set-inner-html-inline-object",
                   "medium",
                   n,
-                  "Inline `dangerouslySetInnerHTML={{ __html: ... }}` allocates a fresh wrapper object on every render, causing React to re-apply/replace inner DOM nodes even when the HTML string did not change.",
-                  "Memoize the `{ __html }` object with `useMemo(() => ({ __html: ... }), [dep])` so React keeps the existing DOM nodes across unrelated re-renders.",
+                  "Inline `dangerouslySetInnerHTML={{ __html: ... }}` recomputes the HTML string expression and wrapper object on every render.",
+                  "Memoize the `{ __html }` object with `useMemo(() => ({ __html: ... }), [dep])` so the HTML computation and object identity stay stable across unrelated re-renders.",
                 );
               }
             }
@@ -17592,7 +17603,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // CLI or MCP server entrypoints (defer via dynamic `import()` to cut cold start).
   // -------------------------------------------------------------------------
   const isCliEntrypoint =
-    !/(?:^|\/)scripts\//i.test(relPath) &&
+    !/(?:^|\/)(?:scripts|tools|ecosystem-qa)\//i.test(relPath) &&
     (sourceText.startsWith("#!/") ||
       /\bStdioServerTransport\b/.test(sourceText) ||
       /(?:^|\/)(?:cli|bin)\.[cm]?[jt]s$/i.test(relPath));
@@ -24818,7 +24829,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags bare `await fetch(...)` (or `await fetch(...).catch(...)`) whose
   // Response body is completely discarded without `.body?.cancel()` or reading.
   // -------------------------------------------------------------------------
-  if (sourceText.includes("fetch(")) {
+  if (
+    sourceText.includes("fetch(") &&
+    !/\b(?:function\s+fetch\s*\(|(?:const|let|var)\s+fetch\s*=)/.test(sourceText)
+  ) {
     const scanUnconsumedFetch = (node) => {
       if (ts.isExpressionStatement(node) && ts.isAwaitExpression(node.expression)) {
         let expr = node.expression.expression;

@@ -2649,3 +2649,59 @@ export async function hashDir(files: string[], hash: { update(x: string): void }
     },
   );
 });
+
+test("Blind Batch 10 Pass 5 FPs (Storybook, Remotion)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "batch10-p5-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/Html.tsx": `
+export const Html = ({ content }: { content: string }) => (
+  <div dangerouslySetInnerHTML={{ __html: content }} />
+);
+`,
+      "src/tools/shot.mjs": `#!/usr/bin/env node
+import { chromium } from "playwright";
+const browser = await chromium.launch();
+await browser.close();
+`,
+      "src/degit.ts": `
+export async function fetch(_url: string, _dest: string): Promise<void> {}
+export async function download(url: string, file: string) {
+  await fetch(url, file);
+}
+`,
+      "src/svg-clip-mask.ts": `
+function copyChildStyles(original: SVGElement, child: SVGElement) {
+  const copies = [child, ...child.querySelectorAll<SVGElement>("tspan")];
+  const originals = [original, ...original.querySelectorAll<SVGElement>("tspan")];
+  for (let index = 0; index < originals.length; index++) {
+    const computed = getComputedStyle(originals[index]);
+    for (const prop of ["fill", "stroke"]) {
+      copies[index].style.setProperty(prop, computed.getPropertyValue(prop), "important");
+    }
+  }
+}
+export function cloneMask(resource: SVGElement) {
+  const clip = resource.cloneNode(true) as SVGElement;
+  copyChildStyles(resource, clip);
+  return clip;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 10 Pass 5 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
