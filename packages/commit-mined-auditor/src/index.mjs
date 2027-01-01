@@ -803,13 +803,53 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           !isBoundedSmallArrayExpr(arg.expression, smallConstArrays) &&
           !isSmallArrayReturningCall(arg.expression)
         ) {
-          push(
-            "spread-push-in-loop",
-            "medium",
-            node,
-            `\`${node.expression.getText(sf)}(...${arg.expression.getText(sf)})\` inside a loop risks V8 call-stack overflow (>65k items) and copies all elements onto the JS argument stack.`,
-            `Append with a \`for (const item of ${arg.expression.getText(sf)}) target.push(item);\` loop instead of argument spreading.`,
-          );
+          // Skip terminal-exit pushes (`arr.push(...x); break;` / `return;`) and loops over tiny literal arrays (`['front', 'back'] as const`)
+          let isTerminalExitOrTinyLoop = false;
+          let stCur = node;
+          while (stCur && !ts.isStatement(stCur)) stCur = stCur.parent;
+          if (stCur && stCur.parent && ts.isBlock(stCur.parent)) {
+            const stmts = stCur.parent.statements;
+            const sIdx = stmts.indexOf(stCur);
+            if (sIdx >= 0 && sIdx + 1 < stmts.length) {
+              const nxt = stmts[sIdx + 1];
+              if (
+                ts.isBreakStatement(nxt) ||
+                ts.isReturnStatement(nxt) ||
+                ts.isThrowStatement(nxt)
+              ) {
+                isTerminalExitOrTinyLoop = true;
+              }
+            }
+          }
+          if (!isTerminalExitOrTinyLoop) {
+            let lp = node.parent;
+            while (lp && !ts.isFunctionLike(lp)) {
+              if (ts.isForOfStatement(lp)) {
+                let iter = lp.expression;
+                while (
+                  ts.isParenthesizedExpression(iter) ||
+                  ts.isAsExpression(iter) ||
+                  ts.isSatisfiesExpression(iter)
+                ) {
+                  iter = iter.expression;
+                }
+                if (ts.isArrayLiteralExpression(iter) && iter.elements.length <= 4) {
+                  isTerminalExitOrTinyLoop = true;
+                }
+                break;
+              }
+              lp = lp.parent;
+            }
+          }
+          if (!isTerminalExitOrTinyLoop) {
+            push(
+              "spread-push-in-loop",
+              "medium",
+              node,
+              `\`${node.expression.getText(sf)}(...${arg.expression.getText(sf)})\` inside a loop risks V8 call-stack overflow (>65k items) and copies all elements onto the JS argument stack.`,
+              `Append with a \`for (const item of ${arg.expression.getText(sf)}) target.push(item);\` loop instead of argument spreading.`,
+            );
+          }
         }
       }
     }

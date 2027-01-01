@@ -941,6 +941,20 @@ function checkInvariantCallExpr(
 }
 
 function inspectLoop(loopNode, pureSameFileFns, sf, relFile, findings, reportedNodes) {
+  // Skip `for..of` loops over tiny constant array literals (<= 4 elements)
+  if (ts.isForOfStatement(loopNode)) {
+    let iter = loopNode.expression;
+    while (
+      ts.isParenthesizedExpression(iter) ||
+      ts.isAsExpression(iter) ||
+      ts.isSatisfiesExpression(iter)
+    ) {
+      iter = iter.expression;
+    }
+    if (ts.isArrayLiteralExpression(iter) && iter.elements.length <= 4) {
+      return;
+    }
+  }
   const baseVariantVars = collectLoopVariantVars(loopNode, {
     includeLocals: true,
     includeMutatingMethods: true,

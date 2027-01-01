@@ -2959,3 +2959,74 @@ export function ZodSwitch({ typeName }: { typeName: string }) {
     },
   );
 });
+
+test("Blind Wave 13 FPs (React, Svelte, Remotion)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave13-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/react-w13.ts": `
+function hasFlowSuppression(items: { code: string }[], suppressions: string[]) {
+  for (const item of items) {
+    if (suppressions.includes(item.code)) return true;
+  }
+  return false;
+}
+export function checkReact(items: { code: string }[]) {
+  return hasFlowSuppression(items, ["react-rule-hook", "react-rule-unsafe-ref"]);
+}
+export async function flushLog(actualLog: string[], getMore: () => string[]) {
+  let done = false;
+  do {
+    if (!done) {
+      done = true;
+    } else {
+      actualLog.push(...getMore());
+      break;
+    }
+  } while (true);
+}
+`,
+      "src/remotion-w13.tsx": `
+import { ZodDiscriminatedUnionEditor } from "./ZodDiscriminatedUnionEditor";
+import { ZodObjectEditor } from "./ZodObjectEditor";
+export function SchemaEditor({ typeName }: { typeName: string }) {
+  return typeName === "discriminatedUnion" ? (
+    <ZodDiscriminatedUnionEditor />
+  ) : (
+    <ZodObjectEditor />
+  );
+}
+export function buildFaces(makeFaces: (side: string) => number[]) {
+  const faces: number[] = [];
+  for (const side of ["front", "back"] as const) {
+    faces.push(...makeFaces(side));
+  }
+  return faces;
+}
+export function renderBanners(run: (args: string[]) => void) {
+  for (const args of [
+    ["render", "A"],
+    ["still", "B"],
+  ]) {
+    run([...args, JSON.stringify({ source: "banner.mp4" })]);
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: ["quadratic-scans", "ui-mount-motion", "loop-hoist", "commit-mined"],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 13 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

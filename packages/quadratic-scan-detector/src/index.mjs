@@ -552,6 +552,42 @@ function analyzeFile(relFile, sf, findings) {
                   ) {
                     isStringUnionOrAsyncThenParam = true;
                   }
+                  // Skip non-exported same-file helper params whose call sites in this file all pass a small array literal (<= 8 items)
+                  if (
+                    !isStringUnionOrAsyncThenParam &&
+                    ts.isFunctionDeclaration(curFn) &&
+                    curFn.name &&
+                    !curFn.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+                  ) {
+                    const helperName = curFn.name.text;
+                    const paramIdx = curFn.parameters.indexOf(param);
+                    const callMatches = [];
+                    const findCalls = (x) => {
+                      if (
+                        ts.isCallExpression(x) &&
+                        ts.isIdentifier(x.expression) &&
+                        x.expression.text === helperName
+                      ) {
+                        callMatches.push(x);
+                      }
+                      ts.forEachChild(x, findCalls);
+                    };
+                    findCalls(sf);
+                    if (
+                      callMatches.length > 0 &&
+                      callMatches.every((c) => {
+                        const a = c.arguments[paramIdx];
+                        if (!a) return false;
+                        const u = unwrapExpr(a);
+                        return (
+                          (ts.isArrayLiteralExpression(u) && u.elements.length <= 8) ||
+                          (ts.isIdentifier(u) && smallConstArrays.has(u.text))
+                        );
+                      })
+                    ) {
+                      isStringUnionOrAsyncThenParam = true;
+                    }
+                  }
                   break;
                 }
               }

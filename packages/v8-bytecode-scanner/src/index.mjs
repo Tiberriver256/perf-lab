@@ -533,8 +533,14 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
 
     // Rule: bytecode-loop-closure-alloc (CreateClosure + CreateBlockContext in same loop)
     // Ignore closures whose CFG paths all exit the loop (Return/Throw/break) without reaching JumpLoop,
-    // one-time `#init` prototype-method setup loops, and `queueMicrotask(() => ...)` error-rethrow loops.
-    if (hasBlockContext && closureIndices.length > 0 && fn.name !== "#init") {
+    // one-time `#init` / prototype-method installation loops, and `queueMicrotask(() => ...)` error-rethrow loops.
+    const isPrototypeSetupFn =
+      /#init\b/.test(fn.name) ||
+      (instructions.some((inst) => /"prototype"/.test(inst.operands)) &&
+        instructions
+          .slice(loop.startIdx, loop.endIdx + 1)
+          .some((inst) => /SetKeyedProperty|DefineKeyedOwnProperty/.test(inst.mnemonic)));
+    if (hasBlockContext && closureIndices.length > 0 && !isPrototypeSetupFn) {
       for (const idx of closureIndices) {
         if (!canReachLoopBackEdge(idx)) continue;
         let isQueueMicrotask = false;

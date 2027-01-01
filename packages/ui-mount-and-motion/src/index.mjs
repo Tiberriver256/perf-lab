@@ -185,14 +185,16 @@ function isBooleanGatedJsx(jsxNode) {
       ts.isConditionalExpression(parent) &&
       (parent.whenTrue === cur || parent.whenFalse === cur)
     ) {
-      // Skip the default (`whenFalse`) branch of an equality discriminant ternary
+      // Skip equality-discriminant ternaries comparing against a string literal
       // (e.g. `typeName === 'discriminatedUnion' ? <SpecialEditor /> : <DefaultEditor />`),
-      // where the fallback branch renders immediately for standard inputs.
+      // which select between union branches rather than gating a modal behind a boolean open flag.
       if (
-        parent.whenFalse === cur &&
         ts.isBinaryExpression(parent.condition) &&
         (parent.condition.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-          parent.condition.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken)
+          parent.condition.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) &&
+        (ts.isStringLiteral(parent.condition.right) ||
+          ts.isStringLiteral(parent.condition.left) ||
+          parent.whenFalse === cur)
       ) {
         cur = parent;
         continue;
