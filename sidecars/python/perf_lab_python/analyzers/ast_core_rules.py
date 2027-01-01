@@ -313,12 +313,27 @@ def check_core_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
     # Rule 2: re.compile / re.match / re.search / re.sub / re.findall inside a loop
     if v.loop_depth > 0 and isinstance(recv, ast.Name) and recv.id == "re" and attr in _RE_METHODS and v.has_import("re"):
         if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+            max_iters = v.max_loop_iterations
+            if max_iters == 0:
+                return
+            if max_iters is not None and max_iters <= 4:
+                severity = "low"
+                score = 52
+                msg = f"`re.{attr}(...)` with a constant pattern inside a fixed {max_iters}-iteration loop repeats regex cache lookup on each iteration (CPython caches compiled patterns in `re._cache`)."
+            elif max_iters is not None and max_iters <= 16:
+                severity = "medium"
+                score = 68
+                msg = f"`re.{attr}(...)` with a constant pattern inside a fixed {max_iters}-iteration loop repeats regex cache lookup on every iteration."
+            else:
+                severity = "high"
+                score = 84 if attr == "compile" else 80
+                msg = f"`re.{attr}(...)` with a constant pattern inside a loop repeats regex cache lookup/compilation on every iteration."
             v.add(
                 rule="py-regex-compile-in-loop",
-                severity="critical" if attr == "compile" else "high",
-                score=92 if attr == "compile" else 80,
+                severity=severity,
+                score=score,
                 node=node,
-                message=f"`re.{attr}(...)` with a constant pattern inside a loop repeats regex cache lookup/compilation on every iteration.",
+                message=msg,
                 fix="Hoist `PATTERN = re.compile(...)` to module scope and call `PATTERN.{method}(...)` inside the loop.".format(
                     method="match" if attr == "compile" else attr
                 ),

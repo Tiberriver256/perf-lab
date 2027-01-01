@@ -397,8 +397,81 @@ function normalizeSeverity(sev, score) {
   return "low";
 }
 
+function sanitizeLine(line) {
+  return typeof line === "number" && Number.isInteger(line) && line > 0 ? line : null;
+}
+
+function normalizePyFn(fn) {
+  return String(fn || "<module>").replace(/^<module>\./, "");
+}
+
+function pythonOverlapBucket(rule) {
+  if (rule === "py-string-concat-in-loop" || rule === "pybc-string-concat-in-loop")
+    return "py-string-concat-in-loop";
+  if (
+    rule === "py-regex-compile-in-loop" ||
+    rule === "py-regex-compile-dynamic-in-loop" ||
+    rule === "py-re-call-in-comprehension" ||
+    rule === "py-re-fstring-in-loop" ||
+    rule === "pybc-regex-compile-in-loop"
+  )
+    return "py-regex-in-loop";
+  if (rule === "py-eval-in-loop" || rule === "pybc-eval-or-exec-in-loop") return "py-eval-in-loop";
+  if (rule === "py-nested-def-in-loop" || rule === "pybc-closure-or-func-alloc-in-loop")
+    return "py-closure-in-loop";
+  if (rule === "py-global-import-in-loop" || rule === "pybc-import-in-loop")
+    return "py-import-in-loop";
+  if (rule === "py-deepcopy-in-loop" || rule === "pybc-deepcopy-in-loop")
+    return "py-deepcopy-in-loop";
+  if (
+    rule === "py-list-insert-zero-in-loop" ||
+    rule === "py-list-pop-zero-in-loop" ||
+    rule === "pybc-list-insert-zero-in-loop"
+  )
+    return "py-list-head-shift-in-loop";
+  if (rule === "py-pandas-iterrows-in-code" || rule === "pybc-pandas-iterrows-in-code")
+    return "py-pandas-iterrows";
+  if (
+    rule === "py-sync-sleep-in-async" ||
+    rule === "py-blocking-http-in-async" ||
+    rule === "py-blocking-subprocess-in-async" ||
+    rule === "pybc-blocking-call-in-coroutine"
+  )
+    return "py-blocking-in-async";
+  if (
+    rule === "py-list-remove-in-loop" ||
+    rule === "py-list-index-in-loop" ||
+    rule === "pybc-list-remove-or-index-in-loop"
+  )
+    return "py-list-remove-index-in-loop";
+  if (rule === "py-dict-setdefault-alloc-in-loop" || rule === "pybc-dict-setdefault-alloc-in-loop")
+    return "py-dict-setdefault-alloc-in-loop";
+  if (rule === "py-datetime-strptime-in-loop" || rule === "pybc-strptime-in-loop")
+    return "py-strptime-in-loop";
+  if (rule === "py-numpy-append-or-concat-in-loop" || rule === "pybc-numpy-append-in-loop")
+    return "py-numpy-append-in-loop";
+  if (rule === "py-torch-cuda-sync-in-loop" || rule === "pybc-torch-cuda-sync-in-loop")
+    return "py-torch-cuda-sync-in-loop";
+  if (rule === "py-struct-pack-unpack-in-loop" || rule === "pybc-struct-pack-unpack-in-loop")
+    return "py-struct-in-loop";
+  if (rule === "py-list-sort-in-loop" || rule === "pybc-list-sort-in-loop")
+    return "py-list-sort-in-loop";
+  if (
+    rule === "py-set-union-in-loop" ||
+    rule === "py-dict-merge-copy-in-loop" ||
+    rule === "pybc-set-or-dict-copy-in-loop"
+  )
+    return "py-set-dict-copy-in-loop";
+  if (rule === "py-bytes-concat-in-loop" || rule === "pybc-bytes-concat-in-loop")
+    return "py-bytes-concat-in-loop";
+  if (rule === "py-star-unpack-concat-in-loop" || rule === "pybc-star-unpack-in-loop")
+    return "py-star-unpack-in-loop";
+  return null;
+}
+
 function fingerprint(f) {
-  return `${f.tool}:${f.rule}:${f.file}:${f.line}`;
+  const loc = f.line != null ? f.line : f.fn || "unmapped";
+  return `${f.tool}:${f.rule}:${f.file}:${loc}`;
 }
 
 // ANALYZER_REGISTRY is defined in ./registry.mjs (re-exported above) so cli.mjs can
@@ -999,7 +1072,7 @@ function runPerfLabScanImpl(options) {
           severity: normalizeSeverity(f.severity, f.score),
           score: Math.min(98, f.score ?? 75),
           file: f.file,
-          line: f.line ?? 1,
+          line: sanitizeLine(f.line),
           fn: f.fn ?? "<module>",
           message: f.message,
           fix: f.fix,
@@ -1212,16 +1285,37 @@ function runPerfLabScanImpl(options) {
   const findings = [];
   let baselinedCount = 0;
 
-  // Sort rawFindings descending by severity/score (preferring specific AST rules over generic v8-bytecode on ties)
+  // Pre-index python-ast findings so overlapping python-bytecode findings (including unmapped
+  // line === null findings in the same function) always yield to the AST finding and its location.
+  const pyAstByLineBucket = new Set();
+  const pyAstByFnBucket = new Set();
+  for (const f of rawFindings) {
+    if (f.tool !== "python-ast") continue;
+    const bucket = pythonOverlapBucket(f.rule);
+    if (!bucket) continue;
+    if (f.line != null) pyAstByLineBucket.add(`${f.file}:${f.line}:${bucket}`);
+    if (f.fn) pyAstByFnBucket.add(`${f.file}:${normalizePyFn(f.fn)}:${bucket}`);
+  }
+
+  // Sort rawFindings descending by severity/score (preferring specific AST rules over bytecode on ties)
   const sortedRaw = rawFindings.toSorted(
     (a, b) =>
       SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] ||
       b.score - a.score ||
-      (a.tool === "v8-bytecode" ? 1 : 0) - (b.tool === "v8-bytecode" ? 1 : 0),
+      (a.tool === "v8-bytecode" || a.tool === "python-bytecode" ? 1 : 0) -
+        (b.tool === "v8-bytecode" || b.tool === "python-bytecode" ? 1 : 0),
   );
 
   // Map overlapping cross-tool rules on the exact same file:line to one canonical bucket
   const canonicalOverlapKey = (f) => {
+    if (f.tool === "python-ast" || f.tool === "python-bytecode") {
+      const pyBucket = pythonOverlapBucket(f.rule);
+      if (pyBucket) {
+        return f.line != null
+          ? `${f.file}:${f.line}:${pyBucket}`
+          : `${f.file}:fn:${f.fn || "<module>"}:${pyBucket}`;
+      }
+    }
     if (f.tool === "dotnet-il" || f.tool === "dotnet-roslyn") {
       if (f.rule === "il-linq-in-loop" || /^cs-linq-.*-in-loop$/.test(f.rule)) {
         return `${f.file}:${f.line}:dotnet-linq-in-loop`;
@@ -1289,15 +1383,27 @@ function runPerfLabScanImpl(options) {
     if (testsOnly && !fileIsTest) continue;
     if (!includeTests && !testsOnly && fileIsTest) continue;
     if (SEVERITY_RANK[f.severity] < minSevRank) continue;
+    if (f.tool === "python-bytecode") {
+      const pyBucket = pythonOverlapBucket(f.rule);
+      if (
+        pyBucket &&
+        ((f.line != null && pyAstByLineBucket.has(`${f.file}:${f.line}:${pyBucket}`)) ||
+          (f.line == null &&
+            f.fn &&
+            pyAstByFnBucket.has(`${f.file}:${normalizePyFn(f.fn)}:${pyBucket}`)))
+      ) {
+        continue;
+      }
+    }
     const fp = fingerprint(f);
-    const dedupKey = `${f.file}:${f.line}:${f.rule}`;
+    const dedupKey = `${f.file}:${f.line ?? (f.fn || "unmapped")}:${f.rule}`;
     const overlapKey = canonicalOverlapKey(f);
     const lineKey = `${f.file}:${f.line}`;
 
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
 
-    const isLineSpecific = f.line > 0 && !f.tool.startsWith("cargo-");
+    const isLineSpecific = typeof f.line === "number" && f.line > 0 && !f.tool.startsWith("cargo-");
     const existingOnLine = isLineSpecific ? byFileLine.get(lineKey) : undefined;
     if (overlapKey && seenOverlap.has(overlapKey)) {
       if (existingOnLine) {
@@ -1314,7 +1420,7 @@ function runPerfLabScanImpl(options) {
       const tag = `${f.tool}/${f.rule}`;
       if (!existingOnLine.relatedRules) existingOnLine.relatedRules = [];
       if (!existingOnLine.relatedRules.includes(tag)) existingOnLine.relatedRules.push(tag);
-      if (f.tool !== "v8-bytecode") {
+      if (f.tool !== "v8-bytecode" && f.tool !== "python-bytecode") {
         if (!existingOnLine.relatedFindings) existingOnLine.relatedFindings = [];
         existingOnLine.relatedFindings.push({
           tool: f.tool,
@@ -1750,10 +1856,14 @@ export function formatSarif(report) {
             {
               physicalLocation: {
                 artifactLocation: { uri: f.file },
-                region: {
-                  startLine: Math.max(1, f.line || 1),
-                  ...(f.codeLine ? { snippet: { text: f.codeLine } } : {}),
-                },
+                ...(f.line != null
+                  ? {
+                      region: {
+                        startLine: Math.max(1, f.line),
+                        ...(f.codeLine ? { snippet: { text: f.codeLine } } : {}),
+                      },
+                    }
+                  : {}),
               },
             },
           ],
@@ -1880,8 +1990,9 @@ export function formatMarkdown(report, limit = 30) {
       f.relatedRules?.length > 0
         ? `<br>*Also matched on line:* ${f.relatedRules.map((r) => `\`${r}\``).join(", ")}`
         : "";
+    const loc = f.line != null ? `${f.file}:${f.line}` : f.file;
     lines.push(
-      `| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${f.file}:${f.line}\` | ${msg}${code}${also}<br>*Fix:* ${fix} |`,
+      `| ${i + 1} | **${f.severity.toUpperCase()}** | \`${f.tool}\` | \`${loc}\` | ${msg}${code}${also}<br>*Fix:* ${fix} |`,
     );
   }
   return lines.join("\n") + "\n";
@@ -1964,8 +2075,9 @@ export function formatText(report, limit = 25) {
   for (const [i, f] of report.findings.slice(0, limit).entries()) {
     const fnSuffix = f.fn ? ` (${f.fn})` : "";
     const alsoSuffix = f.relatedRules?.length > 0 ? ` (+ ${f.relatedRules.join(", ")})` : "";
+    const loc = f.line != null ? `${f.file}:${f.line}` : f.file;
     lines.push(
-      `[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${f.file}:${f.line}${fnSuffix}${alsoSuffix}`,
+      `[${i + 1}] [${f.severity.toUpperCase()}] [${f.tool}/${f.rule}] ${loc}${fnSuffix}${alsoSuffix}`,
     );
     lines.push(`    Issue: ${f.message}`);
     if (f.codeLine) lines.push(`    Code:  ${f.codeLine}`);

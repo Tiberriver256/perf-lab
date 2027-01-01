@@ -16,17 +16,33 @@ from .symbolic_profiler import profile_files
 
 
 def _dedupe_findings(findings: list[Finding]) -> list[Finding]:
-    """Deduplicates overlapping AST + bytecode findings on the same file:line bucket."""
-    seen: set[tuple[str, int, str]] = set()
+    """Deduplicates overlapping AST + bytecode findings on the same file:line (or unmapped file:fn) bucket."""
+    seen_line: set[tuple[str, int | None, str]] = set()
+    seen_ast_fn: set[tuple[str, str, str]] = set()
     out: list[Finding] = []
-    # Prefer AST findings (richer context) before bytecode findings on identical bucket
-    ordered = sorted(findings, key=lambda f: (0 if f.tool == AST_TOOL else 1, -f.score, f.file, f.line, f.rule))
+    # Prefer AST findings (richer context and exact source lines) before bytecode findings on identical bucket
+    ordered = sorted(
+        findings,
+        key=lambda f: (
+            0 if f.tool == AST_TOOL else 1,
+            -f.score,
+            f.file,
+            f.line if isinstance(f.line, int) and not isinstance(f.line, bool) else 0,
+            f.rule,
+        ),
+    )
     for f in ordered:
         bucket = _canonical_bucket(f.rule)
-        key = (f.file, f.line, bucket)
-        if key in seen:
+        norm_line = f.line if isinstance(f.line, int) and not isinstance(f.line, bool) and f.line > 0 else None
+        norm_fn = f.fn.removeprefix("<module>.") if f.fn else "<module>"
+        key = (f.file, norm_line, bucket)
+        if key in seen_line:
             continue
-        seen.add(key)
+        if f.tool != AST_TOOL and norm_line is None and (f.file, norm_fn, bucket) in seen_ast_fn:
+            continue
+        seen_line.add(key)
+        if f.tool == AST_TOOL:
+            seen_ast_fn.add((f.file, norm_fn, bucket))
         out.append(f)
     return out
 

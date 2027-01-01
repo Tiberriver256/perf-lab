@@ -184,14 +184,34 @@ def check_data_science_call(v: UnifiedPerfAstVisitor, node: ast.Call) -> None:
     # Rule 26: np.append or self-accumulating np.concatenate/vstack/hstack inside a loop
     if v.loop_depth > 0 and v.has_import("numpy"):
         if isinstance(recv, ast.Name) and recv.id in {"np", "numpy"} and attr in _NP_CONCAT_FUNCS:
-            if attr == "append" or v.is_self_accumulating_call(node):
+            if v.is_self_accumulating_call(node):
                 v.add(
                     rule="py-numpy-append-or-concat-in-loop",
                     severity="critical",
                     score=94,
                     node=node,
-                    message=f"`{recv.id}.{attr}(...)` inside a loop allocates a fresh contiguous C array and copies all elements on every iteration (O(N^2)).",
+                    message=f"`{recv.id}.{attr}(...)` re-accumulates into a loop-carried array on every iteration, reallocating and copying all accumulated elements (O(N^2)).",
                     fix="Collect arrays/elements in a Python `list` and call `np.concatenate(...)` once after the loop, or preallocate with `np.empty(...)`.",
+                )
+                return
+            if v.is_subscript_assign_target():
+                v.add(
+                    rule="py-numpy-append-or-concat-in-loop",
+                    severity="low",
+                    score=54,
+                    node=node,
+                    message=f"`{recv.id}.{attr}(...)` inside a loop allocates a temporary array on every iteration before copying into a slice (linear per-iteration allocation, not O(N^2)).",
+                    fix="Mutate the slice in-place or reuse a preallocated scratch buffer outside the loop to avoid per-iteration temporary allocations.",
+                )
+                return
+            if attr == "append":
+                v.add(
+                    rule="py-numpy-append-or-concat-in-loop",
+                    severity="low",
+                    score=54,
+                    node=node,
+                    message=f"`{recv.id}.append(...)` inside a loop allocates and copies a fresh temporary array on every iteration.",
+                    fix="Preallocate the output array or collect elements in a Python `list` before converting to NumPy.",
                 )
                 return
 

@@ -903,6 +903,91 @@ def walk_same_root(names, root):
         self.assertEqual(by_rule["py-falsy-mutable-default-or"].severity, "medium")
         self.assertIn("py-filesystem-walk-in-loop", by_rule)
 
+    def test_numpy_loop_carried_vs_independent_slice_and_fixed_regex_loop(self) -> None:
+        repro = """
+import numpy as np
+import re
+
+def pairs(blocks):
+    for block in blocks:
+        block[:] = np.column_stack((block[:, 1], block[:, 0]))
+
+def rebind_loop_var_and_local(blocks):
+    for block in blocks:
+        block = np.column_stack((block[:, 1], block[:, 0]))
+        tmp = block[:, 0]
+        tmp = np.column_stack((tmp, block[:, 1]))
+    return blocks
+
+def count_hits(text):
+    count = 0
+    for i in range(2):
+        count += bool(re.compile(r"^a+$").search(text[i]))
+    return count
+
+def unbounded_and_nested_regex(items, text):
+    c = 0
+    for x in items:
+        c += bool(re.compile(r"^a+$").search(x))
+        for i in range(2):
+            c += bool(re.compile(r"^b+$").search(text[i]))
+    return c
+
+def true_loop_carried(blocks):
+    acc = np.zeros((0, 2))
+    for block in blocks:
+        acc = np.vstack((acc, block))
+    for i, block in enumerate(blocks):
+        if i == 0:
+            cond_acc = block
+        else:
+            cond_acc = np.vstack((cond_acc, block))
+    return acc, cond_acc
+
+class Accumulator:
+    def run(self, blocks):
+        for block in blocks:
+            self.acc = np.concatenate((self.acc, block))
+"""
+        findings = analyze_source(repro, "repro_075.py")
+
+        # 1. Independent slice overwrite gets low temporary-allocation hint, not critical O(N^2)
+        pairs_findings = [f for f in findings if f.fn == "pairs"]
+        self.assertEqual(len(pairs_findings), 1)
+        self.assertEqual(pairs_findings[0].rule, "py-numpy-append-or-concat-in-loop")
+        self.assertEqual(pairs_findings[0].severity, "low")
+        self.assertNotIn("reallocating and copying all accumulated elements", pairs_findings[0].message)
+
+        # 2. Rebinding loop target variable or loop-local variable is not O(N^2)
+        rebind_findings = [f for f in findings if f.fn == "rebind_loop_var_and_local"]
+        self.assertEqual(rebind_findings, [])
+
+        # 3. Fixed 2-iteration loop lowers regex severity to low while retaining hint
+        hits_findings = [f for f in findings if f.fn == "count_hits"]
+        self.assertEqual(len(hits_findings), 1)
+        self.assertEqual(hits_findings[0].rule, "py-regex-compile-in-loop")
+        self.assertEqual(hits_findings[0].severity, "low")
+
+        # 4. Unbounded loop and fixed loop nested inside unbounded loop stay high
+        unbounded_findings = [f for f in findings if f.fn == "unbounded_and_nested_regex"]
+        self.assertEqual(len(unbounded_findings), 2)
+        for f in unbounded_findings:
+            self.assertEqual(f.rule, "py-regex-compile-in-loop")
+            self.assertEqual(f.severity, "high")
+
+        # 5. True loop-carried NumPy growth (outer var, conditional first-iter, self.attr) stays critical O(N^2)
+        carried_findings = [f for f in findings if f.fn == "true_loop_carried"]
+        self.assertEqual(len(carried_findings), 2)
+        for f in carried_findings:
+            self.assertEqual(f.rule, "py-numpy-append-or-concat-in-loop")
+            self.assertEqual(f.severity, "critical")
+            self.assertIn("O(N^2)", f.message)
+
+        attr_findings = [f for f in findings if f.fn == "Accumulator.run"]
+        self.assertEqual(len(attr_findings), 1)
+        self.assertEqual(attr_findings[0].rule, "py-numpy-append-or-concat-in-loop")
+        self.assertEqual(attr_findings[0].severity, "critical")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ class Finding:
     severity: str
     score: int
     file: str
-    line: int
+    line: int | None
     fn: str
     message: str
     fix: str

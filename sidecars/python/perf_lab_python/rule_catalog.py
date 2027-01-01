@@ -11,7 +11,7 @@ SYMBOLIC_TOOL = "python-symbolic"
 ALL_RULES: tuple[RuleDescriptor, ...] = (
     # Core Python AST rules (14)
     RuleDescriptor("py-string-concat-in-loop", AST_TOOL, "strings", "high", "String += concatenation across loop iterations causes O(N^2) copies; use ''.join()"),
-    RuleDescriptor("py-regex-compile-in-loop", AST_TOOL, "regex", "critical", "Calling re.compile/match/search/sub with a constant pattern inside a loop instead of hoisting"),
+    RuleDescriptor("py-regex-compile-in-loop", AST_TOOL, "regex", "high", "Calling re.compile/match/search/sub with a constant pattern inside a loop instead of hoisting"),
     RuleDescriptor("py-list-insert-zero-in-loop", AST_TOOL, "collections", "critical", "list.insert(0, x) inside a loop shifts all elements per iteration (O(N^2)); use collections.deque"),
     RuleDescriptor("py-list-pop-zero-in-loop", AST_TOOL, "collections", "critical", "list.pop(0) inside a loop shifts all remaining elements per iteration (O(N^2)); use deque.popleft()"),
     RuleDescriptor("py-list-membership-in-loop", AST_TOOL, "collections", "high", "Linear 'x in list_var' membership scan inside a loop causes O(N*M); convert to a set before the loop"),

@@ -143,8 +143,69 @@ class ScopeContext:
     np_vars: set[str] = field(default_factory=set)
     tensor_vars: set[str] = field(default_factory=set)
     var_decl_loop_depth: dict[str, int] = field(default_factory=dict)
+    uncond_var_decl_loop_depth: dict[str, int] = field(default_factory=dict)
     reported_str_concat_vars: set[str] = field(default_factory=set)
     reported_bytes_concat_vars: set[str] = field(default_factory=set)
+
+
+def _constant_int(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) is int
+    ):
+        return -node.operand.value
+    return None
+
+
+def _constant_for_trip_count(iter_node: ast.AST) -> int | None:
+    """Returns exact iteration count for constant-bounded `for` iterables, or None if unbounded."""
+    if (
+        isinstance(iter_node, ast.Call)
+        and isinstance(iter_node.func, ast.Name)
+        and iter_node.func.id == "range"
+        and not iter_node.keywords
+        and 1 <= len(iter_node.args) <= 3
+    ):
+        vals = [_constant_int(arg) for arg in iter_node.args]
+        if all(v is not None for v in vals):
+            if len(vals) == 3 and vals[2] == 0:
+                return None
+            return len(range(*vals))  # type: ignore[arg-type]
+        return None
+    if isinstance(iter_node, (ast.Tuple, ast.List, ast.Set)):
+        if any(isinstance(elt, ast.Starred) for elt in iter_node.elts):
+            return None
+        return len(iter_node.elts)
+    if isinstance(iter_node, ast.Constant) and isinstance(iter_node.value, str):
+        return len(iter_node.value)
+    return None
+
+
+def _dotted_target(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name) and parts:
+        parts.append(cur.id)
+        parts.reverse()
+        return ".".join(parts)
+    return None
+
+
+def _iter_target_names(target: ast.AST) -> list[str]:
+    names: list[str] = []
+    for sub in ast.walk(target):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+            names.append(sub.id)
+    return names
 
 
 class UnifiedPerfAstVisitor(ast.NodeVisitor):
@@ -161,22 +222,46 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         self.loop_depth: int = 0
         self.async_fn_depth: int = 0
         self.cold_depth: int = 0
+        self._branch_depth: int = 0
+        self._loop_trip_bounds: list[int | None] = []
         self.active_loop_vars: set[str] = set()
         self.active_range_loop_vars: set[str] = set()
         self._assign_target_stack: list[set[str]] = []
+        self._assign_subscript_target_stack: list[bool] = []
+
+    @property
+    def max_loop_iterations(self) -> int | None:
+        """Product of enclosing constant loop trip counts, or None if any enclosing loop is unbounded."""
+        if not self._loop_trip_bounds:
+            return 0
+        total = 1
+        for bound in self._loop_trip_bounds:
+            if bound is None:
+                return None
+            total *= bound
+        return total
 
     def is_self_accumulating_call(self, call_node: ast.Call) -> bool:
-        """True when an enclosing Assign target variable also appears inside `call_node` arguments (e.g., `out = pd.concat([out, chunk])`)."""
+        """True when an enclosing loop-carried Assign target (Name or Attribute, not a slice/loop var) also appears in `call_node` arguments."""
         if not self._assign_target_stack:
             return False
         targets = self._assign_target_stack[-1]
         if not targets:
             return False
-        for arg in call_node.args:
+        arg_nodes = list(call_node.args) + [kw.value for kw in call_node.keywords]
+        for arg in arg_nodes:
             for sub in ast.walk(arg):
                 if isinstance(sub, ast.Name) and sub.id in targets:
                     return True
+                if isinstance(sub, ast.Attribute):
+                    dotted = _dotted_target(sub)
+                    if dotted and dotted in targets:
+                        return True
         return False
+
+    def is_subscript_assign_target(self) -> bool:
+        """True when the enclosing Assign writes into a subscript/slice target (e.g. `block[:] = ...`)."""
+        return bool(self._assign_subscript_target_stack and self._assign_subscript_target_stack[-1])
 
     @property
     def current_scope(self) -> ScopeContext:
@@ -428,9 +513,15 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.class_stack.append(node.name)
         saved_loop = self.loop_depth
+        saved_bounds = self._loop_trip_bounds
+        saved_branch = self._branch_depth
         self.loop_depth = 0
+        self._loop_trip_bounds = []
+        self._branch_depth = 0
         self.generic_visit(node)
         self.loop_depth = saved_loop
+        self._loop_trip_bounds = saved_bounds
+        self._branch_depth = saved_branch
         self.class_stack.pop()
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef, is_async: bool) -> None:
@@ -438,11 +529,16 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
         for arg in all_args:
             scope.var_decl_loop_depth[arg.arg] = 0
+            scope.uncond_var_decl_loop_depth[arg.arg] = 0
             self._record_type_from_annotation(scope, arg.arg, arg.annotation)
 
         self.scope_stack.append(scope)
         saved_loop = self.loop_depth
+        saved_bounds = self._loop_trip_bounds
+        saved_branch = self._branch_depth
         self.loop_depth = 0
+        self._loop_trip_bounds = []
+        self._branch_depth = 0
         if is_async:
             self.async_fn_depth += 1
 
@@ -457,6 +553,8 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         if is_async:
             self.async_fn_depth -= 1
         self.loop_depth = saved_loop
+        self._loop_trip_bounds = saved_bounds
+        self._branch_depth = saved_branch
         self.scope_stack.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -467,12 +565,18 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         saved_loop = self.loop_depth
+        saved_bounds = self._loop_trip_bounds
         saved_async = self.async_fn_depth
+        saved_branch = self._branch_depth
         self.loop_depth = 0
+        self._loop_trip_bounds = []
         self.async_fn_depth = 0
+        self._branch_depth = 0
         self.generic_visit(node)
         self.loop_depth = saved_loop
+        self._loop_trip_bounds = saved_bounds
         self.async_fn_depth = saved_async
+        self._branch_depth = saved_branch
 
     def visit_If(self, node: ast.If) -> None:
         # Skip `if TYPE_CHECKING:` blocks completely (typing-only, never runs at runtime)
@@ -492,7 +596,15 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
             return
         check_wave10_12_if(self, node)
         check_r1_if(self, node)
-        self.generic_visit(node)
+        self.visit(node.test)
+        self._branch_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+            for stmt in node.orelse:
+                self.visit(stmt)
+        finally:
+            self._branch_depth -= 1
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
         self.cold_depth += 1
@@ -541,21 +653,26 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
             and isinstance(node.iter.func, ast.Name)
             and node.iter.func.id == "range"
         )
+        for var_name in _iter_target_names(node.target):
+            if var_name not in self.active_loop_vars:
+                self.active_loop_vars.add(var_name)
+                added_vars.append(var_name)
         if isinstance(node.target, ast.Name):
-            if node.target.id not in self.active_loop_vars:
-                self.active_loop_vars.add(node.target.id)
-                added_vars.append(node.target.id)
             if is_range_iter and node.target.id not in self.active_range_loop_vars:
                 self.active_range_loop_vars.add(node.target.id)
                 added_range_vars.append(node.target.id)
         self.loop_depth += 1
-        for stmt in node.body:
-            self.visit(stmt)
-        self.loop_depth -= 1
-        for var in added_vars:
-            self.active_loop_vars.discard(var)
-        for var in added_range_vars:
-            self.active_range_loop_vars.discard(var)
+        self._loop_trip_bounds.append(_constant_for_trip_count(node.iter))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._loop_trip_bounds.pop()
+            self.loop_depth -= 1
+            for var in added_vars:
+                self.active_loop_vars.discard(var)
+            for var in added_range_vars:
+                self.active_range_loop_vars.discard(var)
         for stmt in node.orelse:
             self.visit(stmt)
 
@@ -571,15 +688,20 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_r1_for(self, node)
         check_r2_loop_body(self, node)
         added_vars: list[str] = []
-        if isinstance(node.target, ast.Name) and node.target.id not in self.active_loop_vars:
-            self.active_loop_vars.add(node.target.id)
-            added_vars.append(node.target.id)
+        for var_name in _iter_target_names(node.target):
+            if var_name not in self.active_loop_vars:
+                self.active_loop_vars.add(var_name)
+                added_vars.append(var_name)
         self.loop_depth += 1
-        for stmt in node.body:
-            self.visit(stmt)
-        self.loop_depth -= 1
-        for var in added_vars:
-            self.active_loop_vars.discard(var)
+        self._loop_trip_bounds.append(None)
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._loop_trip_bounds.pop()
+            self.loop_depth -= 1
+            for var in added_vars:
+                self.active_loop_vars.discard(var)
         for stmt in node.orelse:
             self.visit(stmt)
 
@@ -590,20 +712,37 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_r1_while(self, node)
         check_r2_loop_body(self, node)
         self.loop_depth += 1
-        for stmt in node.body:
-            self.visit(stmt)
-        self.loop_depth -= 1
+        self._loop_trip_bounds.append(None)
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._loop_trip_bounds.pop()
+            self.loop_depth -= 1
         for stmt in node.orelse:
             self.visit(stmt)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         target_names: set[str] = set()
+        has_subscript_target = False
+        scope = self.current_scope
         for target in node.targets:
             if isinstance(target, ast.Name):
-                target_names.add(target.id)
-                self._record_type_from_value(self.current_scope, target.id, node.value)
-            elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-                target_names.add(target.value.id)
+                prior_uncond_depth = scope.uncond_var_decl_loop_depth.get(target.id)
+                if (
+                    target.id not in self.active_loop_vars
+                    and (prior_uncond_depth is None or prior_uncond_depth < self.loop_depth)
+                ):
+                    target_names.add(target.id)
+                if self._branch_depth == 0:
+                    scope.uncond_var_decl_loop_depth.setdefault(target.id, self.loop_depth)
+                self._record_type_from_value(scope, target.id, node.value)
+            elif isinstance(target, ast.Attribute):
+                dotted = _dotted_target(target)
+                if dotted:
+                    target_names.add(dotted)
+            elif isinstance(target, ast.Subscript):
+                has_subscript_target = True
         check_core_assign(self, node)
         check_async_io_assign(self, node)
         check_data_science_assign(self, node)
@@ -614,22 +753,41 @@ class UnifiedPerfAstVisitor(ast.NodeVisitor):
         check_r2_assign(self, node)
         check_r3_assign(self, node)
         self._assign_target_stack.append(target_names)
+        self._assign_subscript_target_stack.append(has_subscript_target)
         try:
             self.generic_visit(node)
         finally:
             self._assign_target_stack.pop()
+            self._assign_subscript_target_stack.pop()
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         target_names: set[str] = set()
+        has_subscript_target = False
+        scope = self.current_scope
         if isinstance(node.target, ast.Name):
-            target_names.add(node.target.id)
-            self._record_type_from_annotation(self.current_scope, node.target.id, node.annotation)
-            self._record_type_from_value(self.current_scope, node.target.id, node.value)
+            prior_uncond_depth = scope.uncond_var_decl_loop_depth.get(node.target.id)
+            if (
+                node.target.id not in self.active_loop_vars
+                and (prior_uncond_depth is None or prior_uncond_depth < self.loop_depth)
+            ):
+                target_names.add(node.target.id)
+            if self._branch_depth == 0:
+                scope.uncond_var_decl_loop_depth.setdefault(node.target.id, self.loop_depth)
+            self._record_type_from_annotation(scope, node.target.id, node.annotation)
+            self._record_type_from_value(scope, node.target.id, node.value)
+        elif isinstance(node.target, ast.Attribute):
+            dotted = _dotted_target(node.target)
+            if dotted:
+                target_names.add(dotted)
+        elif isinstance(node.target, ast.Subscript):
+            has_subscript_target = True
         self._assign_target_stack.append(target_names)
+        self._assign_subscript_target_stack.append(has_subscript_target)
         try:
             self.generic_visit(node)
         finally:
             self._assign_target_stack.pop()
+            self._assign_subscript_target_stack.pop()
 
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         check_core_aug_assign(self, node)

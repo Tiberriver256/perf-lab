@@ -153,6 +153,81 @@ def linear_sum(items: list[int]) -> int:
         self.assertIn("py-symbolic-superlinear-alloc", quad_rules)
         self.assertEqual(lin_rules, set())
 
+    def test_python_313_314_boolean_starts_line_and_ast_dedup(self) -> None:
+        import dis
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from perf_lab_python.analyzers.ast_analyzer import analyze_source
+        from perf_lab_python.bytecode_analyzer import _instruction_line
+        from perf_lab_python.cli import _dedupe_findings
+
+        # Direct unit checks on _instruction_line for Python <=3.12 and 3.13/3.14+
+        self.assertEqual(_instruction_line(SimpleNamespace(starts_line=False, line_number=11)), 11)
+        self.assertEqual(_instruction_line(SimpleNamespace(starts_line=True, line_number=11)), 11)
+        self.assertIsNone(_instruction_line(SimpleNamespace(starts_line=False, line_number=None)))
+        self.assertIsNone(_instruction_line(SimpleNamespace(starts_line=True, line_number=None)))
+        self.assertEqual(_instruction_line(SimpleNamespace(starts_line=11)), 11)
+
+        src = """import re
+
+def count_hits(text):
+    count = 0
+    for i in range(2):
+        count += bool(re.compile(r"^a+$").search(text[i]))
+    return count
+"""
+        real_get_instructions = dis.get_instructions
+
+        def fake_py314_instructions(code):
+            cur = code.co_firstlineno
+            for ins in real_get_instructions(code):
+                is_start = ins.starts_line is not None
+                if is_start and type(ins.starts_line) is int:
+                    cur = ins.starts_line
+                yield SimpleNamespace(
+                    opname=ins.opname,
+                    opcode=ins.opcode,
+                    arg=ins.arg,
+                    argval=ins.argval,
+                    argrepr=ins.argrepr,
+                    offset=ins.offset,
+                    starts_line=bool(is_start),
+                    line_number=cur,
+                )
+
+        with patch("perf_lab_python.bytecode_analyzer.dis.get_instructions", side_effect=fake_py314_instructions):
+            bc_findings = analyze_source_bytecode(src, "sample.py")
+
+        self.assertEqual(len(bc_findings), 1)
+        self.assertEqual(bc_findings[0].rule, "pybc-regex-compile-in-loop")
+        self.assertIs(type(bc_findings[0].line), int)
+        self.assertEqual(bc_findings[0].line, 6)
+
+        ast_findings = analyze_source(src, "sample.py")
+        merged = _dedupe_findings(ast_findings + bc_findings)
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].rule, "py-regex-compile-in-loop")
+        self.assertEqual(merged[0].severity, "low")
+        self.assertEqual(merged[0].line, 6)
+
+        # Also verify unmapped bytecode finding (line=None) deduplicates against same-function AST finding
+        unmapped_bc = bc_findings[0].__class__(
+            tool=bc_findings[0].tool,
+            rule=bc_findings[0].rule,
+            severity=bc_findings[0].severity,
+            score=bc_findings[0].score,
+            file=bc_findings[0].file,
+            line=None,
+            fn=bc_findings[0].fn,
+            message=bc_findings[0].message,
+            fix=bc_findings[0].fix,
+        )
+        merged_unmapped = _dedupe_findings(ast_findings + [unmapped_bc])
+        self.assertEqual(len(merged_unmapped), 1)
+        self.assertEqual(merged_unmapped[0].rule, "py-regex-compile-in-loop")
+        self.assertEqual(merged_unmapped[0].line, 6)
+
 
 if __name__ == "__main__":
     unittest.main()

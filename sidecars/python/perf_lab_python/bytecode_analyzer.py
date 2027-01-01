@@ -183,6 +183,22 @@ def _find_natural_loop_offsets(instructions: list[dis.Instruction]) -> set[int]:
     return loop_offsets
 
 
+def _instruction_line(ins: dis.Instruction) -> int | None:
+    """Extract a positive source line number across CPython <=3.12 and 3.13+/3.14+.
+
+    In CPython 3.13+, ``dis.Instruction.starts_line`` changed from ``int | None`` to
+    ``bool`` while ``dis.Instruction.line_number`` holds ``int | None``. Because
+    ``bool`` subclasses ``int`` in Python, explicitly reject booleans.
+    """
+    line_number = getattr(ins, "line_number", None)
+    if isinstance(line_number, int) and not isinstance(line_number, bool) and line_number > 0:
+        return line_number
+    starts_line = getattr(ins, "starts_line", None)
+    if isinstance(starts_line, int) and not isinstance(starts_line, bool) and starts_line > 0:
+        return starts_line
+    return None
+
+
 def _walk_code_object(
     code: types.CodeType,
     rel_path: str,
@@ -191,14 +207,17 @@ def _walk_code_object(
     parent_qual: str = "",
 ) -> None:
     name = code.co_name
-    qual = f"{parent_qual}.{name}" if parent_qual and name != "<module>" else name
+    qual = f"{parent_qual}.{name}" if parent_qual and parent_qual != "<module>" and name != "<module>" else name
 
     instructions = list(dis.get_instructions(code))
     loop_offsets = _find_natural_loop_offsets(instructions)
     is_coroutine = bool(code.co_flags & inspect.CO_COROUTINE)
 
-    reported: set[tuple[str, int]] = set()
-    cur_line = code.co_firstlineno or 1
+    reported: set[tuple[str, int | None]] = set()
+    first_line = getattr(code, "co_firstlineno", None)
+    cur_line: int | None = (
+        first_line if isinstance(first_line, int) and not isinstance(first_line, bool) and first_line > 0 else None
+    )
 
     # Track local variables initialized outside loops (strings, bytes, lists, sets/dicts)
     str_locals: set[str] = set()
@@ -235,12 +254,15 @@ def _walk_code_object(
                 outer_set_or_dict_locals.add(target_name)
     bytes_locals -= bytearray_promoted
 
-    def emit(rule: str, severity: str, score: int, line: int, message: str, fix: str) -> None:
-        if (rule, line) in reported:
+    def emit(rule: str, severity: str, score: int, line: int | None, message: str, fix: str) -> None:
+        norm_line: int | None = (
+            line if isinstance(line, int) and not isinstance(line, bool) and line > 0 else None
+        )
+        if (rule, norm_line) in reported:
             return
-        if suppressions.is_suppressed(rule, line):
+        if norm_line is not None and suppressions.is_suppressed(rule, norm_line):
             return
-        reported.add((rule, line))
+        reported.add((rule, norm_line))
         findings.append(
             Finding(
                 tool=BYTECODE_TOOL,
@@ -248,7 +270,7 @@ def _walk_code_object(
                 severity=severity,
                 score=score,
                 file=rel_path,
-                line=line,
+                line=norm_line,
                 fn=qual,
                 message=message,
                 fix=fix,
@@ -256,8 +278,9 @@ def _walk_code_object(
         )
 
     for idx, ins in enumerate(instructions):
-        if ins.starts_line is not None:
-            cur_line = ins.starts_line
+        ins_line = _instruction_line(ins)
+        if ins_line is not None:
+            cur_line = ins_line
 
         op = ins.opname
         in_loop = ins.offset in loop_offsets
@@ -546,12 +569,27 @@ def _walk_code_object(
         elif op in {"LOAD_ATTR", "LOAD_METHOD"} and ins.argval == "append":
             prev_op = instructions[idx - 1] if idx > 0 else None
             if prev_op and prev_op.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and prev_op.argval in {"np", "numpy"}:
+                loaded_args: set[str] = set()
+                stored_target: str | None = None
+                for k in range(idx + 1, min(len(instructions), idx + 12)):
+                    ki = instructions[k]
+                    if ki.opname in {"LOAD_FAST", "LOAD_NAME", "LOAD_DEREF"} and ki.argval:
+                        loaded_args.add(str(ki.argval))
+                    elif ki.opname.startswith("CALL"):
+                        if k + 1 < len(instructions) and instructions[k + 1].opname in {"STORE_FAST", "STORE_NAME", "STORE_DEREF"}:
+                            stored_target = str(instructions[k + 1].argval)
+                        break
+                is_loop_carried = bool(stored_target and stored_target in loaded_args)
                 emit(
                     rule="pybc-numpy-append-in-loop",
-                    severity="critical",
-                    score=94,
+                    severity="critical" if is_loop_carried else "low",
+                    score=94 if is_loop_carried else 54,
                     line=cur_line,
-                    message="CPython bytecode invokes `np.append(...)` inside a natural loop (O(N^2) contiguous array reallocation).",
+                    message=(
+                        "CPython bytecode invokes `np.append(...)` to re-accumulate into the same array inside a natural loop (O(N^2) contiguous array reallocation)."
+                        if is_loop_carried
+                        else "CPython bytecode invokes `np.append(...)` inside a natural loop, allocating a fresh temporary array on every iteration."
+                    ),
                     fix="Append items to a Python `list` and call `np.concatenate(...)` / `np.asarray(...)` once after the loop.",
                 )
 
