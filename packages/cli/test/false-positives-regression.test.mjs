@@ -4426,3 +4426,110 @@ export function reducePure(groups: number[][]) {
     },
   );
 });
+
+test("Blind Wave 25 FPs (Outline, Excalidraw): else no-op delete on fast object, mutually exclusive ternary awaits, vendored Emscripten glue, local ephemeral Map in nested closure, small capped dedup-push, Math.PI trig unshift, caret Range DOM measure, arrow solveQuadratic tuple Math.min/max, imported 2-tuple Line spread push", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-25-repro",
+        private: true,
+      }),
+      "src/woff2-bindings.ts": `/* eslint-disable */
+// @ts-nocheck
+/** Slightly modified emscripten bindings */
+export function normalizeArray(parts: string[]) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (parts[i] === ".") parts.splice(i, 1);
+  }
+  return parts;
+}
+`,
+      "src/geometry.ts": `
+export type Point = [number, number];
+export type Line = [Point, Point];
+`,
+      "src/outline-excalidraw-w25.ts": `
+import type { Line, Point } from "./geometry";
+export function buildWhere(userId: string, collectionId?: string, dateFilter?: number) {
+  const where: Record<string, unknown> = {
+    createdById: userId,
+    ...(collectionId && { collectionId }),
+  };
+  if (dateFilter) {
+    where.updatedAt = dateFilter;
+  } else {
+    delete where.updatedAt;
+  }
+  return where;
+}
+export async function loadShare(Collection: any, Document: any, collectionId?: string, documentId?: string) {
+  const collection = collectionId ? await Collection.findByPk(collectionId) : null;
+  const document = documentId ? await Document.findByPk(documentId) : null;
+  return { collection, document };
+}
+export function bucketNested(edges: [number, number][]) {
+  const adjacency = new Map<number, number[]>();
+  const removeEdge = (u: number, v: number) => {
+    const listU = adjacency.get(u);
+    listU?.splice(listU.indexOf(v), 1);
+  };
+  for (const [u, v] of edges) removeEdge(u, v);
+}
+const FONT_TOP_PICKS_SLOTS = 3;
+export function fillTopPicks(topPicks: number[], defaults: number[]) {
+  const picks = [...new Set(topPicks)].slice(0, FONT_TOP_PICKS_SLOTS);
+  for (const f of defaults) {
+    if (picks.length >= FONT_TOP_PICKS_SLOTS) break;
+    if (!picks.includes(f)) picks.push(f);
+  }
+  return picks;
+}
+export function buildCap(startCap: number[]) {
+  for (let theta = 0; theta <= Math.PI; theta += Math.PI / 16) {
+    startCap.unshift(theta);
+  }
+}
+export const measureNativeLineCaretPositions = (doc: Document) => {
+  const el = doc.createElement("div");
+  doc.body.appendChild(el);
+  const range = doc.createRange();
+  const rect = el.getBoundingClientRect();
+  el.remove();
+  return [range, rect];
+};
+const solveQuadratic = (a: number, b: number) => {
+  return [a + b, a - b];
+};
+export function quadBounds(a: number, b: number) {
+  const solX = solveQuadratic(a, b);
+  const xs = solX.filter((x) => Number.isFinite(x));
+  return [Math.min(0, ...xs), Math.max(0, ...xs)];
+}
+export function rotateLines(lines: Line[]) {
+  const points: Point[] = [];
+  lines.forEach((line) => points.push(...line));
+  return points;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "low",
+        only: ["waterfalls", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 25 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

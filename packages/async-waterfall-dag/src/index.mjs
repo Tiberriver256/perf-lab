@@ -543,7 +543,21 @@ export function analyzeAsyncWaterfalls(options) {
                 /\b(?:prompt|provide|name\s+the|--[a-z])/i.test(t))
             );
           });
-          if (eligible.length >= minIndependentAwaits && !hasOrderedDbBarrier) {
+          // Skip 2-statement waterfalls where EVERY await is a conditional ternary (`id ? await ... : null`),
+          // since polymorphic entity lookups (`collectionId ? ... : null`, `documentId ? ... : null`) are
+          // frequently mutually exclusive at runtime.
+          const allConditionalTernaries =
+            eligible.length === 2 &&
+            eligible.every((info) => {
+              if (!ts.isVariableStatement(info.stmt)) return false;
+              const decl = info.stmt.declarationList.declarations[0];
+              return Boolean(decl?.initializer && ts.isConditionalExpression(decl.initializer));
+            });
+          if (
+            eligible.length >= minIndependentAwaits &&
+            !hasOrderedDbBarrier &&
+            !allConditionalTernaries
+          ) {
             const anyMut = eligible.some((e) => e.isMutating);
             const isLocalFsMetaPair =
               eligible.length === 2 &&

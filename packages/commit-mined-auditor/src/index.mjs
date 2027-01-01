@@ -549,6 +549,15 @@ function hasForOfLoopCarriedState(forOfNode) {
 }
 
 function analyzeCodeFile(sourceText, filePath, relPath) {
+  // Skip vendored/generated Emscripten WASM runtime glue (`/* eslint-disable */` + `// @ts-nocheck` + emscripten)
+  const headText = sourceText.slice(0, 600);
+  if (
+    /\/\*\s*eslint-disable\b/.test(headText) &&
+    /\/\/\s*@ts-nocheck\b/.test(headText) &&
+    /emscripten/i.test(headText)
+  ) {
+    return [];
+  }
   const sf = getCachedSourceFile(filePath, sourceText, scriptKindForFile(filePath));
   const findings = [];
   const smallConstArrays = collectSmallConstArrays(sf);
@@ -897,6 +906,62 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               ];
               if (pushMatches.length > 0 && pushMatches.every((m) => m[1].split(",").length <= 8)) {
                 isBoundedBatchOrSmallTupleSpread = true;
+              }
+            } else if (ts.isIdentifier(arg.expression)) {
+              // Skip spreading a callback param whose element type is a fixed tuple (`lines: Line[]` where `type Line = [Point, Point]`)
+              const argId = arg.expression.text;
+              let cbAnc = node.parent;
+              while (cbAnc && !ts.isFunctionLike(cbAnc) && !ts.isSourceFile(cbAnc)) {
+                cbAnc = cbAnc.parent;
+              }
+              if (
+                cbAnc &&
+                (ts.isArrowFunction(cbAnc) || ts.isFunctionExpression(cbAnc)) &&
+                cbAnc.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === argId) &&
+                cbAnc.parent &&
+                ts.isCallExpression(cbAnc.parent) &&
+                ts.isPropertyAccessExpression(cbAnc.parent.expression) &&
+                ts.isIdentifier(cbAnc.parent.expression.expression)
+              ) {
+                const iterArrName = cbAnc.parent.expression.expression.text;
+                const paramTypeMatch = fnTxt.match(
+                  new RegExp(
+                    `\\b${iterArrName}\\s*:\\s*(?:readonly\\s+)?([A-Z][A-Za-z0-9_]*)\\s*\\[\\s*\\]`,
+                  ),
+                );
+                if (paramTypeMatch) {
+                  const elemTypeName = paramTypeMatch[1];
+                  const tupleRe = new RegExp(`\\btype\\s+${elemTypeName}\\s*=\\s*\\[[^\\]]+\\]`);
+                  if (tupleRe.test(sourceText)) {
+                    isBoundedBatchOrSmallTupleSpread = true;
+                  } else {
+                    const impMatch = sourceText.match(
+                      new RegExp(
+                        `import\\s+(?:type\\s+)?\\{[^}]*\\b${elemTypeName}\\b[^}]*\\}\\s+from\\s+["'](\\.[^"']+)["']`,
+                      ),
+                    );
+                    if (impMatch) {
+                      const base = path.resolve(path.dirname(filePath), impMatch[1]);
+                      for (const cand of [
+                        base,
+                        `${base}.ts`,
+                        `${base}.tsx`,
+                        base.replace(/\.js$/, ".ts"),
+                      ]) {
+                        try {
+                          if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+                            if (tupleRe.test(fs.readFileSync(cand, "utf8"))) {
+                              isBoundedBatchOrSmallTupleSpread = true;
+                            }
+                            break;
+                          }
+                        } catch {
+                          // ignore
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -16490,14 +16555,27 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                   if (method === "splice" && n.arguments.length > 2) return;
                   const escaped = mapExpr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
                   // Skip DI containers like Angular `injector.get(TOKEN)`, `WeakMap` (which has no `.size`),
-                  // and short-lived function-local `new Map()` instances that are GC'd when the function returns.
+                  // and function-local ephemeral `new Map(...)` instances (not `this.*` and not module-level).
                   if (/\binjector\b/i.test(mapExpr)) return;
+                  const isModuleLevelMap =
+                    !mapExpr.includes(".") &&
+                    sf.statements.some(
+                      (st) =>
+                        ts.isVariableStatement(st) &&
+                        st.declarationList.declarations.some(
+                          (d) => ts.isIdentifier(d.name) && d.name.text === mapExpr,
+                        ),
+                    );
+                  const isLocalEphemeralMap =
+                    !mapExpr.includes(".") &&
+                    !isModuleLevelMap &&
+                    new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*=\\s*new\\s+Map\\b`).test(
+                      sourceText,
+                    );
                   if (
                     new RegExp(`\\b${varName}\\s*=\\s*new\\s+WeakMap\\b`).test(bodyText) ||
                     /new\s+WeakMap\b/.test(bodyText) ||
-                    new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*=\\s*new\\s+Map\\b`).test(
-                      bodyText,
-                    )
+                    isLocalEphemeralMap
                   ) {
                     return;
                   }
@@ -18365,7 +18443,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 const helperName = callMatch[1];
                 const fnBodyMatch = sourceText.match(
                   new RegExp(
-                    `\\bfunction\\s+${helperName}\\b[\\s\\S]{0,1200}?\\breturn\\s*\\[([^\\]]*)\\]`,
+                    `(?:\\bfunction\\s+${helperName}\\b|\\bconst\\s+${helperName}\\s*=)[\\s\\S]{0,2500}?\\breturn\\s*\\[([^\\]]*)\\]`,
                   ),
                 );
                 if (fnBodyMatch && fnBodyMatch[1].split(",").length <= 8) {
@@ -18873,7 +18951,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.forEachChild(n, walk);
       };
       walk(loopNode.statement);
-      return { names, iterVars, bodyText: loopNode.statement.getText(sf) };
+      return { names, iterVars, bodyText: loopNode.statement.getText(sf), node: loopNode };
     };
     const getRootIdent = (expr) => {
       let cur = expr;
@@ -18964,7 +19042,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
           guardCur = guardCur.parent;
         }
-        if (!exitsBlock && !isSingleKeyLiteralGuard) {
+        // Skip constant-bounded geometric arc loops (`for (let theta = 0; theta <= Math.PI; theta += Math.PI / 16)`)
+        const isConstBoundedTrigFor =
+          ts.isForStatement(topLoop.node) &&
+          topLoop.node.condition &&
+          topLoop.node.incrementor &&
+          /\bMath\.PI\b/.test(topLoop.node.condition.getText(sf)) &&
+          /\bMath\.PI\s*\/\s*\d+/.test(topLoop.node.incrementor.getText(sf));
+        if (!exitsBlock && !isSingleKeyLiteralGuard && !isConstBoundedTrigFor) {
           push(
             "array-unshift-in-loop",
             "high",
@@ -19167,9 +19252,28 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               lvCur = lvCur.parent;
             }
           }
+          // Skip loops capped to a small fixed slot count (`if (picks.length >= FONT_TOP_PICKS_SLOTS) break;`)
+          // or iterating over a small constant `DEFAULT_*` array.
+          let isSmallCappedFor = false;
+          let capCur = node.parent;
+          while (capCur && !ts.isFunctionLike(capCur)) {
+            if (ts.isForOfStatement(capCur) || ts.isForStatement(capCur)) {
+              const lpTxt = capCur.statement.getText(sf);
+              if (
+                new RegExp(
+                  `if\\s*\\(\\s*${escArr}\\.length\\s*>=\\s*(?:[A-Z][A-Z0-9_]+|\\d+)\\s*\\)\\s*\\{?\\s*break\\b`,
+                ).test(lpTxt)
+              ) {
+                isSmallCappedFor = true;
+              }
+              break;
+            }
+            capCur = capCur.parent;
+          }
           if (
             !isBoundedWindowFor &&
             !isPropOnLoopVar &&
+            !isSmallCappedFor &&
             new RegExp(`\\b${escArr}\\.push\\s*\\(\\s*${escItem}\\s*\\)`).test(thenText) &&
             !new RegExp(`${escArr}\\.length\\s*<\\s*\\d+`).test(condText)
           ) {
@@ -22025,7 +22129,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.forEachChild(n, walkOwn);
         };
         walkOwn(node.body);
-        if (hasCreate && appendPos >= 0 && measurePos > appendPos && hasRemove) {
+        // Skip native DOM caret/range measurement helpers (`createRange()` / `measureNativeLineCaretPositions`)
+        // which cannot be replaced with `CanvasRenderingContext2D.measureText()`.
+        const probeText = node.getText(sf);
+        const isCaretRangeMeasure =
+          /\bcreateRange\s*\(/.test(probeText) ||
+          (node.parent &&
+            ts.isVariableDeclaration(node.parent) &&
+            ts.isIdentifier(node.parent.name) &&
+            /Caret/i.test(node.parent.name.text));
+        if (
+          hasCreate &&
+          appendPos >= 0 &&
+          measurePos > appendPos &&
+          hasRemove &&
+          !isCaretRangeMeasure
+        ) {
           push(
             "resize-observer-dom-probe-thrash",
             "high",
@@ -23147,14 +23266,38 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               !reportedCloneVars.has(n.expression.expression.text) &&
               n.getStart(sf) > clonedVarPos.get(n.expression.expression.text)
             ) {
-              reportedCloneVars.add(n.expression.expression.text);
-              push(
-                "v8-delete-on-cloned-object-dict-mode",
-                inLoop ? "medium" : "low",
-                n,
-                `Running \`delete\` on freshly cloned object \`${n.expression.expression.text}\` transitions it permanently to V8 slow dictionary mode (\`NameDictionary\`).`,
-                "Omit the excluded key while constructing the new object (or use a `Map`) so the object keeps V8 fast properties.",
-              );
+              // Skip deleting a nonexistent property inside an `else` branch where the `then` branch
+              // was the only place that assigned that property (V8 keeps fast properties on no-op delete).
+              let isElseNoOpDelete = false;
+              if (ts.isPropertyAccessExpression(n.expression)) {
+                const delObj = n.expression.expression.text;
+                const delProp = n.expression.name.text;
+                let ifAnc = n.parent;
+                while (ifAnc && !ts.isFunctionLike(ifAnc) && !ts.isSourceFile(ifAnc)) {
+                  if (
+                    ts.isIfStatement(ifAnc) &&
+                    ifAnc.elseStatement &&
+                    n.getStart(sf) >= ifAnc.elseStatement.getStart(sf) &&
+                    new RegExp(`\\b${delObj}\\.${delProp}\\s*=`).test(
+                      ifAnc.thenStatement.getText(sf),
+                    )
+                  ) {
+                    isElseNoOpDelete = true;
+                    break;
+                  }
+                  ifAnc = ifAnc.parent;
+                }
+              }
+              if (!isElseNoOpDelete) {
+                reportedCloneVars.add(n.expression.expression.text);
+                push(
+                  "v8-delete-on-cloned-object-dict-mode",
+                  inLoop ? "medium" : "low",
+                  n,
+                  `Running \`delete\` on freshly cloned object \`${n.expression.expression.text}\` transitions it permanently to V8 slow dictionary mode (\`NameDictionary\`).`,
+                  "Omit the excluded key while constructing the new object (or use a `Map`) so the object keeps V8 fast properties.",
+                );
+              }
             } else if (
               ts.isCallExpression(n) &&
               ts.isPropertyAccessExpression(n.expression) &&
