@@ -7094,3 +7094,138 @@ export async function markStale(manager: any, entity: string) {
     },
   );
 });
+
+test("Blind Wave 40 FPs (Backstage, Strapi, Payload, Medusa)", async () => {
+  await withTempRepo(
+    {
+      "src/backstage-w40.ts": `
+import { S3Client } from "@aws-sdk/client-s3";
+import Ajv from "ajv";
+
+// 1. per-request-cloud-sdk-client-instantiation: static async fromConfig startup factory
+export class AwsS3Publish {
+  constructor(private storageClient: S3Client) {}
+  static async fromConfig(config: any) {
+    const storageClient = new S3Client({ region: config.region });
+    return new AwsS3Publish(storageClient);
+  }
+}
+
+// 2. ajv-compile-in-function: dedicated schema compiler factory returning compiled ValidationFunc
+export function compileConfigSchemas(schemas: Array<{ value: object }>) {
+  const ajv = new Ajv({ allErrors: true });
+  for (const s of schemas) {
+    ajv.compile(s.value);
+  }
+  const validate = ajv.compile({ type: "object" });
+  return (data: unknown) => validate(data);
+}
+`,
+      "src/strapi-w40.tsx": `
+import React from "react";
+
+// 3. unstable-effect-dep: in-place .sort() on a useMemo-memoized array returns the exact same reference
+export function Settings({ layout, onChange }: { layout: Record<string, string>; onChange: (v: string) => void }) {
+  const sortOptions = React.useMemo(() => Object.values(layout), [layout]);
+  const sortOptionsSorted = sortOptions.sort((a, b) => a.localeCompare(b));
+  React.useEffect(() => {
+    if (sortOptionsSorted.length > 0) onChange(sortOptionsSorted[0]);
+  }, [onChange, sortOptionsSorted]);
+  return null;
+}
+
+// 4. nested-lock: SQL FOR UPDATE row-lock helper inside generic db.transaction
+async function lockPlannedRelease(id: string) { return id; }
+export async function updateRelease(strapi: any, id: string) {
+  return strapi.db.transaction(async () => {
+    return lockPlannedRelease(id);
+  });
+}
+
+// 5. sequential-await-waterfall + serial-independent-awaits on single transaction connection (.transacting(trx) / .forUpdate())
+export async function syncRelations(strapi: any, trx: any, getCounterparts: any) {
+  const a = await strapi.db.getConnection().select("*").from("t").transacting(trx);
+  const b = await strapi.db.getConnection().select("*").from("t").transacting(trx);
+  const c = await getCounterparts(trx, a);
+  const d = await getCounterparts(trx, b);
+  return [a, b, c, d];
+}
+
+export async function lockFoldersAndFiles(strapi: any, trx: any, folderIds: string[], fileIds: string[]) {
+  const existingFolders = await strapi.db.queryBuilder("folder").select(["id"]).where({ id: folderIds }).transacting(trx.get()).forUpdate().execute();
+  const existingFiles = await strapi.db.queryBuilder("file").select(["id"]).where({ id: fileIds }).transacting(trx.get()).forUpdate().execute();
+  return [existingFolders, existingFiles];
+}
+`,
+      "src/payload-w40.tsx": `
+import React, { Fragment } from "react";
+import { ConfirmationModal } from "./ConfirmationModal";
+import { SelectLocalesDrawer } from "./SelectLocalesDrawer";
+import { UploadFromURLModal } from "./UploadFromURLModal";
+import { APIKeyGenerationModal } from "./APIKeyGenerationModal";
+
+// 6. ast-paths/sqlite-db.select: unawaited Drizzle subquery AST builder (.as() / .$dynamic() / sql template)
+export function traverseFields(db: any, sql: any, fields: string[]) {
+  const extras: Record<string, any> = {};
+  for (const field of fields) {
+    const query = db.select({ id: field }).from("items").$dynamic();
+    const subQuery = query.as(field);
+    extras[field] = sql\`\${db.select({ r: field }).from(sql\`\${subQuery}\`)}\`.as(field);
+  }
+  return extras;
+}
+
+// 7. static-import-gated-modal: trigger-sibling, slug-controlled, and feature-flag modals
+export function DeleteButton({ id, openModal, readOnly, hasPersistedAPIKey, uploadConfig, drawerSlug }: any) {
+  if (id) {
+    return (
+      <Fragment>
+        <button onClick={() => openModal("del")}>Delete</button>
+        <ConfirmationModal slug="del" />
+        {!readOnly && hasPersistedAPIKey && <APIKeyGenerationModal />}
+        {uploadConfig?.pasteURL !== false && <UploadFromURLModal />}
+        {drawerSlug && <SelectLocalesDrawer drawerSlug={drawerSlug} />}
+      </Fragment>
+    );
+  }
+  return null;
+}
+`,
+      "src/medusa-w40.ts": `
+// 8. v8-regexp-clone-from-source-breaks-cache: toStatelessRegex stripping g/y flags into local var
+export class DisallowedFieldFilter {
+  private static toStatelessRegex(pattern: RegExp): RegExp {
+    const flags = pattern.flags.replace(/[gy]/g, "");
+    return flags === pattern.flags ? pattern : new RegExp(pattern.source, flags);
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "react-effects",
+          "lock-scopes",
+          "waterfalls",
+          "ast-paths",
+          "ui-mount-motion",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 40 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

@@ -540,6 +540,7 @@ export function analyzeAsyncWaterfalls(options) {
                 t,
               ) ||
               /\.\s*forUpdate\s*\(/.test(t) ||
+              /\.\s*transacting\s*\(|\(\s*(?:trx|tx)\b/.test(t) ||
               /\b(?:transaction|dbTransaction)\b/.test(t) ||
               (/\bdriver\b/.test(t) && /control-adapter/i.test(relFile)) ||
               /\bloadPackage\s*\(/.test(t) ||

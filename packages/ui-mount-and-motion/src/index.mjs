@@ -215,6 +215,25 @@ function isBooleanGatedJsx(jsxNode, sf) {
         cur = parent;
         continue;
       }
+      // Skip component/permission/feature-flag blocks that render a trigger button alongside the modal
+      // (e.g. `{!readOnly && <><Button onClick={...} /><ConfirmationModal /></>}`) or static config flags (`!== false`, `readOnly`, `canUpdate`).
+      if (
+        cur !== jsxNode &&
+        /<(?:Button|PopupList\.Button|DrawerToggler|ModalToggler)\b|\bonClick\s*=/.test(
+          cur.getText(sf),
+        )
+      ) {
+        cur = parent;
+        continue;
+      }
+      if (
+        /!\s*readOnly\b|\bcan(?:Read|Write|Update|Delete)\b|!==\s*false\b|\bhasPersisted/i.test(
+          leftText,
+        )
+      ) {
+        cur = parent;
+        continue;
+      }
       return true;
     }
     if (
@@ -271,6 +290,17 @@ function isBooleanGatedJsx(jsxNode, sf) {
         (parent.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
           parent.expression.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) &&
         (ts.isStringLiteral(parent.expression.right) || ts.isStringLiteral(parent.expression.left))
+      ) {
+        cur = parent;
+        continue;
+      }
+      // Skip component-level early-guard returns rendering a trigger button alongside the modal
+      // (`if (id) { return <Fragment><Button onClick={() => openModal(slug)} /><ConfirmationModal /></Fragment> }`)
+      if (
+        cur !== jsxNode &&
+        /<(?:Button|PopupList\.Button|DrawerToggler|ModalToggler)\b|\bonClick\s*=/.test(
+          cur.getText(sf),
+        )
       ) {
         cur = parent;
         continue;
@@ -603,7 +633,9 @@ function scanCodeFile(file, relFile, text, findings) {
                 ts.isFunctionLike(ch.expression),
             );
           const hasKeepMountedProp = node.attributes.properties.some(
-            (attr) => ts.isJsxAttribute(attr) && attr.name.getText(sf) === "keepMounted",
+            (attr) =>
+              ts.isJsxAttribute(attr) &&
+              /^(?:keepMounted|slug|drawerSlug|modalSlug)$/.test(attr.name.getText(sf)),
           );
           const isInlineTriggerDrawer =
             ts.isJsxElement(jsxNode) &&

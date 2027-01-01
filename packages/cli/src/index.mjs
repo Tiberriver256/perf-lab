@@ -1804,17 +1804,18 @@ export async function runFullPerfLabScan(options) {
         return true;
       }
       // 4. O(1) Map-indexed 2D grid builder (`new Map` + nested `for` building `Record` fields with no inner linear scan)
-      if (
-        (r.globalAlpha ?? 0) < 1.85 &&
-        /\bnew\s+Map\b/.test(fileText) &&
-        /for\s*\([^)]+\)\s*\{[\s\S]{0,300}for\s*\([^)]+\)\s*\{[\s\S]{0,200}\[[^\]]+\]\s*=/.test(
-          fileText,
-        ) &&
-        !/\.(?:find|findIndex|includes|indexOf|some|filter|splice|shift|unshift)\s*\(/.test(
-          fnSnippet,
-        )
-      ) {
-        return true;
+      if ((r.globalAlpha ?? 0) < 1.85 && /\bnew\s+Map\b/.test(fileText)) {
+        const gridMatch = fileText.match(
+          /for\s*\([^)]+\)\s*\{[\s\S]{0,300}for\s*\([^)]+\)\s*\{[\s\S]{0,200}\[[^\]]+\]\s*=[\s\S]{0,120}\}/,
+        );
+        if (
+          gridMatch &&
+          !/\.(?:find|findIndex|includes|indexOf|some|filter|splice|shift|unshift)\s*\(/.test(
+            gridMatch[0],
+          )
+        ) {
+          return true;
+        }
       }
       if ((r.globalAlpha ?? 0) >= 2.1 || (r.predictedCpuMs ?? 0) >= 25) return false;
       const headSnippet = lines.slice(start, Math.min(lines.length, start + 35)).join("\n");

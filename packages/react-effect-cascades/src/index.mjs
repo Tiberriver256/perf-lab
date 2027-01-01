@@ -51,6 +51,10 @@ function isUnstableRenderExpr(init, sf) {
   if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) return true;
   if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression)) {
     const m = init.expression.name.text;
+    // `arr.sort(...)` mutates in place and returns the exact same reference; only unstable when called on a freshly allocated array literal/chain
+    if (m === "sort") {
+      return !ts.isIdentifier(init.expression.expression);
+    }
     if (
       [
         "map",
@@ -58,7 +62,6 @@ function isUnstableRenderExpr(init, sf) {
         "filter",
         "slice",
         "concat",
-        "sort",
         "toSorted",
         "entries",
         "keys",

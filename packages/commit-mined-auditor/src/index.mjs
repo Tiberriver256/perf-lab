@@ -1177,7 +1177,32 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     // body instead of hoisting and caching the compiled validator at module scope.
     // -----------------------------------------------------------------------
     if (ctx.inFunction) {
+      const isSchemaCompilerFactory = (() => {
+        let curAjv = node.parent;
+        while (curAjv && !ts.isFunctionLike(curAjv) && !ts.isSourceFile(curAjv)) {
+          curAjv = curAjv.parent;
+        }
+        if (curAjv && ts.isFunctionLike(curAjv)) {
+          const fnNm =
+            curAjv.name && ts.isIdentifier(curAjv.name)
+              ? curAjv.name.text
+              : curAjv.parent &&
+                  ts.isVariableDeclaration(curAjv.parent) &&
+                  ts.isIdentifier(curAjv.parent.name)
+                ? curAjv.parent.name.text
+                : "";
+          if (
+            /^(?:compile\w*Schemas?|create\w*Validator|build\w*Validator|make\w*Validator)/i.test(
+              fnNm,
+            )
+          ) {
+            return true;
+          }
+        }
+        return false;
+      })();
       if (
+        !isSchemaCompilerFactory &&
         ts.isNewExpression(node) &&
         ts.isIdentifier(node.expression) &&
         node.expression.text === "Ajv"
@@ -1190,6 +1215,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           "Hoist `const ajv = new Ajv()` and `ajv.compile(schema)` to module scope (or memoize by schema).",
         );
       } else if (
+        !isSchemaCompilerFactory &&
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression) &&
         node.expression.name.text === "compile" &&
@@ -1877,7 +1903,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             isWrappedInTx24 = true;
           }
         }
-        if (!dependsOnFirst && !hasImplicitThisCallDep && !isWrappedInTx24) {
+        const sharesSingleTxConn =
+          /\.\s*(?:transacting|forUpdate)\s*\(|\(\s*(?:trx|tx)\b/.test(call1Text) ||
+          /\.\s*(?:transacting|forUpdate)\s*\(|\(\s*(?:trx|tx)\b/.test(call2Text);
+        if (!dependsOnFirst && !hasImplicitThisCallDep && !isWrappedInTx24 && !sharesSingleTxConn) {
           push(
             "serial-independent-awaits",
             "medium",
@@ -24507,12 +24536,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ) &&
         !(() => {
           let anc = node.parent;
-          while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+          while (anc && !ts.isSourceFile(anc)) {
             if (
               ts.isIfStatement(anc) &&
               /\binstanceof\s+RegExp\b/.test(anc.expression.getText(sf))
             ) {
               return true;
+            }
+            if (ts.isFunctionLike(anc)) {
+              const fnTxt = anc.getText(sf);
+              if (/\.flags\.replace\s*\(/.test(fnTxt)) return true;
+              break;
             }
             anc = anc.parent;
           }
@@ -24937,7 +24971,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         );
         if (
           m &&
-          !/constructor|init|singleton|pool|cache/i.test(fnName) &&
+          !/constructor|init|singleton|pool|cache|fromConfig|fromEnv/i.test(fnName) &&
+          !(
+            ts.isMethodDeclaration(node) &&
+            node.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword) &&
+            /^(?:from|create|build|load|make)/i.test(fnName)
+          ) &&
           !/\.get\s*\(|\.has\s*\(|cached\w*|\?\?=|\.destroy\s*\(/i.test(bodyText)
         ) {
           // Skip private class helpers called only from the class constructor (one-time setup)

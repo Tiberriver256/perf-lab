@@ -132,8 +132,7 @@ function classifyCrossing(sf, node, isSqliteTx) {
     );
   // SQL row-locking helpers (`lockPlannedRelease`, `lockRow`, etc.) use `SELECT ... FOR UPDATE`,
   // which MUST be called inside an active database transaction.
-  const isSqlRowLockHelper =
-    isSqliteTx && ts.isIdentifier(node.expression) && /^lock[A-Z]\w*$/.test(prop);
+  const isSqlRowLockHelper = ts.isIdentifier(node.expression) && /^lock[A-Z]\w*$/.test(prop);
   if (
     LOCK_CALL_RE.test(prop) &&
     !SINGLETON_LOCK_RE.test(prop) &&

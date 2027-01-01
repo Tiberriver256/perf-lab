@@ -434,8 +434,28 @@ function detectSink(sf, node) {
       // Skip HTTP clients (e.g. Effect `HttpClient` `client.execute(...)`) when file uses HttpClient
       const isHttpClientExecute =
         prop === "execute" && recvText === "client" && /\bHttpClient\b/.test(sf.text);
+      // Skip unawaited Drizzle subquery AST builders (`db.select(...).from(...).$dynamic()` / `.as(alias)` / ``sql`${db.select(...)}` ``)
+      let isSubqueryBuilder = false;
+      if (prop === "select") {
+        let chainTop = node;
+        while (
+          chainTop.parent &&
+          (ts.isPropertyAccessExpression(chainTop.parent) ||
+            (ts.isCallExpression(chainTop.parent) && chainTop.parent.expression === chainTop))
+        ) {
+          chainTop = chainTop.parent;
+        }
+        const chainText = chainTop.getText(sf);
+        if (
+          !ts.isAwaitExpression(chainTop.parent) &&
+          (/\.\$dynamic\s*\(|\.\s*as\s*\(/.test(chainText) || ts.isTemplateSpan(chainTop.parent))
+        ) {
+          isSubqueryBuilder = true;
+        }
+      }
       if (
         !isHttpClientExecute &&
+        !isSubqueryBuilder &&
         (/^(this\.)?(db|tx|sqlite|database|conn|connection|client|storeDb|_db)$/.test(recvText) ||
           /\.(db|tx|sqlite|database)$/.test(recvText))
       ) {
