@@ -483,7 +483,48 @@ function analyzeFile(relFile, sf, findings) {
               !CALLBACK_SCAN_METHODS.has(methodName)) ||
             isStringNamed;
 
-          if (isOuterScoped && !isSmallConst && !isKnownString && !isConstEnumLike) {
+          // Skip string-literal union params (`bracket: "}" | "{" | "{}"`) and async `.then((files) => ...)` callback params
+          let isStringUnionOrAsyncThenParam = false;
+          if (ts.isIdentifier(receiver)) {
+            const rName = receiver.text;
+            let curFn = node.parent;
+            while (curFn && !ts.isSourceFile(curFn)) {
+              if (ts.isFunctionLike(curFn)) {
+                const param = curFn.parameters.find(
+                  (p) => ts.isIdentifier(p.name) && p.name.text === rName,
+                );
+                if (param) {
+                  if (
+                    param.type &&
+                    ts.isUnionTypeNode(param.type) &&
+                    param.type.types.every(
+                      (t) => ts.isLiteralTypeNode(t) && ts.isStringLiteral(t.literal),
+                    )
+                  ) {
+                    isStringUnionOrAsyncThenParam = true;
+                  }
+                  if (
+                    curFn.parent &&
+                    ts.isCallExpression(curFn.parent) &&
+                    ts.isPropertyAccessExpression(curFn.parent.expression) &&
+                    /^(?:then|catch|finally)$/.test(curFn.parent.expression.name.text)
+                  ) {
+                    isStringUnionOrAsyncThenParam = true;
+                  }
+                  break;
+                }
+              }
+              curFn = curFn.parent;
+            }
+          }
+
+          if (
+            isOuterScoped &&
+            !isSmallConst &&
+            !isKnownString &&
+            !isConstEnumLike &&
+            !isStringUnionOrAsyncThenParam
+          ) {
             const allLoopVars = getAllLoopVars();
             const arg0 = node.arguments[0];
             let argRefsLoopVar = false;

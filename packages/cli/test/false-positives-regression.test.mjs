@@ -2383,3 +2383,140 @@ declare const Ctx: any;
     },
   );
 });
+
+test("Blind Batch 10 Pass 3 FPs (LangChain, Storybook, Remotion)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "batch10-p3-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/langchain-p3.ts": `
+export function nextBracket(chars: string[], bracket: "}" | "{" | "{}", start: number) {
+  for (let i = start; i < chars.length; i += 1) {
+    if (bracket.includes(chars[i])) return i;
+  }
+  return -1;
+}
+export async function fetchWithErrorEscape(url: string) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    const error = new Error("fail");
+    (error as any).response = response;
+    throw error;
+  }
+  return response.json();
+}
+export class GraphStore {
+  async query(_q: string, _p: any) {}
+  async addGraphDocuments(nodeImportQuery: string, relImportQuery: string, doc: any) {
+    await this.query(nodeImportQuery, { data: doc.nodes });
+    await this.query(relImportQuery, { data: doc.rels });
+  }
+}
+`,
+      "src/storybook-p3.tsx": `
+import { ReviewCollectionPicker } from "./ReviewCollectionPicker";
+export function ReviewToolbarHeader({ review }: { review?: any }) {
+  if (!review) return null;
+  return (
+    <div>
+      <ReviewCollectionPicker entries={review.entries} />
+    </div>
+  );
+}
+function emptyTotals() {
+  return { count: 0 };
+}
+function getInitialState() {
+  return { active: false };
+}
+export function processGraph(files: string[], tally: (t: any) => void) {
+  const map: Record<string, any> = {};
+  for (const f of files) {
+    map[f] ??= emptyTotals();
+    const t = emptyTotals();
+    tally(t);
+    map[f] = Object.assign(getInitialState(), { f });
+  }
+  return map;
+}
+export async function openSafely(open: (u: string) => Promise<any>, url: string) {
+  await Promise.resolve();
+  return await open(url);
+}
+`,
+      "src/remotion-p3.tsx": `
+import { writeFileSync } from "node:fs";
+declare const useEffect: any;
+declare const renderToDOM: any;
+declare const Ctx: any;
+export async function raceWithCleanup(channel: any, otherPromise: Promise<any>) {
+  const onMsg = () => {};
+  channel.addEventListener("message", onMsg);
+  const cleanup = () => channel.removeEventListener("message", onMsg);
+  try {
+    return await Promise.race([
+      new Promise((r) => channel.addEventListener("message", r)),
+      otherPromise,
+    ]);
+  } finally {
+    cleanup();
+  }
+}
+export function BrowserStudio() {
+  useEffect(() => {
+    const worker = new Worker("w.js");
+    return () => worker.terminate();
+  }, []);
+  return <div />;
+}
+export function renderEntry() {
+  const markup = <Ctx.Provider value={{ a: 1, b: 2 }}><div /></Ctx.Provider>;
+  renderToDOM(markup);
+}
+export function generateCodegen(items: { url: string; data: Buffer }[]) {
+  const out: string[] = [];
+  for (const item of items) {
+    out.push(item.data.toString("base64"));
+  }
+  writeFileSync("out.ts", out.join("\\n"));
+}
+export function checkSha(expected: { sha256: string }, actual: string) {
+  return actual === Buffer.from(expected.sha256, "hex").toString("base64");
+}
+export function scanDirs(dirs: Promise<string[]>[], current: string) {
+  let i = 0;
+  while (i < dirs.length) {
+    dirs[i].then((files) => {
+      if (!files.includes(current)) {
+        return files.find((f) => f.toLowerCase() === current.toLowerCase());
+      }
+    });
+    i++;
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: [
+          "quadratic-scans",
+          "stream-lifecycle",
+          "waterfalls",
+          "ui-mount-motion",
+          "loop-hoist",
+          "boundary-clones",
+          "commit-mined",
+        ],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 10 Pass 3 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

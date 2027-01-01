@@ -7960,7 +7960,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     /\.(?:subscribe|on|onAction|addEventListener)\s*\(/.test(sourceText)
   ) {
     const SUB_METHODS = new Set(["subscribe", "on", "onAction", "addEventListener"]);
-    const UNSUB_RE = /\.(?:unsubscribe|off|offAction|removeListener|removeEventListener)\s*\(/;
+    const UNSUB_RE =
+      /\.(?:unsubscribe|off|offAction|removeListener|removeEventListener)\s*\(|\bcleanups?\b/;
 
     const isSubscribingPromise = (expr) => {
       if (!expr || !ts.isNewExpression(expr)) return false;
@@ -21400,7 +21401,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               ts.isObjectLiteralExpression(attr.initializer.expression) &&
               attr.initializer.expression.properties.length >= 2
             ) {
-              // Skip imperative top-level `root.render(<Provider value={{ ... }}>)` / `hydrateRoot(...)` calls where `useMemo` is invalid
+              // Skip imperative top-level `root.render(<Provider value={{ ... }}>)` / `hydrateRoot(...)` / `renderToDOM(...)` calls where `useMemo` is invalid
               let insideImperativeRender = false;
               let curP = node.parent;
               while (curP && !ts.isSourceFile(curP)) {
@@ -21408,7 +21409,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                   ts.isCallExpression(curP) &&
                   ((ts.isPropertyAccessExpression(curP.expression) &&
                     curP.expression.name.text === "render") ||
-                    (ts.isIdentifier(curP.expression) && curP.expression.text === "hydrateRoot"))
+                    (ts.isIdentifier(curP.expression) &&
+                      /^(?:hydrateRoot|renderToDOM|renderToString|renderToStaticMarkup)$/.test(
+                        curP.expression.text,
+                      )))
+                ) {
+                  insideImperativeRender = true;
+                  break;
+                }
+                if (
+                  ts.isFunctionLike(curP) &&
+                  curP.body &&
+                  /\b(?:renderToDOM|renderToString|renderToStaticMarkup|createRoot|hydrateRoot)\s*\(/.test(
+                    curP.body.getText(sf),
+                  )
                 ) {
                   insideImperativeRender = true;
                   break;
@@ -22161,18 +22175,30 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               ? node.name.text
               : "";
         if (!/pool|shutdown|dispose|cleanup|create/i.test(fnName)) {
-          // Also check variable-assigned arrow factory names (`export const createBrowserBundler = (...) => { ... return { ..., dispose }; }`)
           const assignedName =
             node.parent &&
             ts.isVariableDeclaration(node.parent) &&
             ts.isIdentifier(node.parent.name)
               ? node.parent.name.text
               : "";
-          if (/^(?:create|make|init|start|spawn|open)/i.test(assignedName)) {
-            ts.forEachChild(node, scanColdWorkerPerCall);
+          const effectiveName = fnName || assignedName;
+          // Skip factory functions (`create*`), React components (PascalCase or containing `useEffect`),
+          // and `useEffect(...)` / `useLayoutEffect(...)` lifecycle callbacks which terminate only on unmount/dispose.
+          const isEffectCallback =
+            node.parent &&
+            ts.isCallExpression(node.parent) &&
+            /\b(?:useEffect|useLayoutEffect)\b/.test(node.parent.expression.getText(sf));
+          if (
+            isEffectCallback ||
+            /^(?:create|make|init|start|spawn|open)/i.test(effectiveName) ||
+            /^[A-Z]/.test(effectiveName)
+          ) {
             return;
           }
           const bodyText = node.body.getText(sf);
+          if (/\buseEffect\s*\(/.test(bodyText)) {
+            return;
+          }
           if (bodyText.includes("new Worker(") && bodyText.includes(".terminate(")) {
             push(
               "cold-worker-spawn-terminate-per-call",

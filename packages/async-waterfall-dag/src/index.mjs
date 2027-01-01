@@ -413,16 +413,29 @@ function getStatementInfo(stmt, sf) {
   }
 
   const text = stmt.getText(sf);
-  // Treat Bun/zx shell tagged templates (`await $\`git clone ...\``) as mutating shell commands
-  const hasShellTemplateAwait = awaits.some((a) => {
+  // Treat Bun/zx shell tagged templates (`await $\`git clone ...\``), microtask yield barriers
+  // (`await Promise.resolve()`), and mutation/import query calls (`this.query(nodeImportQuery, ...)`) as mutating barriers
+  const hasShellOrBarrierAwait = awaits.some((a) => {
     let cur = a.expression;
     while (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
       cur = cur.expression.expression;
     }
-    return ts.isTaggedTemplateExpression(cur) && cur.tag.getText(sf) === "$";
+    if (ts.isTaggedTemplateExpression(cur) && cur.tag.getText(sf) === "$") return true;
+    const exprText = a.expression.getText(sf);
+    if (/^Promise\.resolve\s*\(\s*\)$/.test(exprText)) return true;
+    if (
+      ts.isCallExpression(a.expression) &&
+      a.expression.arguments.length >= 1 &&
+      /(?:importQuery|writeQuery|upsertQuery|mutationQuery|deleteQuery|insertQuery|mergeQuery)/i.test(
+        a.expression.arguments[0].getText(sf),
+      )
+    ) {
+      return true;
+    }
+    return false;
   });
   const isMutating =
-    hasShellTemplateAwait ||
+    hasShellOrBarrierAwait ||
     awaits.some((a) => MUTATING_RE.test(getAwaitCalleeText(a.expression, sf)));
   const isIoBoundary = awaits.some((a) =>
     IO_BOUNDARY_RE.test(getAwaitCalleeText(a.expression, sf)),

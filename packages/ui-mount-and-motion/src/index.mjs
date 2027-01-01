@@ -193,8 +193,15 @@ function isBooleanGatedJsx(jsxNode) {
     ) {
       return true;
     }
-    // Check early-return guard inside same block: `if (!open) return null; return <FooModal />;`
-    if (ts.isReturnStatement(parent) && parent.parent && ts.isBlock(parent.parent)) {
+    // Check early-return guard inside same block ONLY when the modal is the direct returned JSX
+    // (`if (!open) return null; return <FooModal />;`), NOT when nested inside a parent layout
+    // whose top-level early return gates the entire parent component.
+    if (
+      cur === jsxNode &&
+      ts.isReturnStatement(parent) &&
+      parent.parent &&
+      ts.isBlock(parent.parent)
+    ) {
       const stmts = parent.parent.statements;
       const idx = stmts.indexOf(parent);
       for (let i = 0; i < idx; i++) {

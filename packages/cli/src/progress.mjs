@@ -186,7 +186,7 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
       }
       if (ev.phase === "target:done") {
         const entry = ev.entry;
-        if (entry.isSuperlinear || entry.isSerialWaterfall || entry.riskTier === "critical") {
+        if (entry.isSuperlinear || entry.isSerialWaterfall) {
           const badge = entry.riskTier === "critical" ? c.red("[CRITICAL]") : c.yellow("[HIGH]");
           const detail = entry.isSuperlinear
             ? `α=${entry.globalAlpha.toFixed(2)} (${entry.predictedTotalWallMs.toFixed(1)}ms @ N=${entry.largeN})`

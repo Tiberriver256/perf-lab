@@ -249,7 +249,12 @@ export function analyzeBoundaryClones(options) {
             /data:[^;]*;base64,/i.test(node.parent.parent.getText(sf));
           const isCryptoDigest =
             /\.digest\s*\([^)]*\)\s*\.toString\s*\(/.test(callText) ||
-            /\b(?:digest|hash|checksum|hmac|sig|signature)\b/i.test(callText);
+            /\b(?:digest|hash|checksum|hmac|sig|signature|sha256|sha512|md5)\b/i.test(callText) ||
+            /Buffer\.from\s*\([^)]*,\s*["']hex["']\s*\)\.toString\s*\(/.test(callText);
+          // Skip offline codegen scripts writing static source files to disk with no runtime IPC/WS/fetch boundary
+          const isOfflineCodegen =
+            /\bwriteFileSync\s*\(/.test(text) &&
+            !/\b(?:postMessage|WebSocket|fetch|ipcRenderer|ipcMain)\b/.test(text);
           // Skip upstream HTTP/LLM JSON API payloads that mandate base64-encoded strings (Anthropic, OpenAI, Bedrock, Google, Ollama, AWS S3 ChecksumSHA256)
           let enclosingStmtText = "";
           let curStmt = node.parent;
@@ -261,7 +266,7 @@ export function analyzeBoundaryClones(options) {
             curStmt = curStmt.parent;
           }
           const isApiBase64Payload =
-            /(?:media_type|mimeType|mime_type|inlineData|image_url|ChecksumSHA256|type:\s*["']base64["'])/i.test(
+            /(?:media_type|mimeType|mime_type|inlineData|image_url|ChecksumSHA256|CodeSha256|type:\s*["']base64["'])/i.test(
               enclosingStmtText,
             ) ||
             /(?:anthropic|openai|bedrock|ollama|gemini|google|vertex|mistral|xai|cohere|groq|content_?part|message_?input)/i.test(
@@ -270,6 +275,7 @@ export function analyzeBoundaryClones(options) {
           if (
             !isDataUriTemplate &&
             !isCryptoDigest &&
+            !isOfflineCodegen &&
             !isApiBase64Payload &&
             (inLoop ||
               /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(

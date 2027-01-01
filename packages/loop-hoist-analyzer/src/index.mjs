@@ -861,9 +861,30 @@ function checkInvariantCallExpr(
     }
   }
 
-  // Never hoist copy/clone helpers (e.g. `copyNameToModulesMap(x)`, `cloneDeep(x)`):
-  // they are called inside a loop specifically to give each iteration a fresh mutable copy.
-  if (/^(?:copy|clone|duplicate|shallowCopy|deepCopy|shallowClone|deepClone)/i.test(info.method)) {
+  // Never hoist copy/clone helpers or zero-arg fresh mutable-object factories (`emptyTotals()`, `getInitialState()`),
+  // nor calls assigned via `??=` or passed as the mutable target (arg 0) of `Object.assign(call(), ...)`.
+  if (
+    /^(?:copy|clone|duplicate|shallowCopy|deepCopy|shallowClone|deepClone|empty|initial|default|getInitial|createEmpty|blank|fresh)/i.test(
+      info.method,
+    )
+  ) {
+    return;
+  }
+  if (
+    callExpr.parent &&
+    ts.isBinaryExpression(callExpr.parent) &&
+    callExpr.parent.right === callExpr &&
+    (callExpr.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionEqualsToken ||
+      callExpr.parent.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken)
+  ) {
+    return;
+  }
+  if (
+    callExpr.parent &&
+    ts.isCallExpression(callExpr.parent) &&
+    callExpr.parent.arguments[0] === callExpr &&
+    callExpr.parent.expression.getText(sf) === "Object.assign"
+  ) {
     return;
   }
 

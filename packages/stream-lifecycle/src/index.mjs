@@ -562,6 +562,16 @@ function analyzeBranchResponseUsage(branchNode, varName, sf) {
       }
     }
 
+    // Assigning `response` to an object property (e.g. `(error as any).response = response`) escapes it
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(unwrapParens(n.right)) &&
+      unwrapParens(n.right).text === varName
+    ) {
+      escaped = true;
+    }
+
     ts.forEachChild(n, walk);
   }
 
