@@ -185,6 +185,15 @@ function isBooleanGatedJsx(jsxNode) {
       ts.isConditionalExpression(parent) &&
       (parent.whenTrue === cur || parent.whenFalse === cur)
     ) {
+      // Skip happy-path error fallbacks (`error ? <ErrorView /> : <MainEditor />`)
+      if (
+        parent.whenFalse === cur &&
+        ts.isIdentifier(parent.condition) &&
+        /error|err/i.test(parent.condition.text)
+      ) {
+        cur = parent;
+        continue;
+      }
       // Skip equality-discriminant ternaries comparing against a string literal
       // (e.g. `typeName === 'discriminatedUnion' ? <SpecialEditor /> : <DefaultEditor />`),
       // which select between union branches rather than gating a modal behind a boolean open flag.

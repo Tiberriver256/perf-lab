@@ -655,7 +655,7 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query)$/i.test(
               recvText,
             ) ||
-              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName|bundle|characters|chars|flags|validFlags)$/i.test(
+              /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName|bundle|characters|chars|flags|validFlags|modifiers|addModifiers|removeModifiers)$/i.test(
                 recvText,
               ) ||
               ((methodName === "indexOf" || methodName === "lastIndexOf") &&
@@ -758,13 +758,15 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             }
 
             if (argRefsLoopVar) {
-              // Skip `.some(x => x == ...)` loose-equality scans AND non-membership predicates
-              // (`.endsWith`, `.startsWith`, `.test`, `.match`) which cannot be replaced with Set.has
+              // Skip `.some(x => x == ...)` loose-equality scans, non-membership predicates
+              // (`.endsWith`, `.startsWith`, `.test`, `.match`), predicate-function arrays (`.some(fn => fn(x))`),
+              // and Set-intersection checks (`.some(t => set.has(t))`) which cannot be replaced with Set.has.
               const cbText = CALLBACK_SCAN_METHODS.has(methodName) && arg0 ? arg0.getText(sf) : "";
               const usesLooseEq = /[^=!]==[^=]|[^!]!=[^=]/.test(cbText);
               const usesNonMembershipPredicate =
-                /\.(?:endsWith|startsWith|test|match)\s*\(/.test(cbText) ||
-                /\bMath\.abs\s*\(/.test(cbText);
+                /\.(?:endsWith|startsWith|test|match|has)\s*\(/.test(cbText) ||
+                /\bMath\.abs\s*\(/.test(cbText) ||
+                /^\(\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*\1\s*\(/.test(cbText.trim());
               // Skip scans inside a `return`/`throw` statement itself (only for real statement loops, NOT array callbacks like `.filter(u => { return arr.includes(u.id); })`)
               // OR a block that immediately breaks/returns (runs at most once per loop)
               const topLoopForExit = loopStack[loopStack.length - 1];

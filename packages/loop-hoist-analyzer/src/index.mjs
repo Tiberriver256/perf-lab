@@ -526,10 +526,10 @@ function collectPureSameFileFunctions(sf) {
 
       // A function that returns a fresh closure, array, Set/Map, or mutable state-bag object (>= 4 props)
       // is a factory — hoisting it out of a loop would share mutable state across iterations.
-      if (ts.isReturnStatement(n) && n.expression) {
-        let ret = n.expression;
+      const isFactoryExpr = (expr) => {
+        let ret = expr;
         while (ts.isParenthesizedExpression(ret) || ts.isAsExpression(ret)) ret = ret.expression;
-        if (
+        return (
           (ts.isObjectLiteralExpression(ret) && ret.properties.length >= 4) ||
           ts.isArrayLiteralExpression(ret) ||
           ts.isArrowFunction(ret) ||
@@ -537,10 +537,14 @@ function collectPureSameFileFunctions(sf) {
           (ts.isNewExpression(ret) &&
             ts.isIdentifier(ret.expression) &&
             /^(?:Set|Map|WeakMap|WeakSet|Array)$/.test(ret.expression.text))
-        ) {
-          pure = false;
-          return;
-        }
+        );
+      };
+      if (
+        (ts.isReturnStatement(n) && n.expression && isFactoryExpr(n.expression)) ||
+        (n === fnNode.body && !ts.isBlock(n) && isFactoryExpr(n))
+      ) {
+        pure = false;
+        return;
       }
 
       if (ts.isIdentifier(n) && isIdentifierValueRef(n)) {

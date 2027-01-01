@@ -1132,12 +1132,23 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                             if m_dedup:
                                 vec_name = m_dedup.group(1)
                                 # Skip `.any(|a| a.field == "const")` constant-literal singleton checks
+                                # and loop-local `let mut vec = ...;` freshly constructed inside the loop
                                 is_const_literal_any = (
                                     ".any(" in ctxt
                                     and ('== "' in ctxt or "== '" in ctxt)
                                 )
+                                is_loop_local_vec = False
+                                p_blk = node.parent
+                                while p_blk is not None:
+                                    if p_blk.type in {"for_expression", "while_expression", "loop_expression"}:
+                                        blk_txt = _node_text(p_blk, source)
+                                        if f"let mut {vec_name}" in blk_txt or f"let {vec_name}" in blk_txt:
+                                            is_loop_local_vec = True
+                                        break
+                                    p_blk = p_blk.parent
                                 if (
                                     not is_const_literal_any
+                                    and not is_loop_local_vec
                                     and f"{vec_name}.push(" in btxt
                                     and f"{vec_name}.push('" not in btxt
                                     and f"{vec_name}.push_str(" not in btxt

@@ -3717,3 +3717,139 @@ export function markWritten(dep, reexports) {
     },
   );
 });
+
+test("Blind Wave 19 FPs (Angular, Solid, tldraw, Webpack): multiline AST Map, return/spread splice, amortized store subarray, self-recursive updatePath, error-ternary route view, pending Map, watermark SVG, DRAW_POINTS, intersect spread, concise factory arrow, predicate/Set.has .some, codegen JSON.stringify", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-19-repro",
+        private: true,
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/angular-w19.ts": `
+export class CompletionEngine {
+  private templateContextCache = new Map<
+    TmplAstTemplate | null,
+    Map<string, string>
+  >();
+  get(t: TmplAstTemplate | null) {
+    if (!this.templateContextCache.has(t)) this.templateContextCache.set(t, new Map());
+    return this.templateContextCache.get(t);
+  }
+}
+`,
+      "src/solid-w19.ts": `
+export function renderHead(existing: any[], matches: (a: any) => boolean) {
+  for (let i = 0; i < existing.length; i++) {
+    if (matches(existing[i])) return existing.splice(i, 1)[0];
+  }
+  return null;
+}
+export function replaceRuns(tv: any[], runs: { start: number; end: number; ids: any[] }[]) {
+  for (const run of runs) {
+    const replacements = new Array(run.ids.length);
+    tv.splice(run.start, run.end - run.start, ...replacements);
+  }
+}
+export class ChunkReader {
+  store = new Uint8Array(1024);
+  buffer = this.store.subarray(0, 0);
+  append(incoming: Uint8Array) {
+    this.buffer = this.store.subarray(0, incoming.length);
+    if (this.store.length > 4096 && this.buffer.length <= 4096) {
+      this.store = this.buffer = this.buffer.slice();
+    }
+  }
+}
+`,
+      "src/tldraw-w19.tsx": `
+import { TlaEditor } from "./TlaEditor";
+export function FilePage({ error }: { error: string | null }) {
+  return error ? <div>{error}</div> : <TlaEditor />;
+}
+export class FileDO {
+  expiresAt = 0;
+  private _pendingFirstLoadEchoes = new Map<string, number>();
+  add(id: string) { this._pendingFirstLoadEchoes.set(id, 1); }
+  remove(id: string) { this._pendingFirstLoadEchoes.delete(id); }
+}
+const watermarkDesktopSvg = "<svg></svg>";
+export const WM = \`data:image/svg+xml;utf8,\${encodeURIComponent(watermarkDesktopSvg)}\`;
+const DRAW_POINTS = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
+export const MAX_X = Math.max(...DRAW_POINTS.map((p) => p.x));
+function intersectLineSegmentCircle(a: number, b: number) { return [a, b]; }
+export function hitAll(points: number[]) {
+  const result: number[] = [];
+  for (let i = 1; i < points.length; i++) {
+    const int = intersectLineSegmentCircle(points[i - 1], points[i]);
+    if (int) result.push(...int);
+  }
+  return result;
+}
+`,
+      "src/webpack-w19.js": `
+const quoteEmission = (quote, columns) => ({
+  quote,
+  columns,
+  paragraph: false,
+  table: false,
+});
+export function tokenize(items, consume) {
+  for (const item of items) {
+    const states = [quoteEmission(false, 0)];
+    consume(item, states);
+  }
+}
+export function checkDebug(entries, loggingDebug) {
+  for (const [origin] of entries) {
+    if (loggingDebug.some((fn) => fn(origin))) return true;
+  }
+  return false;
+}
+export function removeByTypes(modules, sourceTypes) {
+  for (const m of modules) {
+    const types = m.getSourceTypes();
+    if (sourceTypes.some((t) => types.has(t))) m.remove();
+  }
+}
+export function checkModifiers(addModifiers) {
+  for (let i = 0; i < addModifiers.length; i++) {
+    const m = addModifiers.charAt(i);
+    if (addModifiers.includes(m, i + 1)) throw new Error("dup");
+  }
+}
+const NodeType = { A: 1, B: 2 };
+export const MAX_NT = Math.max(.../** @type {number[]} */ (Object.values(NodeType)));
+export class Gen {
+  _generate(items, chunkGraph) {
+    let out = "";
+    for (const info of items) {
+      out += JSON.stringify(chunkGraph.getModuleId(info.module));
+      out += JSON.stringify(info.names);
+    }
+    return out;
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["ui-mount-motion", "loop-hoist", "quadratic-scans", "starvation", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 19 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

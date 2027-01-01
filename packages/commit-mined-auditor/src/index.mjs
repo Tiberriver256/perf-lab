@@ -841,7 +841,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               lp = lp.parent;
             }
           }
-          if (!isTerminalExitOrTinyLoop) {
+          // Skip geometry intersection helpers returning <= 4 points (`int = intersectLineSegmentCircle(...)`)
+          const geomArgName = ts.isIdentifier(arg.expression) ? arg.expression.text : null;
+          const isSmallGeometryIntersection =
+            geomArgName !== null &&
+            new RegExp(`\\b${geomArgName}\\s*=\\s*intersect[A-Z]\\w*\\s*\\(`).test(sourceText);
+          if (!isTerminalExitOrTinyLoop && !isSmallGeometryIntersection) {
             push(
               "spread-push-in-loop",
               "medium",
@@ -2951,7 +2956,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const clearsTargetInMethod =
             enclosingFn &&
             new RegExp(`${escTarget}\\s*=\\s*(?:null|undefined)\\b`).test(enclosingFn.getText(sf));
-          if (!clearsTargetInMethod) {
+          // Skip amortized backing-buffer sliding windows (`this.store` + `this.buffer = store.subarray(...)`)
+          // that explicitly compact oversized backing buffers with `.slice()` (e.g. `RETAINED_STORE_BYTES`).
+          const hasAmortizedBackingCompaction =
+            /\bthis\.store\b/.test(sourceText) &&
+            /\.buffer\s*=\s*this\.buffer\.slice\s*\(\s*\)/.test(sourceText);
+          if (!clearsTargetInMethod && !hasAmortizedBackingCompaction) {
             push(
               "typed-array-subarray-retention",
               "medium",
@@ -3495,7 +3505,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
 
     const hasExitInSameBlock = (node) => {
       let cur = node;
-      while (cur && !ts.isStatement(cur)) cur = cur.parent;
+      while (cur && !ts.isStatement(cur)) {
+        if (ts.isReturnStatement(cur) || ts.isThrowStatement(cur)) return true;
+        cur = cur.parent;
+      }
+      if (cur && (ts.isReturnStatement(cur) || ts.isThrowStatement(cur))) return true;
       while (cur && cur.parent) {
         if (ts.isBlock(cur.parent)) {
           const stmts = cur.parent.statements;
@@ -3572,8 +3586,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ts.isNumericLiteral(n.arguments[1]) && Number(n.arguments[1].text) === 0;
         const isInPlaceReplace =
           n.arguments.length === 3 &&
-          ts.isNumericLiteral(n.arguments[1]) &&
-          Number(n.arguments[1].text) === 1;
+          ((ts.isNumericLiteral(n.arguments[1]) && Number(n.arguments[1].text) === 1) ||
+            ts.isSpreadElement(n.arguments[2]));
         // Skip O(1) tail splices: `splice(-1, ...)`, `splice(-k, arr.length)`, or `splice(arr.length - 1, ...)`
         const idxArgText = n.arguments[0].getText(sf).trim();
         const isTailSplice =
@@ -16085,7 +16099,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             const declText = info.node.getText(sf);
             // Skip per-compilation compiler AST-node memoization caches (keyed by AST/compiler nodes)
             const isAstNodeMemoCache =
-              /Map\s*<\s*[^,>]*\b(?:ClassDeclaration|TmplAst|PropertyRead|ts\.Node|Expression|Statement|Directive|Component|Pipe|NgModule|DeclarationNode)\b/.test(
+              /Map\s*<[\s\S]*?\b(?:ClassDeclaration|TmplAst\w*|PropertyRead|ts\.Node|Expression|Statement|Directive|Component|Pipe|NgModule|DeclarationNode)\b/.test(
                 declText,
               );
             if (info.setInMethod && !info.hasEvictionOrEscape && !isAstNodeMemoCache) {
@@ -18151,14 +18165,38 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               );
               if (setInitMatch && setInitMatch[1].split(",").length <= 16) continue;
             }
-            // Skip static compile-time enum spreads (`Math.max(...Object.values(NodeType))` or `.map(...)` over it)
+            // Skip static compile-time enum spreads (`Math.max(...Object.values(NodeType))`,
+            // `Math.max(.../** @type {number[]} */ (Object.values(NodeType)))`, or `.map(...)` over it)
+            // and module-level `const` literal arrays (`DRAW_POINTS.map(...)`).
             let valuesTarget = inner;
+            while (
+              ts.isParenthesizedExpression(valuesTarget) ||
+              ts.isAsExpression(valuesTarget) ||
+              ts.isSatisfiesExpression(valuesTarget)
+            ) {
+              valuesTarget = valuesTarget.expression;
+            }
             if (
               ts.isCallExpression(valuesTarget) &&
               ts.isPropertyAccessExpression(valuesTarget.expression) &&
               valuesTarget.expression.name.text === "map"
             ) {
-              valuesTarget = valuesTarget.expression.expression;
+              const mapRecv = valuesTarget.expression.expression;
+              if (
+                ts.isIdentifier(mapRecv) &&
+                /^[A-Z][A-Z0-9_]+$/.test(mapRecv.text) &&
+                new RegExp(`\\bconst\\s+${mapRecv.text}\\b[^=]*=\\s*\\[`).test(sourceText)
+              ) {
+                continue;
+              }
+              valuesTarget = mapRecv;
+              while (
+                ts.isParenthesizedExpression(valuesTarget) ||
+                ts.isAsExpression(valuesTarget) ||
+                ts.isSatisfiesExpression(valuesTarget)
+              ) {
+                valuesTarget = valuesTarget.expression;
+              }
             }
             if (
               ts.isCallExpression(valuesTarget) &&
@@ -19233,15 +19271,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             );
           } else if (rescanHelpers.has(calleeName)) {
             let inExitStmt = false;
+            let isSelfRecursive = false;
             let exitCur = node.parent;
-            while (exitCur && !ts.isFunctionLike(exitCur) && !ts.isBlock(exitCur)) {
-              if (ts.isReturnStatement(exitCur) || ts.isThrowStatement(exitCur)) {
+            while (exitCur && !ts.isSourceFile(exitCur)) {
+              if (
+                !ts.isFunctionLike(exitCur) &&
+                !ts.isBlock(exitCur) &&
+                (ts.isReturnStatement(exitCur) || ts.isThrowStatement(exitCur))
+              ) {
                 inExitStmt = true;
+              }
+              if (ts.isFunctionDeclaration(exitCur) && exitCur.name?.text === calleeName) {
+                isSelfRecursive = true;
                 break;
               }
+              if (ts.isFunctionLike(exitCur)) break;
               exitCur = exitCur.parent;
             }
-            if (!inExitStmt) {
+            if (!inExitStmt && !isSelfRecursive) {
               const idxs = rescanHelpers.get(calleeName);
               for (const idx of idxs) {
                 const arg = node.arguments[idx];
@@ -19838,9 +19885,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             ) {
               const propName = member.name.getText(sf);
               const memberText = member.getText(sf);
-              const isLiveSocketRegistry =
-                /\bWebSocket\b/.test(memberText) || /(?:ToWs|Sockets?)$/i.test(propName);
               const esc = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const isLiveSocketRegistry =
+                /\bWebSocket\b/.test(memberText) ||
+                /(?:ToWs|Sockets?)$/i.test(propName) ||
+                (/^_?pending/i.test(propName) &&
+                  new RegExp(`this\\.${esc}\\.delete\\s*\\(`).test(classText));
               if (
                 !isLiveSocketRegistry &&
                 new RegExp(`this\\.${esc}\\.set\\s*\\(`).test(classText) &&
@@ -23657,7 +23707,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               } else if (
                 ts.isIdentifier(arg) &&
                 (smallStaticSvgVars.has(arg.text) ||
-                  /(?:icon|flag|logo|badge|arrow|chevron|spinner|caret|checkmark|cursor|emoji|avatar)/i.test(
+                  /(?:icon|flag|logo|badge|arrow|chevron|spinner|caret|checkmark|cursor|emoji|avatar|watermark)/i.test(
                     arg.text,
                   ))
               ) {

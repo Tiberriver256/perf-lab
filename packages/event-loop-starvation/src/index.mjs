@@ -326,6 +326,7 @@ export function analyzeStarvationSpans(options) {
                 ts.isBinaryExpression(n.parent) &&
                 (n.parent.operatorToken.kind === ts.SyntaxKind.PlusToken ||
                   n.parent.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken));
+            const isCodegenMethod = /^(?:_?generate\w*|updateHash|toString)$/.test(fnName);
             const isPrimitiveStringQuote =
               prop === "stringify" &&
               n.arguments.length === 1 &&
@@ -333,12 +334,12 @@ export function analyzeStarvationSpans(options) {
               (ts.isStringLiteral(arg0) ||
                 ts.isTemplateExpression(arg0) ||
                 ts.isNoSubstitutionTemplateLiteral(arg0) ||
-                (isStringConcatContext &&
-                  (/(?:^|[._])(?:name|url|path|id|key|title|label|tag|type|kind|slug|prefix|suffix|file|src|href|module|specifier|export)$/i.test(
+                ((isStringConcatContext || isCodegenMethod) &&
+                  (/(?:^|[._])(?:name|names|usedName|url|path|id|key|title|label|tag|type|kind|slug|prefix|suffix|file|src|href|module|specifier|export|value|range|entry|localIdentName)$/i.test(
                     arg0.getText(sf),
                   ) ||
                     (ts.isCallExpression(arg0) &&
-                      /(?:unescape|escape|quote|format|normalize|toString|toLowerCase|toUpperCase|trim)/i.test(
+                      /(?:unescape|escape|quote|format|normalize|toString|toLowerCase|toUpperCase|trim|getModuleId)/i.test(
                         arg0.expression.getText(sf),
                       )))));
             if (!isPrimitiveStringQuote) {

@@ -1753,7 +1753,7 @@ export async function runFullPerfLabScan(options) {
       (r.isSuperlinear &&
         (r.globalR2 ?? 0) >= 0.94 &&
         (r.predictedCpuMs ?? 0) >= 1 &&
-        ((r.predictedCpuMs ?? 0) >= 5 || (r.globalAlpha ?? 0) >= 1.65) &&
+        (r.globalAlpha ?? 0) >= 1.65 &&
         !isProxyOverheadDominated(r) &&
         !isBoundedCurveMath(r)) ||
       (r.isSerialWaterfall && r.isAsync !== false && !isExplicitlySequential(r)),
