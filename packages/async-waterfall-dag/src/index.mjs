@@ -540,7 +540,7 @@ export function analyzeAsyncWaterfalls(options) {
                 t,
               ) ||
               /\b(?:transaction|dbTransaction)\b/.test(t) ||
-              (/\bdriver\.query\s*[<(]/.test(t) && /control-adapter/i.test(relFile)) ||
+              (/\bdriver\b/.test(t) && /control-adapter/i.test(relFile)) ||
               /\bloadPackage\s*\(/.test(t) ||
               (/\bresolve[A-Z]\w*\s*\(/.test(t) &&
                 /\b(?:prompt|provide|name\s+the|--[a-z])/i.test(t))

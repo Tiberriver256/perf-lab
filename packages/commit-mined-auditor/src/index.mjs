@@ -13987,7 +13987,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               if (/^[2-8]$/.test(quant) && pattern[closeBrace + 1] === ")") {
                 const outer = pattern[closeBrace + 2];
                 if (outer === "+" || outer === "*") {
-                  return pattern.slice(i, closeBrace + 3);
+                  // Pure 2-char fixed repeats with no trailing optional/backtracking suffix
+                  // (e.g. hex validators `/^(?:[0-9A-Fa-f]{2})*$/`) compile to constant-stack
+                  // iterative loops in V8 Irregexp and do not throw RangeError on multi-MB inputs.
+                  const tail = pattern.slice(closeBrace + 3);
+                  const isSafeTwoCharTail =
+                    quant === "2" &&
+                    /^(?:['")|$\\]|(?:\|\w+['"]?\(\?:[^\s?]+\)\*['"]?\)))*$/.test(tail) &&
+                    !tail.includes("?");
+                  if (!isSafeTwoCharTail) {
+                    return pattern.slice(i, closeBrace + 3);
+                  }
                 }
               }
             }
@@ -21811,6 +21821,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                     const last = stmts[stmts.length - 1];
                     if (last && (ts.isBreakStatement(last) || ts.isReturnStatement(last))) {
                       immediatelyExits = true;
+                    } else if (
+                      stmt.parent.parent &&
+                      ts.isIfStatement(stmt.parent.parent) &&
+                      stmt.parent.parent.parent &&
+                      ts.isBlock(stmt.parent.parent.parent)
+                    ) {
+                      const outerStmts = stmt.parent.parent.parent.statements;
+                      const outerLast = outerStmts[outerStmts.length - 1];
+                      if (
+                        outerLast &&
+                        (ts.isBreakStatement(outerLast) || ts.isReturnStatement(outerLast))
+                      ) {
+                        immediatelyExits = true;
+                      }
                     }
                   }
                 }

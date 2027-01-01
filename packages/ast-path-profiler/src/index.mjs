@@ -1082,6 +1082,25 @@ export function analyzeRepo(options) {
       if (
         ts.isCallExpression(n) &&
         ts.isPropertyAccessExpression(n.expression) &&
+        ts.isIdentifier(n.expression.expression) &&
+        n.expression.expression.text === "Promise" &&
+        (n.expression.name.text === "all" || n.expression.name.text === "allSettled")
+      ) {
+        // Code inside `Promise.all(chunk.map(async ...))` already uses bounded/parallel async batching
+        // rather than serial per-item loops; reset loopDepth for its arguments.
+        const batchedCtx = {
+          ...ctx,
+          loopDepth: 0,
+          inImperativeLoop: false,
+          innermostLoopIsStateMachine: false,
+        };
+        for (const arg of n.arguments) walkBody(arg, batchedCtx);
+        return;
+      }
+
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
         ARRAY_LOOP_METHODS.has(n.expression.name.text)
       ) {
         const method = n.expression.name.text;

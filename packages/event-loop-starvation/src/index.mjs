@@ -343,7 +343,28 @@ export function analyzeStarvationSpans(options) {
                       /(?:unescape|escape|quote|format|normalize|toString|toLowerCase|toUpperCase|trim|getModuleId)/i.test(
                         arg0.expression.getText(sf),
                       )))));
-            if (!isPrimitiveStringQuote) {
+            // Skip `JSON.stringify` inside throw statements or throw-only error helpers (`refuseDeclaration(...)`, `invariant(...)`)
+            let inErrorThrowPath = false;
+            {
+              let errAnc = n.parent;
+              while (errAnc && !ts.isFunctionLike(errAnc) && !ts.isSourceFile(errAnc)) {
+                if (ts.isThrowStatement(errAnc)) {
+                  inErrorThrowPath = true;
+                  break;
+                }
+                if (
+                  ts.isCallExpression(errAnc) &&
+                  /(?:^|\.)(?:refuse|fail|invariant|assert|throw|invalid|raise)[A-Z]?\w*$/i.test(
+                    errAnc.expression.getText(sf),
+                  )
+                ) {
+                  inErrorThrowPath = true;
+                  break;
+                }
+                errAnc = errAnc.parent;
+              }
+            }
+            if (!isPrimitiveStringQuote && !inErrorThrowPath) {
               const w = 25 * loopDepth;
               score += w;
               sinks.push({

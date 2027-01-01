@@ -4934,3 +4934,93 @@ export async function introspect(driver: { query: (sql: string) => Promise<{ row
     },
   );
 });
+
+test("Blind Wave 29 FPs (Vitest, Prisma): Promise.all(chunk.map(...)) batched fs.readFile in ast-paths, singleFile base64 attachment in boundary-clone, hex {2}* regex without backtracking suffix, nested if-fallthrough return slice, refuseDeclaration throw-only JSON.stringify, control-adapter driver helper waterfalls", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-29-repro",
+        private: true,
+      }),
+      "src/vitest-w29.ts": `
+import { promises as fs } from "node:fs";
+export class CoverageProvider {
+  async getSources(filePath: string) {
+    return await fs.readFile(filePath, "utf-8");
+  }
+  async run(chunks: string[][]) {
+    for (const chunk of chunks) {
+      await Promise.all(chunk.map(async (f) => await this.getSources(f)));
+    }
+  }
+}
+export async function inlineTestAttachment(attachment: { path?: string; body?: string }, singleFile: boolean) {
+  if (!singleFile || !attachment.path) return;
+  const buffer = await fs.readFile(attachment.path);
+  attachment.body = buffer.toString("base64");
+}
+`,
+      "src/prisma-w29.ts": `
+export const HEX_TEXT = /^(?:[0-9A-Fa-f]{2})*$/;
+export const BYTEA_TEXT = /^\\\\x(?:[0-9A-Fa-f]{2})*$/;
+export const BYTES_LITERAL = /^x'((?:[0-9a-f]{2})*)'$/i;
+export function parseInetFallthrough(text: string, readBits: (s: string) => number | undefined) {
+  let index = 0;
+  let bits = 0;
+  while (index < text.length) {
+    if (text[index] === "/") {
+      const prefix = readBits(text.slice(index));
+      if (prefix !== undefined) {
+        bits = prefix;
+        break;
+      }
+    }
+    return undefined;
+  }
+  return bits;
+}
+function refuseDeclaration(id: string, why: string): never {
+  throw new Error(id + ": " + why);
+}
+export function checkMarks(items: string[], seen: Map<string, string>) {
+  for (const item of items) {
+    const other = seen.get(item);
+    if (other !== undefined) {
+      refuseDeclaration(item, \`dup \${JSON.stringify(other)} and \${JSON.stringify(item)}\`);
+    }
+  }
+}
+`,
+      "src/control-adapter-w29.ts": `
+export class ControlAdapter {
+  async introspectRoles(driver: any) { return driver.query("SELECT 1"); }
+  async introspectExtensions(driver: any) { return driver.query("SELECT 2"); }
+  async introspect(driver: any) {
+    const roles = await this.introspectRoles(driver);
+    const exts = await this.introspectExtensions(driver);
+    return { roles, exts };
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["ast-paths", "boundary-clone", "waterfalls", "starvation", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 29 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

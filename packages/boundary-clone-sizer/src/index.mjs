@@ -294,9 +294,9 @@ export function analyzeBoundaryClones(options) {
             /\.digest\s*\([^)]*\)\s*\.toString\s*\(/.test(callText) ||
             /\b(?:digest|hash|checksum|hmac|sig|signature|sha256|sha512|md5)\b/i.test(callText) ||
             /Buffer\.from\s*\([^)]*,\s*["']hex["']\s*\)\.toString\s*\(/.test(callText);
-          // Skip offline codegen scripts writing static source files to disk with no runtime IPC/WS/fetch boundary
+          // Skip offline codegen / single-file HTML report bundlers writing static files to disk with no runtime IPC/WS/fetch boundary
           const isOfflineCodegen =
-            /\bwriteFileSync\s*\(/.test(text) &&
+            (/\bwriteFileSync\s*\(/.test(text) || /\bsingleFile\b/.test(text)) &&
             !/\b(?:postMessage|WebSocket|fetch|ipcRenderer|ipcMain)\b/.test(text);
           // Skip upstream HTTP/LLM JSON API payloads that mandate base64-encoded strings (Anthropic, OpenAI, Bedrock, Google, Ollama, AWS S3 ChecksumSHA256)
           let enclosingStmtText = "";
