@@ -326,6 +326,13 @@ function collectLocalConstTables(sf) {
           if (ts.isArrayLiteralExpression(arg0) && arg0.elements.length <= SMALL_ARRAY_LIMIT) {
             smallConstArrays.add(name);
           }
+        } else if (
+          isConst &&
+          ts.isElementAccessExpression(init) &&
+          ts.isIdentifier(init.expression) &&
+          smallConstTables.has(init.expression.text)
+        ) {
+          smallConstArrays.add(name);
         } else if (isConst && ts.isObjectLiteralExpression(init)) {
           if (inspectConstTableInitializer(init, smallConstArrays, smallTableProps)) {
             smallConstTables.add(name);
@@ -869,7 +876,10 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
                 /\.(?:endsWith|startsWith|test|match|has)\s*\(/.test(cbText) ||
                 /\bMath\.abs\s*\(/.test(cbText) ||
                 /^\(\s*([A-Za-z_$][\w$]*)\s*\)\s*=>\s*\1\s*\(/.test(cbText.trim()) ||
-                (methodName === "some" && cbText.includes("[") && !/===|!==|==|!=/.test(cbText));
+                (methodName === "some" &&
+                  !/===|!==|==|!=/.test(cbText) &&
+                  (cbText.includes("[") ||
+                    /\b(?:is|has|can|should|match|check)[A-Z]\w*\s*\(/.test(cbText)));
               // Skip scans inside a `return`/`throw` statement itself (only for real statement loops, NOT array callbacks like `.filter(u => { return arr.includes(u.id); })`)
               // OR a block that immediately breaks/returns (runs at most once per loop)
               const topLoopForExit = loopStack[loopStack.length - 1];

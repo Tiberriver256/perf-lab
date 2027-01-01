@@ -4533,3 +4533,149 @@ export function rotateLines(lines: Line[]) {
     },
   );
 });
+
+test("Blind Wave 26 FPs (TanStack Query, Zod, Outline, Excalidraw): lifecycle onError/onSettled try-awaits, smallConstTables alias & helper predicate .some, top-level Object.keys[0], primitive string JSON.stringify in React, try/catch JSON clone-of-fresh-parse, dynamic new RegExp(loopVar), start=arr.length splice, as const object-spread, SchemaType[] dedup, generate.ts starvation, BatchConcurrency/limit:5/_doubleLine/deconstructRectanguloid", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-26-repro",
+        private: true,
+        dependencies: { react: "^19.0.0" },
+      }),
+      "packages/tsc/generate.ts": `
+import { mkdirSync, writeFileSync } from "node:fs";
+export function generate(outPath: string, lines: string[]) {
+  mkdirSync(outPath, { recursive: true });
+  writeFileSync(outPath, lines.join("\\n"));
+}
+`,
+      "src/tanstack-w26.tsx": `
+import React from "react";
+const sortFns = { a: 1, b: 2, c: 3 };
+export const DEFAULT_SORT_FN_NAME = Object.keys(sortFns)[0];
+const OBSERVER_EVENTS = {
+  QueryCache: ["added", "removed", "updated", "observerAdded"],
+  MutationCache: ["added", "removed", "updated"],
+};
+export function checkCache(cacheKind: "QueryCache" | "MutationCache", labels: string[], refs: any[], fnNodes: any[], utils: any) {
+  const observers = OBSERVER_EVENTS[cacheKind];
+  for (const label of labels) {
+    if (!observers.includes(label)) return false;
+  }
+  return refs.filter((r) => fnNodes.some((n) => utils.isRelevantReference({ r, n })));
+}
+export function HydrationProvider() {
+  const id = \`__RQ\${React.useId()}\`;
+  const idJSON = JSON.stringify(id);
+  return <script data-id={idJSON} />;
+}
+export async function runMutationCallbacks(cfg: any, opts: any, err: unknown) {
+  try { await cfg.onError?.(err); } catch {}
+  try { await opts.onError?.(err); } catch {}
+  try { await cfg.onSettled?.(undefined, err); } catch {}
+  try { await opts.onSettled?.(undefined, err); } catch {}
+}
+`,
+      "src/zod-w26.ts": `
+export function finalize(root: any, defs: any) {
+  const result: any = {};
+  Object.assign(result, root);
+  result.$defs = defs;
+  try {
+    return JSON.parse(JSON.stringify(result));
+  } catch {
+    throw new Error("cycle");
+  }
+}
+export function convertPatterns(patternKeys: string[]) {
+  const out: RegExp[] = [];
+  for (const pattern of patternKeys) {
+    out.push(new RegExp(pattern));
+  }
+  return patternKeys.map((p) => new RegExp(p));
+}
+export function genUnion(d: { content: string[] }, options: string[], gen: (d: any, o: string) => void) {
+  for (const opt of options) {
+    const start = d.content.length;
+    gen(d, opt);
+    if (d.content[start] === "skip") d.content.splice(start, 1);
+  }
+}
+export function stringifyKeywords(json: Record<string, any>) {
+  for (const keyword of ["anyOf", "oneOf"] as const) {
+    const branches = json[keyword];
+    if (Array.isArray(branches)) json = { ...json, [keyword]: branches.slice() };
+  }
+  return json;
+}
+type SchemaType = "object" | "array" | "string" | "number" | "boolean" | "null" | "integer";
+export function compactTypes(items: (SchemaType | SchemaType[])[]) {
+  const types: SchemaType[] = [];
+  for (const t of items) {
+    for (const member of Array.isArray(t) ? t : [t]) {
+      if (!types.includes(member)) types.push(member);
+    }
+  }
+  return types;
+}
+`,
+      "src/outline-excalidraw-w26.ts": `
+const BatchConcurrency = 2;
+export async function runBatch(groups: string[][], dispatch: (x: string) => Promise<string>) {
+  const data: string[] = [];
+  for (const group of groups) {
+    const results = await Promise.all(group.map((r) => dispatch(r)));
+    data.push(...results);
+  }
+  return data;
+}
+export class ChatService {
+  async searchAll(contexts: string[]) {
+    const cards: unknown[] = [];
+    for (const ctx of contexts) {
+      cards.push(...(await this.searchTeam(ctx)));
+    }
+    return cards;
+  }
+  async searchTeam(ctx: string) {
+    return Promise.resolve([{ ctx, limit: 5 }]);
+  }
+}
+export function drawLines(pts: [number, number][], _doubleLine: (...a: number[]) => unknown[]) {
+  const ops: unknown[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    ops.push(..._doubleLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]));
+  }
+  return ops;
+}
+export function rectDist(el: any, deconstructRectanguloidElement: (e: any) => [any[], any[]]) {
+  const [sides, corners] = deconstructRectanguloidElement(el);
+  return Math.min(
+    ...sides.map((s) => s.len),
+    ...corners.map((c) => c.len),
+  );
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        include: ["src", "packages"],
+        only: ["redundant-clone", "ast-paths", "starvation", "quadratic-scans", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 26 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

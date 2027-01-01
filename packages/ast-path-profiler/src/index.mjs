@@ -232,13 +232,30 @@ function hasExportModifier(node) {
 function detectSink(sf, node) {
   if (ts.isNewExpression(node)) {
     if (ts.isIdentifier(node.expression) && node.expression.text === "RegExp") {
-      // Skip dynamically interpolated template patterns (`new RegExp(\`...${ident}...\`, 'g')`) that cannot be hoisted
-      if (
-        node.arguments &&
-        node.arguments.length >= 1 &&
-        ts.isTemplateExpression(node.arguments[0])
-      ) {
-        return null;
+      // Skip dynamically interpolated template patterns (`new RegExp(\`...${ident}...\`, 'g')`)
+      // and `new RegExp(loopVar)` where the pattern is a loop/callback variable that varies per iteration.
+      if (node.arguments && node.arguments.length >= 1) {
+        const arg0 = node.arguments[0];
+        if (ts.isTemplateExpression(arg0)) return null;
+        if (ts.isIdentifier(arg0)) {
+          const argName = arg0.text;
+          let anc = node.parent;
+          while (anc && !ts.isSourceFile(anc)) {
+            if (
+              (ts.isForOfStatement(anc) || ts.isForInStatement(anc)) &&
+              new RegExp(`\\b${argName}\\b`).test(anc.initializer.getText(sf))
+            ) {
+              return null;
+            }
+            if (
+              (ts.isArrowFunction(anc) || ts.isFunctionExpression(anc)) &&
+              anc.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === argName)
+            ) {
+              return null;
+            }
+            anc = anc.parent;
+          }
+        }
       }
       return { category: "CPU", sinkName: "new RegExp", snippet: node.getText(sf).slice(0, 100) };
     }

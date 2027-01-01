@@ -738,15 +738,28 @@ export function analyzeRedundantClones(options = {}) {
             const cloneEnd = cloneInfo.callNode.getEnd();
             const cloneLoopDepth = getLoopDepthRelativeTo(cloneInfo.callNode, scopeNode);
 
-            // Guard: must be declared at the same loop depth (not cloned per-iteration from an outer base object)
-            // and must not be reassigned or referenced after the clone call (e.g., `return { original, copy }`)
+            // Guard: must be declared at the same loop depth (not cloned per-iteration from an outer base object),
+            // must not be reassigned or referenced after the clone call, and skip `JSON.parse(JSON.stringify(x))`
+            // inside `try { ... } catch` (cycle detection / detachment of shared mutable refs).
             const referencedAfterClone = info.refPositions.some((pos) => pos > cloneEnd);
             const sameLoopDepth = info.loopDepth === cloneLoopDepth;
+            let inTryJsonCycleCheck = false;
+            if (cloneInfo.kind === "JSON.parse(JSON.stringify(...))") {
+              let tc = cloneInfo.callNode.parent;
+              while (tc && !ts.isFunctionLike(tc) && !ts.isSourceFile(tc)) {
+                if (ts.isTryStatement(tc) && tc.catchClause) {
+                  inTryJsonCycleCheck = true;
+                  break;
+                }
+                tc = tc.parent;
+              }
+            }
 
             if (
               !info.reassigned &&
               sameLoopDepth &&
               !referencedAfterClone &&
+              !inTryJsonCycleCheck &&
               info.declNode.getEnd() < cloneStart
             ) {
               flaggedFresh = true;
