@@ -41,6 +41,28 @@ public static class IlBytecodeAnalyzer
         }
     }
 
+    internal static bool TryGetSingleByteOpCode(byte opByte, out OpCode op)
+    {
+        if (HasSingleByteOpCode[opByte])
+        {
+            op = SingleByteOpCodes[opByte];
+            return true;
+        }
+        op = default;
+        return false;
+    }
+
+    internal static bool TryGetMultiByteOpCode(byte opByte, out OpCode op)
+    {
+        if (HasMultiByteOpCode[opByte])
+        {
+            op = MultiByteOpCodes[opByte];
+            return true;
+        }
+        op = default;
+        return false;
+    }
+
     public readonly record struct IlInstruction(
         int Offset,
         int NextOffset,
@@ -746,6 +768,8 @@ public static class IlBytecodeAnalyzer
                     }
                 }
             }
+
+            IlConcurrencyAnalyzer.AnalyzeAssembly(peReader, mdReader, pdbReader, rootDir, relDll, findings);
         }
 
         return findings;
@@ -847,7 +871,7 @@ public static class IlBytecodeAnalyzer
         }
     }
 
-    private static bool TypeImplementsInterface(MetadataReader mdReader, TypeDefinition typeDef, string expectedFullName)
+    internal static bool TypeImplementsInterface(MetadataReader mdReader, TypeDefinition typeDef, string expectedFullName)
     {
         foreach (var ifaceHandle in typeDef.GetInterfaceImplementations())
         {
@@ -1288,7 +1312,7 @@ public static class IlBytecodeAnalyzer
         return false;
     }
 
-    private static List<(int Offset, string File, int Line)> LoadSequencePoints(MetadataReader? pdbReader, MethodDefinitionHandle methodHandle)
+    internal static List<(int Offset, string File, int Line)> LoadSequencePoints(MetadataReader? pdbReader, MethodDefinitionHandle methodHandle)
     {
         var points = new List<(int, string, int)>();
         if (pdbReader == null) return points;
@@ -1311,7 +1335,7 @@ public static class IlBytecodeAnalyzer
         return points;
     }
 
-    private static (string File, int Line) ResolveLocation(
+    internal static (string File, int Line) ResolveLocation(
         List<(int Offset, string File, int Line)> seqPoints,
         int ilOffset,
         string rootDir,
@@ -1391,7 +1415,7 @@ public static class IlBytecodeAnalyzer
         }
     }
 
-    private static string FormatTypeSpec(MetadataReader md, TypeSpecificationHandle h)
+    internal static string FormatTypeSpec(MetadataReader md, TypeSpecificationHandle h)
     {
         try
         {
@@ -1421,7 +1445,7 @@ public static class IlBytecodeAnalyzer
         return "GenericType";
     }
 
-    private static string FormatTypeDef(MetadataReader md, TypeDefinitionHandle h)
+    internal static string FormatTypeDef(MetadataReader md, TypeDefinitionHandle h)
     {
         var td = md.GetTypeDefinition(h);
         var name = md.GetString(td.Name);
@@ -1434,7 +1458,7 @@ public static class IlBytecodeAnalyzer
         return string.IsNullOrEmpty(ns) ? name : $"{ns}.{name}";
     }
 
-    private static string FormatTypeRef(MetadataReader md, TypeReferenceHandle h)
+    internal static string FormatTypeRef(MetadataReader md, TypeReferenceHandle h)
     {
         var tr = md.GetTypeReference(h);
         var name = md.GetString(tr.Name);
@@ -1449,7 +1473,7 @@ public static class IlBytecodeAnalyzer
     private static string? ResolveMemberDeclaringType(MetadataReader md, int token) =>
         ResolveMemberName(md, token).DeclaringType;
 
-    private static (string? DeclaringType, string? MethodName) ResolveMemberName(MetadataReader md, int token)
+    internal static (string? DeclaringType, string? MethodName) ResolveMemberName(MetadataReader md, int token)
     {
         if (token == 0) return (null, null);
         try

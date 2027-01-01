@@ -253,6 +253,13 @@ public static class RuleCatalog
         new("il-valuetask-astask-in-loop", "dotnet-il", "il-async", "high", "IL call ValueTask::AsTask inside a natural loop allocates a Task wrapper per iteration"),
         new("il-json-serializer-options-newobj", "dotnet-il", "il-serialization", "high", "IL newobj JsonSerializerOptions::.ctor inside a natural loop rebuilds reflection caches per iteration"),
         new("il-stream-copyto-in-async-state-machine", "dotnet-il", "il-async", "high", "IL callvirt Stream::CopyTo inside an IAsyncStateMachine.MoveNext blocks a thread-pool worker"),
+        // Symbolic ECMA-335 IL concurrency & deadlock rules (6 -> 30 dotnet-il rules, 206 total)
+        new("il-deadlock-sync-over-async", "dotnet-il", "il-concurrency", "critical", "Exclusive lock held across blocking Task Wait/Result/GetResult while post-await IAsyncStateMachine continuation re-acquires the same lock"),
+        new("il-deadlock-lock-order-cycle", "dotnet-il", "il-concurrency", "critical", "Circular lock acquisition order (2-4 lock cycle) across concurrent units or distinct methods without a common outer gate lock"),
+        new("il-deadlock-semaphore-reentry", "dotnet-il", "il-concurrency", "critical", "Non-reentrant mutex-mode SemaphoreSlim(1) re-acquired via blocking Wait on the same call stack"),
+        new("il-race-mixed-atomic-plain", "dotnet-il", "il-concurrency", "high", "Shared field updated via Interlocked/Volatile in one concurrent path and written unsynchronized in another"),
+        new("il-race-write-under-read-lock", "dotnet-il", "il-concurrency", "high", "Shared field mutated while holding a ReaderWriterLockSlim read lock without an exclusive write lock"),
+        new("il-race-unsync-shared-mutation", "dotnet-il", "il-concurrency", "high", "Unsynchronized concurrent mutation of a shared field, loop-captured closure variable, or non-thread-safe collection across tasks/threads"),
 
         // Compiled reflection + GC allocation scaling rules (2)
         new("dotnet-symbolic-superlinear-cpu", "dotnet-symbolic", "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),

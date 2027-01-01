@@ -27,6 +27,7 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.12.0" />
+    <InternalsVisibleTo Include="PerfLab.DotNet.Tests" />
   </ItemGroup>
 
 </Project>
