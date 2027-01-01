@@ -1888,6 +1888,14 @@ export async function runFullPerfLabScan(options) {
       ) {
         return true;
       }
+      // 8. Hybrid O(N log N) / O(N log^2 N) sort with fixed small-block insertionSort base case (`BLOCK_SIZE = 20` + `symMerge`)
+      if (
+        /\bBLOCK_SIZE\b/.test(fileText) &&
+        /\binsertionSort\b/.test(fileText) &&
+        /\b(?:symMerge|mergeSort|timSort|pdqSort)\b/i.test(fileText)
+      ) {
+        return true;
+      }
       if ((r.globalAlpha ?? 0) >= 2.1 || (r.predictedCpuMs ?? 0) >= 25) return false;
       const headSnippet = lines.slice(start, Math.min(lines.length, start + 35)).join("\n");
       const arrayParamCount = (
@@ -1906,7 +1914,9 @@ export async function runFullPerfLabScan(options) {
       (r.isSuperlinear &&
         (r.globalR2 ?? 0) >= 0.94 &&
         (r.predictedCpuMs ?? 0) >= 1 &&
+        (r.predictedCpuMs ?? 0) < 1e9 &&
         (r.globalAlpha ?? 0) >= 1.65 &&
+        (r.globalAlpha ?? 0) <= 6 &&
         !isProxyOverheadDominated(r) &&
         !isStubbedDependencyNoise(r) &&
         !isBoundedCurveMath(r) &&

@@ -318,14 +318,39 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
       const root = getRootIdentifier(node.initializer);
       if (root && aliases.has(root)) {
         aliases.add(node.name.text);
+      } else {
+        const initU = unwrapExpr(node.initializer);
+        if (ts.isObjectLiteralExpression(initU)) {
+          const embedsAlias = initU.properties.some(
+            (p) =>
+              (ts.isShorthandPropertyAssignment(p) && aliases.has(p.name.text)) ||
+              (ts.isPropertyAssignment(p) &&
+                aliases.has(getRootIdentifier(unwrapExpr(p.initializer)) ?? "")),
+          );
+          if (embedsAlias) aliases.add(node.name.text);
+        }
       }
     } else if (node.getStart(sf) >= declEndPos && ts.isForOfStatement(node)) {
       const iterRoot = getRootIdentifier(node.expression);
-      if (iterRoot && aliases.has(iterRoot) && ts.isVariableDeclarationList(node.initializer)) {
-        for (const decl of node.initializer.declarations) {
-          if (ts.isIdentifier(decl.name)) {
-            aliases.add(decl.name.text);
+      const iterPassesAlias =
+        (iterRoot && aliases.has(iterRoot)) ||
+        (ts.isCallExpression(node.expression) &&
+          node.expression.arguments.some((a) => {
+            const r = getRootIdentifier(a);
+            return Boolean(r && aliases.has(r));
+          }));
+      if (iterPassesAlias && ts.isVariableDeclarationList(node.initializer)) {
+        const addBindingNames = (nameNode) => {
+          if (ts.isIdentifier(nameNode)) {
+            aliases.add(nameNode.text);
+          } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+            for (const el of nameNode.elements) {
+              if (ts.isBindingElement(el)) addBindingNames(el.name);
+            }
           }
+        };
+        for (const decl of node.initializer.declarations) {
+          addBindingNames(decl.name);
         }
       }
     }
@@ -403,9 +428,9 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
           mutations.push({ node, reason: `assignment to \`${node.left.getText(sf)}\`` });
         }
       } else {
-        // Check if `copy` is being stored into an outer property / variable (escape)
+        // Check if `copy` (or an alias embedding `copy`) is being stored into an outer property / variable (escape)
         const rightU = unwrapExpr(node.right);
-        if (ts.isIdentifier(rightU) && rightU.text === varName) {
+        if (ts.isIdentifier(rightU) && aliases.has(rightU.text)) {
           escapes = true;
         }
       }
@@ -459,7 +484,16 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
           for (const arg of node.arguments) {
             const argU = unwrapExpr(arg);
             const argRoot = getRootIdentifier(argU);
-            if (argRoot && aliases.has(argRoot)) {
+            const spreadsAliasInArr =
+              ts.isArrayLiteralExpression(argU) &&
+              argU.elements.some(
+                (el) =>
+                  ts.isSpreadElement(el) &&
+                  aliases.has(getRootIdentifier(unwrapExpr(el.expression)) ?? ""),
+              );
+            if (spreadsAliasInArr) {
+              escapes = true;
+            } else if (argRoot && aliases.has(argRoot)) {
               if (
                 ts.isIdentifier(argU) &&
                 argU.text === varName &&
@@ -477,8 +511,18 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
       } else if (ts.isIdentifier(callee)) {
         const fnName = callee.text;
         for (const arg of node.arguments) {
-          const argRoot = getRootIdentifier(arg);
-          if (argRoot && aliases.has(argRoot)) {
+          const argU = unwrapExpr(arg);
+          const argRoot = getRootIdentifier(argU);
+          const spreadsAliasInArr =
+            ts.isArrayLiteralExpression(argU) &&
+            argU.elements.some(
+              (el) =>
+                ts.isSpreadElement(el) &&
+                aliases.has(getRootIdentifier(unwrapExpr(el.expression)) ?? ""),
+            );
+          if (spreadsAliasInArr) {
+            escapes = true;
+          } else if (argRoot && aliases.has(argRoot)) {
             const hasCallbackArg = node.arguments.some((a) => ts.isFunctionLike(a));
             if (
               MUTATING_HELPER_RE.test(fnName) ||
@@ -501,36 +545,31 @@ function analyzeCloneUsages(scopeBlock, varName, declEndPos, sf) {
       }
     }
 
-    // 5. Return statement escaping `copy` directly (e.g., `return copy;` or `return { data: copy };`)
+    // 5. Return statement escaping `copy` directly (e.g., `return copy;`, `return { data: copy };`, or ternary returning `{ model }`)
     if (ts.isReturnStatement(node) && node.expression) {
-      const retU = unwrapExpr(node.expression);
-      if (ts.isIdentifier(retU) && retU.text === varName) {
-        escapes = true;
-      } else if (ts.isConditionalExpression(retU)) {
-        const t = unwrapExpr(retU.whenTrue);
-        const f = unwrapExpr(retU.whenFalse);
-        if (
-          (ts.isIdentifier(t) && t.text === varName) ||
-          (ts.isIdentifier(f) && f.text === varName)
-        ) {
-          escapes = true;
+      const exprEscapesAlias = (expr) => {
+        const u = unwrapExpr(expr);
+        if (ts.isIdentifier(u) && aliases.has(u.text)) return true;
+        if (ts.isConditionalExpression(u)) {
+          return exprEscapesAlias(u.whenTrue) || exprEscapesAlias(u.whenFalse);
         }
-      } else if (ts.isObjectLiteralExpression(retU)) {
-        for (const prop of retU.properties) {
-          if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === varName) escapes = true;
-          else if (ts.isSpreadAssignment(prop)) {
-            const val = unwrapExpr(prop.expression);
-            if (ts.isIdentifier(val) && val.text === varName) escapes = true;
-          } else if (ts.isPropertyAssignment(prop)) {
-            const val = unwrapExpr(prop.initializer);
-            if (ts.isIdentifier(val) && val.text === varName) escapes = true;
+        if (ts.isObjectLiteralExpression(u)) {
+          for (const prop of u.properties) {
+            if (ts.isShorthandPropertyAssignment(prop) && aliases.has(prop.name.text)) return true;
+            if (ts.isSpreadAssignment(prop) && exprEscapesAlias(prop.expression)) return true;
+            if (ts.isPropertyAssignment(prop) && exprEscapesAlias(prop.initializer)) return true;
           }
         }
-      } else if (ts.isArrayLiteralExpression(retU)) {
-        for (const el of retU.elements) {
-          const u = unwrapExpr(el);
-          if (ts.isIdentifier(u) && u.text === varName) escapes = true;
+        if (ts.isArrayLiteralExpression(u)) {
+          for (const el of u.elements) {
+            if (ts.isSpreadElement(el) && exprEscapesAlias(el.expression)) return true;
+            if (exprEscapesAlias(el)) return true;
+          }
         }
+        return false;
+      };
+      if (exprEscapesAlias(node.expression)) {
+        escapes = true;
       }
     }
 
@@ -807,9 +846,9 @@ export function analyzeRedundantClones(options = {}) {
               );
 
               if (mutations.length === 0 && !escapes) {
-                // Skip immutable backup snapshots (`const originalRoutes = structuredClone(routes)`)
-                // when the source object is mutated later in the same scope (e.g. a `reset()` closure).
-                const srcId = ts.isIdentifier(cloneInfo.arg) ? cloneInfo.arg.text : null;
+                // Skip immutable backup snapshots (`const originalRoutes = structuredClone(routes)` or
+                // `const nodes = structuredClone(compiled.workflow.nodes); compiled.workflow = await ...;`)
+                const srcId = getRootIdentifier(cloneInfo.arg);
                 const isBackupSnapshot =
                   /^(?:original|initial|backup|snapshot|saved|baseline)[A-Z_]/.test(copyVar) ||
                   (srcId !== null &&

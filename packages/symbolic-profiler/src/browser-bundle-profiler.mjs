@@ -898,7 +898,8 @@ function extractFileShares(profile) {
   for (let i = 0; i < samples.length; i++) {
     const node = nodesById.get(samples[i]);
     if (!node || isIgnoredCompareNode(node)) continue;
-    const dt = useTime ? Math.max(0, timeDeltas[i] ?? 0) : 1;
+    const rawDt = timeDeltas[i] ?? 0;
+    const dt = useTime ? (rawDt > 0 && rawDt <= 10_000_000 ? rawDt : 0) : 1;
     const fileKey = normalizeFileKey(node.callFrame?.url);
     byFile.set(fileKey, (byFile.get(fileKey) ?? 0) + dt);
     total += dt;
@@ -943,7 +944,8 @@ function extractRolledUpShares(profile, sharedFnSet) {
   for (let i = 0; i < samples.length; i++) {
     const node = nodesById.get(samples[i]);
     if (!node || isIgnoredCompareNode(node)) continue;
-    const dt = useTime ? Math.max(0, timeDeltas[i] ?? 0) : 1;
+    const rawDt = timeDeltas[i] ?? 0;
+    const dt = useTime ? (rawDt > 0 && rawDt <= 10_000_000 ? rawDt : 0) : 1;
     let targetFn = node.callFrame?.functionName || "(anonymous)";
 
     if (!sharedFnSet.has(targetFn)) {

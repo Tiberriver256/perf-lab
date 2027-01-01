@@ -257,12 +257,23 @@ function detectSink(sf, node) {
           }
         }
         if (ts.isPropertyAccessExpression(arg0) && arg0.name.text === "source") {
+          const baseName = ts.isIdentifier(arg0.expression) ? arg0.expression.text : null;
           let anc = node.parent;
-          while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+          while (anc && !ts.isSourceFile(anc)) {
             if (
               ts.isIfStatement(anc) &&
               /\binstanceof\s+RegExp\b/.test(anc.expression.getText(sf))
             ) {
+              return null;
+            }
+            if (
+              baseName &&
+              (ts.isArrowFunction(anc) || ts.isFunctionExpression(anc)) &&
+              anc.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === baseName)
+            ) {
+              return null;
+            }
+            if (ts.isMethodDeclaration(anc) && /deserialize/i.test(anc.name.getText(sf))) {
               return null;
             }
             anc = anc.parent;

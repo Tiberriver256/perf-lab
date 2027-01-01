@@ -48,7 +48,8 @@ export function extractProfileHotspots(profile, { includeInternals = false } = {
     if (!node) continue;
     const name = node.callFrame?.functionName || "(anonymous)";
     if (!includeInternals && isNonTargetFrame(node)) continue;
-    const dt = useTime ? Math.max(0, timeDeltas[i] ?? 0) : 1;
+    const rawDt = timeDeltas[i] ?? 0;
+    const dt = useTime ? (rawDt > 0 && rawDt <= 10_000_000 ? rawDt : 0) : 1;
     const url = node.callFrame?.url || "";
     const lineNumber = Number.isInteger(node.callFrame?.lineNumber)
       ? node.callFrame.lineNumber
@@ -314,7 +315,8 @@ export function projectV8Profile({
   for (let i = 0; i < samples.length; i++) {
     const node = nodesById.get(samples[i]);
     if (!isNonTargetFrame(node)) {
-      const d = Math.max(0, timeDeltas[i] ?? 50);
+      const rawD = timeDeltas[i] ?? 50;
+      const d = rawD > 0 && rawD <= 10_000_000 ? rawD : 50;
       if (d > 0) activeDeltas.push(d);
     }
   }
@@ -334,7 +336,8 @@ export function projectV8Profile({
     const nodeId = samples[i];
     const node = nodesById.get(nodeId);
     const isTarget = !isNonTargetFrame(node);
-    const origDelta = Math.max(0, timeDeltas[i] ?? 50);
+    const rawOrig = timeDeltas[i] ?? 50;
+    const origDelta = rawOrig > 0 && rawOrig <= 10_000_000 ? rawOrig : 50;
     const rawDelta = isTarget && origDelta > activeDeltaCap ? activeDeltaCap : origDelta;
     const { alpha } = nodeAlphaMap.get(nodeId) ?? { alpha: globalAlpha };
     const factor = scaleRatio ** alpha;

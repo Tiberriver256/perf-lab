@@ -3587,11 +3587,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             enclosingFn &&
             new RegExp(`${escTarget}\\s*=\\s*(?:null|undefined)\\b`).test(enclosingFn.getText(sf));
           // Skip amortized backing-buffer sliding windows (`this.store` + `this.buffer = store.subarray(...)`)
-          // that explicitly compact oversized backing buffers with `.slice()` (e.g. `RETAINED_STORE_BYTES`).
+          // that explicitly compact oversized backing buffers with `.slice()` (e.g. `RETAINED_STORE_BYTES`),
+          // and locally allocated exact-fit typed arrays trimmed with `.subarray(0, ...)` (e.g. CRLF folding).
           const hasAmortizedBackingCompaction =
             /\bthis\.store\b/.test(sourceText) &&
             /\.buffer\s*=\s*this\.buffer\.slice\s*\(\s*\)/.test(sourceText);
-          if (!clearsTargetInMethod && !hasAmortizedBackingCompaction) {
+          const subRecv = subarrayCall.expression.expression.getText(sf);
+          const escSubRecv = subRecv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const isLocalFreshExactFitBuffer =
+            isZeroLiteral &&
+            enclosingFn &&
+            new RegExp(
+              `\\bconst\\s+${escSubRecv}\\s*=\\s*new\\s+(?:Uint|Int|Float|BigUint|BigInt)\\d+Array\\s*\\(`,
+            ).test(enclosingFn.getText(sf));
+          if (
+            !clearsTargetInMethod &&
+            !hasAmortizedBackingCompaction &&
+            !isLocalFreshExactFitBuffer
+          ) {
             push(
               "typed-array-subarray-retention",
               "medium",
@@ -4965,6 +4978,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
 
         for (const [recv, events] of addedByTarget.entries()) {
           if (events.size < 2 || removedTargets.has(recv)) continue;
+          // Skip detached locally-created DOM elements (`const img = document.createElement('img')`)
+          // that are never appended to the DOM or returned — GC collects element + `{ once: true }` listeners together.
+          const escRecv55 = recv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const execText55 = execBody.getText(sf);
+          const isLocalDetachedElement =
+            new RegExp(`\\bconst\\s+${escRecv55}\\s*=\\s*document\\.createElement\\s*\\(`).test(
+              execText55,
+            ) &&
+            !new RegExp(
+              `(?:appendChild|append|prepend|insertBefore)\\s*\\(\\s*${escRecv55}\\b`,
+            ).test(execText55);
+          if (isLocalDetachedElement) continue;
           // Skip intentional persistent 'close' handler paired with `{ once: true }` 'open'
           if (
             events.size === 2 &&
@@ -17513,9 +17538,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                     `${escaped}\\??\\.(?:delete|clear|set)\\s*\\(`,
                   );
                   const outerDeleteAnywhereRe = new RegExp(`${escaped}\\??\\.delete\\s*\\(`);
+                  // Skip when the function checks `sizeOf(map, key) === 0` and delegates deletion to a same-file helper (`dropNode(...)`)
+                  const hasDelegatedEmptyCleanup =
+                    /\bsizeOf\s*\([^)]*\)\s*===?\s*0\b/.test(bodyText) &&
+                    /\.(?:outgoing|incoming|nodes|edges|map)\??\.delete\s*\(/.test(sourceText);
                   if (
                     !outerCleanupInFnRe.test(bodyText) &&
-                    !outerDeleteAnywhereRe.test(sourceText)
+                    !outerDeleteAnywhereRe.test(sourceText) &&
+                    !hasDelegatedEmptyCleanup
                   ) {
                     push(
                       "map-collection-empty-entry-leak",
@@ -21710,7 +21740,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (relMatch) {
           const readerName = relMatch[1];
           const esc = readerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          const hasEarlyExit = /\b(?:throw|return|yield)\b/.test(tryText);
+          // Pure drain loops (`while (true) { const { done } = await reader.read(); if (done) return; }`)
+          // only exit when `done` is true (stream already closed) or `read()` rejects (stream errored).
+          const isPureDoneDrain =
+            !/\b(?:throw|yield|break)\b/.test(tryText) &&
+            /^\s*\{\s*while\s*\(\s*true\s*\)\s*\{\s*const\s*\{\s*done\s*\}\s*=\s*await\s+[A-Za-z_$][\w$]*\.read\s*\(\s*\)\s*;\s*if\s*\(\s*done\s*\)\s*return\s*;\s*\}\s*\}\s*$/.test(
+              tryText,
+            );
+          const hasEarlyExit = /\b(?:throw|return|yield)\b/.test(tryText) && !isPureDoneDrain;
           const catchText = node.catchClause ? node.catchClause.getText(sf) : "";
           let enclosingFnText221 = "";
           let fnCur221 = node.parent;
@@ -25171,6 +25208,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const denseCursorFillRe = new RegExp(
             `\\b${name}\\[(\\w+)(?:\\+\\+\\]\\s*=|\\]\\s*=[^;\\n]*[\\s\\S]{0,200}\\b\\1\\+\\+)`,
           );
+          // Skip dense indexed assignment (`periods[i] = ...`) when every slot is populated in a loop and never read inside that loop
+          const firstWriteIdx = bodyText.search(new RegExp(`\\b${name}\\[[^\\]]+\\]\\s*=(?!=)`));
+          const firstReadIdx = bodyText.search(new RegExp(`\\b${name}\\[[^\\]]+\\](?!\\s*=(?!=))`));
+          const writtenBeforeAnyRead =
+            firstWriteIdx !== -1 && (firstReadIdx === -1 || firstWriteIdx < firstReadIdx);
           // Require an actual sparse read inside a for..of loop (not just a write `arr[i] = ...`)
           const forOfSparseReadRe = new RegExp(
             `for\\s*\\([^)]*\\bof\\b[^{]*\\{[\\s\\S]*?\\b${name}\\[[^\\]]+\\](?!\\s*=(?!=))`,
@@ -25179,7 +25221,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             forOfSparseReadRe.test(bodyText) &&
             !denseInitRe.test(bodyText) &&
             !denseEntriesFillRe.test(bodyText) &&
-            !denseCursorFillRe.test(bodyText)
+            !denseCursorFillRe.test(bodyText) &&
+            !writtenBeforeAnyRead
           ) {
             push(
               "v8-holey-new-array-sparse-read",
@@ -28605,8 +28648,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             new RegExp(`\\breturn\\s+${assignedVar[1]}\\s*(?:;|\\}|$)`, "m").test(bodyText);
           const passedToDirentHelper =
             assignedVar !== null &&
-            new RegExp(`\\b[A-Za-z_$][\\w$]*\\s*\\([^)]*\\b${assignedVar[1]}\\b`).test(bodyText) &&
-            /\.(?:isDirectory|isFile|isSymbolicLink)\s*\(\s*\)/.test(sourceText);
+            /\.(?:isDirectory|isFile|isSymbolicLink)\s*\(\s*\)/.test(sourceText) &&
+            (new RegExp(`\\b[A-Za-z_$][\\w$]*\\s*\\([^)]*\\b${assignedVar[1]}\\b`).test(bodyText) ||
+              new RegExp(
+                `\\b${assignedVar[1]}\\.(?:reduce|filter|map|forEach|some|every|find)(?:<[^>]+>)?\\s*\\(`,
+              ).test(bodyText));
           if (
             !returnsReaddirDirectly &&
             !returnsAssignedVar &&

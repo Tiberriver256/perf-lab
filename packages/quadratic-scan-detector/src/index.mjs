@@ -865,7 +865,9 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             (ts.isPropertyAccessExpression(receiver) && smallTableProps.has(receiver.name.text));
           const recvText = receiver.getText(sf);
           const isConstEnumLike =
-            /^[A-Z][A-Z0-9_]+$/.test(recvText) || recvText.endsWith(".options");
+            /^[A-Z][A-Z0-9_]+$/.test(recvText) ||
+            /^[A-Z][A-Z0-9_]+\[/.test(recvText) ||
+            recvText.endsWith(".options");
           const isStringNamed =
             !CALLBACK_SCAN_METHODS.has(methodName) &&
             (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|ContentType|Description|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query|Bounds|Rect|BBox|Viewport|Filename|FileName|Pathname|PathName)$/i.test(
@@ -1086,7 +1088,7 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
                 (methodName === "some" &&
                   !/===|!==|==|!=/.test(cbText) &&
                   (cbText.includes("[") ||
-                    /\b(?:is|has|can|should|match|check|overlap|conflict|compat|compare)[A-Z]\w*\s*\(/i.test(
+                    /\b(?:is|has|have|can|should|match|check|overlap|conflict|compat|compare|cross|intersect|collide)[A-Z]\w*\s*\(/i.test(
                       cbText,
                     ) ||
                     /\b[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*(?:Can|Match|Overlap|Equal|Compat|Relevant|Valid|Contain)\w*\s*\(/i.test(

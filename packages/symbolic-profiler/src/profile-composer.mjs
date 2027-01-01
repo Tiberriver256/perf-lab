@@ -30,7 +30,8 @@ function inferProfileMs(entry) {
   if (Array.isArray(prof.timeDeltas) && prof.timeDeltas.length > 0) {
     let sumUs = 0;
     for (let i = 0; i < prof.timeDeltas.length; i++) {
-      sumUs += Math.max(0, prof.timeDeltas[i] ?? 0);
+      const rawDt = prof.timeDeltas[i] ?? 0;
+      sumUs += rawDt > 0 && rawDt <= 10_000_000 ? rawDt : 0;
     }
     if (sumUs > 0) return sumUs / 1000;
   }

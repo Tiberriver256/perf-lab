@@ -8783,3 +8783,194 @@ export async function createBedrockRuntimeClient(cfg: object): Promise<BedrockRu
     },
   );
 });
+
+test("Blind Wave 48 FPs (Vercel AI, Mermaid, n8n): deserialize RegExp in ast-paths, pure done drain releaseLock, image-model REST base64, redundant-clone shorthand/property/spread/destructure/root-snapshot escapes, ALL_CAPS[k].includes & geometric crossing predicate, detached img Promise listeners, delegated map cleanup, write-before-read new Array, fresh exact-fit subarray, entries.reduce Dirent helper", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-48-repro",
+        private: true,
+      }),
+      "src/black-forest-labs-image-model.ts": `
+export function getArgs(files: { type: string; data: Uint8Array }[]) {
+  return files.map((file) => Buffer.from(file.data).toString("base64"));
+}
+`,
+      "src/vercel-ai-w48.ts": `
+const WORKFLOW_DESERIALIZE = Symbol("deserialize");
+export class OpenResponsesModel {
+  static [WORKFLOW_DESERIALIZE](options: {
+    supportedUrls?: Record<string, Array<{ source: string; flags: string }>>;
+  }) {
+    return Object.entries(options.supportedUrls ?? {}).map(([mediaType, patterns]) => [
+      mediaType,
+      patterns.map((pattern) => new RegExp(pattern.source, pattern.flags)),
+    ]);
+  }
+}
+
+export async function consumeStream(fullStream: ReadableStream<Uint8Array>) {
+  const reader = fullStream.getReader();
+  try {
+    while (true) {
+      const { done } = await reader.read();
+      if (done) return;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+`,
+      "src/mermaid-w48.ts": `
+export function captureSymbols(read: { diagramType: string; model: unknown }, readBack: unknown) {
+  const model = JSON.parse(JSON.stringify(read.model ?? null)) as unknown;
+  return readBack ? { diagramType: read.diagramType, model, readBack } : { ...read, model };
+}
+
+const HEADS: Record<string, string> = { unicode: "▲▼◀▶", ascii: "^v<>" };
+export function countHeads(cells: string[], charset: string) {
+  let heads = 0;
+  for (const ch of cells) {
+    if (HEADS[charset].includes(ch)) heads++;
+  }
+  return heads;
+}
+
+function haveAnyCrossing(a: number, b: number) {
+  return a === b;
+}
+export function segmentsConflict(adj1: number[], adj2: number[]) {
+  return adj1.some((a1) => adj2.some((a2) => haveAnyCrossing(a1, a2)));
+}
+
+export function loadImage(url: string) {
+  return new Promise<boolean>((resolve) => {
+    const img = document.createElement("img");
+    img.addEventListener("load", () => resolve(true), { once: true });
+    img.addEventListener("error", () => resolve(false), { once: true });
+    img.src = url;
+  });
+}
+
+function sizeOf(m: Map<string, Set<string>>, k: string) {
+  return m.get(k)?.size ?? 0;
+}
+function dropNode(f: { outgoing: Map<string, Set<string>>; incoming: Map<string, Set<string>> }, n: string) {
+  f.outgoing.delete(n);
+  f.incoming.delete(n);
+}
+export function removeEdge(
+  f: { outgoing: Map<string, Set<string>>; incoming: Map<string, Set<string>> },
+  adj: string,
+  e: string,
+) {
+  const adjEdges = f.outgoing.get(adj);
+  adjEdges?.delete(e);
+  if (sizeOf(f.outgoing, adj) === 0 && sizeOf(f.incoming, adj) === 0) dropNode(f, adj);
+}
+
+export function layoutTimeline(items: { idx: number; val: number }[], count: number) {
+  const periods = new Array<number>(count);
+  for (const item of items) {
+    periods[item.idx] = item.val;
+  }
+  let sum = 0;
+  for (const item of items) {
+    sum += periods[item.idx];
+  }
+  return sum;
+}
+
+export class StateLexer {
+  at: Uint32Array | null = null;
+  fold(text: string, _at: Uint32Array) {
+    return text.replaceAll("\\r\\n", "\\n");
+  }
+  init(text: string) {
+    const at = new Uint32Array(text.length + 1);
+    const folded = this.fold(text, at);
+    this.at = at.subarray(0, folded.length + 1);
+  }
+}
+`,
+      "src/n8n-w48.ts": `
+import { readdir } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+
+export class NodeTypes {
+  async getMaxVersion(dir: string) {
+    const entries = await readdir(dir, { withFileTypes: true });
+    return entries.reduce<string[]>((acc, cur) => {
+      if (this.isVersionedDirname(cur)) acc.push(cur.name);
+      return acc;
+    }, []);
+  }
+  private isVersionedDirname(dirent: Dirent) {
+    return dirent.isDirectory();
+  }
+}
+
+function* agentModelSlots(cfg: { slots: { target: { credential?: string } }[] }) {
+  for (const s of cfg.slots) yield s;
+}
+export async function restoreThread(config: { slots: { target: { credential?: string } }[]; memory?: { credential?: string } }) {
+  const bound = structuredClone(config);
+  for (const { target } of agentModelSlots(bound)) {
+    target.credential = "cred";
+  }
+  if (bound.memory) bound.memory.credential = "mem";
+  return bound;
+}
+
+export class ExecutionRecorder {
+  timeline: { payload: unknown }[] = [];
+  record(payload: unknown) {
+    const recorded = structuredClone(payload);
+    const replaced = { payload: recorded };
+    this.timeline[0] = replaced;
+    return replaced;
+  }
+}
+
+export async function checkTampering(
+  compiled: { workflow: { nodes: string[] } },
+  preventTampering: (w: { nodes: string[] }) => Promise<{ nodes: string[] }>,
+) {
+  const nodes = structuredClone(compiled.workflow.nodes);
+  compiled.workflow = await preventTampering(compiled.workflow);
+  return nodes.filter((n, i) => n !== compiled.workflow.nodes[i]);
+}
+
+export async function steerTimeline(
+  recorder: { getMessageRecord: () => { timeline: string[] } },
+  updateTimeline: (t: string[]) => Promise<boolean>,
+) {
+  const timeline = structuredClone(recorder.getMessageRecord().timeline);
+  return await updateTimeline([...timeline, "steered"]);
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["ast-paths", "boundary-clone", "redundant-clone", "quadratic-scans", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      const unexpected = report.findings.filter(
+        (f) => !(f.file === "src/mermaid-w48.ts" && f.rule === "json-parse-stringify-deep-clone"),
+      );
+      assert.deepEqual(
+        unexpected.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 48 repros, got:\n${JSON.stringify(unexpected, null, 2)}`,
+      );
+    },
+  );
+});
