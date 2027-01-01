@@ -1282,4 +1282,184 @@ public sealed class IlConcurrencyAnalyzerTests
             $"Expected 0 findings on post-fix Wave 2 PR code ({optLevel}), got {fixedFindings.Count}:\n"
                 + string.Join("\n", fixedFindings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
     }
+
+    [Theory]
+    [InlineData(OptimizationLevel.Debug)]
+    [InlineData(OptimizationLevel.Release)]
+    public void MinedRealPrs_Wave3_Rounds11To14_PreFixVsPostFix(OptimizationLevel optLevel)
+    {
+        var buggySrc = """
+        using System;
+        using System.Collections.Generic;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        // Round 11 (dotnet/roslyn#82289): Constructor escape race (Task.Run spawned before readonly field is initialized)
+        public sealed class BuggyFileChangeContext
+        {
+            private readonly string _rootPath;
+            public BuggyFileChangeContext(string path)
+            {
+                _ = Task.Run(() => _ = _rootPath.Length);
+                _rootPath = path; // written AFTER Task.Run already escaped `this`!
+            }
+        }
+
+        // Round 12 (Classic .NET IL bug): Monitor.Enter on boxed value type and interned string literal
+        public sealed class BuggyInvalidLocks
+        {
+            private int _valLock = 1;
+            public void LockOnBoxedStruct()
+            {
+                Monitor.Enter(_valLock);
+                Monitor.Exit(_valLock);
+            }
+            public void LockOnStringLiteral()
+            {
+                lock ("global-process-wide-lock")
+                {
+                    _ = 42;
+                }
+            }
+        }
+
+        // Round 13 (Newtonsoft.Json#2602 & Parallel.For/Invoke): Unsynchronized List.Add & lock-order cycle inside Parallel.*
+        public sealed class BuggyParallelWork
+        {
+            private readonly List<int> _results = [];
+            private readonly object _a = new();
+            private readonly object _b = new();
+
+            public void ParallelForListRace()
+            {
+                Parallel.For(0, 10, i =>
+                {
+                    _results.Add(i);
+                });
+            }
+
+            public void ParallelInvokeLockCycle()
+            {
+                Parallel.Invoke(
+                    () => { lock (_a) { lock (_b) { _ = 1; } } },
+                    () => { lock (_b) { lock (_a) { _ = 2; } } });
+            }
+        }
+
+        // Round 14 (dotnet/yarp#1725 / broken DCL): post-publication mutation visible to unlocked fast-path reader
+        public sealed class BuggyDclCache
+        {
+            public sealed class CacheEntry { public bool Ready; }
+            private readonly object _gate = new();
+            private CacheEntry? _entry;
+
+            public CacheEntry GetOrCreate()
+            {
+                if (_entry == null)
+                {
+                    lock (_gate)
+                    {
+                        if (_entry == null)
+                        {
+                            _entry = new CacheEntry(); // published BEFORE initialization finishes!
+                            _entry.Ready = true;       // post-publication mutation!
+                        }
+                    }
+                }
+                return _entry;
+            }
+        }
+        """;
+
+        var buggyFindings = CompileAndAnalyze(buggySrc, optLevel);
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleUnsyncSharedMutation && f.Fn.Contains("BuggyFileChangeContext..ctor"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleInvalidLockObject && f.Fn.Contains("LockOnBoxedStruct"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleInvalidLockObject && f.Fn.Contains("LockOnStringLiteral"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleUnsyncSharedMutation && f.Fn.Contains("ParallelForListRace"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleLockOrderCycle && f.Fn.Contains("ParallelInvokeLockCycle"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleUnsyncSharedMutation && f.Fn.Contains("BuggyDclCache.GetOrCreate"));
+
+        var fixedSrc = """
+        using System;
+        using System.Collections.Concurrent;
+        using System.Collections.Generic;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        // Post-fix Round 11: initialize readonly field BEFORE spawning Task.Run
+        public sealed class FixedFileChangeContext
+        {
+            private readonly string _rootPath;
+            public FixedFileChangeContext(string path)
+            {
+                _rootPath = path;
+                _ = Task.Run(() => _ = _rootPath.Length);
+            }
+        }
+
+        // Post-fix Round 12: private readonly object lock
+        public sealed class FixedValidLock
+        {
+            private readonly object _gate = new();
+            public void SafeLock()
+            {
+                lock (_gate) { _ = 42; }
+            }
+        }
+
+        // Post-fix Round 13: thread-safe ConcurrentBag & consistent lock order in Parallel.*
+        public sealed class FixedParallelWork
+        {
+            private readonly ConcurrentBag<int> _results = [];
+            private readonly object _a = new();
+            private readonly object _b = new();
+
+            public void ParallelForSafe()
+            {
+                Parallel.For(0, 10, i =>
+                {
+                    _results.Add(i);
+                });
+            }
+
+            public void ParallelInvokeSafe()
+            {
+                Parallel.Invoke(
+                    () => { lock (_a) { lock (_b) { _ = 1; } } },
+                    () => { lock (_a) { lock (_b) { _ = 2; } } });
+            }
+        }
+
+        // Post-fix Round 14: fully initialize local BEFORE publishing to shared field
+        public sealed class FixedDclCache
+        {
+            public sealed class CacheEntry { public bool Ready; }
+            private readonly object _gate = new();
+            private CacheEntry? _entry;
+
+            public CacheEntry GetOrCreate()
+            {
+                if (_entry == null)
+                {
+                    lock (_gate)
+                    {
+                        if (_entry == null)
+                        {
+                            var tmp = new CacheEntry();
+                            tmp.Ready = true;
+                            Volatile.Write(ref _entry, tmp);
+                        }
+                    }
+                }
+                return _entry;
+            }
+        }
+        """;
+
+        var fixedFindings = CompileAndAnalyze(fixedSrc, optLevel).Where(f => ConcurrencyRules.Contains(f.Rule)).ToList();
+        Assert.True(
+            fixedFindings.Count == 0,
+            $"Expected 0 findings on post-fix Wave 3 PR code ({optLevel}), got {fixedFindings.Count}:\n"
+                + string.Join("\n", fixedFindings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
+    }
 }

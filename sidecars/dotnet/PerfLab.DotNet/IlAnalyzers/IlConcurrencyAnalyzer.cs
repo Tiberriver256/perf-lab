@@ -139,7 +139,8 @@ public static class IlConcurrencyAnalyzer
             if (ctx.TotalRemainingSteps <= 0) break;
             if (!index.ConcurrencyRelevantTokens.Contains(method.Token)) continue;
             if (method.Instructions == null || method.Instructions.Count == 0) continue;
-            if ((method.IsConstructor && !method.IsStaticConstructor) || method.IsAsyncStateMachineMoveNext) continue;
+            if ((method.IsConstructor && !method.IsStaticConstructor && !index.SpawningConstructors.Contains(method.Token))
+                || method.IsAsyncStateMachineMoveNext) continue;
 
             // Skip compiler-generated lambda/closure bodies as top-level entrypoints —
             // they are executed in context when reached from their enclosing method.
@@ -147,7 +148,7 @@ public static class IlConcurrencyAnalyzer
 
             // Non-public, non-virtual helper methods with intra-assembly callers are analyzed
             // inside their callers' real lock/heap context rather than as unconstrained entrypoints.
-            if (!method.IsPublic && !method.IsVirtual && !method.IsStaticConstructor
+            if (!method.IsPublic && !method.IsVirtual && !method.IsStaticConstructor && !index.SpawningConstructors.Contains(method.Token)
                 && index.CallersByCallee.TryGetValue(method.Token, out var callers)
                 && callers.Any(c => c != method.Token))
             {
@@ -169,6 +170,7 @@ public static class IlConcurrencyAnalyzer
         VerifyMixedAtomicPlainRaces(ctx, findings, emitted);
         VerifyUnsyncSharedMutations(ctx, findings, emitted);
         VerifyTornNullableHashCodeWrites(ctx, findings, emitted);
+        VerifyPostPublicationMutations(ctx, findings, emitted);
     }
 
     #region Stage 1: Metadata Indexing & Call-Graph Concurrency Pre-Filter
@@ -187,6 +189,7 @@ public static class IlConcurrencyAnalyzer
         public HashSet<string> SyncTcsFields { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, int> LazyFieldFactories { get; } = new(StringComparer.Ordinal);
         public HashSet<int> WrittenFieldTokens { get; } = [];
+        public HashSet<int> SpawningConstructors { get; } = [];
         public Dictionary<int, List<int>> CallersByCallee { get; } = [];
         public HashSet<int> ConcurrencyRelevantTokens { get; } = [];
         public HashSet<int> PInvokeTokens { get; } = [];
@@ -386,6 +389,15 @@ public static class IlConcurrencyAnalyzer
                         {
                             if (IsConcurrencyTrigger(decl, member))
                             {
+                                hasPrim = true;
+                            }
+                            if (isCtor && !isCctor
+                                && ((decl == "System.Threading.Tasks.Task" && member == "Run")
+                                    || (decl == "System.Threading.Tasks.TaskFactory" && member == "StartNew")
+                                    || (decl == "System.Threading.Thread" && member == "Start")
+                                    || (decl == "System.Threading.ThreadPool" && member == "QueueUserWorkItem")))
+                            {
+                                idx.SpawningConstructors.Add(token);
                                 hasPrim = true;
                             }
                             if (IsUnmodeledSignalingCall(decl, member))
@@ -734,6 +746,7 @@ public static class IlConcurrencyAnalyzer
         public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string LockDisplay, string MethodName)> SyncTcsUnderLockEvents { get; } = [];
         public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string LockDisplay, LockKind Kind)> ThreadAffineLockAcrossAwaitEvents { get; } = [];
         public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string Reason)> InvalidLockObjectEvents { get; } = [];
+        public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string PublishedFieldFullName, string MutatedMember, List<string> PublishLockKeys)> PostPublicationMutations { get; } = [];
         public List<HbEdge> HbEdges { get; } = [];
         public Dictionary<string, SemaphoreTrackingInfo> Semaphores { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, List<HeldLockEntry>> LocksAcquiredByUnit { get; } = new(StringComparer.Ordinal);
@@ -843,7 +856,10 @@ public static class IlConcurrencyAnalyzer
                 EnclosingHasUnmodeledSignaling: entry.HasUnmodeledSignaling,
                 StepCounter: new StepBox(),
                 Budget: execBudget,
-                IsOpenWorldUnit: !entry.IsCompilerGenerated);
+                IsOpenWorldUnit: !entry.IsCompilerGenerated,
+                IsSpawningCtorEntry: Index.SpawningConstructors.Contains(entry.Token),
+                PublishedAllocs: new Dictionary<string, string>(StringComparer.Ordinal),
+                PublishedFields: new Dictionary<string, string>(StringComparer.Ordinal));
 
             _ = ExecuteMethod(entry, args, state, depth: 0, startOffset: 0, stopAtFirstAwait: false);
             TotalRemainingSteps -= Math.Max(0, stepCap - execBudget.RemainingSteps);
@@ -873,7 +889,10 @@ public static class IlConcurrencyAnalyzer
             bool EnclosingHasUnmodeledSignaling,
             StepBox StepCounter,
             EntryBudget Budget,
-            bool IsOpenWorldUnit)
+            bool IsOpenWorldUnit,
+            bool IsSpawningCtorEntry,
+            Dictionary<string, string> PublishedAllocs,
+            Dictionary<string, string> PublishedFields)
         {
             public string UnitId { get; } = UnitId;
             public int EntryRunId { get; } = EntryRunId;
@@ -886,6 +905,9 @@ public static class IlConcurrencyAnalyzer
             public StepBox StepCounter { get; } = StepCounter;
             public EntryBudget Budget { get; } = Budget;
             public bool IsOpenWorldUnit { get; } = IsOpenWorldUnit;
+            public bool IsSpawningCtorEntry { get; } = IsSpawningCtorEntry;
+            public Dictionary<string, string> PublishedAllocs { get; } = PublishedAllocs;
+            public Dictionary<string, string> PublishedFields { get; } = PublishedFields;
 
             public ExecState ForkBranch(GuardAtom? extraGuard)
             {
@@ -902,7 +924,10 @@ public static class IlConcurrencyAnalyzer
                     EnclosingHasUnmodeledSignaling,
                     StepCounter,
                     Budget,
-                    IsOpenWorldUnit);
+                    IsOpenWorldUnit,
+                    IsSpawningCtorEntry,
+                    new Dictionary<string, string>(PublishedAllocs, StringComparer.Ordinal),
+                    new Dictionary<string, string>(PublishedFields, StringComparer.Ordinal));
             }
 
             public ExecState SpawnChildUnit(string childUnitId) =>
@@ -917,7 +942,10 @@ public static class IlConcurrencyAnalyzer
                     EnclosingHasUnmodeledSignaling,
                     new StepBox(),
                     Budget,
-                    IsOpenWorldUnit: false);
+                    IsOpenWorldUnit: false,
+                    IsSpawningCtorEntry: IsSpawningCtorEntry,
+                    PublishedAllocs: new Dictionary<string, string>(StringComparer.Ordinal),
+                    PublishedFields: new Dictionary<string, string>(StringComparer.Ordinal));
         }
 
         private SymVal ExecuteMethod(
@@ -1030,7 +1058,15 @@ public static class IlConcurrencyAnalyzer
                     }
                     if (op == OpCodes.Ldstr)
                     {
-                        eval.Push(new SymVal(SymValKind.Unknown, "str", "System.String"));
+                        eval.Push(SymVal.StringLitSym());
+                        idx++;
+                        continue;
+                    }
+                    if (op == OpCodes.Box)
+                    {
+                        _ = PopSafe(eval);
+                        var boxedType = ResolveTokenTypeName(ins.MetadataToken);
+                        eval.Push(SymVal.BoxedSym(boxedType));
                         idx++;
                         continue;
                     }
@@ -1204,7 +1240,7 @@ public static class IlConcurrencyAnalyzer
                         }
 
                         var isVolatileField = isVolatileNow || (fInfo?.IsVolatile ?? false);
-                        if (fInfo != null && !fInfo.IsInitOnly && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name)
+                        if (fInfo != null && (!fInfo.IsInitOnly || curState.IsSpawningCtorEntry) && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name)
                             && !Index.AsyncStateMachineTypes.Contains(fInfo.DeclaringType))
                         {
                             var targetKey = BuildFieldTargetKey(isStaticOp, obj, fFullName);
@@ -1275,9 +1311,46 @@ public static class IlConcurrencyAnalyzer
                             WriteHeapField(curState.Heap, obj.Id, fInfo?.Name ?? fFullName, val);
                         }
 
-                        var isVolatileField = isVolatileNow || (fInfo?.IsVolatile ?? false) || Index.MethodsWithMemoryBarrier.Contains(method.Token);
-                        if (fInfo != null && !fInfo.IsInitOnly && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name)
+                        // Round 14 (broken DCL / unsafe publication): track newly allocated objects published to
+                        // shared `this`/static fields under an exclusive lock on the current path, and flag subsequent mutations.
+                        if (fInfo != null && !fInfo.IsThreadStatic && !IsClosureOrDisplayType(fInfo.DeclaringType)
                             && !Index.AsyncStateMachineTypes.Contains(fInfo.DeclaringType) && !method.IsConstructor)
+                        {
+                            var isSharedContainer = isStaticOp || (obj != null && obj.Kind == SymValKind.This);
+                            if (isSharedContainer && val.Kind == SymValKind.Alloc && curState.HeldLocks.Any(h => h.IsExclusive && h.Kind != LockKind.TypeInitializer))
+                            {
+                                curState.PublishedAllocs[val.Id] = fFullName;
+                                var pubTargetKey = BuildFieldTargetKey(isStaticOp, obj, fFullName);
+                                if (!string.IsNullOrEmpty(pubTargetKey))
+                                {
+                                    curState.PublishedFields[pubTargetKey] = fFullName;
+                                }
+                            }
+                            else if (!isStaticOp && obj != null)
+                            {
+                                var pubLocks = curState.HeldLocks.Where(h => h.IsExclusive).Select(h => h.LockKey).Distinct(StringComparer.Ordinal).ToList();
+                                if (obj.Kind == SymValKind.Alloc
+                                    && curState.PublishedAllocs.TryGetValue(obj.Id, out var pubAllocField))
+                                {
+                                    PostPublicationMutations.Add((method.Handle, ins.Offset, curState.EntryRootName, pubAllocField, fInfo.Name, pubLocks));
+                                }
+                                else if (obj.Kind is SymValKind.InstanceField or SymValKind.StaticField
+                                    && obj.TargetToken != 0
+                                    && Index.FieldsByToken.TryGetValue(obj.TargetToken, out var ownerFi))
+                                {
+                                    var ownerKey = BuildFieldTargetKey(ownerFi.IsStatic, obj.BaseVal, ownerFi.FullName);
+                                    if (!string.IsNullOrEmpty(ownerKey)
+                                        && curState.PublishedFields.TryGetValue(ownerKey, out var pubFldName))
+                                    {
+                                        PostPublicationMutations.Add((method.Handle, ins.Offset, curState.EntryRootName, pubFldName, fInfo.Name, pubLocks));
+                                    }
+                                }
+                            }
+                        }
+
+                        var isVolatileField = isVolatileNow || (fInfo?.IsVolatile ?? false) || Index.MethodsWithMemoryBarrier.Contains(method.Token);
+                        if (fInfo != null && (!fInfo.IsInitOnly || curState.IsSpawningCtorEntry) && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name)
+                            && !Index.AsyncStateMachineTypes.Contains(fInfo.DeclaringType) && (!method.IsConstructor || curState.IsSpawningCtorEntry))
                         {
                             if (!isStaticOp
                                 && fInfo.IsNullableValueType
@@ -1688,6 +1761,25 @@ public static class IlConcurrencyAnalyzer
             // --- 3. Synchronization Primitives ---
             if (decl == "System.Threading.Monitor")
             {
+                if (name is "Enter" or "TryEnter" && callArgs.Length >= 1)
+                {
+                    if (callArgs[0].Kind == SymValKind.BoxedVal)
+                    {
+                        InvalidLockObjectEvents.Add((
+                            caller.Handle,
+                            ins.Offset,
+                            state.EntryRootName,
+                            $"`Monitor.{name}` locks on a freshly boxed value type (`{callArgs[0].TypeName}`), creating a distinct object instance on every lock entry and providing zero mutual exclusion"));
+                    }
+                    else if (callArgs[0].Kind == SymValKind.StringLit)
+                    {
+                        InvalidLockObjectEvents.Add((
+                            caller.Handle,
+                            ins.Offset,
+                            state.EntryRootName,
+                            $"`Monitor.{name}` locks on an interned string literal, which is shared process-wide across assemblies and can cause unrelated deadlocks"));
+                    }
+                }
                 if (name == "Enter" && callArgs.Length >= 1)
                 {
                     AcquireLock(callArgs[0], LockKind.Monitor, isBlocking: true, isReentrant: true, isExclusive: true, caller, ins.Offset, state);
@@ -1899,7 +1991,79 @@ public static class IlConcurrencyAnalyzer
                 return false;
             }
 
-            // --- 4. Spawning Concurrent Units (`Task.Run`, `Thread.Start`, `ThreadPool.QueueUserWorkItem`) ---
+            // --- 4. Spawning Concurrent Units (`Task.Run`, `Thread.Start`, `ThreadPool.QueueUserWorkItem`, `Parallel.*`) ---
+            if (decl == "System.Threading.Tasks.Parallel")
+            {
+                if (name is "For" or "ForEach" or "ForEachAsync")
+                {
+                    var delArg = callArgs.FirstOrDefault(a => a.Kind == SymValKind.Delegate);
+                    if (delArg != null && Index.MethodsByToken.TryGetValue(delArg.TargetToken, out var bodyMethod))
+                    {
+                        var forkStep = state.StepCounter.Next();
+                        var workerUnits = new string[2];
+                        for (var w = 0; w < 2; w++)
+                        {
+                            var parUnit = NextUnit($"U_par{w + 1}_{caller.Name}", state.EntryRootName);
+                            workerUnits[w] = parUnit;
+                            SpawnedUnits.Add(parUnit);
+                            HbEdges.Add(new HbEdge(state.UnitId, forkStep, parUnit, 0));
+                            var workerState = state.SpawnChildUnit(parUnit);
+                            var workerArgs = BuildDelegateCallArgs(bodyMethod, delArg.TargetVal);
+                            _ = ExecuteMethod(bodyMethod, workerArgs, workerState, depth + 1, 0, stopAtFirstAwait: false, currentTaskUnitId: parUnit);
+                        }
+                        if (name != "ForEachAsync")
+                        {
+                            // Synchronous Parallel.For/ForEach blocks until all worker iterations complete
+                            RecordBlockingWait(workerUnits[0], hasTimeoutOrCancel: false, caller, ins.Offset, state);
+                            var joinStep = state.StepCounter.Next();
+                            HbEdges.Add(new HbEdge(workerUnits[1], int.MaxValue / 2, state.UnitId, joinStep));
+                        }
+                    }
+                    if (!sigReturnsVoid) eval.Push(SymVal.UnknownVal);
+                    return false;
+                }
+                if (name == "Invoke")
+                {
+                    var delegates = new List<SymVal>();
+                    foreach (var arg in callArgs)
+                    {
+                        if (arg.Kind == SymValKind.Delegate)
+                        {
+                            delegates.Add(arg);
+                        }
+                        else if (arg.Kind == SymValKind.Alloc && state.Heap.TryGetValue(arg.Id, out var elems))
+                        {
+                            foreach (var elem in elems.Values)
+                            {
+                                if (elem.Kind == SymValKind.Delegate) delegates.Add(elem);
+                            }
+                        }
+                    }
+                    if (delegates.Count > 0)
+                    {
+                        var forkStep = state.StepCounter.Next();
+                        var spawned = new List<string>(delegates.Count);
+                        for (var di = 0; di < delegates.Count; di++)
+                        {
+                            var del = delegates[di];
+                            if (!Index.MethodsByToken.TryGetValue(del.TargetToken, out var bodyMethod)) continue;
+                            var parUnit = NextUnit($"U_parinv{di + 1}_{caller.Name}", state.EntryRootName);
+                            spawned.Add(parUnit);
+                            SpawnedUnits.Add(parUnit);
+                            HbEdges.Add(new HbEdge(state.UnitId, forkStep, parUnit, 0));
+                            var workerState = state.SpawnChildUnit(parUnit);
+                            var workerArgs = BuildDelegateCallArgs(bodyMethod, del.TargetVal);
+                            _ = ExecuteMethod(bodyMethod, workerArgs, workerState, depth + 1, 0, stopAtFirstAwait: false, currentTaskUnitId: parUnit);
+                        }
+                        foreach (var su in spawned)
+                        {
+                            RecordBlockingWait(su, hasTimeoutOrCancel: false, caller, ins.Offset, state);
+                        }
+                    }
+                    return false;
+                }
+            }
+
             if ((decl == "System.Threading.Tasks.Task" && name == "Run")
                 || (decl == "System.Threading.Tasks.TaskFactory" && name == "StartNew")
                 || (decl == "System.Threading.ThreadPool" && name == "QueueUserWorkItem"))
@@ -2319,6 +2483,26 @@ public static class IlConcurrencyAnalyzer
                         RecordFieldAccess(
                             state, caller, ins.Offset, targetKey, $"{ShortType(decl)}.{name}", $"{decl}.{name}",
                             FieldAccessMode.CollectionMutate, isVolatile: false, isInLoop, isClosureField: false);
+                        if (!caller.IsConstructor)
+                        {
+                            var pubLocks = state.HeldLocks.Where(h => h.IsExclusive).Select(h => h.LockKey).Distinct(StringComparer.Ordinal).ToList();
+                            if (recv.Kind == SymValKind.Alloc
+                                && state.PublishedAllocs.TryGetValue(recv.Id, out var pubAllocField))
+                            {
+                                PostPublicationMutations.Add((caller.Handle, ins.Offset, state.EntryRootName, pubAllocField, $"{ShortType(decl)}.{name}", pubLocks));
+                            }
+                            else if (recv.Kind is SymValKind.InstanceField or SymValKind.StaticField
+                                && recv.TargetToken != 0
+                                && Index.FieldsByToken.TryGetValue(recv.TargetToken, out var ownerFi))
+                            {
+                                var ownerKey = BuildFieldTargetKey(ownerFi.IsStatic, recv.BaseVal, ownerFi.FullName);
+                                if (!string.IsNullOrEmpty(ownerKey)
+                                    && state.PublishedFields.TryGetValue(ownerKey, out var pubFldName))
+                                {
+                                    PostPublicationMutations.Add((caller.Handle, ins.Offset, state.EntryRootName, pubFldName, $"{ShortType(decl)}.{name}", pubLocks));
+                                }
+                            }
+                        }
                     }
                     else if (CollectionReaderMethods.Contains(name))
                     {
@@ -3198,6 +3382,80 @@ public static class IlConcurrencyAnalyzer
                 Fn: rootName,
                 Message: $"Data race (torn `Nullable<T>` write in `GetHashCode()`): `{fieldFullName}` is lazily written without synchronization inside `GetHashCode()`. Because `Nullable<T>` stores `hasValue` and `value` non-atomically, concurrent dictionary/cache lookups can observe a torn hash code or throw `InvalidOperationException`.",
                 Fix: "Compute the hash eagerly into a `readonly int` field in the constructor, or cache an `int` sentinel (e.g. `0` = uncomputed) with atomic `int` reads/writes instead of `Nullable<int>`."));
+        }
+    }
+
+    /// <summary>
+    /// Detects broken double-checked locking / unsafe publication: a newly allocated object is assigned to a
+    /// shared field under a lock and then mutated AFTER publication, while another path reads that shared field
+    /// outside the lock (fast-path DCL read), allowing readers to observe a partially initialized object (e.g. yarp#1725).
+    /// </summary>
+    private static void VerifyPostPublicationMutations(AnalysisSession ctx, List<Finding> findings, HashSet<string> emitted)
+    {
+        if (ctx.PostPublicationMutations.Count == 0) return;
+
+        // Group unlocked reads by field name, and track units that mutate fields (single-owner reset/Initialize methods)
+        var unlockedReadsByField = new Dictionary<string, List<FieldAccessEvent>>(StringComparer.Ordinal);
+        var mutatingUnits = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var acc in ctx.FieldAccesses)
+        {
+            if (acc.Mode is FieldAccessMode.PlainWrite or FieldAccessMode.CollectionMutate && acc.HeldExclusiveLocks.Count == 0)
+            {
+                mutatingUnits.Add(acc.UnitId);
+            }
+            else if (acc.Mode is FieldAccessMode.PlainRead or FieldAccessMode.AtomicRead && acc.HeldExclusiveLocks.Count == 0)
+            {
+                if (!unlockedReadsByField.TryGetValue(acc.FieldFullName, out var list))
+                {
+                    list = [];
+                    unlockedReadsByField[acc.FieldFullName] = list;
+                }
+                list.Add(acc);
+            }
+        }
+        if (unlockedReadsByField.Count == 0) return;
+
+        foreach (var (mh, ilOffset, rootName, pubField, mutMember, pubLocks) in ctx.PostPublicationMutations)
+        {
+            if (pubLocks.Count == 0) continue;
+            if (!unlockedReadsByField.TryGetValue(pubField, out var reads)) continue;
+
+            // Require either:
+            // (a) a DCL fast-path unlocked read in the SAME method (`if (_field == null) { lock (_gate) { ... } }`), OR
+            // (b) a read-only unlocked reader unit that NEVER acquired any of `pubLocks` (excludes single-owner pool Reset/Initialize mutators).
+            var hasTrueUnlockedReader = false;
+            foreach (var r in reads)
+            {
+                if (r.RootMethodName == rootName)
+                {
+                    hasTrueUnlockedReader = true;
+                    break;
+                }
+                if (mutatingUnits.Contains(r.UnitId)) continue;
+                var unitSynchronizedOnPubLock = ctx.LocksAcquiredByUnit.TryGetValue(r.UnitId, out var unitLocks)
+                    && unitLocks.Any(ul => ul.IsExclusive && pubLocks.Contains(ul.LockKey, StringComparer.Ordinal));
+                if (!unitSynchronizedOnPubLock)
+                {
+                    hasTrueUnlockedReader = true;
+                    break;
+                }
+            }
+            if (!hasTrueUnlockedReader) continue;
+
+            var (file, line) = ctx.ResolveLoc(mh, ilOffset);
+            var dedupKey = $"{RuleUnsyncSharedMutation}:post-pub:{file}:{line}:{pubField}:{mutMember}";
+            if (!emitted.Add(dedupKey)) continue;
+
+            findings.Add(new Finding(
+                Tool: IlBytecodeAnalyzer.ToolId,
+                Rule: RuleUnsyncSharedMutation,
+                Severity: "high",
+                Score: 88,
+                File: file,
+                Line: line,
+                Fn: rootName,
+                Message: $"Unsafe publication / broken double-checked locking: `{pubField}` is read outside a lock on a fast path, yet the newly allocated object is mutated (`{mutMember}`) AFTER already being assigned to `{pubField}` inside the lock. Concurrent readers can observe a partially initialized object.",
+                Fix: "Fully initialize the new object in a local variable (`var tmp = new ...; tmp.Init();`) before publishing it to the shared field with `Volatile.Write` / `volatile`."));
         }
     }
 
