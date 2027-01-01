@@ -1462,4 +1462,220 @@ public sealed class IlConcurrencyAnalyzerTests
             $"Expected 0 findings on post-fix Wave 3 PR code ({optLevel}), got {fixedFindings.Count}:\n"
                 + string.Join("\n", fixedFindings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
     }
+
+    /// <summary>
+    /// Regression tests for the 5 false-positive patterns discovered when sweeping 55 production .NET OSS DLLs
+    /// (Garnet, EF Core, OpenTelemetry, MassTransit, SqlClient, Dapper, Orleans, MSBuild, Avalonia, LiteDB):
+    ///   1. Async `while` loop with `lock` released before `await` (Phase-2 `MoveNext` `<>1__state` local = -1).
+    ///   2. Acyclic Release-mode backward `br.s` across `ret` (no actual spin loop).
+    ///   3. Signaling `SemaphoreSlim(0, 1)` + `TrySetResult` and fresh local TCS inside `Lazy<T>` factory.
+    ///   4. Non-blocking `if (_sem.Wait(0, ct)) return ...; else return _sem.WaitAsync();` try-wait fast path.
+    ///   5. Non-DCL locked lifecycle init, `.cctor` init, and single-owner recovery reset (`_id = maxId` vs `Interlocked.Increment`).
+    /// </summary>
+    [Theory]
+    [InlineData(OptimizationLevel.Debug)]
+    [InlineData(OptimizationLevel.Release)]
+    public void Zero_False_Positives_On_Wild_Oss_Patterns(OptimizationLevel optLevel)
+    {
+        const string src = """
+        using System;
+        using System.Collections.Generic;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        // Pattern 1 (Garnet ExceptionInjectionHelper.ResetAndWaitAsync): lock released before await inside while loop
+        public sealed class SafeAsyncLoopLockBeforeAwait
+        {
+            private readonly object _lock = new();
+            private Task? _pending;
+
+            public async Task ResetAndWaitAsync(int rounds)
+            {
+                int i = 0;
+                while (i++ < rounds)
+                {
+                    Task? toWait;
+                    lock (_lock)
+                    {
+                        toWait = _pending;
+                        _pending = null;
+                    }
+                    if (toWait != null)
+                    {
+                        await toWait.ConfigureAwait(false);
+                    }
+                }
+            }
+        }
+
+        // Pattern 2 (EF Core VisitExtension): acyclic conditional/switch control flow with non-volatile field read
+        public sealed class SafeAcyclicBranching
+        {
+            private bool _flag;
+            public void SetFlag(bool v) => _flag = v;
+
+            public int Evaluate(int kind)
+            {
+                switch (kind)
+                {
+                    case 0:
+                        if (_flag) return 1;
+                        return 2;
+                    case 1:
+                        return _flag ? 3 : 4;
+                    default:
+                        return 0;
+                }
+            }
+        }
+
+        // Pattern 3a (OpenTelemetry PeriodicExportingMetricReaderTaskWorker): signaling SemaphoreSlim(0, 1) + TrySetResult
+        public sealed class SafeSignalingSemaphoreWithTcs
+        {
+            private readonly SemaphoreSlim _trigger = new(0, 1);
+            private TaskCompletionSource<bool>? _tcs;
+
+            public void Signal() => _trigger.Release();
+
+            public void WorkerLoop(bool stop)
+            {
+                _trigger.Wait();
+                if (stop)
+                {
+                    _tcs?.TrySetResult(true);
+                }
+            }
+        }
+
+        // Pattern 3b (MassTransit AsyncTestHarness): fresh local TCS inside Lazy<T> factory
+        public sealed class SafeLazyLocalTcs
+        {
+            private readonly Lazy<Task<bool>> _inactivity;
+
+            public SafeLazyLocalTcs()
+            {
+                _inactivity = new Lazy<Task<bool>>(() =>
+                {
+                    var tcs = new TaskCompletionSource<bool>();
+                    tcs.TrySetResult(true);
+                    return tcs.Task;
+                });
+            }
+
+            public Task<bool> InactivityTask => _inactivity.Value;
+        }
+
+        // Pattern 4 (SqlClient ConcurrentQueueSemaphore): non-blocking Wait(0, ct) fast path followed by WaitAsync()
+        public sealed class SafeTryWaitFastPath
+        {
+            private readonly SemaphoreSlim _sem = new(1, 1);
+
+            public Task WaitAsync(CancellationToken ct)
+            {
+                if (_sem.Wait(0, ct))
+                {
+                    return Task.CompletedTask;
+                }
+                return _sem.WaitAsync(ct);
+            }
+
+            public void Release() => _sem.Release();
+        }
+
+        // Pattern 5a (Orleans/MSBuild/Avalonia/Dapper): non-DCL locked lifecycle init & .cctor init
+        public sealed class SafeLifecycleAndCctorInit
+        {
+            public sealed class Bag { public int Count; public readonly List<int> Items = []; }
+            private static readonly object s_gate = new();
+            private static Bag? s_bag;
+            private readonly object _gate = new();
+            private Bag? _state;
+
+            static SafeLifecycleAndCctorInit()
+            {
+                lock (s_gate)
+                {
+                    s_bag = new Bag();
+                    s_bag.Count = 1;
+                    s_bag.Items.Add(1);
+                }
+            }
+
+            public void BeginBuild()
+            {
+                lock (_gate)
+                {
+                    _state = new Bag();
+                    _state.Count = 42;
+                    _state.Items.Add(42);
+                }
+            }
+
+            public int ReadCount() => (_state?.Count ?? 0) + (s_bag?.Count ?? 0);
+        }
+
+        // Pattern 4b (SqlClient SyncAsyncLock): dual-mode Monitor-vs-SemaphoreSlim wrapper with unknown async flag
+        public sealed class SafeDualModeSyncAsyncLock
+        {
+            private readonly SemaphoreSlim _sem = new(1, 1);
+
+            public void Wait(bool canReleaseFromAnyThread)
+            {
+                Monitor.Enter(_sem);
+                if (canReleaseFromAnyThread || _sem.CurrentCount == 0)
+                {
+                    _sem.Wait();
+                    if (canReleaseFromAnyThread)
+                    {
+                        Monitor.Exit(_sem);
+                    }
+                    else
+                    {
+                        _sem.Release();
+                    }
+                }
+            }
+
+            public void Release()
+            {
+                if (_sem.CurrentCount == 0) _sem.Release();
+                else Monitor.Exit(_sem);
+            }
+
+            public void NestedSyncCalls(bool outerAsync)
+            {
+                Wait(outerAsync);
+                try
+                {
+                    Wait(false);
+                    try { _ = 1; }
+                    finally { Release(); }
+                }
+                finally
+                {
+                    Release();
+                }
+            }
+        }
+
+        // Pattern 5b (LiteDB/Garnet): single-owner startup/recovery overwrite vs Interlocked.Increment
+        public sealed class SafeRecoveryCounterReset
+        {
+            private long _lastTransactionId;
+
+            public void RecoverFromLog(long maxSeenId)
+            {
+                _lastTransactionId = maxSeenId;
+            }
+
+            public long NextTransactionId() => Interlocked.Increment(ref _lastTransactionId);
+        }
+        """;
+
+        var findings = CompileAndAnalyze(src, optLevel).Where(f => ConcurrencyRules.Contains(f.Rule)).ToList();
+        Assert.True(
+            findings.Count == 0,
+            $"Expected 0 findings on wild OSS FP patterns ({optLevel}), got {findings.Count}:\n"
+                + string.Join("\n", findings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
+    }
 }
