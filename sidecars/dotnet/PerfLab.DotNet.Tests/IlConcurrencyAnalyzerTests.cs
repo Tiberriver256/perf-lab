@@ -12,6 +12,11 @@ public sealed class IlConcurrencyAnalyzerTests
         IlConcurrencyAnalyzer.RuleSyncOverAsyncDeadlock,
         IlConcurrencyAnalyzer.RuleLockOrderCycle,
         IlConcurrencyAnalyzer.RuleSemaphoreReentry,
+        IlConcurrencyAnalyzer.RuleLockInFinally,
+        IlConcurrencyAnalyzer.RuleSyncTcsUnderLock,
+        IlConcurrencyAnalyzer.RuleThreadAffineLockAcrossAwait,
+        IlConcurrencyAnalyzer.RuleNonVolatileSpinWait,
+        IlConcurrencyAnalyzer.RuleInvalidLockObject,
         IlConcurrencyAnalyzer.RuleMixedAtomicPlain,
         IlConcurrencyAnalyzer.RuleWriteUnderReadLock,
         IlConcurrencyAnalyzer.RuleUnsyncSharedMutation,
@@ -808,6 +813,241 @@ public sealed class IlConcurrencyAnalyzerTests
         Assert.True(
             fixedFindings.Count == 0,
             $"Expected 0 findings on post-fix PR code ({optLevel}), got {fixedFindings.Count}:\n"
+                + string.Join("\n", fixedFindings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
+    }
+
+    [Theory]
+    [InlineData(OptimizationLevel.Debug)]
+    [InlineData(OptimizationLevel.Release)]
+    public void MinedRealPrs_Wave1_Rounds1To5_PreFixVsPostFix(OptimizationLevel optLevel)
+    {
+        var buggySrc = """
+        using System;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        // Round 1 (AvaloniaUI/Avalonia#7455): unbalanced Monitor.Enter in finally block
+        public sealed class BuggyEglContext
+        {
+            private readonly object _lock = new();
+            public void MakeCurrent(bool fail)
+            {
+                Monitor.Enter(_lock);
+                try
+                {
+                    if (fail) throw new InvalidOperationException();
+                }
+                finally
+                {
+                    Monitor.Enter(_lock); // copy-paste bug: Enter instead of Exit
+                }
+            }
+        }
+
+        // Round 2 (npgsql/npgsql#4667): CancellationTokenRegistration.Dispose() blocking while holding callback lock
+        public sealed class BuggyNpgsqlConnector
+        {
+            private readonly object _cancelLock = new();
+            public void CancelAndDispose(CancellationToken ct)
+            {
+                var reg = ct.Register(() =>
+                {
+                    lock (_cancelLock)
+                    {
+                        _ = 1;
+                    }
+                });
+                lock (_cancelLock)
+                {
+                    reg.Dispose(); // blocks waiting for in-flight callback that needs _cancelLock
+                }
+            }
+        }
+
+        // Round 3 (App-vNext/Polly#2953): TaskCompletionSource without RunContinuationsAsynchronously completed under lock
+        public sealed class BuggyPollyExecutor
+        {
+            private readonly object _gate = new();
+            private readonly TaskCompletionSource<int> _tcs = new();
+            public void Complete(int value)
+            {
+                lock (_gate)
+                {
+                    _tcs.TrySetResult(value);
+                }
+            }
+        }
+
+        // Round 4 (dotnet/maui#41206): 2-type .cctor <-> .cctor deadlock cycle
+        public static class BuggyRemappingA
+        {
+            public static readonly int Value;
+            static BuggyRemappingA()
+            {
+                Value = BuggyRemappingB.Value + 1;
+            }
+        }
+
+        public static class BuggyRemappingB
+        {
+            public static readonly int Value;
+            static BuggyRemappingB()
+            {
+                Value = BuggyRemappingA.Value + 1;
+            }
+        }
+
+        // Round 5 (dotnet/orleans#8950): Timer.Dispose(WaitHandle) blocking under lock held by timer callback
+        public sealed class BuggySafeTimer
+        {
+            private readonly object _timerLock = new();
+            public void StartAndStop()
+            {
+                var timer = new Timer(_ =>
+                {
+                    lock (_timerLock)
+                    {
+                        _ = 42;
+                    }
+                }, null, 10, 10);
+                using var waitHandle = new ManualResetEvent(false);
+                lock (_timerLock)
+                {
+                    timer.Dispose(waitHandle);
+                }
+            }
+        }
+        """;
+
+        var buggyFindings = CompileAndAnalyze(buggySrc, optLevel);
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleLockInFinally && f.Fn.Contains("BuggyEglContext.MakeCurrent"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleSyncOverAsyncDeadlock && f.Fn.Contains("BuggyNpgsqlConnector.CancelAndDispose"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleSyncTcsUnderLock && f.Fn.Contains("BuggyPollyExecutor.Complete"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleLockOrderCycle && f.Message.Contains("BuggyRemappingA..cctor") && f.Message.Contains("BuggyRemappingB..cctor"));
+        Assert.Contains(buggyFindings, f => f.Rule == IlConcurrencyAnalyzer.RuleSyncOverAsyncDeadlock && f.Fn.Contains("BuggySafeTimer.StartAndStop"));
+
+        var fixedSrc = """
+        using System;
+        using System.Threading;
+        using System.Threading.Tasks;
+
+        // Post-fix Round 1a: proper Exit in finally
+        public sealed class FixedEglContext
+        {
+            private readonly object _lock = new();
+            public void MakeCurrent(bool fail)
+            {
+                Monitor.Enter(_lock);
+                try
+                {
+                    if (fail) throw new InvalidOperationException();
+                }
+                finally
+                {
+                    Monitor.Exit(_lock);
+                }
+            }
+            // Post-fix Round 1b: legitimate temporary-unlock pattern (Exit in try, Enter in finally)
+            public void TemporaryUnlock()
+            {
+                Monitor.Enter(_lock);
+                try
+                {
+                    Monitor.Exit(_lock);
+                    try
+                    {
+                        _ = 1;
+                    }
+                    finally
+                    {
+                        Monitor.Enter(_lock);
+                    }
+                }
+                finally
+                {
+                    Monitor.Exit(_lock);
+                }
+            }
+            // Post-fix Round 1c: scoped lock inside finally (balanced Enter+Exit inside finally)
+            public void ScopedLockInFinally()
+            {
+                try { _ = 1; }
+                finally
+                {
+                    lock (_lock) { _ = 2; }
+                }
+            }
+        }
+
+        // Post-fix Round 2: Dispose outside lock (or Unregister)
+        public sealed class FixedNpgsqlConnector
+        {
+            private readonly object _cancelLock = new();
+            public void CancelAndDispose(CancellationToken ct)
+            {
+                var reg = ct.Register(() =>
+                {
+                    lock (_cancelLock) { _ = 1; }
+                });
+                reg.Dispose();
+            }
+        }
+
+        // Post-fix Round 3: RunContinuationsAsynchronously passed
+        public sealed class FixedPollyExecutor
+        {
+            private readonly object _gate = new();
+            private readonly TaskCompletionSource<int> _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public void Complete(int value)
+            {
+                lock (_gate)
+                {
+                    _tcs.TrySetResult(value);
+                }
+            }
+        }
+
+        // Post-fix Round 4: acyclic .cctor dependency (A -> B only)
+        public static class FixedRemappingA
+        {
+            public static readonly int Value;
+            static FixedRemappingA()
+            {
+                Value = FixedRemappingB.Value + 1;
+            }
+        }
+
+        public static class FixedRemappingB
+        {
+            public static readonly int Value;
+            static FixedRemappingB()
+            {
+                Value = 42;
+            }
+        }
+
+        // Post-fix Round 5: non-blocking 0-arg Timer.Dispose() inside lock
+        public sealed class FixedSafeTimer
+        {
+            private readonly object _timerLock = new();
+            public void StartAndStop()
+            {
+                var timer = new Timer(_ =>
+                {
+                    lock (_timerLock) { _ = 42; }
+                }, null, 10, 10);
+                lock (_timerLock)
+                {
+                    timer.Dispose();
+                }
+            }
+        }
+        """;
+
+        var fixedFindings = CompileAndAnalyze(fixedSrc, optLevel).Where(f => ConcurrencyRules.Contains(f.Rule)).ToList();
+        Assert.True(
+            fixedFindings.Count == 0,
+            $"Expected 0 findings on post-fix Wave 1 PR code ({optLevel}), got {fixedFindings.Count}:\n"
                 + string.Join("\n", fixedFindings.Select(f => $"  [{f.Rule}] {f.Fn}: {f.Message}")));
     }
 }

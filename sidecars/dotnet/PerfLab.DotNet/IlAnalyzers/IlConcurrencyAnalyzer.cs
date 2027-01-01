@@ -21,6 +21,11 @@ public static class IlConcurrencyAnalyzer
     public const string RuleSyncOverAsyncDeadlock = "il-deadlock-sync-over-async";
     public const string RuleLockOrderCycle = "il-deadlock-lock-order-cycle";
     public const string RuleSemaphoreReentry = "il-deadlock-semaphore-reentry";
+    public const string RuleLockInFinally = "il-deadlock-lock-in-finally";
+    public const string RuleSyncTcsUnderLock = "il-deadlock-sync-tcs-under-lock";
+    public const string RuleThreadAffineLockAcrossAwait = "il-deadlock-thread-affine-lock-across-await";
+    public const string RuleNonVolatileSpinWait = "il-deadlock-nonvolatile-spinwait";
+    public const string RuleInvalidLockObject = "il-deadlock-invalid-lock-object";
     public const string RuleMixedAtomicPlain = "il-race-mixed-atomic-plain";
     public const string RuleWriteUnderReadLock = "il-race-write-under-read-lock";
     public const string RuleUnsyncSharedMutation = "il-race-unsync-shared-mutation";
@@ -149,11 +154,13 @@ public static class IlConcurrencyAnalyzer
             ctx.AnalyzeEntrypoint(method);
         }
 
-        // 2. Emit verified findings from the 6 high-precision Tier-1 rules
+        // 2. Emit verified findings from the high-precision Tier-1 rules
         var emitted = new HashSet<string>(StringComparer.Ordinal);
         VerifySyncOverAsyncDeadlocks(ctx, findings, emitted);
         VerifySemaphoreReentryDeadlocks(ctx, findings, emitted);
         VerifyLockOrderCycles(ctx, findings, emitted);
+        VerifyLockInFinally(ctx, findings, emitted);
+        VerifySyncTcsUnderLock(ctx, findings, emitted);
         VerifyWriteUnderReadLock(ctx, findings, emitted);
         VerifyMixedAtomicPlainRaces(ctx, findings, emitted);
         VerifyUnsyncSharedMutations(ctx, findings, emitted);
@@ -171,6 +178,9 @@ public static class IlConcurrencyAnalyzer
         public HashSet<string> EventBackingFields { get; } = new(StringComparer.Ordinal);
         public HashSet<int> MethodsWithMemoryBarrier { get; } = [];
         public HashSet<string> TypesWithLockingCctor { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> PublicTypes { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, HashSet<string>> TypeExternalReferrers { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> SyncTcsFields { get; } = new(StringComparer.Ordinal);
         public Dictionary<int, List<int>> CallersByCallee { get; } = [];
         public HashSet<int> ConcurrencyRelevantTokens { get; } = [];
         public HashSet<int> PInvokeTokens { get; } = [];
@@ -199,6 +209,11 @@ public static class IlConcurrencyAnalyzer
             var typeName = md.GetString(td.Name);
             if (typeName.StartsWith("<Module>", StringComparison.Ordinal)) continue;
             var fullType = IlBytecodeAnalyzer.FormatTypeDef(md, typeHandle);
+            var vis = td.Attributes & TypeAttributes.VisibilityMask;
+            if (vis is TypeAttributes.Public or TypeAttributes.NestedPublic)
+            {
+                idx.PublicTypes.Add(fullType);
+            }
 
             HashSet<string>? declaredEventNames = null;
             foreach (var evHandle in td.GetEvents())
@@ -435,14 +450,120 @@ public static class IlConcurrencyAnalyzer
         }
 
         // Identify types whose static constructor (.cctor) transitively touches concurrency primitives / locks
-        // so callers holding explicit locks can be checked for CLR type-initializer lock inversions.
+        // or references another type with a `.cctor` in the same assembly (2-type .cctor cycles).
+        var allCctorTypes = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var m in idx.MethodsByToken.Values)
         {
-            if (m.IsStaticConstructor && idx.ConcurrencyRelevantTokens.Contains(m.Token))
+            if (m.IsStaticConstructor)
             {
-                idx.TypesWithLockingCctor.Add(m.DeclaringType);
+                allCctorTypes[m.DeclaringType] = m.Token;
+                if (idx.ConcurrencyRelevantTokens.Contains(m.Token))
+                {
+                    idx.TypesWithLockingCctor.Add(m.DeclaringType);
+                }
             }
         }
+
+        // Cross-type `.cctor` dependency seeding (catches pure A..cctor <-> B..cctor deadlocks with no explicit locks)
+        foreach (var (cctorType, cctorTok) in allCctorTypes)
+        {
+            var m = idx.MethodsByToken[cctorTok];
+            if (m.Instructions == null) continue;
+            foreach (var ins in m.Instructions)
+            {
+                if (ins.MetadataToken == 0) continue;
+                string? decl = null;
+                if (ins.OpCode == OpCodes.Ldsfld || ins.OpCode == OpCodes.Stsfld || ins.OpCode == OpCodes.Ldsflda)
+                {
+                    var fTok = ResolveLocalFieldToken(md, ins.MetadataToken);
+                    if (fTok != 0 && idx.FieldsByToken.TryGetValue(fTok, out var fi))
+                    {
+                        decl = fi.DeclaringType;
+                    }
+                }
+                else if (ins.OpCode == OpCodes.Call || ins.OpCode == OpCodes.Newobj || ins.OpCode == OpCodes.Ldftn)
+                {
+                    (decl, _) = IlBytecodeAnalyzer.ResolveMemberName(md, ins.MetadataToken);
+                }
+
+                if (decl != null && decl != cctorType && allCctorTypes.TryGetValue(decl, out var otherTok))
+                {
+                    idx.TypesWithLockingCctor.Add(cctorType);
+                    idx.TypesWithLockingCctor.Add(decl);
+                    idx.ConcurrencyRelevantTokens.Add(cctorTok);
+                    idx.ConcurrencyRelevantTokens.Add(otherTok);
+                }
+            }
+        }
+
+        // For every type with a tracked `.cctor`, record which external types reference it (for dominance pruning)
+        if (idx.TypesWithLockingCctor.Count > 0)
+        {
+            foreach (var m in idx.MethodsByToken.Values)
+            {
+                if (m.Instructions == null) continue;
+                foreach (var ins in m.Instructions)
+                {
+                    if (ins.MetadataToken == 0) continue;
+                    string? decl = null;
+                    if (ins.OpCode == OpCodes.Ldsfld || ins.OpCode == OpCodes.Stsfld || ins.OpCode == OpCodes.Ldsflda)
+                    {
+                        var fTok = ResolveLocalFieldToken(md, ins.MetadataToken);
+                        if (fTok != 0 && idx.FieldsByToken.TryGetValue(fTok, out var fi))
+                        {
+                            decl = fi.DeclaringType;
+                        }
+                    }
+                    else if (ins.OpCode == OpCodes.Call || ins.OpCode == OpCodes.Callvirt || ins.OpCode == OpCodes.Newobj || ins.OpCode == OpCodes.Ldftn)
+                    {
+                        (decl, _) = IlBytecodeAnalyzer.ResolveMemberName(md, ins.MetadataToken);
+                    }
+
+                    if (decl != null && decl != m.DeclaringType && idx.TypesWithLockingCctor.Contains(decl))
+                    {
+                        if (!idx.TypeExternalReferrers.TryGetValue(decl, out var refs))
+                        {
+                            refs = new HashSet<string>(StringComparer.Ordinal);
+                            idx.TypeExternalReferrers[decl] = refs;
+                        }
+                        refs.Add(m.DeclaringType);
+                    }
+                }
+            }
+        }
+
+        // Detect fields assigned a synchronous-continuation TaskCompletionSource (`new TaskCompletionSource()` with 0 args
+        // or explicit options without `RunContinuationsAsynchronously` = 0x40).
+        var asyncTcsFields = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var m in idx.MethodsByToken.Values)
+        {
+            var insns = m.Instructions;
+            if (insns == null) continue;
+            for (var i = 0; i + 1 < insns.Count; i++)
+            {
+                var ins = insns[i];
+                if (ins.OpCode != OpCodes.Newobj || ins.MetadataToken == 0) continue;
+                var (decl, _) = IlBytecodeAnalyzer.ResolveMemberName(md, ins.MetadataToken);
+                if (decl is not ("System.Threading.Tasks.TaskCompletionSource" or "System.Threading.Tasks.TaskCompletionSource`1")) continue;
+                var next = insns[i + 1];
+                if (next.OpCode != OpCodes.Stfld && next.OpCode != OpCodes.Stsfld) continue;
+                var fTok = ResolveLocalFieldToken(md, next.MetadataToken);
+                if (fTok == 0 || !idx.FieldsByToken.TryGetValue(fTok, out var fi)) continue;
+
+                var ctorParams = DecodeCallParamCount(md, ins.MetadataToken);
+                var isAsyncTcs = ctorParams >= 1 && i > 0 && insns[i - 1].HasIntOperand && (insns[i - 1].IntOperand & 0x40) != 0;
+                var prevIsNonConst = ctorParams >= 1 && (i == 0 || !insns[i - 1].HasIntOperand);
+                if (isAsyncTcs || prevIsNonConst)
+                {
+                    asyncTcsFields.Add(fi.FullName);
+                }
+                else
+                {
+                    idx.SyncTcsFields.Add(fi.FullName);
+                }
+            }
+        }
+        idx.SyncTcsFields.ExceptWith(asyncTcsFields);
 
         return idx;
     }
@@ -471,7 +592,11 @@ public static class IlConcurrencyAnalyzer
             or "System.Threading.Volatile"
             or "System.Threading.Thread"
             or "System.Threading.ThreadPool"
+            or "System.Threading.Timer"
             or "System.Threading.Tasks.Parallel"
+        || (decl == "System.Threading.CancellationToken" && member is "Register" or "UnsafeRegister")
+        || (decl == "System.Threading.CancellationTokenRegistration" && member == "Dispose")
+        || (decl is "System.Threading.Tasks.TaskCompletionSource" or "System.Threading.Tasks.TaskCompletionSource`1")
         || (decl == "System.Threading.Tasks.Task" && member is "Run" or "Wait" or "WaitAll" or "WaitAny" or "WhenAll" or "ContinueWith" or "get_Result")
         || (decl == "System.Threading.Tasks.Task`1" && member is "get_Result" or "Wait" or "ContinueWith")
         || (decl == "System.Threading.Tasks.TaskFactory" && member == "StartNew")
@@ -504,6 +629,9 @@ public static class IlConcurrencyAnalyzer
         public List<WaitUnderLockEvent> WaitsUnderLock { get; } = [];
         public List<FieldAccessEvent> FieldAccesses { get; } = [];
         public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string FieldFullName)> TornNullableHashCodeWrites { get; } = [];
+        public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string LockDisplay, string MethodName)> SyncTcsUnderLockEvents { get; } = [];
+        public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string LockDisplay, LockKind Kind)> ThreadAffineLockAcrossAwaitEvents { get; } = [];
+        public List<(MethodDefinitionHandle MethodHandle, int IlOffset, string RootMethodName, string Reason)> InvalidLockObjectEvents { get; } = [];
         public List<HbEdge> HbEdges { get; } = [];
         public Dictionary<string, SemaphoreTrackingInfo> Semaphores { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, List<HeldLockEntry>> LocksAcquiredByUnit { get; } = new(StringComparer.Ordinal);
@@ -1352,6 +1480,32 @@ public static class IlConcurrencyAnalyzer
                     return false;
                 }
 
+                // `new TaskCompletionSource(...)` -> track whether RunContinuationsAsynchronously (0x40) was set
+                if (decl is "System.Threading.Tasks.TaskCompletionSource" or "System.Threading.Tasks.TaskCompletionSource`1")
+                {
+                    var tcsId = NextAlloc("Tcs");
+                    var runsAsync = callArgs.Length > 0 && (
+                        (callArgs[^1].Kind == SymValKind.ConstInt && (callArgs[^1].IntValue & 0x40) != 0)
+                        || (callArgs[^1].Kind != SymValKind.ConstInt && callArgs.Length >= 2));
+                    eval.Push(SymVal.TcsSym(tcsId, runsAsync));
+                    return false;
+                }
+
+                // `new Timer(TimerCallback, ...)` -> spawn callback unit for blocking Timer.Dispose(WaitHandle) checks
+                if (decl == "System.Threading.Timer")
+                {
+                    var timerUnit = NextUnit($"U_timer_{caller.Name}", state.EntryRootName);
+                    var delArg = callArgs.FirstOrDefault(a => a.Kind == SymValKind.Delegate);
+                    if (delArg != null && Index.MethodsByToken.TryGetValue(delArg.TargetToken, out var cbMethod))
+                    {
+                        var cbState = state.SpawnChildUnit(timerUnit);
+                        var cbArgs = BuildDelegateCallArgs(cbMethod, delArg.TargetVal);
+                        _ = ExecuteMethod(cbMethod, cbArgs, cbState, depth + 1, 0, stopAtFirstAwait: false, currentTaskUnitId: timerUnit);
+                    }
+                    eval.Push(SymVal.TimerSym(timerUnit));
+                    return false;
+                }
+
                 // General allocation (object, Lock, Mutex, ReaderWriterLockSlim, DisplayClass, user class)
                 var objId = NextAlloc(ShortType(decl));
                 if (isInLoop)
@@ -1619,6 +1773,63 @@ public static class IlConcurrencyAnalyzer
             if (decl == "System.Threading.CancellationTokenSource" && name == "get_Token")
             {
                 eval.Push(SymVal.AllocSym("ct", "System.Threading.CancellationToken"));
+                return false;
+            }
+
+            // `CancellationToken.Register(callback)` + blocking `CancellationTokenRegistration.Dispose()` (npgsql#4667)
+            if (decl == "System.Threading.CancellationToken" && name is "Register" or "UnsafeRegister")
+            {
+                var ctrUnit = NextUnit($"U_ctr_{caller.Name}", state.EntryRootName);
+                var delArg = callArgs.FirstOrDefault(a => a.Kind == SymValKind.Delegate);
+                if (delArg != null && Index.MethodsByToken.TryGetValue(delArg.TargetToken, out var cbMethod))
+                {
+                    var cbState = state.SpawnChildUnit(ctrUnit);
+                    var cbArgs = BuildDelegateCallArgs(cbMethod, delArg.TargetVal);
+                    _ = ExecuteMethod(cbMethod, cbArgs, cbState, depth + 1, 0, stopAtFirstAwait: false, currentTaskUnitId: ctrUnit);
+                }
+                if (!sigReturnsVoid) eval.Push(SymVal.CtrSym(ctrUnit));
+                return false;
+            }
+            if (decl == "System.Threading.CancellationTokenRegistration" && name == "Dispose" && callArgs.Length >= 1)
+            {
+                var ctrVal = DerefContainer(callArgs[0], locals, args, callerLocalsForByRef, callerArgsForByRef);
+                if (ctrVal.Kind == SymValKind.CtrObj)
+                {
+                    RecordBlockingWait(ctrVal.Id, hasTimeoutOrCancel: false, caller, ins.Offset, state);
+                }
+                return false;
+            }
+
+            // Blocking `Timer.Dispose(WaitHandle)` overload (orleans#8950) — 0-arg Dispose() is non-blocking
+            if (decl == "System.Threading.Timer" && name == "Dispose" && callArgs.Length >= 2)
+            {
+                if (callArgs[0].Kind == SymValKind.TimerObj)
+                {
+                    RecordBlockingWait(callArgs[0].Id, hasTimeoutOrCancel: false, caller, ins.Offset, state);
+                }
+                if (!sigReturnsVoid) eval.Push(SymVal.Const(1));
+                return false;
+            }
+
+            // Synchronous-continuation `TaskCompletionSource.SetResult`/`TrySetResult` under exclusive lock (Polly#2953)
+            if ((decl is "System.Threading.Tasks.TaskCompletionSource" or "System.Threading.Tasks.TaskCompletionSource`1")
+                && name is "SetResult" or "TrySetResult" or "SetException" or "TrySetException" or "SetCanceled" or "TrySetCanceled"
+                && callArgs.Length >= 1)
+            {
+                var tcsRecv = callArgs[0];
+                var isSyncTcs = (tcsRecv.Kind == SymValKind.TcsObj && tcsRecv.IntValue == 0)
+                    || (tcsRecv.TargetToken != 0
+                        && Index.FieldsByToken.TryGetValue(tcsRecv.TargetToken, out var tcsField)
+                        && Index.SyncTcsFields.Contains(tcsField.FullName));
+                if (isSyncTcs)
+                {
+                    var heldExcl = state.HeldLocks.FirstOrDefault(h => h.IsExclusive && h.Kind != LockKind.TypeInitializer);
+                    if (!string.IsNullOrEmpty(heldExcl.LockKey))
+                    {
+                        SyncTcsUnderLockEvents.Add((caller.Handle, ins.Offset, state.EntryRootName, heldExcl.LockDisplay, name));
+                    }
+                }
+                if (!sigReturnsVoid) eval.Push(SymVal.Const(1));
                 return false;
             }
 
@@ -2470,6 +2681,27 @@ public static class IlConcurrencyAnalyzer
         foreach (var e in cycle) combinedGuards.AddRange(e.PathGuards);
         if (!GuardRefuter.AreJointlySatisfiable(combinedGuards)) return;
 
+        // 3b. Pure `.cctor` dominance check: if a pure type-initializer cycle involves a non-public helper
+        //     type whose ONLY external referrers in the assembly are the other types in the cycle (e.g.,
+        //     `Interop+Ssl` -> `Interop+SslInitializer`), the outer `.cctor` strictly dominates the inner `.cctor`,
+        //     so no second thread can independently enter the inner `.cctor` first.
+        if (cycle.All(e => e.AcquiredKind == LockKind.TypeInitializer))
+        {
+            var cycleTypes = new HashSet<string>(
+                cycle.Select(e => e.HeldLockKey.StartsWith("cctor:", StringComparison.Ordinal) ? e.HeldLockKey[6..] : e.HeldLockKey),
+                StringComparer.Ordinal);
+            foreach (var t in cycleTypes)
+            {
+                if (ctx.Index.PublicTypes.Contains(t)) continue;
+                if (ctx.Index.TypeExternalReferrers.TryGetValue(t, out var refs)
+                    && refs.Count > 0
+                    && refs.IsSubsetOf(cycleTypes))
+                {
+                    return;
+                }
+            }
+        }
+
         // 4. Canonical cycle key to deduplicate
         var lockSig = string.Join("->", cycle.Select(e => e.HeldLockKey));
         if (!reportedCycles.Add(lockSig)) return;
@@ -2591,7 +2823,7 @@ public static class IlConcurrencyAnalyzer
                             || ctx.SpawnedUnits.Contains(plain.UnitId)
                             || ctx.AsyncContinuationUnits.Contains(atom.UnitId)
                             || ctx.AsyncContinuationUnits.Contains(plain.UnitId));
-                    var isStaticField = atom.TargetKey.StartsWith("static:", StringComparison.Ordinal);
+                    var isStaticField = atom.TargetKey.StartsWith("static:", StringComparison.Ordinal) && !plain.IsConstantOrNullWrite;
                     var isArithCounterRmw = atom.IsArithmeticRmw && !plain.IsConstantOrNullWrite;
                     if (!isExplicitConcurrent && !isStaticField && !isArithCounterRmw)
                     {
@@ -2755,6 +2987,149 @@ public static class IlConcurrencyAnalyzer
                 Fn: rootName,
                 Message: $"Data race (torn `Nullable<T>` write in `GetHashCode()`): `{fieldFullName}` is lazily written without synchronization inside `GetHashCode()`. Because `Nullable<T>` stores `hasValue` and `value` non-atomically, concurrent dictionary/cache lookups can observe a torn hash code or throw `InvalidOperationException`.",
                 Fix: "Compute the hash eagerly into a `readonly int` field in the constructor, or cache an `int` sentinel (e.g. `0` = uncomputed) with atomic `int` reads/writes instead of `Nullable<int>`."));
+        }
+    }
+
+    /// <summary>
+    /// Detects unbalanced lock acquisitions inside `finally` blocks where the lock is neither released
+    /// within the `finally` handler nor released inside the corresponding `try` block (temporary-unlock pattern).
+    /// Catches copy-paste `Monitor.Enter` in `finally` and leaked locks on exception unwind (e.g. Avalonia#7455).
+    /// </summary>
+    private static void VerifyLockInFinally(AnalysisSession ctx, List<Finding> findings, HashSet<string> emitted)
+    {
+        foreach (var method in ctx.Index.MethodsByToken.Values)
+        {
+            if (method.Instructions == null || method.ExceptionClauses == null || method.ExceptionClauses.Count == 0)
+                continue;
+
+            foreach (var clause in method.ExceptionClauses)
+            {
+                if (clause.Kind != ExceptionRegionKind.Finally) continue;
+
+                // Precompute offsets that belong to any finally handler in this method
+                bool IsInsideAnyFinally(int off)
+                {
+                    foreach (var other in method.ExceptionClauses)
+                    {
+                        if (other.Kind == ExceptionRegionKind.Finally && off >= other.HandlerOffset && off < other.HandlerEndOffset)
+                            return true;
+                    }
+                    return false;
+                }
+
+                // Collect lock acquires/releases inside this `finally` handler and temporary-unlock releases
+                // executed in normal/try code prior to `clause.TryEndOffset` (e.g. `Monitor.Exit(x); try { ... } finally { Monitor.Enter(x); }`).
+                List<(int Offset, LockKind Kind, string CallDesc)>? acquires = null;
+                HashSet<LockKind>? finallyReleases = null;
+                HashSet<LockKind>? priorReleases = null;
+
+                foreach (var ins in method.Instructions)
+                {
+                    if ((ins.OpCode != OpCodes.Call && ins.OpCode != OpCodes.Callvirt) || ins.MetadataToken == 0)
+                        continue;
+
+                    var inFinally = ins.Offset >= clause.HandlerOffset && ins.Offset < clause.HandlerEndOffset;
+                    var isPriorNormalCode = ins.Offset < clause.TryEndOffset && !IsInsideAnyFinally(ins.Offset);
+                    if (!inFinally && !isPriorNormalCode) continue;
+
+                    var (decl, name) = IlBytecodeAnalyzer.ResolveMemberName(ctx.Md, ins.MetadataToken);
+                    if (decl == null || name == null) continue;
+
+                    if (inFinally)
+                    {
+                        if (TryClassifyLockAcquire(decl, name, out var acqKind))
+                        {
+                            acquires ??= [];
+                            acquires.Add((ins.Offset, acqKind, $"{decl}.{name}"));
+                        }
+                        if (TryClassifyLockRelease(decl, name, out var relKind))
+                        {
+                            finallyReleases ??= [];
+                            finallyReleases.Add(relKind);
+                        }
+                    }
+                    else if (isPriorNormalCode && TryClassifyLockRelease(decl, name, out var priorRelKind))
+                    {
+                        priorReleases ??= [];
+                        priorReleases.Add(priorRelKind);
+                    }
+                }
+
+                if (acquires == null) continue;
+
+                foreach (var (offset, kind, callDesc) in acquires)
+                {
+                    if (finallyReleases != null && finallyReleases.Contains(kind)) continue;
+                    if (priorReleases != null && priorReleases.Contains(kind)) continue;
+
+                    var (file, line) = ctx.ResolveLoc(method.Handle, offset);
+                    var dedupKey = $"{RuleLockInFinally}:{file}:{line}:{kind}";
+                    if (!emitted.Add(dedupKey)) continue;
+
+                    findings.Add(new Finding(
+                        Tool: IlBytecodeAnalyzer.ToolId,
+                        Rule: RuleLockInFinally,
+                        Severity: "critical",
+                        Score: 96,
+                        File: file,
+                        Line: line,
+                        Fn: method.FullName,
+                        Message: $"Unbalanced lock acquisition in `finally` block: `{callDesc}` acquires `{kind}` inside a `finally` handler without a matching release in the `finally` or `try` block, leaking the lock or deadlocking on unwind.",
+                        Fix: "Release the lock in `finally` (e.g. `Monitor.Exit` / `ExitWriteLock` / `Release`) instead of acquiring it, or ensure any lock acquired inside `finally` is scoped and released within the same `finally` block."));
+                }
+            }
+        }
+    }
+
+    private static bool TryClassifyLockAcquire(string decl, string name, out LockKind kind)
+    {
+        if (decl == "System.Threading.Monitor" && name is "Enter" or "TryEnter") { kind = LockKind.Monitor; return true; }
+        if (decl == "System.Threading.Lock" && name is "Enter" or "EnterScope" or "TryEnter") { kind = LockKind.DotNetLock; return true; }
+        if (decl == "System.Threading.ReaderWriterLockSlim" && name is "EnterReadLock" or "TryEnterReadLock") { kind = LockKind.ReaderWriterRead; return true; }
+        if (decl == "System.Threading.ReaderWriterLockSlim" && name is "EnterWriteLock" or "TryEnterWriteLock") { kind = LockKind.ReaderWriterWrite; return true; }
+        if (decl == "System.Threading.ReaderWriterLockSlim" && name is "EnterUpgradeableReadLock" or "TryEnterUpgradeableReadLock") { kind = LockKind.ReaderWriterUpgradeable; return true; }
+        if (decl == "System.Threading.SemaphoreSlim" && name is "Wait" or "WaitAsync") { kind = LockKind.SemaphoreSlim; return true; }
+        if (decl == "System.Threading.Mutex" && name == "WaitOne") { kind = LockKind.Mutex; return true; }
+        kind = default;
+        return false;
+    }
+
+    private static bool TryClassifyLockRelease(string decl, string name, out LockKind kind)
+    {
+        if (decl == "System.Threading.Monitor" && name == "Exit") { kind = LockKind.Monitor; return true; }
+        if ((decl == "System.Threading.Lock" && name == "Exit") || (decl == "System.Threading.Lock+Scope" && name == "Dispose")) { kind = LockKind.DotNetLock; return true; }
+        if (decl == "System.Threading.ReaderWriterLockSlim" && name == "ExitReadLock") { kind = LockKind.ReaderWriterRead; return true; }
+        if (decl == "System.Threading.ReaderWriterLockSlim" && name == "ExitWriteLock") { kind = LockKind.ReaderWriterWrite; return true; }
+        if (decl == "System.Threading.ReaderWriterLockSlim" && name == "ExitUpgradeableReadLock") { kind = LockKind.ReaderWriterUpgradeable; return true; }
+        if (decl == "System.Threading.SemaphoreSlim" && name == "Release") { kind = LockKind.SemaphoreSlim; return true; }
+        if (decl == "System.Threading.Mutex" && name == "ReleaseMutex") { kind = LockKind.Mutex; return true; }
+        kind = default;
+        return false;
+    }
+
+    /// <summary>
+    /// Detects completing a `TaskCompletionSource` created without `TaskCreationOptions.RunContinuationsAsynchronously`
+    /// while holding an exclusive lock, which executes arbitrary caller `await` continuations synchronously under the lock
+    /// and causes reentrant deadlocks or lock-order inversions (e.g. App-vNext/Polly#2953).
+    /// </summary>
+    private static void VerifySyncTcsUnderLock(AnalysisSession ctx, List<Finding> findings, HashSet<string> emitted)
+    {
+        foreach (var (mh, ilOffset, rootName, lockDisplay, methodName) in ctx.SyncTcsUnderLockEvents)
+        {
+            var (file, line) = ctx.ResolveLoc(mh, ilOffset);
+            var dedupKey = $"{RuleSyncTcsUnderLock}:{file}:{line}:{methodName}";
+            if (!emitted.Add(dedupKey)) continue;
+
+            findings.Add(new Finding(
+                Tool: IlBytecodeAnalyzer.ToolId,
+                Rule: RuleSyncTcsUnderLock,
+                Severity: "high",
+                Score: 90,
+                File: file,
+                Line: line,
+                Fn: rootName,
+                Message: $"Deadlock / lock-inversion risk: `TaskCompletionSource.{methodName}()` is called while holding exclusive lock `{lockDisplay}` on a `TaskCompletionSource` constructed without `TaskCreationOptions.RunContinuationsAsynchronously`. Downstream `await` continuations run synchronously on this thread while the lock is still held.",
+                Fix: "Construct the `TaskCompletionSource` with `TaskCreationOptions.RunContinuationsAsynchronously`, or move the `TrySetResult`/`SetResult` call outside the `lock` block."));
         }
     }
 
@@ -3295,6 +3670,32 @@ public static class IlConcurrencyAnalyzer
         {
             return (0, true);
         }
+    }
+
+    private static int DecodeCallParamCount(MetadataReader md, int token)
+    {
+        if (token == 0) return 0;
+        try
+        {
+            var h = MetadataTokens.EntityHandle(token);
+            if (h.Kind == HandleKind.MethodSpecification)
+            {
+                h = md.GetMethodSpecification((MethodSpecificationHandle)h).Method;
+            }
+            if (h.Kind == HandleKind.MethodDefinition)
+            {
+                return DecodeMethodHeader(md, md.GetMethodDefinition((MethodDefinitionHandle)h).Signature).ParamCount;
+            }
+            if (h.Kind == HandleKind.MemberReference)
+            {
+                return DecodeMethodHeader(md, md.GetMemberReference((MemberReferenceHandle)h).Signature).ParamCount;
+            }
+        }
+        catch (Exception ex) when (ex is BadImageFormatException or ArgumentException)
+        {
+            // Ignore malformed tokens
+        }
+        return 0;
     }
 
     private static bool HasCustomAttribute(MetadataReader md, CustomAttributeHandleCollection attrs, string expectedFullName)

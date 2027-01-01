@@ -253,13 +253,18 @@ public static class RuleCatalog
         new("il-valuetask-astask-in-loop", "dotnet-il", "il-async", "high", "IL call ValueTask::AsTask inside a natural loop allocates a Task wrapper per iteration"),
         new("il-json-serializer-options-newobj", "dotnet-il", "il-serialization", "high", "IL newobj JsonSerializerOptions::.ctor inside a natural loop rebuilds reflection caches per iteration"),
         new("il-stream-copyto-in-async-state-machine", "dotnet-il", "il-async", "high", "IL callvirt Stream::CopyTo inside an IAsyncStateMachine.MoveNext blocks a thread-pool worker"),
-        // Symbolic ECMA-335 IL concurrency & deadlock rules (6 -> 30 dotnet-il rules, 206 total)
-        new("il-deadlock-sync-over-async", "dotnet-il", "il-concurrency", "critical", "Exclusive lock held across blocking Task Wait/Result/GetResult while post-await IAsyncStateMachine continuation re-acquires the same lock"),
-        new("il-deadlock-lock-order-cycle", "dotnet-il", "il-concurrency", "critical", "Circular lock acquisition order (2-4 lock cycle) across concurrent units or distinct methods without a common outer gate lock"),
+        // Symbolic ECMA-335 IL concurrency & deadlock rules (11 -> 35 dotnet-il rules, 211 total)
+        new("il-deadlock-sync-over-async", "dotnet-il", "il-concurrency", "critical", "Exclusive lock held across blocking Task Wait/Result/GetResult, Timer.Dispose(WaitHandle), or CancellationTokenRegistration.Dispose while target continuation/callback re-acquires the same lock"),
+        new("il-deadlock-lock-order-cycle", "dotnet-il", "il-concurrency", "critical", "Circular lock acquisition order (2-4 lock cycle, including CLR .cctor type-initializer and Lazy<T> locks) across concurrent units or distinct methods without a common outer gate lock"),
         new("il-deadlock-semaphore-reentry", "dotnet-il", "il-concurrency", "critical", "Non-reentrant mutex-mode SemaphoreSlim(1) re-acquired via blocking Wait on the same call stack"),
+        new("il-deadlock-lock-in-finally", "dotnet-il", "il-concurrency", "critical", "Lock acquired inside a finally handler without a matching release in that same finally block (leaks lock on error paths)"),
+        new("il-deadlock-sync-tcs-under-lock", "dotnet-il", "il-concurrency", "high", "TaskCompletionSource created without TaskCreationOptions.RunContinuationsAsynchronously completed while holding an exclusive lock (runs continuations inline under the lock)"),
+        new("il-deadlock-thread-affine-lock-across-await", "dotnet-il", "il-concurrency", "critical", "Thread-affine lock (Monitor, Lock, ReaderWriterLockSlim, Mutex) acquired and held across an await suspension point"),
+        new("il-deadlock-nonvolatile-spinwait", "dotnet-il", "il-concurrency", "high", "Tight spin-wait loop polling a non-volatile field with no memory barrier, lock, or call (hoisted into an infinite loop by Release JIT)"),
+        new("il-deadlock-invalid-lock-object", "dotnet-il", "il-concurrency", "critical", "Monitor.Enter/lock on a freshly boxed value type (zero mutual exclusion) or interned string literal (process-wide shared lock)"),
         new("il-race-mixed-atomic-plain", "dotnet-il", "il-concurrency", "high", "Shared field updated via Interlocked/Volatile in one concurrent path and written unsynchronized in another"),
         new("il-race-write-under-read-lock", "dotnet-il", "il-concurrency", "high", "Shared field mutated while holding a ReaderWriterLockSlim read lock without an exclusive write lock"),
-        new("il-race-unsync-shared-mutation", "dotnet-il", "il-concurrency", "high", "Unsynchronized concurrent mutation of a shared field, loop-captured closure variable, or non-thread-safe collection across tasks/threads"),
+        new("il-race-unsync-shared-mutation", "dotnet-il", "il-concurrency", "high", "Unsynchronized concurrent mutation of a shared field, loop-captured closure variable, torn Nullable<T> hash code, or non-thread-safe collection across tasks/threads/Parallel"),
 
         // Compiled reflection + GC allocation scaling rules (2)
         new("dotnet-symbolic-superlinear-cpu", "dotnet-symbolic", "scaling", "critical", "Measured wall-clock CPU scaling exponent alpha >= 1.75 (superlinear)"),

@@ -81,6 +81,12 @@ internal enum SymValKind
     LockScope,
     Awaiter,
     CompareExpr,
+    TcsObj,
+    CtrObj,
+    TimerObj,
+    LazyObj,
+    BoxedVal,
+    StringLit,
 }
 
 internal enum GuardOp
@@ -139,6 +145,24 @@ internal sealed record SymVal(
     public static SymVal ThreadSym(string threadUnitId) =>
         new(SymValKind.ThreadObj, threadUnitId);
 
+    public static SymVal TcsSym(string tcsId, bool runsAsync) =>
+        new(SymValKind.TcsObj, tcsId, "System.Threading.Tasks.TaskCompletionSource", IntValue: runsAsync ? 1 : 0);
+
+    public static SymVal CtrSym(string ctrUnitId) =>
+        new(SymValKind.CtrObj, ctrUnitId, "System.Threading.CancellationTokenRegistration");
+
+    public static SymVal TimerSym(string timerUnitId) =>
+        new(SymValKind.TimerObj, timerUnitId, "System.Threading.Timer");
+
+    public static SymVal LazySym(string lazyId, bool usesLock) =>
+        new(SymValKind.LazyObj, lazyId, "System.Lazy", IntValue: usesLock ? 1 : 0);
+
+    public static SymVal BoxedSym(string valueTypeName) =>
+        new(SymValKind.BoxedVal, $"box:{valueTypeName}", valueTypeName);
+
+    public static SymVal StringLitSym() =>
+        new(SymValKind.StringLit, "ldstr", "System.String");
+
     public static SymVal ByRefFieldSym(SymVal? owner, string fieldFullName, int fieldToken) =>
         new(SymValKind.ByRefField, fieldFullName, TargetToken: fieldToken, BaseVal: owner);
 
@@ -159,7 +183,7 @@ internal sealed record SymVal(
 
     public bool IsDefiniteLockIdentity =>
         Kind is SymValKind.Alloc or SymValKind.StaticField or SymValKind.InstanceField
-            or SymValKind.TypeObj or SymValKind.This or SymValKind.Param;
+            or SymValKind.TypeObj or SymValKind.This or SymValKind.Param or SymValKind.LazyObj;
 
     public string ToCanonicalLockKey() => Kind switch
     {
@@ -169,6 +193,7 @@ internal sealed record SymVal(
         SymValKind.TypeObj => Id,
         SymValKind.This => Id,
         SymValKind.Param => Id,
+        SymValKind.LazyObj => Id,
         _ => string.Empty,
     };
 
@@ -181,6 +206,7 @@ internal sealed record SymVal(
             : Id.StartsWith("cctor:", StringComparison.Ordinal) ? $"{Id[6..]}..cctor" : Id,
         SymValKind.This => Id.StartsWith("this:", StringComparison.Ordinal) ? $"this ({Id[5..]})" : "this",
         SymValKind.Alloc => string.IsNullOrEmpty(TypeName) ? Id : $"{TypeName} ({Id})",
+        SymValKind.LazyObj => $"Lazy<T> ({Id})",
         _ => Id,
     };
 
@@ -198,6 +224,7 @@ internal enum LockKind
     Mutex,
     SemaphoreSlim,
     TypeInitializer,
+    LazyInit,
 }
 
 internal readonly record struct HeldLockEntry(

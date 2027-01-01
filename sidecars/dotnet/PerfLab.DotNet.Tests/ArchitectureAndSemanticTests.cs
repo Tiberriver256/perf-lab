@@ -16,17 +16,17 @@ public class ArchitectureAndSemanticTests
     [Fact]
     public void RuleCatalog_ContainsAllRegisteredRules_AndSerializesViaSourceGenContext()
     {
-        Assert.Equal(206, RuleCatalog.All.Count);
-        Assert.Equal(206, RuleCatalog.ById.Count);
+        Assert.Equal(211, RuleCatalog.All.Count);
+        Assert.Equal(211, RuleCatalog.ById.Count);
         Assert.Equal(174, RuleCatalog.All.Count(r => r.Tool == RoslynSyntaxAnalyzer.ToolId));
-        Assert.Equal(30, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
+        Assert.Equal(35, RuleCatalog.All.Count(r => r.Tool == IlBytecodeAnalyzer.ToolId));
         Assert.Equal(2, RuleCatalog.All.Count(r => r.Tool == DotNetSymbolicProfiler.ToolId));
         Assert.Equal(100, new PerfLabDiagnosticAnalyzer().SupportedDiagnostics.Length);
 
         var json = JsonSerializer.Serialize(RuleCatalog.All.ToList(), PerfLabJsonContext.Default.ListRuleDescriptor);
         var roundTrip = JsonSerializer.Deserialize(json, PerfLabJsonContext.Default.ListRuleDescriptor);
         Assert.NotNull(roundTrip);
-        Assert.Equal(206, roundTrip!.Count);
+        Assert.Equal(211, roundTrip!.Count);
     }
 
     [Fact]
