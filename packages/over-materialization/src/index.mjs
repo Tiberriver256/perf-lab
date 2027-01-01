@@ -637,14 +637,27 @@ export function analyzeOverMaterialization(options = {}) {
 
         if (ts.isVariableStatement(stmt)) {
           for (const decl of stmt.declarationList.declarations) {
-            if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-            const vName = decl.name.text;
+            if (!decl.initializer) continue;
             const deps = collectIdentifiers(decl.initializer, false);
-            varDeps.set(vName, deps);
-
             for (const ev of expensiveVars) {
               if (deps.has(ev.varName)) ev.readBeforeGuard = true;
             }
+            if (!ts.isIdentifier(decl.name)) {
+              // Track destructured bindings (`const { name, message } = extractCause(serialized)`) in `varDeps`
+              const collectBoundIds = (pat) => {
+                if (ts.isIdentifier(pat)) {
+                  varDeps.set(pat.text, deps);
+                } else if (ts.isObjectBindingPattern(pat) || ts.isArrayBindingPattern(pat)) {
+                  for (const el of pat.elements) {
+                    if (ts.isBindingElement(el)) collectBoundIds(el.name);
+                  }
+                }
+              };
+              collectBoundIds(decl.name);
+              continue;
+            }
+            const vName = decl.name.text;
+            varDeps.set(vName, deps);
 
             if (isCacheLookupInitializer(decl.initializer, sf)) {
               cacheLookupVars.add(vName);

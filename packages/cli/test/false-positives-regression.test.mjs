@@ -5849,3 +5849,246 @@ export function OAuthClientsView({ isPlatform }: { isPlatform: boolean }) {
     },
   );
 });
+
+test("Blind Wave 34 FPs (adobe/react-spectrum, calcom/cal.com, backstage/backstage)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave34-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/react-spectrum-w34.tsx": `
+import React, { useLayoutEffect, useState } from "react";
+
+// 1. nested-linear-scan on substring .some(term => nameLower.includes(term))
+export function searchTerms(allNames: string[], normalized: string[]) {
+  return allNames.filter((name) => {
+    const nameLower = name.toLowerCase();
+    return normalized.some((term) => nameLower.includes(term));
+  });
+}
+
+// 2. forced-sync-reflow on standalone unused CSS-flush expression statements outside loops
+export function flushTransitions(el: HTMLDivElement) {
+  el.style.translate = "";
+  el.offsetHeight;
+  el.style.translate = "10px";
+  window.getComputedStyle(el).height;
+  el.style.setProperty("--w", "0px");
+}
+
+// 3. sync-set-state-in-effect on DOM querySelector/closest measurement in useLayoutEffect
+export function useHasChild(query: string, ref: React.RefObject<HTMLElement | null>) {
+  const [hasChild, setHasChild] = useState(true);
+  useLayoutEffect(() => {
+    setHasChild(!!(ref.current && ref.current.querySelector(query)));
+  }, [query, ref]);
+  return hasChild;
+}
+`,
+      "src/calcom-w34.tsx": `
+"use client";
+import React from "react";
+
+// 4. nested-linear-scan guarded by unique-ID short-circuit
+export function hasAttendeeHost(
+  hosts: { user: { id: number; email: string } }[],
+  userId: number,
+  attendees: { email: string }[],
+) {
+  return hosts.some(
+    ({ user }) => user.id === userId && attendees.some((a) => a.email === user.email),
+  );
+}
+
+// 5. spread-in-reduce on inline 2-key Object.entries({ light, dark })
+export function buildCssVars(light: Record<string, string>, dark: Record<string, string>) {
+  return Object.entries({ light, dark }).reduce<Record<string, unknown>>(
+    (acc, [theme, vars]) => ({ ...acc, [theme]: vars }),
+    {},
+  );
+}
+
+// 6. unreleased-private-map-cache on per-request service class
+class SalesforceCRMService {
+  private describeCache = new Map<string, Set<string>>();
+  remember(key: string) {
+    this.describeCache.set(key, new Set(["Id"]));
+  }
+}
+export function getCrmService() {
+  return new SalesforceCRMService();
+}
+
+// 7. unconsumed-fetch-response-body & uncancelled-fetch-body on browser React client relative /api/ fetch
+export function CalendarSwitch() {
+  const onClick = async () => {
+    await fetch("/api/integrations/projectMutation", { method: "POST" });
+    const res = await fetch("/api/availability/calendar");
+    if (!res.ok) throw new Error("Failed");
+    return res.json();
+  };
+  return <button onClick={onClick}>Toggle</button>;
+}
+
+// 8. prisma-n-plus-one-in-loop on small constant 3-element array literal
+export async function sendReminders(prisma: any) {
+  const reminderIntervalMinutes = [48 * 60, 24 * 60, 3 * 60];
+  for (const interval of reminderIntervalMinutes) {
+    await prisma.booking.findMany({ where: { interval } });
+  }
+}
+`,
+      "src/backstage-w34.ts": `
+import { isDeepStrictEqual } from "node:util";
+import lockfile from "proper-lockfile";
+import { readFile, writeFile } from "node:fs/promises";
+
+// 9. work-before-dedup with destructured variable dependency
+export function describeError(err: unknown, knownErrors: Set<string>, serializeError: any, extractCause: any) {
+  if (err instanceof Error) {
+    const serialized = serializeError(err);
+    const { name, message } = extractCause(serialized);
+    if (knownErrors.has(name)) {
+      return \`\${name}: \${message}\`;
+    }
+  }
+  return "";
+}
+
+// 10. top-level-schema-jit-compile inside class constructor
+export class RequestValidator {
+  validate: any;
+  constructor(options: { ajv: any }, schema: any) {
+    this.validate = options.ajv.compile(schema);
+  }
+}
+
+// 11. nested-promise-all-exceeds-worker-conns on in-memory Map.get()
+export class ServiceRegistry {
+  #impls = new Map<string, any>();
+  async init(batches: string[][]) {
+    return Promise.all(
+      batches.map((factories) =>
+        Promise.all(factories.map((f) => this.#impls.get(f))),
+      ),
+    );
+  }
+}
+
+// 12. algo-insertion-splice-in-loop on loop-local 2-element array
+export function patchDeps(deps: Record<string, string>) {
+  const out: string[][] = [];
+  for (const [name] of Object.entries(deps)) {
+    const entryPath = ["patchedDependencies", name];
+    entryPath.splice(1, 0, "rules");
+    out.push(entryPath);
+  }
+  return out;
+}
+
+// 13. unbounded-read-then-slice stripping a 5-byte prefix (1-arg .slice)
+const GERRIT_BODY_PREFIX = ")]}'\\n";
+export async function parseGerrit(response: Response) {
+  const responseBody = await response.text();
+  if (responseBody.startsWith(GERRIT_BODY_PREFIX)) {
+    return JSON.parse(responseBody.slice(GERRIT_BODY_PREFIX.length));
+  }
+  return null;
+}
+
+// 14. nested-string-includes-over-collection on small constant array literal
+export function validateConfigKeys(configs: Map<string, unknown>[]) {
+  const validKeys = ["plugin", "permission", "permissionAttribute"];
+  for (const config of configs) {
+    for (const key of config.keys()) {
+      if (!validKeys.includes(key)) throw new Error(key);
+    }
+  }
+}
+
+// 15. algo-deep-equal-inside-nested-dp-loop on 4-element literal tuple
+export function checkTargetOptions(targets: any[], prev: any) {
+  for (const t of targets) {
+    for (const key of ["packageArgs", "workerArgs", "workerFlags", "sharedFiles"] as const) {
+      if (!isDeepStrictEqual(prev[key], t[key])) return false;
+    }
+  }
+  return true;
+}
+
+// 16. nested-lock guarded by knex.isTransaction & async-fs-in-lock with proper-lockfile
+export async function runTx(knex: any) {
+  const atomically = (fn: any) => (knex.isTransaction ? fn(knex) : knex.transaction(fn));
+  await knex.transaction(async (tx: any) => {
+    await atomically(async () => tx.raw("SELECT 1"));
+  });
+}
+export async function withMetadataLock(fn: () => Promise<void>) {
+  await lockfile.lock("auth.yaml");
+  await fn();
+}
+export async function setSelectedInstance() {
+  return withMetadataLock(async () => {
+    const raw = await readFile("auth.yaml", "utf8");
+    await writeFile("auth.yaml", raw);
+  });
+}
+
+// 17. sqlite-like-escape-prefix-scan inside mysql branch
+export function queryLocation(clientType: string, result: any, key: string, escaped: string) {
+  if (clientType.includes("mysql")) {
+    return result.whereRaw("UPPER(??) like UPPER(?) escape '\\\\\\\\'", [key, \`\${escaped}%\`]);
+  }
+  return result;
+}
+`,
+      "src/scaffolderPlugin.tsx": `
+import { scaffolderPage, scaffolderTemplatesSubPage } from "./extensions";
+export const plugin = { pages: [scaffolderPage, scaffolderTemplatesSubPage] };
+`,
+      "src/migrations/001_relations.js": `
+exports.up = async function up(knex) {
+  await knex.schema.createTable("relations", (table) => {
+    table.string("originating_entity_id").notNullable();
+    table.index("originating_entity_id", "relations_originating_entity_id_idx");
+  });
+};
+`,
+      "src/syncRelations.ts": `
+export async function syncPostgres(knex: any, id: string) {
+  return knex.raw("DELETE FROM relations WHERE originating_entity_id = ?", [id]);
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "quadratic-scans",
+          "react-reflow",
+          "react-render",
+          "stream-lifecycle",
+          "lock-scope",
+          "io-sizing",
+          "over-materialization",
+          "sql-schema",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 34 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

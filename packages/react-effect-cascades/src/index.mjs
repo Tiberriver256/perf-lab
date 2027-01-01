@@ -202,7 +202,7 @@ export function analyzeEffectCascades(options) {
               const bodyText = cb.body.getText(sf);
               const isDomMeasureRaf =
                 callee.endsWith("useLayoutEffect") &&
-                /(getBoundingClientRect|requestAnimationFrame|offsetHeight|offsetWidth)/.test(
+                /(getBoundingClientRect|getComputedStyle|requestAnimationFrame|offsetHeight|offsetWidth|querySelector|closest)/.test(
                   bodyText,
                 );
 

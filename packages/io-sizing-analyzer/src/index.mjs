@@ -111,9 +111,9 @@ export function analyzeIoSizing(options) {
         const readVar = readAssign?.[1] ?? null;
         const hasPostReadCap = readVar
           ? new RegExp(
-              `\\b${readVar}\\.(?:slice|subarray)\\s*\\(|\\b${readVar}\\.length\\s*(?:>|<=)\\s*[A-Z0-9_]{3,}`,
+              `\\b${readVar}\\.(?:slice|subarray)\\s*\\(\\s*[^,)]+,|\\b${readVar}\\.length\\s*(?:>|<=)\\s*[A-Z0-9_]{3,}`,
             ).test(fnText)
-          : /(?:readFileSync?|response\.text)\([^)]*\)(?:\.toString\([^)]*\))?\.(?:slice|subarray)\s*\(/.test(
+          : /(?:readFileSync?|response\.text)\([^)]*\)(?:\.toString\([^)]*\))?\.(?:slice|subarray)\s*\(\s*[^,)]+,/.test(
               fnText,
             );
         const hasPreStatCap =

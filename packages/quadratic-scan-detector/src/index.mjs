@@ -966,13 +966,45 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             }
           }
 
+          // Skip `.some()`/`.every()` whose callback performs substring matching (`nameLower.includes(term)` / `.startsWith` / `.endsWith`)
+          // because a `Set`/`Map` cannot replace substring search.
+          const isSubstringSearchCallback =
+            (methodName === "some" || methodName === "every") &&
+            node.arguments.length >= 1 &&
+            ts.isFunctionLike(node.arguments[0]) &&
+            /\.(?:includes|startsWith|endsWith)\s*\(/.test(node.arguments[0].body.getText(sf)) &&
+            !/===|!==/.test(node.arguments[0].body.getText(sf));
+
+          // Skip inner linear scans guarded by a unique-ID short-circuit (`user.id === userId && attendees.some(...)`)
+          let isGuardedByUniqueIdShortCircuit = false;
+          {
+            let curG = node.parent;
+            while (curG && !ts.isStatement(curG) && !ts.isFunctionLike(curG)) {
+              if (
+                ts.isBinaryExpression(curG) &&
+                curG.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
+                curG.right.getStart(sf) <= node.getStart(sf) &&
+                curG.right.getEnd() >= node.getEnd()
+              ) {
+                const lhsText = curG.left.getText(sf);
+                if (/\b\w+\.id\s*===\s*\w*Id\b|\bid\s*===\s*\w*Id\b/.test(lhsText)) {
+                  isGuardedByUniqueIdShortCircuit = true;
+                  break;
+                }
+              }
+              curG = curG.parent;
+            }
+          }
+
           if (
             isOuterScoped &&
             !isSmallConst &&
             !isKnownString &&
             !isConstEnumLike &&
             !isStringUnionOrAsyncThenParam &&
-            !inDevGuard
+            !inDevGuard &&
+            !isSubstringSearchCallback &&
+            !isGuardedByUniqueIdShortCircuit
           ) {
             const allLoopVars = getAllLoopVars();
             const arg0 = node.arguments[0];

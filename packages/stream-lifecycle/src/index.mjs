@@ -655,13 +655,21 @@ function checkFetchLifecycle(decl, fnBody, fnName, relFile, sf, findings) {
       }
     }
 
+    // Skip browser-only React client components calling relative `/api/...` endpoints via `window.fetch`
+    // (Node Undici / Cloudflare Workers connection-slot exhaustion does not apply to browser fetch).
+    const isBrowserClientRelativeFetch =
+      /\.[jt]sx$/i.test(relFile) &&
+      (/["']use client["']/.test(sf.text.slice(0, 200)) ||
+        /\bfetch\s*\(\s*["'`]\/api\//.test(fnBody.getText(sf)));
+
     if (
       branchHasEarlyExit(branchNode) &&
       !consumedBeforeBranch &&
       !usage.consumed &&
       !usage.cancelled &&
       !usage.escaped &&
-      !hasEnclosingFinallyCancel(ifNode, varName, fnBody)
+      !hasEnclosingFinallyCancel(ifNode, varName, fnBody) &&
+      !isBrowserClientRelativeFetch
     ) {
       findings.push({
         rule: "uncancelled-fetch-body",

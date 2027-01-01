@@ -94,12 +94,23 @@ function classifyCrossing(sf, node, isSqliteTx) {
   }
 
   // Heavy async FS (readFile/writeFile/cp/rm/copyFile) inside lock
-  if (!isSqliteTx && /\b(readFile|writeFile|copyFile|cp|rm)\b/.test(prop)) {
+  // Skip when the file uses `proper-lockfile` (file-locking mutexes exist specifically to protect atomic read-modify-write).
+  if (
+    !isSqliteTx &&
+    /\b(readFile|writeFile|copyFile|cp|rm)\b/.test(prop) &&
+    !/proper-lockfile/.test(sf.text)
+  ) {
     return { kind: "async-fs-in-lock", severity: 65, detail: exprText.slice(0, 80) };
   }
 
   // Nested lock — skip serializer helpers (`serializeLazy`), bare calls to a callback param (`transaction(tx)`),
+  // conditional reuse (`knex.isTransaction ? fn(knex) : knex.transaction(fn)`),
   // and synchronous in-memory AST/editor transactions (`csf.transaction(...)`) whose receiver is not a DB/store
+  const isIsTransactionGuarded =
+    prop === "transaction" &&
+    node.parent &&
+    ts.isConditionalExpression(node.parent) &&
+    /\.isTransaction\b/.test(node.parent.condition.getText(sf));
   const isNonDbTransaction =
     prop === "transaction" &&
     ts.isPropertyAccessExpression(node.expression) &&
@@ -111,6 +122,7 @@ function classifyCrossing(sf, node, isSqliteTx) {
     !SINGLETON_LOCK_RE.test(prop) &&
     prop !== "serializeLazy" &&
     !isNonDbTransaction &&
+    !isIsTransactionGuarded &&
     !(ts.isIdentifier(node.expression) && prop === "transaction")
   ) {
     return { kind: "nested-lock", severity: 70, detail: exprText.slice(0, 80) };

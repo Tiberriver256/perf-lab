@@ -854,6 +854,38 @@ export function analyzeSqlSchema({ rootDir, include = [], ignoreDirs = [] } = {}
     const sf = getCachedSourceFile(codeFile, text, scriptKind);
     parsedCode.push({ relFile: path.relative(resolvedRoot, codeFile), sf });
 
+    // Also discover Knex migration `createTable` / `alterTable` `.index(...)` definitions
+    if (/\.(?:createTable|alterTable)\s*\(/.test(text) && /\.index\s*\(/.test(text)) {
+      const knexTableRe =
+        /\.(?:createTable|alterTable)\s*\(\s*["'`]([a-zA-Z_][\w$]*)["'`]\s*,\s*(?:async\s*)?(?:\([^)]*\)|[a-zA-Z_][\w$]*)\s*=>\s*\{([\s\S]*?)\n\s*\}\s*\)/g;
+      let km;
+      while ((km = knexTableRe.exec(text)) !== null) {
+        const tbl = ensureTableSchema(schemaMap, km[1]);
+        if (!tbl) continue;
+        const body = km[2];
+        const idxRe = /\.index\s*\(\s*(?:\[([^\]]+)\]|["'`]([a-zA-Z_][\w$]*)["'`])/g;
+        let im;
+        while ((im = idxRe.exec(body)) !== null) {
+          if (im[2]) {
+            const c = cleanIdent(im[2]);
+            if (c) {
+              tbl.indexedLeadingCols.add(c);
+              tbl.allIndexedCols.add(c);
+            }
+          } else if (im[1]) {
+            const cols = im[1]
+              .split(",")
+              .map((s) => cleanIdent(s.replace(/["'`\s]/g, "")))
+              .filter(Boolean);
+            if (cols.length > 0) {
+              tbl.indexedLeadingCols.add(cols[0]);
+              for (const c of cols) tbl.allIndexedCols.add(c);
+            }
+          }
+        }
+      }
+    }
+
     // Also discover inline DDL in TS/JS string/template literals
     if (/\bCREATE\s+(?:TEMP(?:ORARY)?\s+|UNIQUE\s+)?(?:TABLE|INDEX)\b/i.test(text)) {
       function scanDdl(node) {

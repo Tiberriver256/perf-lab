@@ -294,7 +294,14 @@ export function analyzeReactReflows(options) {
               /^style\.(?:display|visibility|width|height|fontSize|padding|margin)$/.test(
                 firstWrite.prop,
               );
-            if (!sameElementDisplayMeasure) {
+            // Skip deliberate standalone unused expression statements (`el.offsetHeight;` or `window.getComputedStyle(panel).height;`)
+            // outside any loop, which intentionally flush CSS style transitions or work around WebKit transform bugs.
+            const isIntentionalStyleFlushStmt =
+              !inLoopBlock &&
+              ts.isExpressionStatement(stmt) &&
+              ts.isPropertyAccessExpression(stmt.expression) &&
+              !ts.isCallExpression(stmt.expression);
+            if (!sameElementDisplayMeasure && !isIntentionalStyleFlushStmt) {
               findings.push({
                 kind: "forced-sync-reflow",
                 severity: "high",
