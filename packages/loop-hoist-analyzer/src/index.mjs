@@ -724,6 +724,9 @@ function checkBuiltinNewExpr(newExpr, variantVars, sf, relFile, findings, report
     const targetVar = newExpr.parent.left.text;
     let cur = newExpr.parent.parent;
     while (cur && !ts.isFunctionLike(cur)) {
+      if (builtinName === "TextDecoder" && ts.isCatchClause(cur)) {
+        return;
+      }
       if (
         ts.isIfStatement(cur) &&
         new RegExp(`!\\s*${targetVar}\\b|\\b${targetVar}\\s*===?\\s*(?:undefined|null)`).test(

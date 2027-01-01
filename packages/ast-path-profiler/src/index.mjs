@@ -1096,13 +1096,19 @@ export function analyzeRepo(options) {
         const loopKind = ts.SyntaxKind[n.kind];
         walkBody(n.initializer, ctx);
         walkBody(n.expression, ctx);
-        const nextCtx = {
-          ...ctx,
-          loopDepth: ctx.loopDepth + 1,
-          loopKind: ctx.loopKind ? `${ctx.loopKind}>${loopKind}` : loopKind,
-          inImperativeLoop: true,
-          innermostLoopIsStateMachine: false,
-        };
+        // Partitioning an array into disjoint batches (`for (const batch of chunk(items, 50))`) + `batch.map(...)`
+        // is a single O(N) pass, not a nested O(N^2) loop.
+        const isDisjointChunkIter =
+          ts.isForOfStatement(n) && /\b(?:chunk|batch)\s*\(/.test(n.expression.getText(sf));
+        const nextCtx = isDisjointChunkIter
+          ? ctx
+          : {
+              ...ctx,
+              loopDepth: ctx.loopDepth + 1,
+              loopKind: ctx.loopKind ? `${ctx.loopKind}>${loopKind}` : loopKind,
+              inImperativeLoop: true,
+              innermostLoopIsStateMachine: false,
+            };
         walkBody(n.statement, nextCtx);
         return;
       }

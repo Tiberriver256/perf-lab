@@ -7484,3 +7484,372 @@ export class Engine {
     },
   );
 });
+
+test("Blind Wave 43 FPs (Payload, Backstage, Effect)", async () => {
+  await withTempRepo(
+    {
+      "src/payload-w43.ts": `
+// 1. unbounded-session-cache: static cloud SDK client pools
+const s3Clients = new Map<string, any>();
+const gcsClients = new Map<string, any>();
+const azureClients = new Map<string, any>();
+export function getClients(key: string) {
+  if (!s3Clients.has(key)) s3Clients.set(key, {});
+  if (!gcsClients.has(key)) gcsClients.set(key, {});
+  if (!azureClients.has(key)) azureClients.set(key, {});
+  return [s3Clients.get(key), gcsClients.get(key), azureClients.get(key)];
+}
+`,
+      "packages/backend-openapi-test-utils/src/request-body-validation.ts": `
+export async function parse(request: Request) {
+  return request.text();
+}
+`,
+      "src/backstage-w43.tsx": `
+import React from "react";
+import { isDeepStrictEqual } from "node:util";
+import { KubernetesDialog } from "./KubernetesDialog";
+
+// 2. algo-deep-equal-inside-nested-dp-loop: Object.entries(flags) per-item check
+export function runTargets(targets: any[], entry: any) {
+  for (const target of targets) {
+    for (const [flag, def] of Object.entries(target.flags ?? {})) {
+      const existing = entry.flags[flag];
+      if (existing && !isDeepStrictEqual(existing.type, (def as any).type)) {
+        throw new Error("conflict");
+      }
+    }
+  }
+}
+
+// 3. ast-paths/cpu-JSON.stringify: disjoint chunk() batching + batch.map
+function chunk<T>(arr: T[], size: number): T[][] { return [arr]; }
+export async function replaceUnprocessed(tx: any, toAdd: any[]) {
+  for (const batch of chunk(toAdd, 50)) {
+    await tx.batchInsert("t", batch.map((item) => ({ body: JSON.stringify(item) })));
+  }
+}
+
+// 4. nested-string-includes-over-collection: Array.includes on group
+export function checkPeerDeps(allDeps: Record<string, string>, deps: string[], groups: string[][]) {
+  for (const dep of deps) {
+    for (const group of groups) {
+      if (group.includes(dep) && group.some((g) => Boolean(allDeps[g]))) return true;
+    }
+  }
+  return false;
+}
+
+// 5. progressive-prefix-slice-in-while-loop: array slice stored in object property
+export function walkAncestors(root: any, raw: string[]) {
+  const ancestors: any[] = [];
+  let i = 0;
+  let node = root;
+  while (node && i < raw.length) {
+    ancestors.push({ node, keywordSegments: raw.slice(0, i) });
+    i++;
+  }
+  return ancestors;
+}
+
+// 6. static-import-gated-modal: self-contained trigger+dialog with buttonText/buttonIcon
+export function Terminal({ supported }: { supported: boolean }) {
+  return supported && <KubernetesDialog buttonText="Open" buttonIcon={<span />} />;
+}
+
+// 7. ttl-map-no-global-eviction: static allowedScopes allowlist
+export class EntraStrategy {
+  private tokenCache: Map<string, { expiresAt: number }> = new Map();
+  private allowedScopes = ["a", "b"];
+  getToken(scope: string) {
+    if (!this.allowedScopes.includes(scope)) throw new Error("bad scope");
+    this.tokenCache.set(scope, { expiresAt: Date.now() + 1000 });
+  }
+}
+
+// 8. serial-await-loop on tx transaction + sequential-await-waterfall on serviceRegistry.get
+export async function syncTx(tx: any, chunks: any[][]) {
+  for (const batch of chunks) {
+    await tx("refresh_state").select("id").whereIn("id", batch);
+  }
+}
+export async function initRoot(serviceRegistry: any) {
+  await serviceRegistry.initializeEagerServicesWithScope("root");
+  const rootConfig = await serviceRegistry.get("config", "root");
+  const rootLogger = await serviceRegistry.get("logger", "root");
+  return [rootConfig, rootLogger];
+}
+
+// 9. sqlite-like-escape-prefix-scan: case-insensitive UPPER(??) like UPPER(?)
+export function prefixFilter(qb: any, key: string, escaped: string) {
+  return qb.whereRaw("UPPER(??) like UPPER(?) escape '\\\\'", [key, \`\${escaped}%\`]);
+}
+
+// 10. unsorted-concurrent-push: push executes synchronously BEFORE first await
+export async function fetchAll(results: any[], loadItem: (u: string) => Promise<void>) {
+  const productArr: string[] = [];
+  await Promise.all(
+    results.map(async (r) => {
+      productArr.push(r.title);
+      await loadItem(r.url);
+    }),
+  );
+  return productArr;
+}
+
+// 11. zod-lazy-union-json-value: structured DSL with .regex() / .strict()
+export function buildDsl(z: any) {
+  const anyPred: any = z.lazy(() =>
+    z.union([
+      z.record(z.string().regex(/^[^$]/), z.string()),
+      z.object({ $all: z.array(anyPred) }).strict(),
+    ]),
+  );
+  return anyPred;
+}
+
+// 12. chained-replace-all-passes: capture groups ($1, $2) & backreferences (\\1)
+export function stripMd(s: string) {
+  return s
+    .replace(/!\\[([^\\]]*)\\]\\([^)]*\\)/g, "$1")
+    .replace(/\\[([^\\]]+)\\]\\([^)]*\\)/g, "$1")
+    .replace(/(\\*\\*|__)(.*?)\\1/g, "$2")
+    .replace(/(\\*|_)(.*?)\\1/g, "$2")
+    .replace(/\`([^\`]+)\`/g, "$1")
+    .replace(/\\s+/g, " ");
+}
+`,
+      "src/SchemaModel.ts": `
+export const builtInScalarNames = ["String", "Int", "Float", "Boolean", "ID"];
+`,
+      "src/effect-w43.ts": `
+import * as SchemaModel from "./SchemaModel";
+
+// 13. array-unshift-in-loop: Readable stream conn.read() + conn.unshift()
+export function drainConn(conn: any, remaining: number) {
+  while (remaining > 0) {
+    let chunk = conn.read();
+    if (chunk === null) return;
+    if (chunk.length > remaining) {
+      conn.unshift(chunk.subarray(remaining));
+      chunk = chunk.subarray(0, remaining);
+    }
+    remaining -= chunk.length;
+  }
+}
+
+// 14. array-join-in-push-loop: cleared via prefix = undefined after join
+export function genStmts(fields: any[]) {
+  const statements: string[] = [];
+  let prefix: string[] | undefined = [];
+  for (const f of fields) {
+    if (prefix && f.optional) {
+      statements.push(\`const o={\${prefix.join(",")}}\`);
+      prefix = undefined;
+    } else if (prefix) {
+      prefix.push(f.name);
+    }
+  }
+  return statements;
+}
+
+// 15. bigint-bitmask-or-in-loop: bounded Math.min(10, buffered)
+export function decodeVarint(buf: Uint8Array, pos: number, buffered: number) {
+  let n = 0n;
+  for (let i = 6; i < Math.min(10, buffered); i++) {
+    n |= BigInt(buf[pos + i] & 0x7f) << BigInt(i * 7);
+  }
+  return n;
+}
+
+// 16. array-includes-dedup-push-in-loop: tiny bounded ternary array literal
+export function shrinkCandidates(smaller: number[], last: number, val: number) {
+  const candidates = last > 2 ? [smaller[0], smaller[1], smaller[last]] : smaller;
+  candidates.push(val);
+  const out: number[] = [];
+  for (const c of candidates) {
+    if (!out.includes(c)) out.push(c);
+  }
+  return out;
+}
+
+// 17. nested-linear-scan: namespace-imported small const array SchemaModel.builtInScalarNames
+export function checkScalars(exts: Array<{ name: string }>) {
+  for (const ext of exts) {
+    if (SchemaModel.builtInScalarNames.includes(ext.name)) continue;
+  }
+}
+
+// 18. promise-all-animation-finished: 2-arg .then(onFulfilled, onRejected)
+export function waitAnims(running: Array<{ finished: Promise<any> }>) {
+  return Promise.all(running.map((a) => a.finished)).then(
+    () => true,
+    () => false,
+  );
+}
+
+// 19. reader-release-lock-without-cancel: local cancel() helper calling reader.cancel()
+export async function readBody(body: ReadableStream<Uint8Array>, limit: number) {
+  const reader = body.getReader();
+  const cancel = () => { reader.cancel().catch(() => {}); };
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        cancel();
+        throw new Error("too large");
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// 20. map-collection-empty-entry-leak: Graph adjacency map
+export function removeEdge(mutable: { adjacency: Map<number, number[]> }, source: number, edgeIdx: number) {
+  const adj = mutable.adjacency.get(source);
+  if (adj !== undefined) {
+    const idx = adj.indexOf(edgeIdx);
+    if (idx !== -1) adj.splice(idx, 1);
+  }
+}
+
+// 21. scroll-spy-rect-loop-on-scroll (auto-scroll helper) + unthrottled-selectionchange-range-scan (removeAllRanges only)
+export function scrollNear(els: Element[]) {
+  for (const el of els) {
+    el.getBoundingClientRect();
+  }
+}
+export function blockSelect(view: Window, signal: AbortSignal) {
+  const unselect = () => view.getSelection()?.removeAllRanges();
+  document.addEventListener("selectionchange", unselect, { signal });
+}
+
+// 22. pointermove-unthrottled-setstate: non-React module calling setScroll()
+export function attachDrag(setScroll: (v: number) => void) {
+  const onPointerMove = (e: PointerEvent) => {
+    setScroll(e.clientY);
+  };
+  return onPointerMove;
+}
+
+// 23. ws-broadcast-without-backpressure: single client socket.onopen queue flush
+export function openDevSocket(socket: WebSocket, queue: string[]) {
+  socket.onopen = () => {
+    for (const msg of queue.splice(0)) socket.send(msg);
+  };
+}
+
+// 24. abort-signal-listener-leak: request.signal { once: true } & lifecycle layers.splice
+export function wireAbort(request: Request, stack: { layers: any[] }, layer: any, signal: AbortSignal) {
+  request.signal.addEventListener("abort", () => {}, { once: true });
+  signal.addEventListener("abort", () => {
+    stack.layers.splice(stack.layers.indexOf(layer), 1);
+  });
+}
+
+// 25. loop-builtin-alloc: new TextDecoder inside catch block resetting stateful decoder
+export function decodeAll(chunks: Uint8Array[]) {
+  let decoder = new TextDecoder("utf-8", { fatal: true });
+  let out = "";
+  for (const bytes of chunks) {
+    try {
+      out += decoder.decode(bytes, { stream: true });
+    } catch {
+      decoder = new TextDecoder("utf-8", { fatal: true });
+      continue;
+    }
+  }
+  return out;
+}
+
+// 26. forward-scan-for-last-match: multi-aggregate loop (firstNonEmptyLine ??= i)
+export function measureLines(lines: string[]) {
+  let firstNonEmptyLine: number | undefined;
+  let lastNonEmptyLine = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].length > 0) {
+      firstNonEmptyLine ??= i;
+      lastNonEmptyLine = i;
+    }
+  }
+  return { firstNonEmptyLine, lastNonEmptyLine };
+}
+
+// 27. v8-holey-new-array-sparse-read: dense sequential fill nodeIds[pos] = ...; pos++
+export function buildCsr(nodes: Map<number, string>) {
+  const nodeIds = new Array<number>(nodes.size);
+  let pos = 0;
+  for (const [id] of nodes) {
+    nodeIds[pos] = id;
+    pos++;
+  }
+  for (const [id] of nodes) {
+    if (nodeIds[0] === id) return true;
+  }
+  return false;
+}
+
+// 28. ttl-map-full-scan: in-place expiresAt mutation + outer wrapper loop
+export function sweepRateLimit(fixedCounters: Map<string, { expiresAt: number }>, now: number) {
+  for (const map of [fixedCounters]) {
+    for (const [k, entry] of map) {
+      if (entry.expiresAt <= now) map.delete(k);
+    }
+  }
+  const e = fixedCounters.get("a");
+  if (e) e.expiresAt = now + 5000;
+}
+
+// 29. set-spread-object-keys-in-recursive-diff: non-recursive checkDependencies
+export function checkDependencies(deps: Record<string, string>, devDeps: Record<string, string>) {
+  return new Set([...Object.keys(deps), ...Object.keys(devDeps)]);
+}
+
+// 30. define-property-copy-loop: callable function target with custom prototype
+export function makeComp(proto: object, fields: Record<string, any>) {
+  const component = (a: any) => a;
+  Object.setPrototypeOf(component, proto);
+  for (const key of Object.keys(fields)) {
+    Object.defineProperty(component, key, {
+      value: fields[key],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return component;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "ast-paths",
+          "ui-mount-motion",
+          "waterfalls",
+          "quadratic-scans",
+          "loop-hoist",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 43 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

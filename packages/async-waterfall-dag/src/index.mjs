@@ -541,6 +541,7 @@ export function analyzeAsyncWaterfalls(options) {
               ) ||
               /\.\s*forUpdate\s*\(/.test(t) ||
               /\.\s*transacting\s*\(|\(\s*(?:trx|tx)\b/.test(t) ||
+              /\b(?:serviceRegistry|container|injector)\s*\.\s*get\s*\(/.test(t) ||
               /\b(?:transaction|dbTransaction)\b/.test(t) ||
               (/\bdriver\b/.test(t) && /control-adapter/i.test(relFile)) ||
               /\bloadPackage\s*\(/.test(t) ||
@@ -684,7 +685,7 @@ export function analyzeAsyncWaterfalls(options) {
             (/(?:dStmnt|statement)\b/i.test(bodyText) &&
               /(?:push|migrate|schema|apply)/i.test(currentFn));
           let inTransaction =
-            /\bawait\s+trx\s*\(|\btrx\s*[),]|transaction['"]?s?\s+connection/i.test(
+            /\bawait\s+(?:trx|tx)\s*(?:<[^>]+>)?\s*\(|\b(?:trx|tx)\s*[),]|transaction['"]?s?\s+connection/i.test(
               node.getFullText(sf),
             );
           let txCur = node.parent;
@@ -700,7 +701,9 @@ export function analyzeAsyncWaterfalls(options) {
             }
             if (
               ts.isFunctionLike(txCur) &&
-              txCur.parameters?.some((p) => /\b(?:trx|DatabaseTransaction)\b/.test(p.getText(sf)))
+              txCur.parameters?.some((p) =>
+                /\b(?:trx|txOpaque|DatabaseTransaction|Knex\.Transaction)\b/.test(p.getText(sf)),
+              )
             ) {
               inTransaction = true;
               break;

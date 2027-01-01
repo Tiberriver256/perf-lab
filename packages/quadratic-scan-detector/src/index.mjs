@@ -522,6 +522,9 @@ function collectFileMetadata(sf, filePath = null, importCache = null) {
             if (depMeta.smallConstTables.has(origName)) smallConstTables.add(localName);
             if (depMeta.smallConstObjects?.has(origName)) smallConstObjects.add(localName);
           }
+        } else if (bindings && ts.isNamespaceImport(bindings)) {
+          for (const arrName of depMeta.smallConstArrays) smallTableProps.add(arrName);
+          for (const tblName of depMeta.smallConstTables) smallTableProps.add(tblName);
         }
       } else if (ts.isVariableStatement(stmt)) {
         for (const decl of stmt.declarationList.declarations) {

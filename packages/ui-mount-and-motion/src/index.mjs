@@ -635,7 +635,9 @@ function scanCodeFile(file, relFile, text, findings) {
           const hasKeepMountedProp = node.attributes.properties.some(
             (attr) =>
               ts.isJsxAttribute(attr) &&
-              /^(?:keepMounted|slug|drawerSlug|modalSlug)$/.test(attr.name.getText(sf)),
+              /^(?:keepMounted|slug|drawerSlug|modalSlug|buttonText|buttonIcon|buttonLabel|buttonAriaLabel)$/.test(
+                attr.name.getText(sf),
+              ),
           );
           const isInlineTriggerDrawer =
             ts.isJsxElement(jsxNode) &&
