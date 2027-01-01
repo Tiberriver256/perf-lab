@@ -194,6 +194,9 @@ export function analyzeEffectCascades(options) {
                 hasDepsArray: Boolean(depsArg && ts.isArrayLiteralExpression(depsArg)),
                 syncSetters,
                 hasFetch: /\b(fetch|load\w+|refresh\w+|refetch)\s*\(/.test(bodyText),
+                readsBrowserStorage: /\b(?:localStorage|sessionStorage|matchMedia)\b/.test(
+                  bodyText,
+                ),
                 isDomMeasureRaf,
               });
             }
@@ -244,8 +247,8 @@ export function analyzeEffectCascades(options) {
             detail: `${eff.kind} synchronously calls [${eff.syncSetters.join(", ")}], cascading into downstream ${downstream[0].kind} at L${downstream[0].line}`,
           });
         } else {
-          // Skip mount-only empty-deps `useEffect(() => { setX(...); }, [])` (standard SSR hydration guard)
-          if (eff.hasDepsArray && eff.deps.length === 0) continue;
+          // Skip mount-only empty-deps `useEffect(() => { setX(...); }, [])` or browser-storage SSR hydration guards
+          if ((eff.hasDepsArray && eff.deps.length === 0) || eff.readsBrowserStorage) continue;
           // Skip standard async-fetch loading/error reset (e.g. setLoading(true); setError(null); fetch(...))
           const onlyLoadingOrError = eff.syncSetters.every((s) => /loading|error|pending/i.test(s));
           if (eff.hasFetch && onlyLoadingOrError) continue;

@@ -24,7 +24,7 @@ const CODE_FILE_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const SQL_FILE_RE = /\.sql$/i;
 const SKIP_FILE_RE = /\.(test|spec)\.[^.]+$|\.d\.ts$/;
 
-const BUILTIN_ROWID_COLS = new Set(["rowid", "_rowid_", "oid"]);
+const BUILTIN_ROWID_COLS = new Set(["rowid", "_rowid_", "oid", "ctid", "xmin", "xmax", "tableoid"]);
 const SQL_KEYWORDS = new Set([
   "select",
   "from",

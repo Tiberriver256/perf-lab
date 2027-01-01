@@ -220,11 +220,19 @@ export function analyzeBoundaryClones(options) {
           node.arguments[0].text === "base64"
         ) {
           const callText = node.getText(sf);
+          // Skip `data:<mime>;base64,${buf.toString('base64')}` data-URI templates (HTML/CSS require base64)
+          const isDataUriTemplate =
+            node.parent &&
+            ts.isTemplateSpan(node.parent) &&
+            node.parent.parent &&
+            ts.isTemplateExpression(node.parent.parent) &&
+            /data:[^;]*;base64,/i.test(node.parent.parent.getText(sf));
           if (
-            inLoop ||
-            /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(
-              callText + " " + currentFn,
-            )
+            !isDataUriTemplate &&
+            (inLoop ||
+              /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(
+                callText + " " + currentFn,
+              ))
           ) {
             findings.push({
               kind: "base64-over-boundary",

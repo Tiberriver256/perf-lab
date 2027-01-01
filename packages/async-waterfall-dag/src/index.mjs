@@ -25,7 +25,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
 ]);
 
 const MUTATING_RE =
-  /\b(write|append|rename|unlink|rm|rmdir|mkdir|chmod|chown|copy|move|delete|remove|insert|update|upsert|create|save|set|put|post|patch|commit|stage|add|push|reset|checkout|install|uninstall|publish|sync|fsync|close|destroy|kill|abort|send|emit|flush|drain|migrate|promote|lock|unlock|acquire|release|waitForSelector|waitFor\w*|click|check|fill|type|press|goto|evaluate)\b/i;
+  /\b(write|append|rename|unlink|rm|rmdir|mkdir|chmod|chown|copy|move|delete|remove|insert|update|upsert|create|save|set|put|post|patch|commit|stage|add|push|reset|checkout|install|uninstall|publish|sync|fsync|close|destroy|kill|abort|send|emit|flush|drain|migrate|promote|lock|unlock|acquire|release|exec|execFile|execa|spawn|waitForSelector|waitFor\w*|click|check|fill|type|press|goto|evaluate)\b/i;
 
 const IO_BOUNDARY_RE =
   /\b(readFile|readdir|stat|lstat|realpath|access|open|fsync|fetch|request|get|list|load|resolve|discover|inspect|find|query|select|exec|execFile|spawn|runGit|git|rpc|call|invoke|probe|check|lookup|(?:fetch|read|load|list|resolve|discover|inspect|find)[A-Z]\w*)\b/;

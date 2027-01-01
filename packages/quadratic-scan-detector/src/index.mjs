@@ -404,10 +404,17 @@ function analyzeFile(relFile, sf, findings) {
         const isStringRec = isStringLiteralLike(receiver);
         const rootId = getRootIdentifier(receiver);
         const isSmallConst = ts.isIdentifier(receiver) && smallConstArrays.has(receiver.text);
+        const recvTextPre = receiver.getText(sf);
+        const isStringNamed =
+          !CALLBACK_SCAN_METHODS.has(methodName) &&
+          /(?:Name|Str|String|Text|Label|Title|Lower|Upper|Trimmed|Path|Url|Key|Id)$/i.test(
+            recvTextPre,
+          );
         const isKnownString =
-          ts.isIdentifier(receiver) &&
-          stringVars.has(receiver.text) &&
-          !CALLBACK_SCAN_METHODS.has(methodName);
+          (ts.isIdentifier(receiver) &&
+            stringVars.has(receiver.text) &&
+            !CALLBACK_SCAN_METHODS.has(methodName)) ||
+          isStringNamed;
         const isStringLiteralArgOnParam =
           !CALLBACK_SCAN_METHODS.has(methodName) &&
           arg0 &&
@@ -495,9 +502,9 @@ function analyzeFile(relFile, sf, findings) {
               // (`.endsWith`, `.startsWith`, `.test`, `.match`) which cannot be replaced with Set.has
               const cbText = CALLBACK_SCAN_METHODS.has(methodName) && arg0 ? arg0.getText(sf) : "";
               const usesLooseEq = /[^=!]==[^=]|[^!]!=[^=]/.test(cbText);
-              const usesNonMembershipPredicate = /\.(?:endsWith|startsWith|test|match)\s*\(/.test(
-                cbText,
-              );
+              const usesNonMembershipPredicate =
+                /\.(?:endsWith|startsWith|test|match)\s*\(/.test(cbText) ||
+                /\bMath\.abs\s*\(/.test(cbText);
               // Skip scans inside a block that immediately breaks/returns (runs at most once per loop)
               let exitsLoopAfterScan = false;
               let stmtCur = node;

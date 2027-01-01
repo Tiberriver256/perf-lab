@@ -1700,3 +1700,126 @@ export function writeShellEntries(pkgs: Array<{ entry: string }>, addEntry: (a: 
     },
   );
 });
+
+test("Blind Batch 7 FPs (React Spectrum, Cal.com, MUI, Backstage)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-batch7-fp-repro",
+        dependencies: { react: "^19.0.0" },
+      }),
+      // React Spectrum: string .includes in sort comparator, singleton <style id=...>, Date.now() throttle,
+      // write-then-getcomputedstyle across cleanup closure, data: URI base64, stories/ dir
+      "src/spectrum.tsx": `import { useEffect, useLayoutEffect } from "react";
+export function sortResults(items: Array<{ name: string }>, searchLower: string) {
+  return items.sort((a, b) => {
+    const aName = a.name.toLowerCase();
+    const bName = b.name.toLowerCase();
+    return Number(bName.includes(searchLower)) - Number(aName.includes(searchLower));
+  });
+}
+export function usePressStyle(domRef: { current: HTMLElement | null }) {
+  useEffect(() => {
+    const doc = domRef.current?.ownerDocument;
+    if (!doc || !doc.head || doc.getElementById("react-aria-press")) return;
+    const style = doc.createElement("style");
+    style.id = "react-aria-press";
+    doc.head.appendChild(style);
+  }, [domRef]);
+}
+export function useSubmenu(lastProcessedTime: { current: number }, setOpen: (v: boolean) => void) {
+  const onPointerMove = () => {
+    const now = Date.now();
+    if (now - lastProcessedTime.current < 50) return;
+    lastProcessedTime.current = now;
+    setOpen(true);
+  };
+  return onPointerMove;
+}
+export function useTransitionStyle(element: HTMLElement) {
+  useLayoutEffect(() => {
+    element.style.translate = "0px 0px";
+    return () => {
+      void window.getComputedStyle(element);
+    };
+  }, [element]);
+}
+export function makeDataUrl(pngBuf: Buffer) {
+  return \`data:image/png;base64,\${pngBuf.toString("base64")}\`;
+}
+`,
+      "src/stories/Demo.tsx": `export function Demo(arr: number[]) { for (let i = 0; i < arr.length; i++) arr.splice(0, 1); }\n`,
+      // Cal.com: return { ...clone }, localStorage SSR hydration useEffect
+      "src/calcom.tsx": `import { useEffect, useState } from "react";
+export function transformField(base: { label: string }) {
+  const copy = structuredClone(base);
+  return { ...copy, extra: true };
+}
+export function PaymentPage() {
+  const [tz, setTz] = useState("UTC");
+  useEffect(() => {
+    const stored = localStorage.getItem("tz") || "UTC";
+    setTz(stored);
+  }, []);
+  return <span>{tz}</span>;
+}
+`,
+      // MUI: jscodeshift .filter().at(0).forEach().size(), Math.abs tolerance .find(), NODE_ENV !== 'production' JSON.stringify, *.test/ fixture dir
+      "src/mui.tsx": `import React from "react";
+export function codemod(root: any, j: any) {
+  return root.find(j.ImportDeclaration).filter(({ node }: any) => Boolean(node)).at(0).forEach(() => {}).size();
+}
+export function getDraggedRange(marks: number[], width: number, tolerance: number) {
+  for (const start of marks) {
+    const end = marks.find((mark) => Math.abs(mark - start - width) <= tolerance);
+    if (end !== undefined) return [start, end];
+  }
+  return null;
+}
+export function useControlled(defaultProp: unknown, defaultValue: unknown) {
+  if (process.env.NODE_ENV !== "production") {
+    React.useEffect(() => {
+      if (JSON.stringify(defaultProp) !== JSON.stringify(defaultValue)) {
+        console.error("changed");
+      }
+    }, [JSON.stringify(defaultProp)]);
+  }
+}
+`,
+      "src/codemod.test/actual.js": `export function f(arr) { for (let i = 0; i < arr.length; i++) arr.splice(0, 1); }\n`,
+      // Backstage: sequential git exec commands, PostgreSQL ctid, ddlLimiter in Promise.all, .yarn/releases bundle
+      "src/backstage.ts": `export async function initGit(exec: (cmd: string, opts: any) => Promise<void>, dir: string) {
+  await exec("git init", { cwd: dir });
+  await exec("git add .", { cwd: dir });
+  await exec('git commit -m "init"', { cwd: dir });
+}
+export async function ensureDbs(databases: string[], ddlLimiter: any, createDb: (d: string) => Promise<void>) {
+  await Promise.all(
+    databases.map(async (db) => ddlLimiter(async () => createDb(db))),
+  );
+}
+`,
+      "src/.yarn/releases/yarn-4.cjs": `export const re = /([a-z]+)+$/;\n`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: [
+          "quadratic-scans",
+          "redundant-clone",
+          "react-effects",
+          "boundary-clones",
+          "waterfalls",
+          "regex-redos",
+          "commit-mined",
+        ],
+      });
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Batch 7 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

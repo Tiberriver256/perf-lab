@@ -1252,13 +1252,28 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       node.expression.expression.text === "JSON" &&
       node.expression.name.text === "stringify"
     ) {
-      push(
-        "hot-render-param-serialization",
-        "medium",
-        node,
-        "`JSON.stringify(...)` runs unconditionally on every React render/hook call.",
-        "Compare flat param fields against a `useRef` cache first (or memoize the serialized key) so unchanged renders skip serialization.",
-      );
+      // Skip dev-only guards (`if (process.env.NODE_ENV !== 'production')`)
+      let inDevGuard = false;
+      let curDev = node.parent;
+      while (curDev && !ts.isSourceFile(curDev)) {
+        if (
+          ts.isIfStatement(curDev) &&
+          /NODE_ENV\s*!==?\s*['"]production['"]/.test(curDev.expression.getText(sf))
+        ) {
+          inDevGuard = true;
+          break;
+        }
+        curDev = curDev.parent;
+      }
+      if (!inDevGuard) {
+        push(
+          "hot-render-param-serialization",
+          "medium",
+          node,
+          "`JSON.stringify(...)` runs unconditionally on every React render/hook call.",
+          "Compare flat param fields against a `useRef` cache first (or memoize the serialized key) so unchanged renders skip serialization.",
+        );
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -2009,7 +2024,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const bodyText = effectBody.getText(sf);
           if (
             /\.createElement\s*\(\s*['"]style['"]\s*\)/.test(bodyText) &&
-            /\bhead\.(?:appendChild|prepend|append)\s*\(/.test(bodyText)
+            /\bhead\.(?:appendChild|prepend|append)\s*\(/.test(bodyText) &&
+            !/\.getElementById\s*\(/.test(bodyText)
           ) {
             // Check whether any returned cleanup function removes the style element
             let hasCleanupRemoval = false;
@@ -15751,8 +15767,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       }
 
       if (filterCall) {
+        // Skip jscodeshift Collection chains like `root.find(...).filter(...).at(0).forEach(...).size()`
+        const isJscodeshiftCollection =
+          node.parent &&
+          ts.isPropertyAccessExpression(node.parent) &&
+          /^(?:forEach|size|paths|nodes|remove|replaceWith|insertAfter|insertBefore|get)$/.test(
+            node.parent.name.text,
+          );
         const pred = filterCall.arguments[0];
-        if (ts.isArrowFunction(pred) || ts.isFunctionExpression(pred)) {
+        if (
+          !isJscodeshiftCollection &&
+          (ts.isArrowFunction(pred) || ts.isFunctionExpression(pred))
+        ) {
           const replacement = wantLast ? "findLast(fn)" : "find(fn)";
           push(
             "filter-predicate-at-last",
@@ -17781,13 +17807,28 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         isJsonStringifyCall(node.left) &&
         isJsonStringifyCall(node.right)
       ) {
-        push(
-          "json-stringify-equality-compare",
-          "medium",
-          node,
-          "Comparing values via `JSON.stringify(a) === JSON.stringify(b)` allocates two full serialized strings on every check.",
-          "Use a shallow/structural field comparator (or reference/version identity) instead of serializing both sides to JSON.",
-        );
+        // Skip dev-only guards (`if (process.env.NODE_ENV !== 'production')`)
+        let inDevGuard = false;
+        let curDev = node.parent;
+        while (curDev && !ts.isSourceFile(curDev)) {
+          if (
+            ts.isIfStatement(curDev) &&
+            /NODE_ENV\s*!==?\s*['"]production['"]/.test(curDev.expression.getText(sf))
+          ) {
+            inDevGuard = true;
+            break;
+          }
+          curDev = curDev.parent;
+        }
+        if (!inDevGuard) {
+          push(
+            "json-stringify-equality-compare",
+            "medium",
+            node,
+            "Comparing values via `JSON.stringify(a) === JSON.stringify(b)` allocates two full serialized strings on every check.",
+            "Use a shallow/structural field comparator (or reference/version identity) instead of serializing both sides to JSON.",
+          );
+        }
       }
       ts.forEachChild(node, scanStringifyEq);
     };
@@ -19043,7 +19084,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             const cbText = arg.arguments[0].getText(sf);
             if (
               MUTATION_OR_FETCH_RE.test(cbText) &&
-              !/\b(?:limit|semaphore|pLimit|concurrency)\b/i.test(cbText)
+              !/\b(?:\w*limiter|limit|semaphore|pLimit|concurrency)\b/i.test(cbText)
             ) {
               push(
                 "unbounded-promise-all-fetch-or-mutation",
@@ -24320,26 +24361,51 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.body &&
         ts.isBlock(node.body)
       ) {
-        const bodyText = node.body.getText(sf);
-        const m = bodyText.match(/\b([A-Za-z_$][\w$]*)\.style\.[A-Za-z_$][\w$]*\s*=/);
-        if (m) {
-          const el = m[1];
-          const writeIdx = bodyText.indexOf(m[0]);
-          const readRe = new RegExp(`\\bgetComputedStyle\\s*\\(\\s*${el}\\b`);
-          const afterWrite = bodyText.slice(writeIdx + m[0].length);
-          if (readRe.test(afterWrite)) {
-            push(
-              "write-then-getcomputedstyle-thrash",
-              "high",
-              node,
-              "Mutating `" +
-                el +
-                ".style.*` and immediately calling `getComputedStyle(" +
-                el +
-                ")` forces a synchronous browser style recalculation on every call.",
-              "Batch all DOM style writes before reading `getComputedStyle(...)` (e.g., use multiple probe elements written in one batch) and memoize resolved theme tokens.",
-            );
+        // Walk only direct statements of this function (do NOT cross nested `return () => { ... }` cleanup closures)
+        const styleWrites = new Map(); // el -> earliest pos
+        let matchedEl = null;
+        const walkOwn = (n) => {
+          if (matchedEl) return;
+          if (n !== node.body && ts.isFunctionLike(n)) return;
+          if (
+            ts.isBinaryExpression(n) &&
+            n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isPropertyAccessExpression(n.left) &&
+            ts.isPropertyAccessExpression(n.left.expression) &&
+            n.left.expression.name.text === "style" &&
+            ts.isIdentifier(n.left.expression.expression)
+          ) {
+            const el = n.left.expression.expression.text;
+            if (!styleWrites.has(el)) styleWrites.set(el, n.getStart(sf));
+          } else if (
+            ts.isCallExpression(n) &&
+            ((ts.isIdentifier(n.expression) && n.expression.text === "getComputedStyle") ||
+              (ts.isPropertyAccessExpression(n.expression) &&
+                n.expression.name.text === "getComputedStyle")) &&
+            n.arguments.length >= 1 &&
+            ts.isIdentifier(n.arguments[0])
+          ) {
+            const el = n.arguments[0].text;
+            if (styleWrites.has(el) && n.getStart(sf) > styleWrites.get(el)) {
+              matchedEl = el;
+              return;
+            }
           }
+          ts.forEachChild(n, walkOwn);
+        };
+        walkOwn(node.body);
+        if (matchedEl) {
+          push(
+            "write-then-getcomputedstyle-thrash",
+            "high",
+            node,
+            "Mutating `" +
+              matchedEl +
+              ".style.*` and immediately calling `getComputedStyle(" +
+              matchedEl +
+              ")` forces a synchronous browser style recalculation on every call.",
+            "Batch all DOM style writes before reading `getComputedStyle(...)` (e.g., use multiple probe elements written in one batch) and memoize resolved theme tokens.",
+          );
         }
       }
       ts.forEachChild(node, scanWriteReadComputedStyle);
@@ -25843,7 +25909,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           !text.includes("requestAnimationFrame") &&
           !text.includes("rafRef") &&
           !text.includes("rafId") &&
-          !/\b\w*(?:Throttle|Throttled|RAF|Raf)\w*\s*\(/.test(text)
+          !/\b\w*(?:Throttle|Throttled|RAF|Raf)\w*\s*\(/.test(text) &&
+          !/\b(?:Date|performance)\.now\s*\(/.test(text)
         ) {
           push(
             "pointermove-unthrottled-setstate",
