@@ -10303,3 +10303,95 @@ export async function registerPasskey(
     },
   );
 });
+
+test("Blind Wave 57 FPs: __benchmarks__ exclusion, MagicString slice, self-doubling concat, __DEV__ defineProperty, sliced forEach spread, length-guarded sort", async () => {
+  await withTempRepo(
+    {
+      "packages/reactivity/__benchmarks__/computed.bench.ts": `
+export function setupBench() {
+  const arr: Array<() => number> = [];
+  for (let i = 0; i < 1000; i++) {
+    arr.push(() => i * 2);
+  }
+  return arr;
+}
+`,
+      "src/w57.ts": `
+interface MagicString {
+  slice(start: number, end: number): string;
+}
+
+export function specifierEnd(s: MagicString, end: number, nodeEnd: number) {
+  while (end < nodeEnd) {
+    if (s.slice(end, end + 1) === ",") {
+      end++;
+      break;
+    } else if (s.slice(end, end + 1) === "}") {
+      break;
+    }
+    end++;
+  }
+  return end;
+}
+
+export function getTimeout(delays: string[], durations: string[]): number {
+  while (delays.length < durations.length) {
+    delays = delays.concat(delays);
+  }
+  return delays.length;
+}
+
+declare const __DEV__: boolean;
+export function applyMethods(ctx: Record<string, any>, methods: Record<string, () => void>) {
+  for (const key in methods) {
+    if (__DEV__) {
+      Object.defineProperty(ctx, key, {
+        value: methods[key],
+        configurable: true,
+        enumerable: true,
+        writable: true,
+      });
+    } else {
+      ctx[key] = methods[key];
+    }
+  }
+}
+
+export function formatProps(props: Record<string, string>) {
+  const res: string[] = [];
+  const keys = Object.keys(props);
+  keys.slice(0, 3).forEach((key) => {
+    res.push(...[key, props[key]]);
+  });
+  return res;
+}
+
+export function pickDomain(counts: Record<string, number>) {
+  const domains = Object.keys(counts);
+  if (domains.length === 0) return "devops";
+  if (domains.length >= 3) return "core";
+  return domains.sort((a, b) => (counts[b] ?? 0) - (counts[a] ?? 0))[0]!;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["v8-bytecode", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 57 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

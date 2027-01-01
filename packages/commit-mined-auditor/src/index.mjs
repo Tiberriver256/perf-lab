@@ -24,6 +24,7 @@ import {
   isReadBeforeWriteInLoop,
   isRegExpType,
   isRootBoundInLoop,
+  isStringType,
   isVarint64DecodeLoop,
   postDominatesLoopExit,
 } from "../../ast-primitives/src/index.mjs";
@@ -53,7 +54,7 @@ const CODE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs)$/i;
 const MINIFIED_FILE_RE = /\.min\.[cm]?js$/i;
 const CSS_EXT_RE = /\.css$/i;
 const TEST_FILE_RE =
-  /(?:\.(?:test|spec|e2e|e2e-spec|e2e-test|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|__e2e__|tests?|testing|fixtures|__fixtures__|e2e|\.ladle)\/)/i;
+  /(?:\.(?:test|spec|e2e|e2e-spec|e2e-test|bench|stories)(?:\.[^./]+)*\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|__e2e__|__benchmarks__|tests?|testing|fixtures|__fixtures__|e2e|\.ladle)\/)/i;
 
 const INTL_CTORS = new Set([
   "Collator",
@@ -1046,7 +1047,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               }
             }
           }
-          // Skip `...arr.splice(idx, 1)` (constant small deleteCount <= 4 cannot overflow call stack)
+          // Skip `...arr.splice(idx, 1)` (constant small deleteCount <= 4 cannot overflow call stack),
+          // tiny ternary array literals (`...(i === 0 ? [] : ['\n'])`), and loops iterating over small `.slice(0, K)` (`K <= 8`)
           const isTinySpliceSpread =
             ts.isCallExpression(arg.expression) &&
             ts.isPropertyAccessExpression(arg.expression.expression) &&
@@ -1054,22 +1056,58 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             arg.expression.arguments.length >= 2 &&
             ts.isNumericLiteral(arg.expression.arguments[1]) &&
             Number(arg.expression.arguments[1].text) <= 4;
+          const unwrappedSpreadArg = unwrapExpr(arg.expression);
+          const isTinyTernaryLiteralSpread =
+            ts.isConditionalExpression(unwrappedSpreadArg) &&
+            ts.isArrayLiteralExpression(unwrappedSpreadArg.whenTrue) &&
+            unwrappedSpreadArg.whenTrue.elements.length <= 4 &&
+            ts.isArrayLiteralExpression(unwrappedSpreadArg.whenFalse) &&
+            unwrappedSpreadArg.whenFalse.elements.length <= 4;
+          // Check if enclosing `.forEach(...)` iterates over a small constant `.slice(0, K)` (`K <= 8`)
+          let isTinySlicedForEach = false;
+          {
+            let sliceAnc = node.parent;
+            while (sliceAnc && !ts.isSourceFile(sliceAnc)) {
+              if (
+                ts.isCallExpression(sliceAnc) &&
+                ts.isPropertyAccessExpression(sliceAnc.expression) &&
+                sliceAnc.expression.name.text === "forEach" &&
+                ts.isCallExpression(sliceAnc.expression.expression) &&
+                ts.isPropertyAccessExpression(sliceAnc.expression.expression.expression) &&
+                sliceAnc.expression.expression.expression.name.text === "slice" &&
+                sliceAnc.expression.expression.arguments.length === 2 &&
+                ts.isNumericLiteral(sliceAnc.expression.expression.arguments[0]) &&
+                Number(sliceAnc.expression.expression.arguments[0].text) === 0 &&
+                ts.isNumericLiteral(sliceAnc.expression.expression.arguments[1]) &&
+                Number(sliceAnc.expression.expression.arguments[1].text) <= 8
+              ) {
+                isTinySlicedForEach = true;
+                break;
+              }
+              sliceAnc = sliceAnc.parent;
+            }
+          }
           if (
             !isTerminalExitOrTinyLoop &&
             !isSmallGeometryIntersection &&
             !isLiteralSnippetCall &&
             !isTypeArgsCall &&
             !isBoundedBatchOrSmallTupleSpread &&
-            !isTinySpliceSpread
+            !isTinySpliceSpread &&
+            !isTinyTernaryLiteralSpread &&
+            !isTinySlicedForEach
           ) {
             const rawArg = arg.expression.getText(sf).replace(/\s+/g, " ");
             const argSnippet = rawArg.length > 60 ? `${rawArg.slice(0, 57)}...` : rawArg;
+            const pushMeth = node.expression.name.text;
             push(
               "spread-push-in-loop",
               "medium",
               node,
               `\`${node.expression.getText(sf)}(...${argSnippet})\` inside a loop risks V8 call-stack overflow (>65k items) and copies all elements onto the JS argument stack.`,
-              `Append with a \`for (const item of ${argSnippet}) target.push(item);\` loop instead of argument spreading.`,
+              pushMeth === "unshift"
+                ? `Avoid argument-spreading into \`unshift\` (which overflows on large arrays and shifts O(N)); build a new array or append in reverse order.`
+                : `Append with a \`for (const item of ${argSnippet}) target.push(item);\` loop instead of argument spreading.`,
             );
           }
         }
@@ -4204,9 +4242,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               new RegExp(
                 `\\b${escVar}\\s*=\\s*(?:new\\s+[A-Z]\\w*(?:Chunk|RunLog|Message|Buffer|String|Patch)\\b|RunLog\\.)`,
               ).test(sourceText)));
+        // Skip self-doubling geometric growth (`delays = delays.concat(delays)`): total copies = O(N), not O(N^2)
+        const isSelfDoublingConcat =
+          n.right.arguments.length === 1 &&
+          ts.isIdentifier(n.right.arguments[0]) &&
+          n.right.arguments[0].text === varName;
         if (
           !isDeclaredInsideLoop &&
           !isNonArrayReceiver &&
+          !isSelfDoublingConcat &&
           !(enclosingStmt && isImmediateExitAfter(enclosingStmt))
         ) {
           push(
@@ -25098,7 +25142,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (ts.isTryStatement(curLoop) && curLoop.catchClause) {
             inTryCatch = true;
           }
-          if (ts.isIfStatement(curLoop) && /proto/i.test(curLoop.expression.getText(sf))) {
+          if (
+            ts.isIfStatement(curLoop) &&
+            (/proto/i.test(curLoop.expression.getText(sf)) ||
+              (ts.isIdentifier(curLoop.expression) && curLoop.expression.text === "__DEV__"))
+          ) {
             inProtoGuard = true;
           }
           if (
@@ -27869,7 +27917,13 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
       ) {
         const leftText = node.left.getText(sf);
+        // TypeChecker primitive: skip non-string receivers (e.g. `MagicString.prototype.slice`, which has no `.startsWith()`)
+        const sliceRecv =
+          ts.isCallExpression(node.left) && ts.isPropertyAccessExpression(node.left.expression)
+            ? node.left.expression.expression
+            : null;
         if (
+          (!sliceRecv || isStringType(sf, sliceRecv) !== false) &&
           /\.slice\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*\1\s*\+\s*(?:\d+|[A-Za-z_$][\w$.]*\.length)\s*\)$/.test(
             leftText,
           )
@@ -30232,7 +30286,37 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const isSmallSortRoot =
           (ts.isArrayLiteralExpression(sortRoot) && sortRoot.elements.length <= 8) ||
           (ts.isIdentifier(sortRoot) && smallConstArrays.has(sortRoot.text));
-        if (!isSmallSortRoot) {
+        // Skip when an earlier `if (arr.length >= K) return ...` guard in the same block bounds length to <= 8
+        let isSmallLengthGuarded = false;
+        if (ts.isIdentifier(sortRoot)) {
+          const rName = sortRoot.text;
+          let blkAnc = node.parent;
+          while (blkAnc && !ts.isBlock(blkAnc) && !ts.isFunctionLike(blkAnc)) {
+            blkAnc = blkAnc.parent;
+          }
+          if (blkAnc && ts.isBlock(blkAnc)) {
+            for (const st of blkAnc.statements) {
+              if (st.pos >= node.pos) break;
+              if (ts.isIfStatement(st) && ts.isBinaryExpression(st.expression)) {
+                const op = st.expression.operatorToken.kind;
+                if (
+                  (op === ts.SyntaxKind.GreaterThanEqualsToken ||
+                    op === ts.SyntaxKind.GreaterThanToken) &&
+                  ts.isPropertyAccessExpression(st.expression.left) &&
+                  ts.isIdentifier(st.expression.left.expression) &&
+                  st.expression.left.expression.text === rName &&
+                  st.expression.left.name.text === "length" &&
+                  ts.isNumericLiteral(st.expression.right) &&
+                  Number(st.expression.right.text) <= 8
+                ) {
+                  isSmallLengthGuarded = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (!isSmallSortRoot && !isSmallLengthGuarded) {
           push(
             "sort-to-pick-first-element",
             "medium",

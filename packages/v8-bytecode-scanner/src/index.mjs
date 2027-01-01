@@ -20,7 +20,13 @@ export const DEFAULT_IGNORE_DIRS = new Set([
   "__pycache__",
   "test",
   "tests",
+  "__tests__",
+  "__mocks__",
+  "__fixtures__",
+  "__e2e__",
+  "__benchmarks__",
   "bench",
+  "benchmarks",
   "evals",
   "vendor",
 ]);
@@ -28,7 +34,7 @@ export const DEFAULT_IGNORE_DIRS = new Set([
 const SOURCE_EXT_RE = /\.(js|mjs|cjs|jsx|ts|tsx|mts|cts)$/i;
 const TS_OR_JSX_EXT_RE = /\.(ts|tsx|mts|cts|jsx)$/i;
 const SKIP_FILE_RE =
-  /\.(?:test|spec|e2e|e2e-spec|e2e-test|d)(?:\.[^./]+)*\.[cm]?[jt]sx?$|\.d\.ts$/i;
+  /\.(?:test|spec|e2e|e2e-spec|e2e-test|bench|d)(?:\.[^./]+)*\.[cm]?[jt]sx?$|\.d\.ts$/i;
 
 const IGNORED_RUNTIME_CALLS = new Set([
   "StackGuard",
