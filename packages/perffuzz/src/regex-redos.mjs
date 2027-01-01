@@ -174,11 +174,34 @@ export function scanRegexRedos(rootDir, options = {}) {
     candidates.push(...extractRegexesFromFile(f, absRoot));
   }
 
+  const fileLinesCache = new Map();
+  const getInputMaxLenGuard = (relFile, lineNum) => {
+    let lines = fileLinesCache.get(relFile);
+    if (!lines) {
+      try {
+        lines = fs.readFileSync(path.join(absRoot, relFile), "utf8").split("\n");
+      } catch {
+        lines = [];
+      }
+      fileLinesCache.set(relFile, lines);
+    }
+    const lookback = lines.slice(Math.max(0, lineNum - 12), lineNum).join("\n");
+    const m = lookback.match(/\.\s*length\s*>=?\s*(\d+)/);
+    if (m) {
+      const limit = Number(m[1]);
+      if (limit > 0 && limit <= 500) return limit;
+    }
+    return Infinity;
+  };
+
   const findings = [];
   for (const c of candidates) {
+    const maxLenGuard = getInputMaxLenGuard(c.file, c.line);
     let worst = null;
-    // Check small sizes first so exponential patterns don't hang the process
+    // Check small sizes first so exponential patterns don't hang the process,
+    // and never probe lengths unreachable due to an explicit `str.length > MAX` guard.
     for (const n of [24, 200, 1000]) {
+      if (n > maxLenGuard) continue;
       const probes = buildProbes(c.pattern, n);
       let tripped = false;
       for (const p of probes) {

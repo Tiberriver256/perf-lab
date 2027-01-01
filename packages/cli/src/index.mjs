@@ -1905,13 +1905,14 @@ export async function runFullPerfLabScan(options) {
     totalMs: Math.round(performance.now() - fullScanStartMs),
   };
 
+  const actionableSet = new Set(actionableSymbolic);
   const filteredTopRanked = symResult.ranked
     .filter(
       (r) =>
         !isProxyOverheadDominated(r) &&
         !isStubbedDependencyNoise(r) &&
-        !(r.isSuperlinear && isMultiDimOutputBound(r)) &&
-        !(r.isSerialWaterfall && isExplicitlySequential(r)) &&
+        !(r.isSuperlinear && !actionableSet.has(r)) &&
+        !(r.isSerialWaterfall && !actionableSet.has(r)) &&
         !((r.serialAwaitDepth ?? 0) >= 2000 && (r.globalAlpha ?? 0) === 0) &&
         !(
           !r.isSuperlinear &&

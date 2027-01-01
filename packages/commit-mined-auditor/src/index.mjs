@@ -3055,19 +3055,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   if (abortAdds.length > 0 && !hasAbortRemove) {
     const fileOwnsAbortController = /\bnew\s+AbortController\s*\(/.test(sourceText);
     for (const addNode of abortAdds) {
-      // Skip signals owned by a module/function-local `new AbortController()` (e.g. Svelte's per-reaction `abort_controller?.signal`)
+      // Skip signals owned by a module/function-local `new AbortController()` (e.g. Svelte's per-reaction `abort_controller?.signal`
+      // or a non-exported module-private helper whose callers pass a local `new AbortController()`'s `.signal`)
       let enclosingFnBody = "";
+      let enclosingTopFn = null;
       let curAb = addNode.parent;
       while (curAb && !ts.isSourceFile(curAb)) {
         if (ts.isFunctionLike(curAb)) {
-          enclosingFnBody = curAb.getText(sf);
-          break;
+          if (!enclosingFnBody) enclosingFnBody = curAb.getText(sf);
+          enclosingTopFn = curAb;
         }
         curAb = curAb.parent;
       }
       if (
         fileOwnsAbortController &&
-        /\b(?:abort_controller|abortController)\b/.test(enclosingFnBody)
+        (/\b(?:abort_controller|abortController)\b/.test(enclosingFnBody) ||
+          (enclosingTopFn &&
+            ts.isFunctionDeclaration(enclosingTopFn) &&
+            !enclosingTopFn.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)))
       )
         continue;
       // Skip registration/subscription APIs (`registerTool`, `addListener`, `subscribe`) whose abort listener
@@ -3320,17 +3325,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             const del = matchCollectionOp(st, DELETE_OPS);
             if (del && del.recv === ins.recv && del.keyText === ins.keyText) {
               if (sawUnguardedAwait) {
+                const insArgs = ins.meth === "set" ? `${ins.keyText}, ...` : ins.keyText;
                 push(
                   "uncleaned-map-entry-on-throw",
                   "high",
                   del.node,
-                  `\`${ins.recv}.${ins.meth}(${ins.keyText}, ...)\` is cleaned up via \`${del.recv}.delete(${del.keyText})\` after an \`await\` without a \`try / finally\` block, so rejections permanently leak the entry.`,
+                  `\`${ins.recv}.${ins.meth}(${insArgs})\` is cleaned up via \`${del.recv}.delete(${del.keyText})\` after an \`await\` without a \`try / finally\` block, so rejections permanently leak the entry.`,
                   `Wrap the \`await\` section in \`try { ... } finally { ${del.recv}.delete(${del.keyText}); }\`.`,
                 );
               }
               break;
             }
             if (containsAwaitInNode(st)) {
+              // Non-rejecting bounded wait helpers (`await waitAtMost(...)`, `await sleep(...)`, `await delay(...)`)
+              if (/\bawait\s+(?:waitAtMost|sleep|delay)\s*\(/.test(st.getText(sf))) {
+                continue;
+              }
               // If the await is inside a try-statement whose catch/finally cleans up the key,
               // OR whose catch swallows errors without throwing/returning, execution still reaches `.delete()`.
               if (ts.isTryStatement(st)) {
@@ -21468,13 +21478,27 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               sub.arguments[0].text === "abort" &&
               (ts.isArrowFunction(sub.arguments[1]) || ts.isFunctionExpression(sub.arguments[1]))
             ) {
-              push(
-                "inline-abort-listener-in-promise",
-                "high",
-                sub,
-                'Inline `addEventListener("abort", () => ...)` inside a Promise with normal completion paths can never be removed via `removeEventListener`, leaking closures on long-lived `AbortSignal`s.',
-                'Bind a named `const onAbort = () => ...` handler and call `signal?.removeEventListener("abort", onAbort)` when the Promise settles normally.',
-              );
+              const fileOwnsAbort223 = /\bnew\s+AbortController\s*\(/.test(sourceText);
+              let topFn223 = node.parent;
+              let enclosingTopFn223 = null;
+              while (topFn223 && !ts.isSourceFile(topFn223)) {
+                if (ts.isFunctionLike(topFn223)) enclosingTopFn223 = topFn223;
+                topFn223 = topFn223.parent;
+              }
+              const isPrivateLocalAbortHelper =
+                fileOwnsAbort223 &&
+                enclosingTopFn223 &&
+                ts.isFunctionDeclaration(enclosingTopFn223) &&
+                !enclosingTopFn223.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+              if (!isPrivateLocalAbortHelper) {
+                push(
+                  "inline-abort-listener-in-promise",
+                  "high",
+                  sub,
+                  'Inline `addEventListener("abort", () => ...)` inside a Promise with normal completion paths can never be removed via `removeEventListener`, leaking closures on long-lived `AbortSignal`s.',
+                  'Bind a named `const onAbort = () => ...` handler and call `signal?.removeEventListener("abort", onAbort)` when the Promise settles normally.',
+                );
+              }
             }
             ts.forEachChild(sub, findInline);
           };

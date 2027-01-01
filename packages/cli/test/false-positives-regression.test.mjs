@@ -7388,3 +7388,99 @@ export function OrderSummary({ orderReturn }: { orderReturn?: any }) {
     },
   );
 });
+
+test("Blind Wave 42 FPs (Backstage, Payload, Medusa)", async () => {
+  await withTempRepo(
+    {
+      "src/backstage-w42.ts": `
+// 1. regex-redos: hard length guard (name.length > 150) prevents n=1000 input
+export function validateFlagName(name: string) {
+  if (name.length > 150) {
+    throw new Error("too long");
+  }
+  if (!name.match(/^[a-z]+[a-z0-9-]+$/)) {
+    throw new Error("invalid");
+  }
+}
+
+// 2. abort-signal-listener-leak: non-exported helper called only with local new AbortController()
+function wait(waitMs: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => {
+      if (!signal.aborted) resolve();
+    }, waitMs);
+    signal.addEventListener("abort", () => {
+      clearTimeout(t);
+      reject(new Error("Aborted"));
+    });
+  });
+}
+export async function withFallback(fn1: (s: AbortSignal) => Promise<void>, delayMs: number) {
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  const p1 = fn1(c1.signal).then(() => c2.abort());
+  const p2 = wait(delayMs, c2.signal);
+  await Promise.race([p1, p2]);
+}
+`,
+      "packages/ui/bundle.js": `
+import fs from "node:fs";
+export async function build(files: string[]) {
+  for (const f of files) {
+    const data = fs.readFileSync(f, "utf8");
+    fs.writeFileSync(f + ".out", data);
+  }
+}
+`,
+      "packages/oxlint-plugin/customRules/no-imports-from-self.js": `
+import fs from "node:fs";
+import path from "node:path";
+export function findNearestPackageJson(startDir: string) {
+  let dir = startDir;
+  while (dir !== path.dirname(dir)) {
+    const p = path.join(dir, "package.json");
+    if (fs.existsSync(p)) return JSON.parse(fs.readFileSync(p, "utf8"));
+    dir = path.dirname(dir);
+  }
+  return null;
+}
+`,
+      "src/medusa-w42.ts": `
+// 3. uncleaned-map-entry-on-throw: non-rejecting waitAtMost helper
+declare function waitAtMost(clock: any, p: Promise<void>, ms: number): Promise<void>;
+export class Engine {
+  #drained = new Set<() => void>();
+  #clock: any;
+  async drain(graceMs: number) {
+    let done!: () => void;
+    const drained = new Promise<void>((resolve) => {
+      done = resolve;
+    });
+    this.#drained.add(done);
+    await waitAtMost(this.#clock, drained, graceMs);
+    this.#drained.delete(done);
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["starvation", "regex-redos", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 42 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

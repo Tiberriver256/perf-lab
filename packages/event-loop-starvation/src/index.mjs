@@ -27,6 +27,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
   "codemods",
   "__fixtures__",
   "eslint-plugin",
+  "oxlint-plugin",
   "test",
   "tests",
   "bench",
@@ -35,7 +36,7 @@ const DEFAULT_IGNORE_DIRS = new Set([
 ]);
 
 const SKIP_FILE_RE =
-  /(migrate|migration|seed|smoke|fixture|fake-|mock|cli\.|bin\.|\.config\.|build-|generate[.-]|codegen|jestResolver)/i;
+  /(migrate|migration|seed|smoke|fixture|fake-|mock|cli\.|bin\.|\.config\.|build-|bundle[^/]*\.[cm]?[jt]s$|generate[.-]|codegen|jestResolver)/i;
 const SKIP_FN_RE = /^(?:migrate|init|setup|shutdown|teardown|pruneRotated|closeAll|fix$)/i;
 
 const SYNC_WEIGHTS = {
