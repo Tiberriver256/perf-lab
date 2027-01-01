@@ -10395,3 +10395,75 @@ export function pickDomain(counts: Record<string, number>) {
     },
   );
 });
+
+test("Blind Wave 58 FPs: imported MagicString, filtered small-literal Promise.all, 1-arg header slice, static once abort listener, small const filter.at(-1)", async () => {
+  await withTempRepo(
+    {
+      "src/w58.ts": `
+import type MagicString from "magic-string";
+import { readFile } from "node:fs/promises";
+
+export function specifierEndImported(s: MagicString, end: number, nodeEnd: number) {
+  while (end < nodeEnd) {
+    if (s.slice(end, end + 1) === ",") {
+      end++;
+      break;
+    } else if (s.slice(end, end + 1) === "}") {
+      break;
+    }
+    end++;
+  }
+  return end;
+}
+
+export async function compressAssets(gzip: boolean, brotli: boolean, writeFile: (e: string) => Promise<void>) {
+  const encodings = [gzip && "gzip", brotli && "br"].filter((v): v is string => v !== false);
+  await Promise.all(
+    encodings.map(async (encoding) => {
+      await writeFile(encoding);
+    }),
+  );
+}
+
+export async function defaultGateways(): Promise<string[]> {
+  const table = await readFile("/proc/net/route", "utf8").catch(() => "");
+  return table
+    .split("\\n")
+    .slice(1)
+    .map((line) => line.trim());
+}
+
+export function registerShutdown(signal: AbortSignal) {
+  signal.addEventListener("abort", warnRunningTasks, { once: true });
+}
+function warnRunningTasks() {
+  console.warn("still running");
+}
+
+const SUPPORTED_NODE_VERSIONS = [22, 24, 26];
+export function pickNodeVersion(major: number) {
+  return SUPPORTED_NODE_VERSIONS.filter((v) => v <= major).at(-1);
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 58 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

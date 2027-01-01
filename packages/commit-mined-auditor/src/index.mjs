@@ -1171,7 +1171,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const isNonSignalContext = ts.isIdentifier(recv) && /^(?:context|ctx)$/i.test(recv.text);
           const optsArg = node.arguments[2];
           const hasAbortSignalOption = optsArg && /\bsignal\s*[:},]/.test(optsArg.getText(sf));
-          if (!isOwnAbortSignal(node) && !hasAbortSignalOption && !isNonSignalContext) {
+          // Skip `{ once: true }` registrations using a static top-level FunctionDeclaration (captures zero per-call state)
+          const listenerArg = node.arguments[1];
+          const hasOnceTrue =
+            optsArg &&
+            ts.isObjectLiteralExpression(optsArg) &&
+            optsArg.properties.some(
+              (p) =>
+                ts.isPropertyAssignment(p) &&
+                ts.isIdentifier(p.name) &&
+                p.name.text === "once" &&
+                p.initializer.kind === ts.SyntaxKind.TrueKeyword,
+            );
+          const isTopLevelStaticFn =
+            Boolean(hasOnceTrue && listenerArg && ts.isIdentifier(listenerArg)) &&
+            sf.statements.some(
+              (st) => ts.isFunctionDeclaration(st) && st.name?.text === listenerArg.text,
+            );
+          if (
+            !isOwnAbortSignal(node) &&
+            !hasAbortSignalOption &&
+            !isNonSignalContext &&
+            !isTopLevelStaticFn
+          ) {
             abortAdds.push(node);
           }
         } else if (meth === "removeEventListener") {
@@ -17456,10 +17478,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /^(?:forEach|size|paths|nodes|remove|replaceWith|insertAfter|insertBefore|get)$/.test(
             node.parent.name.text,
           );
-        // Skip fixed small array literals (`[a, b].filter(...)[0]`)
+        // Skip fixed small array literals (`[a, b].filter(...)[0]`) and small const arrays (`SUPPORTED_NODE_VERSIONS`)
         const filterRecv = filterCall.expression.expression;
         const isSmallLitFilter =
-          ts.isArrayLiteralExpression(filterRecv) && filterRecv.elements.length <= 4;
+          (ts.isArrayLiteralExpression(filterRecv) && filterRecv.elements.length <= 4) ||
+          (ts.isIdentifier(filterRecv) && smallConstArrays.has(filterRecv.text));
         const pred = filterCall.arguments[0];
         if (
           !isJscodeshiftCollection &&
@@ -21390,6 +21413,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         let init = n.initializer;
         while (ts.isAsExpression(init) || ts.isParenthesizedExpression(init))
           init = init.expression;
+        // Unwrap `.filter(...)` / `.map(...)` on a small array literal (`[gzip, brotli, zstd].filter(...)`)
+        if (
+          ts.isCallExpression(init) &&
+          ts.isPropertyAccessExpression(init.expression) &&
+          (init.expression.name.text === "filter" || init.expression.name.text === "map")
+        ) {
+          init = init.expression.expression;
+          while (ts.isAsExpression(init) || ts.isParenthesizedExpression(init))
+            init = init.expression;
+        }
         if (
           ts.isObjectLiteralExpression(init) &&
           init.properties.length <= 16 &&
@@ -30165,9 +30198,16 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             }
             if (ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === "slice") {
               const recv = n.expression.expression;
+              // Only flag bounded line-window slices (`.slice(start, end)` or `.slice(-N)`),
+              // NOT 1-arg positive header drops like `.slice(1)` which process the entire rest of the file.
+              const isHeaderDropOnly =
+                n.arguments.length === 1 &&
+                ts.isNumericLiteral(n.arguments[0]) &&
+                Number(n.arguments[0].text) >= 0;
               if (
-                (ts.isIdentifier(recv) && splitLineVars.has(recv.text)) ||
-                /\.split\s*\(\s*["']\\n["']\s*\)/.test(recv.getText(sf))
+                !isHeaderDropOnly &&
+                ((ts.isIdentifier(recv) && splitLineVars.has(recv.text)) ||
+                  /\.split\s*\(\s*["']\\n["']\s*\)/.test(recv.getText(sf)))
               ) {
                 hasOwnSliceOnLines = true;
               }

@@ -317,16 +317,60 @@ function isUnknownOrAny(type) {
   return Boolean(type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never));
 }
 
+function hasExplicitNonStringTypeAnnotation(node) {
+  if (!ts.isIdentifier(node)) return false;
+  const name = node.text;
+  let cur = node.parent;
+  while (cur) {
+    if (ts.isFunctionLike(cur)) {
+      const param = cur.parameters?.find((p) => ts.isIdentifier(p.name) && p.name.text === name);
+      if (param?.type) {
+        if (
+          ts.isTypeReferenceNode(param.type) &&
+          ts.isIdentifier(param.type.typeName) &&
+          param.type.typeName.text !== "String"
+        ) {
+          return true;
+        }
+        return false;
+      }
+    }
+    if (ts.isBlock(cur) || ts.isSourceFile(cur)) {
+      for (const st of cur.statements) {
+        if (ts.isVariableStatement(st)) {
+          for (const d of st.declarationList.declarations) {
+            if (ts.isIdentifier(d.name) && d.name.text === name && d.type) {
+              if (
+                ts.isTypeReferenceNode(d.type) &&
+                ts.isIdentifier(d.type.typeName) &&
+                d.type.typeName.text !== "String"
+              ) {
+                return true;
+              }
+              return false;
+            }
+          }
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
 /**
  * True if TypeScript proves `node` has a string (or string-literal union) type;
- * false if proven non-string (e.g. Array<T>); null if any/unknown/unavailable.
+ * false if proven non-string (e.g. Array<T>, or an imported external class annotation like `MagicString`);
+ * null if any/unknown/unavailable.
  */
 export function isStringType(sf, node) {
   const checker = getFileTypeChecker(sf);
   if (!checker || !node) return null;
   try {
     const parts = unwrapNullableUnion(checker.getTypeAtLocation(node));
-    if (parts.length === 0 || parts.some(isUnknownOrAny)) return null;
+    if (parts.length === 0 || parts.some(isUnknownOrAny)) {
+      return hasExplicitNonStringTypeAnnotation(node) ? false : null;
+    }
     const allString = parts.every((t) =>
       Boolean(
         t.flags &
