@@ -905,12 +905,12 @@ function checkInvariantCallExpr(
     if (!isExpressionInvariant(arg, variantVars, sf)) return;
   }
 
-  // Skip same-file state predicates (`is_destroyed(owner)`, `hasError(ctx)`) when the loop body
-  // invokes other functions that could mutate the inspected object's fields between iterations.
+  // Skip same-file state predicates (`is_destroyed(owner)`, `hasError(ctx)`) and zero-arg
+  // stateful getters (`cur()`) when the loop body invokes other functions that could mutate state.
   if (
     isPureSameFileFn &&
-    /^(?:is_|has_|can_|should_|is[A-Z]|has[A-Z])/.test(info.method) &&
-    callExpr.arguments.length >= 1
+    (callExpr.arguments.length === 0 ||
+      /^(?:is_|has_|can_|should_|is[A-Z]|has[A-Z])/.test(info.method))
   ) {
     let hasOtherCallInLoop = false;
     const checkOtherCalls = (n) => {

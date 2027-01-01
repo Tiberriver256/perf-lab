@@ -3233,3 +3233,166 @@ export function FlagIcon({ countryFlag }: { countryFlag: string }) {
     },
   );
 });
+
+test("Blind Wave 16 FPs (Svelte, Remotion, Drizzle, Webpack): error-helper bytecode alloc, SQL tx/DDL waterfalls, build.ts starvation, SharedArrayBuffer postMessage, COW Map/Set, void out-param, bounded pagination, valid surrogate pair, zero-arg stateful call", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-16-repro",
+        private: true,
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/svelte-w16.js": `
+export function checkRunes(parent, e, is_rune) {
+  let name = "$";
+  while (parent.type === "MemberExpression") {
+    name += "." + parent.property.name;
+    parent = parent.parent;
+    if (!is_rune(name)) {
+      if (name === "$a") e.rune_renamed(parent, { name: "$a" });
+      if (name === "$b") e.rune_renamed(parent, { name: "$b" });
+      if (name === "$c") e.rune_removed(parent, { name: "$c" });
+      e.rune_invalid_name(parent, { name });
+    }
+  }
+}
+`,
+      "src/drizzle-w16.ts": `
+export async function pushSchema(db: any, statementsToExecute: string[]) {
+  for (const dStmnt of statementsToExecute) {
+    await db.query(dStmnt);
+  }
+}
+export async function runInTx(tx: any, queries: { sql: string }[]) {
+  await tx.query("BEGIN");
+  for (const query of queries) {
+    await tx.query({ text: query.sql });
+  }
+  await tx.query("COMMIT");
+}
+`,
+      "src/build.ts": `
+import { readFileSync, writeFileSync } from "node:fs";
+import tsup from "tsup";
+const main = async () => {
+  await tsup.build({ entry: ["src/index.ts"] });
+  const cjs = readFileSync("./dist/api.js", "utf8");
+  writeFileSync("./dist/api.js", cjs);
+};
+main();
+`,
+      "src/remotion-w16.tsx": `
+export function findFlagNotations(code: string, options: { tags: string[] }) {
+  for (const m of code.matchAll(/flag/g)) {
+    options.tags.push(m[0]);
+  }
+}
+export function buildPages(currentPage: number, totalPages: number) {
+  const pages: number[] = [1];
+  for (let i = Math.max(2, currentPage - 1); i <= Math.min(totalPages - 1, currentPage + 1); i++) {
+    if (!pages.includes(i)) pages.push(i);
+  }
+  return pages;
+}
+export function copyText(source: HTMLElement, target: HTMLElement) {
+  for (const child of Array.from(source.children)) {
+    const s = getComputedStyle(child);
+    const run = target.ownerDocument.createElement("span");
+    run.style.width = s.width;
+    target.append(run);
+  }
+}
+`,
+      "src/webpack-w16.js": `
+import fs from "node:fs";
+const EMPTY_I32 = new Int32Array(0);
+const VALUE_WORDS = new Set(["null", "true", "false", "void", "typeof"]);
+export const LONGEST = Math.max(...Array.from(VALUE_WORDS, (w) => w.length));
+export function waitMain(port, buffer) {
+  const header = new Int32Array(buffer, 0, 2);
+  Atomics.store(header, 0, 1);
+  port.postMessage([buffer]);
+}
+export const readDir = (dir) =>
+  new Promise((resolve, reject) => {
+    fs.readdir(dir, { withFileTypes: true }, (err, entries) => {
+      if (err) return reject(err);
+      resolve(entries);
+    });
+  });
+export function cowClone(items, map) {
+  let owned = false;
+  for (const item of items) {
+    if (!owned) {
+      map = new Map(map);
+      owned = true;
+    }
+    map.set(item, true);
+  }
+  return map;
+}
+export function escapeAstral(str) {
+  return str.replace(/[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]/g, (c) => c);
+}
+export function copyErrorProps(error, encoded) {
+  for (const key of Object.keys(encoded)) {
+    try {
+      Object.defineProperty(error, key, {
+        value: encoded[key],
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch {}
+  }
+}
+export function checkFlags(flags, validFlags) {
+  for (let i = 0; i < flags.length; i++) {
+    if (!validFlags.includes(flags.charAt(i))) return false;
+  }
+  return true;
+}
+export function useSlots(tree, to, from, len) {
+  tree._slots = EMPTY_I32;
+  tree._slots.copyWithin(to, from, from + len);
+}
+let stack = [];
+function cur() { return stack[stack.length - 1]; }
+function popOpen() { stack.pop(); }
+export function clearStack() {
+  while (stack.length) {
+    const c = cur();
+    if (c === "html") break;
+    popOpen();
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        only: [
+          "v8-bytecode",
+          "waterfalls",
+          "starvation",
+          "boundary-clone",
+          "loop-hoist",
+          "quadratic-scans",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 16 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

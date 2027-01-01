@@ -225,12 +225,32 @@ def _walk_code_object(
     bytearray_promoted: set[str] = set()
     outer_list_locals: set[str] = set()
     outer_set_or_dict_locals: set[str] = set()
+    _STR_RETURN_METHODS = frozenset(
+        {
+            "read_text",
+            "decode",
+            "strip",
+            "lstrip",
+            "rstrip",
+            "lower",
+            "upper",
+            "replace",
+            "join",
+            "format",
+        }
+    )
     for idx, ins in enumerate(instructions):
         # Detect bytearray promotion anywhere in function (e.g. `ret = bytearray(ret)` in urllib3)
         if ins.opname in {"LOAD_GLOBAL", "LOAD_NAME"} and ins.argval == "bytearray":
             for k in range(idx + 1, min(len(instructions), idx + 6)):
                 if instructions[k].opname in {"STORE_FAST", "STORE_NAME"}:
                     bytearray_promoted.add(str(instructions[k].argval))
+                    break
+        # Detect string-returning method calls anywhere in function (e.g. `source = path.read_text()`)
+        if ins.opname in {"LOAD_METHOD", "LOAD_ATTR"} and ins.argval in _STR_RETURN_METHODS:
+            for k in range(idx + 1, min(len(instructions), idx + 6)):
+                if instructions[k].opname in {"STORE_FAST", "STORE_NAME"}:
+                    str_locals.add(str(instructions[k].argval))
                     break
         if ins.offset in loop_offsets or idx + 1 >= len(instructions):
             continue

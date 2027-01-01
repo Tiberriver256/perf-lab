@@ -966,6 +966,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         /\bwritable\s*:\s*true\b/.test(bodyText) &&
         /\benumerable\s*:\s*true\b/.test(bodyText) &&
         /\bconfigurable\s*:\s*true\b/.test(bodyText) &&
+        !/\b(?:get|set)\s*[:(]/.test(bodyText) &&
+        !/\btry\s*\{[\s\S]*?\bObject\.defineProperty\b/.test(bodyText) &&
         !/__proto__/.test(bodyText)
       ) {
         push(
@@ -1171,14 +1173,20 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     ) {
       const recvText = node.expression.expression.getText(sf);
       const escapedRecv = recvText.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const declaredAsTypedArray = new RegExp(
-        `\\b${escapedRecv}\\s*(?::[^=]+)?=\\s*new\\s+(?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array\\b`,
-      ).test(sourceText);
-      const looksLikeTypedArray =
-        declaredAsTypedArray ||
-        /\b(?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array\s*\[\s*\]/.test(
+      const lastProp = recvText.split(".").pop() ?? recvText;
+      const escapedProp = lastProp.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const TYPED_ARRAY_CTOR_RE =
+        "(?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array";
+      const declaredAsTypedArray =
+        new RegExp(`\\b${escapedRecv}\\s*(?::[^=]+)?=\\s*new\\s+${TYPED_ARRAY_CTOR_RE}\\b`).test(
           sourceText,
         ) ||
+        (new RegExp(`\\bnew\\s+${TYPED_ARRAY_CTOR_RE}\\b`).test(sourceText) &&
+          new RegExp(`\\.${escapedProp}\\s*=\\s*[A-Z_][A-Z0-9_]*\\b`).test(sourceText)) ||
+        /^_(?:slots|listItems|typed|i32|u32|u8|f32|f64)\b/.test(lastProp);
+      const looksLikeTypedArray =
+        declaredAsTypedArray ||
+        new RegExp(`\\b${TYPED_ARRAY_CTOR_RE}\\s*\\[\\s*\\]`).test(sourceText) ||
         /(?:buf|buffer|bytes|u8|u16|u32|i8|i16|i32|f32|f64|uint|int|float|view|typed|ring|data|slab|mem|pcm|audio|pixel|rgba|samples|channel)/i.test(
           recvText,
         );
@@ -1343,15 +1351,23 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const bodyText = node.statement.getText(sf);
         const hasBreakOrReturn = /\b(?:break|return)\b/.test(bodyText);
         const lastAssignMatch = bodyText.match(
-          /\bif\s*\([\s\S]*?\)\s*\{?[\s\S]*?\b(last[A-Z]\w*)\s*=\s*([^;\n]+)/,
+          /\bif\s*\([\s\S]*?\)\s*\{?[\s\S]*?(?<!\b(?:const|let|var)\s+)\b(last[A-Z]\w*)\s*=\s*([^;\n]+)/,
         );
         if (!hasBreakOrReturn && lastAssignMatch) {
           const varName = lastAssignMatch[1];
           const rhs = lastAssignMatch[2];
-          // Ignore accumulators that reference `varName` on the RHS (e.g. `lastEnd = Math.max(lastEnd, ...)`)
-          // or loops that also build a forward accumulator string/array (e.g. `pattern += str`, `out.push(...)`).
-          const buildsForwardAccumulator = /\b\w+\s*\+=|\.\s*push\s*\(/.test(bodyText);
-          if (!new RegExp(`\\b${varName}\\b`).test(rhs) && !buildsForwardAccumulator) {
+          // Ignore local `const/let lastX` declared inside the loop, accumulators referencing `varName` on RHS,
+          // or loops with forward side effects (e.g. `pattern += str`, `out.push(...)`, `this.print(...)`).
+          const isDeclaredInLoop = new RegExp(`\\b(?:const|let|var)\\s+${varName}\\b`).test(
+            bodyText,
+          );
+          const buildsForwardAccumulator =
+            /\b\w+\s*\+=|\.\s*(?:push|print|write|emit|append|add|set)\s*\(/.test(bodyText);
+          if (
+            !isDeclaredInLoop &&
+            !new RegExp(`\\b${varName}\\b`).test(rhs) &&
+            !buildsForwardAccumulator
+          ) {
             push(
               "forward-scan-for-last-match",
               "medium",
@@ -7107,12 +7123,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ts.isObjectLiteralExpression(n.parent)
       ) {
         // Skip reactive getters passed directly to SolidJS `mergeProps(..., { get x() { ... } })`
+        // and object literals directly inside `return { ... }` (executes at most once per call)
         const objParent = n.parent.parent;
         if (
-          objParent &&
-          ts.isCallExpression(objParent) &&
-          ts.isIdentifier(objParent.expression) &&
-          objParent.expression.text === "mergeProps"
+          (objParent && ts.isReturnStatement(objParent)) ||
+          (objParent &&
+            ts.isCallExpression(objParent) &&
+            ts.isIdentifier(objParent.expression) &&
+            objParent.expression.text === "mergeProps")
         ) {
           return;
         }
@@ -9746,7 +9764,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         ) {
           const lhsText = n.left.getText(sf);
           const ctor = isMapOrSetClone(n.right, lhsText);
-          if (ctor) {
+          // Skip copy-on-write guards (`if (!owned) { owned = true; map = new Map(map); }`)
+          let isCopyOnWriteGuard = false;
+          let cowCur = n.parent;
+          while (cowCur && !isLoopNode(cowCur) && !ts.isFunctionLike(cowCur)) {
+            if (ts.isIfStatement(cowCur)) {
+              const condM = cowCur.expression
+                .getText(sf)
+                .trim()
+                .match(/^!\s*([A-Za-z_$][\w$]*)$/);
+              if (
+                condM &&
+                new RegExp(`\\b${condM[1]}\\s*=\\s*true\\b`).test(cowCur.thenStatement.getText(sf))
+              ) {
+                isCopyOnWriteGuard = true;
+                break;
+              }
+            }
+            cowCur = cowCur.parent;
+          }
+          if (ctor && !isCopyOnWriteGuard) {
             push(
               "map-set-clone-in-loop",
               "high",
@@ -10874,6 +10911,22 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         }
       }
       if (optParams.size === 0) return;
+
+      // Skip `void` out-parameter populator functions that have no value-returning `return <expr>`
+      let hasValueReturn = false;
+      const checkValueReturn = (n) => {
+        if (hasValueReturn) return;
+        if (n !== fn && ts.isFunctionLike(n)) return;
+        if (ts.isReturnStatement(n) && n.expression) {
+          hasValueReturn = true;
+          return;
+        }
+        ts.forEachChild(n, checkValueReturn);
+      };
+      if (ts.isBlock(fn.body)) {
+        checkValueReturn(fn.body);
+        if (!hasValueReturn) return;
+      }
 
       // Track if `options` or `options.prop` is reassigned to a local clone before mutation.
       const reassignedParams = new Set();
@@ -15739,6 +15792,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
 
         const inspectLoop = (n) => {
           if (n !== node && (ts.isFunctionLike(n) || ts.isClassLike(n))) return;
+          if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+            // A string variable declared inside this loop is freshly initialized every iteration.
+            resetVars.add(n.name.text);
+          }
           if (ts.isBinaryExpression(n)) {
             if (n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken && ts.isIdentifier(n.left)) {
               appendedVars.add(n.left.text);
@@ -17988,8 +18045,23 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           if (ts.isSpreadElement(arg)) {
             const inner = arg.expression;
             // Skip bounded small arrays (literals <= 16, ternaries of small arrays,
-            // .map/.filter/.slice on small arrays, or bounded .slice(0, <= 1000))
+            // .map/.filter/.slice on small arrays, bounded .slice(0, <= 1000),
+            // or Array.from(SMALL_CONST_SET, ...))
             if (isBoundedSmallArrayExpr(inner, smallConstArrays)) continue;
+            if (
+              ts.isCallExpression(inner) &&
+              ts.isPropertyAccessExpression(inner.expression) &&
+              inner.expression.expression.getText(sf) === "Array" &&
+              inner.expression.name.text === "from" &&
+              inner.arguments.length >= 1 &&
+              ts.isIdentifier(inner.arguments[0])
+            ) {
+              const setName = inner.arguments[0].text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const setInitMatch = sourceText.match(
+                new RegExp(`\\bconst\\s+${setName}\\s*=\\s*new\\s+Set\\s*\\(\\s*\\[([^\\]]*)\\]`),
+              );
+              if (setInitMatch && setInitMatch[1].split(",").length <= 16) continue;
+            }
             push(
               "math-minmax-spread-array",
               "medium",
@@ -18697,7 +18769,24 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const [, arrName, itemName] = m;
           const escArr = arrName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           const escItem = itemName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          // Skip tiny bounded pagination window loops (`for (let i = Math.max(2, page - 1); i <= Math.min(total - 1, page + 1); i++)`)
+          let isBoundedWindowFor = false;
+          let curFor = node.parent;
+          while (curFor && !ts.isFunctionLike(curFor)) {
+            if (ts.isForStatement(curFor) && curFor.initializer && curFor.condition) {
+              const iText = curFor.initializer.getText(sf);
+              const cText = curFor.condition.getText(sf);
+              const loM = iText.match(/\b([A-Za-z_$][\w$]*)\s*-\s*(\d+)\b/);
+              const hiM = cText.match(/\b([A-Za-z_$][\w$]*)\s*\+\s*(\d+)\b/);
+              if (loM && hiM && loM[1] === hiM[1] && Number(loM[2]) + Number(hiM[2]) <= 16) {
+                isBoundedWindowFor = true;
+                break;
+              }
+            }
+            curFor = curFor.parent;
+          }
           if (
+            !isBoundedWindowFor &&
             new RegExp(`\\b${escArr}\\.push\\s*\\(\\s*${escItem}\\s*\\)`).test(thenText) &&
             !new RegExp(`${escArr}\\.length\\s*<\\s*\\d+`).test(condText)
           ) {
@@ -21252,7 +21341,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ? node.arguments[0].getText(sf)
           : node.statement.getText(sf);
         // Skip loops that only register event listeners or write to detached `cloneNode(...)` copies
-        if (/\.addEventListener\s*\(/.test(bodyText) || /\bcloneNode\s*\(/.test(bodyText)) {
+        if (
+          /\.addEventListener\s*\(/.test(bodyText) ||
+          /\b(?:cloneNode|createElement(?:NS)?)\s*\(/.test(bodyText)
+        ) {
           ts.forEachChild(node, scanComputedLoop);
           return;
         }
@@ -22675,10 +22767,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const descText = node.arguments[2].getText(sf);
         const parentText =
           node.parent?.parent?.parent?.getText(sf) ?? node.parent?.parent?.getText(sf) ?? "";
-        // Skip prototype-pollution-safe `Object.defineProperty(out, key, ...)` copying dynamic keys from `Object.entries(...)` onto a plain `{}`
+        // Skip prototype-pollution-safe `Object.defineProperty(out, key, ...)` copying dynamic keys from `Object.entries(...)`
+        // or inside a `try { ... } catch` deserialization block (e.g. copying own properties onto an Error instance).
         let inObjectEntriesLoop = false;
+        let inTryCatch = false;
         let curLoop = node.parent;
         while (curLoop && !ts.isFunctionLike(curLoop)) {
+          if (ts.isTryStatement(curLoop) && curLoop.catchClause) {
+            inTryCatch = true;
+          }
           if (
             ts.isForOfStatement(curLoop) &&
             /\bObject\.entries\s*\(/.test(curLoop.expression.getText(sf))
@@ -22695,7 +22792,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           /\bvalue\b/.test(descText) &&
           !/\b(?:get|set)\b/.test(descText) &&
           !/__proto__/i.test(parentText) &&
-          !inObjectEntriesLoop
+          !inObjectEntriesLoop &&
+          !inTryCatch
         ) {
           push(
             "v8-define-property-plain-data-in-loop",
@@ -24517,8 +24615,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           m &&
           new RegExp(`\\b${m[1]}\\s*(?:\\+\\+|\\+=\\s*1)`).test(bodyText) &&
           node.expression.getText(sf).includes(m[1]) &&
-          // Skip one-shot guarded slices (`if (frag === undefined) { ... frag = ...slice(0, t) }`)
-          !/===\s*undefined/.test(bodyText)
+          // Skip one-shot guarded slices (`if (frag === undefined) ...`) and slices inside `return`/`throw`
+          !/===\s*undefined/.test(bodyText) &&
+          !/\b(?:return|throw)\b[^;{}]*\.slice\s*\(\s*0\s*,/.test(bodyText)
         ) {
           push(
             "progressive-prefix-slice-in-while-loop",
@@ -24674,8 +24773,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.body
       ) {
         const bodyText = node.body.getText(sf);
+        const replaceMatch = bodyText.match(
+          /\.replace\s*\(\s*(\/[^/\n]*\\uD800[^/\n]*\\uDFFF[^/\n]*\/[gimsuy]*)/i,
+        );
+        // Skip regexes matching valid well-formed surrogate pairs (`/[\uD800-\uDBFF][\uDC00-\uDFFF]/g`)
+        // which intentionally transform valid astral characters (where `isWellFormed()` would skip valid input).
+        const isWellFormedPairRegex =
+          replaceMatch !== null &&
+          /^\/\[\\uD800-\\uDBFF\]\[\\uDC00-\\uDFFF\]\/[gimsuy]*$/i.test(replaceMatch[1]);
         if (
-          /\.replace\s*\(\s*\/[^/\n]*\\uD800[^/\n]*\\uDFFF[^/\n]*\/[gimsuy]*/i.test(bodyText) &&
+          replaceMatch &&
+          !isWellFormedPairRegex &&
           !bodyText.includes("isWellFormed(") &&
           !bodyText.includes("toWellFormed")
         ) {
@@ -25980,18 +26088,21 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             bodyText,
           )
         ) {
-          // Stay silent if the Dirent[] result leaves the function via `return`
+          // Stay silent if the Dirent[] result leaves the function via `return` or Promise `resolve(...)`
           const returnsReaddirDirectly =
             /\breturn\s+(?:await\s+)?(?:[A-Za-z_$][\w$.]*\.)?readdir(?:Sync)?\s*\([^)]*withFileTypes\s*:\s*true/.test(
               bodyText,
             );
+          const resolvesDirentEntries = /\bresolve\s*\([\s\S]*?\b(?:entries|dirents|files)\b/.test(
+            bodyText,
+          );
           const assignedVar = bodyText.match(
             /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:[A-Za-z_$][\w$.]*\.)?readdir(?:Sync)?\s*\([^)]*withFileTypes\s*:\s*true/,
           );
           const returnsAssignedVar =
             assignedVar !== null &&
             new RegExp(`\\breturn\\s+${assignedVar[1]}\\s*(?:;|\\}|$)`, "m").test(bodyText);
-          if (!returnsReaddirDirectly && !returnsAssignedVar) {
+          if (!returnsReaddirDirectly && !returnsAssignedVar && !resolvesDirentEntries) {
             push(
               "discarded-dirent-with-file-types",
               "medium",

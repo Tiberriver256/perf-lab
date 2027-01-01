@@ -212,11 +212,12 @@ export function analyzeBoundaryClones(options) {
           });
         }
 
-        // 3. postMessage with binary buffer but no transferList (skip BroadcastChannel which has no transferList)
+        // 3. postMessage with binary buffer but no transferList (skip BroadcastChannel & SharedArrayBuffer/Atomics)
         if (
           prop === "postMessage" &&
           node.arguments.length === 1 &&
-          !/broadcast|channel/i.test(exprText)
+          !/broadcast|channel/i.test(exprText) &&
+          !/\b(?:SharedArrayBuffer|Atomics)\b/.test(text)
         ) {
           const argText = node.arguments[0].getText(sf);
           if (/(?:buffer|bytes|arrayBuffer|uint8|binary|chunk|(?<!i)frame)/i.test(argText)) {

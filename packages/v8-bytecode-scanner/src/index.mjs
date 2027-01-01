@@ -580,10 +580,28 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
 
     // Rule: bytecode-loop-heavy-alloc (>= 3 distinct alloc instructions in tight loop < 250 bytes)
     // Ignore allocations whose CFG paths all exit the loop (Return/Throw/break) without ever
-    // reaching the JumpLoop back-edge, and compute the max allocations reachable on any SINGLE
-    // acyclic path through the loop body so mutually exclusive `if/else if` error branches do not sum.
-    const loopingHeavyAllocs = heavyAllocIndices.filter((allocIdx) =>
-      canReachLoopBackEdge(allocIdx),
+    // reaching the JumpLoop back-edge, error-helper payload objects (`e.rune_renamed(...)`, `throwError(...)`),
+    // and compute the max allocations reachable on any SINGLE acyclic path through the loop body.
+    const isErrorPayloadAlloc = (allocIdx) => {
+      if (instructions[allocIdx]?.mnemonic !== "CreateObjectLiteral") return false;
+      for (
+        let k = Math.max(startIdx, allocIdx - 4);
+        k <= Math.min(loop.jumpIdx, allocIdx + 4);
+        k++
+      ) {
+        const op = instructions[k]?.operands ?? "";
+        if (
+          /"[^"]*(?:error|fail|throw|abort|panic|fatal|invalid|deprecated|removed|renamed|invariant)[^"]*"/i.test(
+            op,
+          )
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const loopingHeavyAllocs = heavyAllocIndices.filter(
+      (allocIdx) => canReachLoopBackEdge(allocIdx) && !isErrorPayloadAlloc(allocIdx),
     );
     if (loop.size < 250 && loopingHeavyAllocs.length >= 3) {
       const allocSet = new Set(loopingHeavyAllocs);

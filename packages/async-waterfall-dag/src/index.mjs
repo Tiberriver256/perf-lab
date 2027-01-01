@@ -615,15 +615,42 @@ export function analyzeAsyncWaterfalls(options) {
             (a) => !IO_BOUNDARY_RE.test(getAwaitCalleeText(a.expression, sf)),
           );
           const bodyText = node.statement.getText(sf);
+          const iterText = node.expression.getText(sf);
           // Skip loops that break/return/throw early (sequential search/validation), have unknown/mutating awaits,
-          // or carry state across iterations (e.g. `state = await apply(state, step)`).
+          // carry state across iterations, run inside a single SQL transaction, or execute ordered DDL statements.
           const hasEarlyExit = /\b(break|return|throw)\b/.test(bodyText);
           const carriesState = hasLoopCarriedState(node);
+          const isOrderedDdlLoop =
+            /(?:statements?ToExecute|sqlStatements|ddl|migrations?)/i.test(iterText) ||
+            (/(?:dStmnt|statement)\b/i.test(bodyText) &&
+              /(?:push|migrate|schema|apply)/i.test(currentFn));
+          let inTransaction = false;
+          let txCur = node.parent;
+          while (txCur && !ts.isSourceFile(txCur)) {
+            if (ts.isBlock(txCur)) {
+              const blkText = txCur.getText(sf);
+              if (/(?:\bbeginTransaction\s*\(|['"`]BEGIN['"`]|\.transaction\s*\()/i.test(blkText)) {
+                inTransaction = true;
+                break;
+              }
+            }
+            if (
+              ts.isCallExpression(txCur) &&
+              ts.isPropertyAccessExpression(txCur.expression) &&
+              txCur.expression.name.text === "transaction"
+            ) {
+              inTransaction = true;
+              break;
+            }
+            txCur = txCur.parent;
+          }
           if (
             ioAwaits.length > 0 &&
             !hasEarlyExit &&
             !carriesState &&
             !hasUnknownAwait &&
+            !isOrderedDdlLoop &&
+            !inTransaction &&
             (includeMutating || mutAwaits.length === 0)
           ) {
             findings.push({
