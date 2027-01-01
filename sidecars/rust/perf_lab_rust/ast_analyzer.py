@@ -1131,8 +1131,14 @@ def analyze_source(rel_path: str, source: bytes) -> list[Finding]:
                             m_dedup = CONTAINS_DEDUP_RE.search(ctxt)
                             if m_dedup:
                                 vec_name = m_dedup.group(1)
+                                # Skip `.any(|a| a.field == "const")` constant-literal singleton checks
+                                is_const_literal_any = (
+                                    ".any(" in ctxt
+                                    and ('== "' in ctxt or "== '" in ctxt)
+                                )
                                 if (
-                                    f"{vec_name}.push(" in btxt
+                                    not is_const_literal_any
+                                    and f"{vec_name}.push(" in btxt
                                     and f"{vec_name}.push('" not in btxt
                                     and f"{vec_name}.push_str(" not in btxt
                                 ):

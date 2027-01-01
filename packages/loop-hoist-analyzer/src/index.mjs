@@ -524,6 +524,25 @@ function collectPureSameFileFunctions(sf) {
         return;
       }
 
+      // A function that returns a fresh closure, array, Set/Map, or mutable state-bag object (>= 4 props)
+      // is a factory — hoisting it out of a loop would share mutable state across iterations.
+      if (ts.isReturnStatement(n) && n.expression) {
+        let ret = n.expression;
+        while (ts.isParenthesizedExpression(ret) || ts.isAsExpression(ret)) ret = ret.expression;
+        if (
+          (ts.isObjectLiteralExpression(ret) && ret.properties.length >= 4) ||
+          ts.isArrayLiteralExpression(ret) ||
+          ts.isArrowFunction(ret) ||
+          ts.isFunctionExpression(ret) ||
+          (ts.isNewExpression(ret) &&
+            ts.isIdentifier(ret.expression) &&
+            /^(?:Set|Map|WeakMap|WeakSet|Array)$/.test(ret.expression.text))
+        ) {
+          pure = false;
+          return;
+        }
+      }
+
       if (ts.isIdentifier(n) && isIdentifierValueRef(n)) {
         if (IMPURE_GLOBALS.has(n.text) || mutableModuleVars.has(n.text)) {
           // Allow Math.max etc. (Math is not in IMPURE_GLOBALS)
@@ -901,15 +920,19 @@ function checkInvariantCallExpr(
   if (info.receiver && !isExpressionInvariant(info.receiver, variantVars, sf)) return;
 
   // Check all arguments invariance
+  let argUsesThisProp = false;
   for (const arg of callExpr.arguments) {
     if (!isExpressionInvariant(arg, variantVars, sf)) return;
+    if (/\bthis\.[A-Za-z_$]/.test(arg.getText(sf))) argUsesThisProp = true;
   }
 
-  // Skip same-file state predicates (`is_destroyed(owner)`, `hasError(ctx)`) and zero-arg
-  // stateful getters (`cur()`) when the loop body invokes other functions that could mutate state.
+  // Skip same-file state predicates (`is_destroyed(owner)`, `hasError(ctx)`), zero-arg
+  // stateful getters (`cur()`), or calls passing `this.<prop>` when the loop invokes other
+  // functions/methods that could mutate `this.*` or shared state between iterations.
   if (
     isPureSameFileFn &&
     (callExpr.arguments.length === 0 ||
+      argUsesThisProp ||
       /^(?:is_|has_|can_|should_|is[A-Z]|has[A-Z])/.test(info.method))
   ) {
     let hasOtherCallInLoop = false;

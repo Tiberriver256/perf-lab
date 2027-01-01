@@ -843,13 +843,25 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
       }
 
       // Recurse into array iteration callbacks (`.map`, `.filter`, `.forEach`, etc.) with loop context
+      // Skip outer loops over small constant arrays or ALL_CAPS constant enums (O(1) outer trips)
       if (
         LOOP_CALLBACK_METHODS.has(methodName) &&
         node.arguments[0] &&
         (ts.isArrowFunction(node.arguments[0]) || ts.isFunctionExpression(node.arguments[0]))
       ) {
         walk(node.expression, fnName);
+        const iterRecv = unwrapExpr(node.expression.expression);
+        const isSmallConstOuter =
+          (ts.isArrayLiteralExpression(iterRecv) &&
+            iterRecv.elements.length <= SMALL_ARRAY_LIMIT) ||
+          (ts.isIdentifier(iterRecv) &&
+            (smallConstArrays.has(iterRecv.text) || /^[A-Z][A-Z0-9_]+$/.test(iterRecv.text)));
         const cb = node.arguments[0];
+        if (isSmallConstOuter) {
+          walk(cb.body, fnName);
+          for (let i = 1; i < node.arguments.length; i++) walk(node.arguments[i], fnName);
+          return;
+        }
         const params = extractParamNames(cb);
         const variantVars = collectLoopVariantVars(cb, {
           includeLocals: true,

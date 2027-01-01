@@ -82,8 +82,11 @@ function isStandaloneCliScript(text) {
   }
   // Electron preload scripts (`contextBridge.exposeInMainWorld`) run once at window bootstrap
   if (/\bcontextBridge\.exposeInMainWorld\b/.test(text)) return true;
-  // One-shot build scripts invoking `tsup.build` / `esbuild.build` / `rollup(` with top-level `main()`
-  if (/\b(?:tsup|esbuild)\.build\s*\(/.test(text) && /(?:^|\n)\s*main\s*\(\s*\)/.test(text)) {
+  // One-shot build/CLI scripts invoking `tsup.build` / `esbuild.build` / `parseArgs` with top-level `main()`
+  if (
+    (/\b(?:tsup|esbuild)\.build\s*\(/.test(text) || /\bparseArgs\s*\(/.test(text)) &&
+    /(?:^|\n)\s*main\s*\(\s*\)/.test(text)
+  ) {
     return true;
   }
   return false;

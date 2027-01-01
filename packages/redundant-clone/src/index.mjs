@@ -792,7 +792,11 @@ export function analyzeRedundantClones(options = {}) {
                 });
               } else if (
                 mutations.length > 0 &&
-                areAllMutationsConditional(mutations, scopeBlock)
+                areAllMutationsConditional(mutations, scopeBlock) &&
+                // Skip defensive clones stored into internal state (`this._state.set(next)` / `this.state = next`)
+                !new RegExp(`\\bthis\\.[\\w$.]+\\.set\\s*\\(\\s*${copyVar}\\s*\\)`).test(
+                  scopeBlock.getText(sf),
+                )
               ) {
                 findings.push({
                   rule: "conditional-mutation-clone",

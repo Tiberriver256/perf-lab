@@ -530,13 +530,17 @@ export function analyzeAsyncWaterfalls(options) {
           const eligible = independentRoots.filter(
             (info) => info.isIoBoundary && (includeMutating || !info.isMutating),
           );
-          // Skip ordered SQL session setup / DDL statements or statements sharing an explicit `transaction`
+          // Skip ordered SQL session setup / DDL statements, statements sharing an explicit `transaction`
+          // or row lock (`FOR UPDATE` / `FOR NO KEY UPDATE`), or interactive CLI TTY prompt resolvers.
           const hasOrderedDbBarrier = run.some((info) => {
             const t = info.stmt.getText(sf);
             return (
-              /\b(?:SET\s+LOCAL|CREATE\s+EXTENSION|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|ALTER\s+TABLE)\b/i.test(
+              /\b(?:SET\s+LOCAL|CREATE\s+EXTENSION|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX|ALTER\s+TABLE|FOR\s+(?:NO\s+KEY\s+)?UPDATE|FOR\s+SHARE)\b/i.test(
                 t,
-              ) || /\btransaction\b/.test(t)
+              ) ||
+              /\b(?:transaction|dbTransaction)\b/.test(t) ||
+              (/\bresolve[A-Z]\w*\s*\(/.test(t) &&
+                /\b(?:prompt|provide|name\s+the|--[a-z])/i.test(t))
             );
           });
           if (eligible.length >= minIndependentAwaits && !hasOrderedDbBarrier) {

@@ -320,11 +320,11 @@ function detectSink(sf, node) {
     if (DB_TERMINAL_METHODS.has(prop)) {
       const recvText = expr.expression.getText(sf);
       const isUrlSearchParams = recvText === "query" && sf.text.includes("URLSearchParams");
-      // Skip in-memory Map properties on db handles (e.g. `db.metadata.get(uid)`, `strapi.db.metadata.get(uid)`)
+      // Skip in-memory Map/reactive Store properties (e.g. `db.metadata.get(uid)`, `editor.store.query.record(...).get()`)
       const isInMemoryMapProp =
         /\.(?:metadata|cache|map|registry|store|models|schemas|types|lookup|byId|byKey)$/i.test(
           recvText,
-        );
+        ) || /\bstore\.query\b/i.test(recvText);
       const looksLikeDb =
         !isUrlSearchParams &&
         !isInMemoryMapProp &&

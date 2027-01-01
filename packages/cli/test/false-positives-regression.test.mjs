@@ -3548,3 +3548,172 @@ export function writeFixtures(files: string[]) {
     },
   );
 });
+
+test("Blind Wave 18 FPs (Directus, Angular, tldraw, Webpack): TTY prompts, bucket.list, Object.values.map, ALL_CAPS outer filter, factory loop-hoist, this.prop loop-hoist, single-key unshift, parseArgs CLI, AST Map cache, store.query, FOR NO KEY UPDATE, WebSocket Map, retry latch, polyfill structuredClone, per-item splice/push", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-18-repro",
+        private: true,
+      }),
+      "src/directus-w18.ts": `
+const KIND_TOKENS = { added: "+", modified: "~", deleted: "X" } as const;
+export const TOKEN_WIDTH = Math.max(...Object.values(KIND_TOKENS).map((t) => t.length));
+const DEFAULT_RESOURCE_NAMES = ["a", "b", "c", "d", "e", "f", "g", "h"];
+export function filterResources(negatives: string[]) {
+  return DEFAULT_RESOURCE_NAMES.filter((name) => !negatives.includes(name));
+}
+export async function addProfile(resolveProfileName: any, resolveProfileUrl: any, ctx: any) {
+  const { name } = await resolveProfileName(undefined, "new", "Name the profile: --url <url>", ctx);
+  const url = await resolveProfileUrl(undefined, undefined, "Provide the instance URL: --url <url>", ctx);
+  return { name, url };
+}
+export async function listBucket(bucket: any, prefix: string) {
+  let offset = 0;
+  do {
+    const { data } = await bucket.list(prefix, { limit: 100, offset });
+    offset += data.length;
+  } while (offset < 200);
+}
+`,
+      "src/angular-w18.ts": `
+function matchSegments(s: string) { return s.slice(0, 1); }
+export class UrlParser {
+  remaining = "";
+  consumeOptional(s: string) { this.remaining = this.remaining.slice(s.length); return false; }
+  parse() {
+    while (!this.consumeOptional(")") && this.remaining.length > 0) {
+      const p = matchSegments(this.remaining);
+      if (!p) break;
+    }
+  }
+}
+export function orderOutlets(children: Record<string, unknown>) {
+  const out: string[] = [];
+  for (const child of Object.keys(children)) {
+    if (child === "primary") out.unshift(child);
+    else out.push(child);
+  }
+  return out;
+}
+export class ScopeRegistry {
+  private cache = new Map<ClassDeclaration, string>();
+  getScope(cls: ClassDeclaration) {
+    if (!this.cache.has(cls)) this.cache.set(cls, "ok");
+    return this.cache.get(cls);
+  }
+}
+`,
+      "src/render.mjs": `
+import { parseArgs } from "node:util";
+import { writeFileSync } from "node:fs";
+function main() {
+  const { values } = parseArgs({ options: {} });
+  writeFileSync("out.txt", String(values));
+}
+main();
+`,
+      "src/tldraw-w18.ts": `
+export async function lockedCount(tx: any, id: string) {
+  await tx.dbTransaction.query("select 1 from t where id = $1 for no key update", [id]);
+  const res = await tx.dbTransaction.query("select count(*) from t where id = $1", [id]);
+  return res;
+}
+export class SyncDO {
+  private readonly sessionIdToWs = new Map<string, WebSocket>();
+  expiresAt = 0;
+  connect(id: string, ws: WebSocket) { this.sessionIdToWs.set(id, ws); }
+}
+let retryScheduled = false;
+export function scheduleRetry(load: () => void) {
+  if (retryScheduled) return;
+  retryScheduled = true;
+  setTimeout(() => load(), 30000);
+}
+export function getStructuredClone() {
+  if (typeof globalThis.structuredClone === "function") return globalThis.structuredClone;
+  return (i: unknown) => (i ? JSON.parse(JSON.stringify(i)) : i);
+}
+export class Editor {
+  private _cameraOptions = { set: (_v: any) => {}, get: () => ({ zoomSteps: [1] }) };
+  setCameraOptions(opts: any) {
+    const next = structuredClone({ ...this._cameraOptions.get(), ...opts });
+    if (!next.zoomSteps || next.zoomSteps.length < 1) next.zoomSteps = [1];
+    this._cameraOptions.set(next);
+  }
+}
+export function registerRoute(router: any) {
+  router.get("/app/admin/stats", async () => {
+    const warnings: string[] = [];
+    await Promise.all([Promise.resolve().then(() => warnings.push("ok"))]);
+    return { warnings };
+  });
+}
+`,
+      "src/webpack-w18.js": `
+const HASH_KEYS = ["fullhash", "chunkhash", "modulehash", "contenthash"];
+export function hasHash(name, info) {
+  for (const key of HASH_KEYS) {
+    const val = info[key];
+    for (const h of Array.isArray(val) ? val : [val]) {
+      if (h && name.includes(h)) return true;
+    }
+  }
+  return false;
+}
+function runsOutOf(ids) {
+  const refused = new Set();
+  return (name) => { refused.add(name); return refused.size > 10; };
+}
+export function mangle(labels, ids) {
+  for (const label of labels) {
+    const runsOut = runsOutOf(ids);
+    if (runsOut(label)) break;
+  }
+}
+export function spliceEntries(entries, globalDep) {
+  for (const [name, data] of entries) {
+    if (!name) continue;
+    data.dependencies.splice(0, 0, globalDep);
+    data.includeDependencies.unshift(globalDep);
+  }
+}
+export function markWritten(dep, reexports) {
+  const name = dep.names[0];
+  for (const reexport of reexports) {
+    if (!reexport.writtenNames.includes(name)) {
+      reexport.writtenNames.push(name);
+    }
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "waterfalls",
+          "redundant-clone",
+          "quadratic-scans",
+          "starvation",
+          "ast-paths",
+          "loop-hoist",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 18 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
