@@ -26,9 +26,12 @@ public static class IlConcurrencyAnalyzer
     public const string RuleUnsyncSharedMutation = "il-race-unsync-shared-mutation";
 
     private const int MaxStepsPerEntry = 6_000;
+    private const int MaxTotalStepsPerAssembly = 1_500_000;
     private const int MaxCallDepth = 8;
     private const int MaxBranchesPerEntry = 16;
     private const int MaxLoopVisitsPerOffset = 2;
+    private const int MaxCycleSearchVisits = 25_000;
+    private const int MaxPairChecksPerGroup = 2_500;
 
     private static readonly HashSet<string> NonThreadSafeCollectionTypes = new(StringComparer.Ordinal)
     {
@@ -125,6 +128,7 @@ public static class IlConcurrencyAnalyzer
         //    holding locks across waits, acquiring locks, or using atomics/RWLock/SemaphoreSlim).
         foreach (var method in index.MethodsByToken.Values)
         {
+            if (ctx.TotalRemainingSteps <= 0) break;
             if (!index.ConcurrencyRelevantTokens.Contains(method.Token)) continue;
             if (method.Instructions == null || method.Instructions.Count == 0) continue;
             if (method.IsConstructor || method.IsAsyncStateMachineMoveNext) continue;
@@ -153,6 +157,9 @@ public static class IlConcurrencyAnalyzer
         public Dictionary<int, MethodMetadataInfo> MethodsByToken { get; } = [];
         public Dictionary<int, FieldMetadataInfo> FieldsByToken { get; } = [];
         public Dictionary<string, MethodMetadataInfo> AsyncMoveNextByType { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> AsyncStateMachineTypes { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> EventBackingFields { get; } = new(StringComparer.Ordinal);
+        public HashSet<int> MethodsWithMemoryBarrier { get; } = [];
         public Dictionary<int, List<int>> CallersByCallee { get; } = [];
         public HashSet<int> ConcurrencyRelevantTokens { get; } = [];
         public HashSet<int> PInvokeTokens { get; } = [];
@@ -182,6 +189,13 @@ public static class IlConcurrencyAnalyzer
             if (typeName.StartsWith("<Module>", StringComparison.Ordinal)) continue;
             var fullType = IlBytecodeAnalyzer.FormatTypeDef(md, typeHandle);
 
+            HashSet<string>? declaredEventNames = null;
+            foreach (var evHandle in td.GetEvents())
+            {
+                declaredEventNames ??= new HashSet<string>(StringComparer.Ordinal);
+                declaredEventNames.Add(md.GetString(md.GetEventDefinition(evHandle).Name));
+            }
+
             foreach (var fieldHandle in td.GetFields())
             {
                 var fd = md.GetFieldDefinition(fieldHandle);
@@ -190,13 +204,19 @@ public static class IlConcurrencyAnalyzer
                 var attrs = fd.Attributes;
                 var isThreadStatic = HasCustomAttribute(md, fd.GetCustomAttributes(), "System.ThreadStaticAttribute");
                 var isVolatile = FieldHasVolatileModifier(md, fd.Signature);
+                var fullFieldName = $"{fullType}.{fName}";
+
+                if (declaredEventNames != null && declaredEventNames.Contains(fName))
+                {
+                    idx.EventBackingFields.Add(fullFieldName);
+                }
 
                 idx.FieldsByToken[token] = new FieldMetadataInfo
                 {
                     Token = token,
                     DeclaringType = fullType,
                     Name = fName,
-                    FullName = $"{fullType}.{fName}",
+                    FullName = fullFieldName,
                     IsStatic = (attrs & FieldAttributes.Static) != 0,
                     IsInitOnly = (attrs & FieldAttributes.InitOnly) != 0,
                     IsThreadStatic = isThreadStatic,
@@ -204,8 +224,11 @@ public static class IlConcurrencyAnalyzer
                 };
             }
 
-            var isAsyncSmType = typeName.Contains(">d__", StringComparison.Ordinal)
-                && IlBytecodeAnalyzer.TypeImplementsInterface(md, td, "System.Runtime.CompilerServices.IAsyncStateMachine");
+            var isAsyncSmType = IlBytecodeAnalyzer.TypeImplementsInterface(md, td, "System.Runtime.CompilerServices.IAsyncStateMachine");
+            if (isAsyncSmType)
+            {
+                idx.AsyncStateMachineTypes.Add(fullType);
+            }
             var isTypeCompilerGen = typeName.Contains("<>", StringComparison.Ordinal)
                 || HasCustomAttribute(md, td.GetCustomAttributes(), "System.Runtime.CompilerServices.CompilerGeneratedAttribute");
 
@@ -327,6 +350,10 @@ public static class IlConcurrencyAnalyzer
                             if (IsUnmodeledSignalingCall(decl, member))
                             {
                                 hasUnmodeledSig = true;
+                            }
+                            if ((decl is "System.Threading.Thread" or "System.Threading.Interlocked") && member == "MemoryBarrier")
+                            {
+                                idx.MethodsWithMemoryBarrier.Add(token);
                             }
                         }
                     }
@@ -451,6 +478,7 @@ public static class IlConcurrencyAnalyzer
         public HashSet<string> LoopAllocatedAllocs { get; } = new(StringComparer.Ordinal);
         public HashSet<string> RootsWithUnmodeledSignaling { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> UnitToEntryRoot { get; } = new(StringComparer.Ordinal);
+        public int TotalRemainingSteps { get; private set; } = MaxTotalStepsPerAssembly;
 
         private int _nextAllocId;
         private int _nextUnitId;
@@ -518,6 +546,8 @@ public static class IlConcurrencyAnalyzer
 
         public void AnalyzeEntrypoint(MethodMetadataInfo entry)
         {
+            if (TotalRemainingSteps <= 0) return;
+
             var rootUnit = NextUnit($"U_{entry.Name}", entry.FullName);
             var heap = new Dictionary<string, Dictionary<string, SymVal>>(StringComparer.Ordinal);
             var args = new SymVal[entry.ParameterCount + (entry.IsStatic ? 0 : 1)];
@@ -532,7 +562,8 @@ public static class IlConcurrencyAnalyzer
                 args[argOffset + i] = SymVal.ParamSym(i);
             }
 
-            var execBudget = new EntryBudget(MaxStepsPerEntry, MaxBranchesPerEntry);
+            var stepCap = Math.Min(MaxStepsPerEntry, TotalRemainingSteps);
+            var execBudget = new EntryBudget(stepCap, MaxBranchesPerEntry);
             var state = new ExecState(
                 UnitId: rootUnit,
                 EntryRootName: entry.FullName,
@@ -545,6 +576,7 @@ public static class IlConcurrencyAnalyzer
                 IsOpenWorldUnit: !entry.IsCompilerGenerated);
 
             _ = ExecuteMethod(entry, args, state, depth: 0, startOffset: 0, stopAtFirstAwait: false);
+            TotalRemainingSteps -= Math.Max(0, stepCap - execBudget.RemainingSteps);
         }
 
         private sealed class StepBox
@@ -652,9 +684,10 @@ public static class IlConcurrencyAnalyzer
             var worklist = new Stack<(int Idx, Stack<SymVal> EvalStack, SymVal[] Locals, ExecState St, Dictionary<int, int> Visits, Stack<int> FinallyReturnTargets, bool InVolatile)>();
             var initialLocals = new SymVal[64];
             Array.Fill(initialLocals, SymVal.UnknownVal);
-            worklist.Push((startIdx, new Stack<SymVal>(), initialLocals, state, new Dictionary<int, int>(), new Stack<int>(), false));
+            worklist.Push((startIdx, new Stack<SymVal>(), initialLocals, state.ForkBranch(null), new Dictionary<int, int>(), new Stack<int>(), false));
 
             SymVal returnVal = SymVal.UnknownVal;
+            List<HeldLockEntry>? bestNormalRetLocks = null;
 
             while (worklist.Count > 0 && state.Budget.RemainingSteps > 0)
             {
@@ -856,7 +889,8 @@ public static class IlConcurrencyAnalyzer
                         }
 
                         var isVolatileField = isVolatileNow || (fInfo?.IsVolatile ?? false);
-                        if (fInfo != null && !fInfo.IsInitOnly && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name))
+                        if (fInfo != null && !fInfo.IsInitOnly && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name)
+                            && !Index.AsyncStateMachineTypes.Contains(fInfo.DeclaringType))
                         {
                             var targetKey = BuildFieldTargetKey(isStaticOp, obj, fFullName);
                             if (!string.IsNullOrEmpty(targetKey))
@@ -921,8 +955,9 @@ public static class IlConcurrencyAnalyzer
                             WriteHeapField(curState.Heap, obj.Id, fInfo?.Name ?? fFullName, val);
                         }
 
-                        var isVolatileField = isVolatileNow || (fInfo?.IsVolatile ?? false);
-                        if (fInfo != null && !fInfo.IsInitOnly && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name) && !method.IsConstructor)
+                        var isVolatileField = isVolatileNow || (fInfo?.IsVolatile ?? false) || Index.MethodsWithMemoryBarrier.Contains(method.Token);
+                        if (fInfo != null && !fInfo.IsInitOnly && !fInfo.IsThreadStatic && !IsSyntheticCachedDelegateField(fInfo.Name)
+                            && !Index.AsyncStateMachineTypes.Contains(fInfo.DeclaringType) && !method.IsConstructor)
                         {
                             var targetKey = BuildFieldTargetKey(isStaticOp, obj, fFullName);
                             if (!string.IsNullOrEmpty(targetKey))
@@ -1042,6 +1077,10 @@ public static class IlConcurrencyAnalyzer
                         {
                             returnVal = eval.Pop();
                         }
+                        if (bestNormalRetLocks == null || curState.HeldLocks.Count < bestNormalRetLocks.Count)
+                        {
+                            bestNormalRetLocks = [.. curState.HeldLocks];
+                        }
                         break;
                     }
                     if (op == OpCodes.Throw || op == OpCodes.Rethrow)
@@ -1118,6 +1157,12 @@ public static class IlConcurrencyAnalyzer
 
                     idx++;
                 }
+            }
+
+            if (!stopAtFirstAwait && bestNormalRetLocks != null)
+            {
+                state.HeldLocks.Clear();
+                state.HeldLocks.AddRange(bestNormalRetLocks);
             }
 
             if (syncMethodLock.HasValue)
@@ -1851,7 +1896,12 @@ public static class IlConcurrencyAnalyzer
                         key, display, alreadyHeld.AcquireOffset, alreadyHeld.AcquireMethodHandle,
                         IsBlocking: true, [.. state.Guards]));
                 }
-                // Reentrant monitor/Lock already held — do not create self-edge
+                // Reentrant monitor/Lock already held — do not create self-edge,
+                // but push a nested stack entry so balanced Exit/Dispose does not pop the outer lock.
+                if (isReentrant)
+                {
+                    state.HeldLocks.Add(alreadyHeld);
+                }
                 return alreadyHeld;
             }
 
@@ -2194,11 +2244,13 @@ public static class IlConcurrencyAnalyzer
 
         // Bounded simple-cycle search (k = 2..4)
         var reportedCycles = new HashSet<string>(StringComparer.Ordinal);
+        var remainingVisits = MaxCycleSearchVisits;
         foreach (var startNode in adj.Keys.OrderBy(k => k, StringComparer.Ordinal))
         {
+            if (remainingVisits <= 0) break;
             var path = new List<LockEdgeEvent>(4);
             var visitedLocks = new HashSet<string>(StringComparer.Ordinal) { startNode };
-            SearchLockCycles(startNode, startNode, adj, path, visitedLocks, ctx, findings, emitted, reportedCycles);
+            SearchLockCycles(startNode, startNode, adj, path, visitedLocks, ctx, findings, emitted, reportedCycles, ref remainingVisits);
         }
     }
 
@@ -2211,12 +2263,14 @@ public static class IlConcurrencyAnalyzer
         AnalysisSession ctx,
         List<Finding> findings,
         HashSet<string> emitted,
-        HashSet<string> reportedCycles)
+        HashSet<string> reportedCycles,
+        ref int remainingVisits)
     {
-        if (path.Count >= 4 || !adj.TryGetValue(currentNode, out var outgoing)) return;
+        if (remainingVisits <= 0 || path.Count >= 4 || !adj.TryGetValue(currentNode, out var outgoing)) return;
 
         foreach (var edge in outgoing)
         {
+            if (--remainingVisits <= 0) return;
             var next = edge.AcquiredLockKey;
             if (next == startNode && path.Count >= 1)
             {
@@ -2231,7 +2285,7 @@ public static class IlConcurrencyAnalyzer
             if (!visitedLocks.Add(next)) continue;
 
             path.Add(edge);
-            SearchLockCycles(startNode, next, adj, path, visitedLocks, ctx, findings, emitted, reportedCycles);
+            SearchLockCycles(startNode, next, adj, path, visitedLocks, ctx, findings, emitted, reportedCycles, ref remainingVisits);
             path.RemoveAt(path.Count - 1);
             visitedLocks.Remove(next);
         }
@@ -2342,15 +2396,21 @@ public static class IlConcurrencyAnalyzer
 
         foreach (var group in byField)
         {
+            // C# field-like events always emit Interlocked.CompareExchange in compiler-generated add_/remove_,
+            // while Dispose() legitimately clears the backing delegate with a plain null assignment.
+            if (ctx.Index.EventBackingFields.Contains(group.Key)) continue;
+
             var accesses = group.ToList();
             var atomics = accesses.Where(a => a.Mode is FieldAccessMode.AtomicRmw or FieldAccessMode.AtomicWrite).ToList();
             var plainWrites = accesses.Where(a => a.Mode == FieldAccessMode.PlainWrite && a.HeldExclusiveLocks.Count == 0).ToList();
             if (atomics.Count == 0 || plainWrites.Count == 0) continue;
 
+            var pairBudget = MaxPairChecksPerGroup;
             foreach (var atom in atomics)
             {
                 foreach (var plain in plainWrites)
                 {
+                    if (--pairBudget <= 0) goto nextField;
                     if (atom.UnitId == plain.UnitId) continue;
                     // Check same target key when both are instance-scoped (avoid false match across two distinct allocs)
                     if (atom.TargetKey != plain.TargetKey
@@ -2404,11 +2464,13 @@ public static class IlConcurrencyAnalyzer
             var sepIdx = group.Key.IndexOf("::", StringComparison.Ordinal);
             var isLoopAllocatedClosure = sepIdx > 0 && ctx.LoopAllocatedAllocs.Contains(group.Key[..sepIdx]);
 
+            var pairBudget = MaxPairChecksPerGroup;
             for (var i = 0; i < accesses.Count; i++)
             {
                 var a1 = accesses[i];
                 for (var j = i + 1; j < accesses.Count; j++)
                 {
+                    if (--pairBudget <= 0) goto nextTarget;
                     var a2 = accesses[j];
                     if (a1.UnitId == a2.UnitId) continue;
 
