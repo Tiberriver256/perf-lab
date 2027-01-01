@@ -319,12 +319,19 @@ export function analyzeBoundaryClones(options) {
             /\.replace\s*\(\s*\/\\\+\/g\s*,\s*["']-["']\s*\)/.test(enclosingStmtText) ||
             /dataurl/i.test(relFile) ||
             /===?\s*[\w$.]*payload\b/i.test(enclosingStmtText);
+          // Skip in-memory Map/Set key lookups (`sources.files.set(buf.toString('base64'), file)` / `.get(...)`)
+          const isInMemoryMapKey =
+            node.parent &&
+            ts.isCallExpression(node.parent) &&
+            ts.isPropertyAccessExpression(node.parent.expression) &&
+            /^(?:set|get|has|add|delete)$/.test(node.parent.expression.name.text);
           if (
             !isDataUriTemplate &&
             !isCryptoDigest &&
             !isOfflineCodegen &&
             !isApiBase64Payload &&
             !isBase64UrlOrDataUrlValidation &&
+            !isInMemoryMapKey &&
             (inLoop ||
               /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(
                 callText + " " + currentFn,

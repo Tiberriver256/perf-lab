@@ -5232,3 +5232,218 @@ export function downloadIcon(icon) {
     },
   );
 });
+
+test("Blind Wave 31 FPs (nuxt/nuxt, grafana/grafana, adobe/react-spectrum)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave31-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/nuxt-w31.ts": `
+import { readFile } from "node:fs/promises";
+
+// 1. base64-over-boundary on in-memory Map.set / Map.get key lookup
+export async function readSources(files: string[]) {
+  const map = new Map<string, string>();
+  await Promise.all(
+    files.map(async (file) => {
+      const content = await readFile(file);
+      map.set(content.toString("base64"), file);
+    }),
+  );
+  return map;
+}
+export function findDataUrl(decoded: string, map: Map<string, string>) {
+  const bytes = Buffer.from(decoded);
+  return map.get(bytes.toString("base64"));
+}
+
+// 2. nested-linear-scan on ternary of two small array literals
+export function resolveMethodRoutes(routes: { method: string }[], method = "GET") {
+  const scopes = method === "HEAD" ? ["", "GET", "HEAD"] : ["", method];
+  const layers: any[][] = scopes.map(() => []);
+  for (const route of routes) {
+    layers[scopes.indexOf(route.method)]?.push(route);
+  }
+  return layers.flat();
+}
+
+// 3. serial-fs-loop on ternary of 2-element ordered array literals
+export async function buildDocs(builder: any, ssr: any, client: any, spa: boolean) {
+  for (const env of spa ? [ssr, client] : [client, ssr]) {
+    if (env && !env.isBuilt) {
+      await builder.build(env);
+    }
+  }
+}
+
+// 4. math-minmax-spread-array on small fixed-size Float32Array(MAX_WAVES)
+const MAX_WAVES = 8;
+export function pickWaveSlot() {
+  const wavePhases = new Float32Array(MAX_WAVES).fill(-1);
+  return wavePhases.indexOf(Math.max(...wavePhases));
+}
+`,
+      "src/grafana-w31.tsx": `
+import React from "react";
+
+// 5. forward-scan-for-last-match on high-water mark with inner while + array mutation
+export function nullExpand(yVals: Array<number | null>, nullIdxs: number[], alignedLen: number) {
+  for (let i = 0, xi, lastNullIdx = -1; i < nullIdxs.length; i++) {
+    const nullIdx = nullIdxs[i]!;
+    if (nullIdx > lastNullIdx) {
+      xi = nullIdx - 1;
+      while (xi >= 0 && yVals[xi] == null) {
+        yVals[xi--] = null;
+      }
+      xi = nullIdx + 1;
+      while (xi < alignedLen && yVals[xi] == null) {
+        yVals[(lastNullIdx = xi++)] = null;
+      }
+    }
+  }
+}
+
+// 6. new-url-validation-without-can-parse inside URL.canParse polyfill
+if (typeof URL.canParse !== "function") {
+  URL.canParse = (url: string, base?: string) => {
+    try {
+      new URL(url, base);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+// 7. nested-linear-scan on string property context.filename.includes(path)
+export function shouldBeFixed(context: { filename: string; options: { forceFix?: string[] }[] }) {
+  const paths = context.options[0]?.forceFix || [];
+  return paths.some((p) => context.filename.includes(p));
+}
+
+// 8. nested-linear-scan inside deferred JSX onKeyDown callback inside .map()
+export function TableSidebar({ columns, onReorder }: { columns: { name: string }[]; onReorder: any }) {
+  return (
+    <div>
+      {columns.map((col) => (
+        <button
+          key={col.name}
+          onKeyDown={(ev) => {
+            if (ev.key !== "ArrowUp") return;
+            const idx = columns.findIndex((c) => c.name === col.name);
+            if (idx > 0) onReorder(col.name, columns[idx - 1]!.name);
+          }}
+        >
+          {col.name}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// 9. nested-linear-scan on var-declared fixed 9-element arrays + .slice(0).reverse()
+var orderedUnits = ["years", "quarters", "months", "weeks", "days", "hours", "minutes", "seconds", "milliseconds"];
+var reverseUnits = orderedUnits.slice(0).reverse();
+export function checkUnits(units: string[], ak: string) {
+  let count = 0;
+  for (let i = 0; i < orderedUnits.length; i++) {
+    if (units.includes(orderedUnits[i]!) || i > orderedUnits.indexOf(ak)) count++;
+  }
+  for (let i = 0; i < reverseUnits.length; i++) {
+    if (units.includes(reverseUnits[i]!) || i > reverseUnits.indexOf(ak)) count++;
+  }
+  return count;
+}
+`,
+      "src/generator/commands.ts": `
+import { execSync } from "node:child_process";
+export function runGenerateApis(cwd: string) {
+  execSync("echo generate", { cwd });
+}
+`,
+      "src/react-spectrum-w31.tsx": `
+import React from "react";
+import { Popover } from "./Popover";
+import { Tray } from "./Tray";
+
+// 10. nested-linear-scan on let-declared unmutated small literal arrays
+let sizingProperties = ["width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight"];
+export function checkProps(names: string[]) {
+  return names.filter((n) => sizingProperties.includes(n));
+}
+export function checkTimeSegments(types: string[], granularity: string, map: Record<string, number>) {
+  let timeSegments = ["hour", "minute", "second"];
+  if (timeSegments.includes(granularity)) {
+    timeSegments = timeSegments.slice(0, map[granularity]);
+  }
+  return types.filter((t) => timeSegments.includes(t));
+}
+
+// 11. static-import-gated-modal on responsive isMobile branch
+export function PickerOverlay({ isMobile, children }: { isMobile: boolean; children: React.ReactNode }) {
+  let overlay;
+  if (isMobile) {
+    overlay = <Tray>{children}</Tray>;
+  } else {
+    overlay = <Popover>{children}</Popover>;
+  }
+  return <>{overlay}{!isMobile && <Popover>{children}</Popover>}</>;
+}
+
+// 12. regexp-compile-replace-in-loop on 2-element literal outer array
+export function collectScaleTokens(tokens: Record<string, unknown>) {
+  const keys = new Set<string>();
+  for (const scale of ["transparent-white", "transparent-black"]) {
+    const re = new RegExp(\`^\${scale}-\\\\d+$\`);
+    for (const tokenName of Object.keys(tokens)) {
+      if (re.test(tokenName)) keys.add(tokenName);
+    }
+  }
+  return keys;
+}
+
+// 13. dev-only NODE_ENV !== 'production' guards + one-shot [...new Set(...)] dedup
+export function ModalLayout({ props, keywords, library }: { props: any; keywords: string[]; library: string }) {
+  if (process.env.NODE_ENV !== "production" && props.onOpenChange) {
+    const invalidSet = new Set(["isDismissable", "isOpen"]);
+    if (invalidSet.has("isOpen")) console.warn("invalid");
+  }
+  if (process.env.NODE_ENV !== "production") {
+    const labels = keywords.map((k) => k.trim());
+    const dupes = labels.filter((item, index) => labels.indexOf(item) !== index);
+    if (dupes.length) console.warn(dupes);
+  }
+  const deduped = [...new Set(keywords.concat([library]).filter(Boolean))];
+  return <div>{deduped.join(",")}</div>;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "boundary-clone",
+          "quadratic-scans",
+          "starvation",
+          "ui-mount-motion",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 31 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

@@ -54,7 +54,7 @@ const CALLBACK_SCAN_METHODS = new Set(["find", "findIndex", "some"]);
 const SORT_METHODS = new Set(["sort", "toSorted"]);
 const SORT_SCAN_METHODS = new Set(["indexOf", "findIndex", "find", "includes"]);
 
-const SMALL_ARRAY_LIMIT = 8;
+const SMALL_ARRAY_LIMIT = 12;
 
 function collectFiles(dir, ignoreDirs, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -300,10 +300,50 @@ function collectLocalConstTables(sf) {
         const list = node.parent;
         const isConst =
           ts.isVariableDeclarationList(list) && (list.flags & ts.NodeFlags.Const) !== 0;
+        const isSmallLitArray = (expr) => {
+          const u = unwrapExpr(expr);
+          return (
+            ts.isArrayLiteralExpression(u) &&
+            u.elements.length <= SMALL_ARRAY_LIMIT &&
+            !u.elements.some((e) => ts.isSpreadElement(e))
+          );
+        };
+        const isSmallTernaryArray = (expr) => {
+          const u = unwrapExpr(expr);
+          return (
+            ts.isConditionalExpression(u) &&
+            isSmallLitArray(u.whenTrue) &&
+            isSmallLitArray(u.whenFalse)
+          );
+        };
+        const isNeverGrownVar = (varName) => {
+          const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          return !new RegExp(`\\b${esc}\\.(?:push|unshift|splice|concat)\\s*\\(`).test(sf.text);
+        };
         if (
-          isConst &&
-          ts.isArrayLiteralExpression(init) &&
-          init.elements.length <= SMALL_ARRAY_LIMIT
+          (isSmallLitArray(init) || isSmallTernaryArray(init)) &&
+          (isConst || isNeverGrownVar(name))
+        ) {
+          smallConstArrays.add(name);
+        } else if (
+          ts.isCallExpression(init) &&
+          ts.isPropertyAccessExpression(init.expression) &&
+          /^(?:reverse|slice|filter|map)$/.test(init.expression.name.text) &&
+          (() => {
+            let root = unwrapExpr(init.expression.expression);
+            while (
+              ts.isCallExpression(root) &&
+              ts.isPropertyAccessExpression(root.expression) &&
+              /^(?:slice|reverse|filter|map)$/.test(root.expression.name.text)
+            ) {
+              root = unwrapExpr(root.expression.expression);
+            }
+            return (
+              (ts.isIdentifier(root) && smallConstArrays.has(root.text)) ||
+              (ts.isArrayLiteralExpression(root) && root.elements.length <= SMALL_ARRAY_LIMIT)
+            );
+          })() &&
+          (isConst || isNeverGrownVar(name))
         ) {
           smallConstArrays.add(name);
         } else if (
@@ -551,6 +591,15 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
   function walk(node, currentFn) {
     const fnName = getEnclosingFnName(node, currentFn);
 
+    // Isolate deferred function bodies (e.g. JSX `onKeyDown={(ev) => ...}` inside `.map(...)`)
+    // from outer loops; synchronous iteration callbacks are walked via `walk(cb.body, fnName)`.
+    if (ts.isFunctionLike(node) && loopStack.length > 0) {
+      const savedLoops = loopStack.splice(0, loopStack.length);
+      ts.forEachChild(node, (child) => walk(child, fnName));
+      loopStack.push(...savedLoops);
+      return;
+    }
+
     // Track loop-local variables & aliases inside active loops
     if (loopStack.length > 0 && ts.isVariableDeclaration(node)) {
       const top = loopStack[loopStack.length - 1];
@@ -647,6 +696,18 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
       if (node.initializer) walk(node.initializer, fnName);
       if (node.condition) walk(node.condition, fnName);
       if (node.incrementor) walk(node.incrementor, fnName);
+      // Skip `for (let i = 0; i < smallConstArr.length; i++)` over fixed-size constant arrays
+      let isSmallConstFor = false;
+      if (node.condition) {
+        const condMatch = node.condition.getText(sf).match(/<\s*([A-Za-z_$][\w$]*)\.length\b/);
+        if (condMatch && smallConstArrays.has(condMatch[1])) {
+          isSmallConstFor = true;
+        }
+      }
+      if (isSmallConstFor) {
+        walk(node.statement, fnName);
+        return;
+      }
       loopStack.push({ kind: "for", vars, locals: new Set(vars), variantVars, node });
       walk(node.statement, fnName);
       loopStack.pop();
@@ -785,7 +846,7 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             /^[A-Z][A-Z0-9_]+$/.test(recvText) || recvText.endsWith(".options");
           const isStringNamed =
             !CALLBACK_SCAN_METHODS.has(methodName) &&
-            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query|Bounds|Rect|BBox|Viewport)$/i.test(
+            (/(Lower|Upper|Trimmed|Text|Str|String|Joined|Html|Sql|Body|Content|Line|Path|Url|Prefix|Suffix|Source|Code|Raw|Combined|Normalized|Rendered|Output|Input|Title|Label|Message|Header|Query|Bounds|Rect|BBox|Viewport|Filename|FileName|Pathname|PathName)$/i.test(
               recvText,
             ) ||
               /^(trimmed|str|text|line|content|html|sql|body|raw|combined|base|haystack|input|output|name|filename|fileName|bundle|characters|chars|flags|validFlags|modifiers|addModifiers|removeModifiers|alphabet)$/i.test(
@@ -870,12 +931,29 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
             }
           }
 
+          // Skip dev-only `if (process.env.NODE_ENV !== 'production')` blocks stripped in production
+          let inDevGuard = false;
+          {
+            let devAnc = node.parent;
+            while (devAnc && !ts.isSourceFile(devAnc)) {
+              if (
+                ts.isIfStatement(devAnc) &&
+                /NODE_ENV\s*!==?\s*['"]production['"]/.test(devAnc.expression.getText(sf))
+              ) {
+                inDevGuard = true;
+                break;
+              }
+              devAnc = devAnc.parent;
+            }
+          }
+
           if (
             isOuterScoped &&
             !isSmallConst &&
             !isKnownString &&
             !isConstEnumLike &&
-            !isStringUnionOrAsyncThenParam
+            !isStringUnionOrAsyncThenParam &&
+            !inDevGuard
           ) {
             const allLoopVars = getAllLoopVars();
             const arg0 = node.arguments[0];

@@ -1475,13 +1475,36 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       node.arguments &&
       node.arguments.length >= 1
     ) {
-      push(
-        "unmemoized-map-index-in-render",
-        "medium",
-        node,
-        `\`new ${node.expression.text}(...)\` rebuilt on every React render outside \`useMemo\` — allocates a fresh index and breaks \`React.memo\` on child rows.`,
-        `Wrap \`new ${node.expression.text}(...)\` in \`useMemo(() => new ${node.expression.text}(...), [deps])\`.`,
-      );
+      // Skip one-shot array deduplication (`[...new Set(arr)]`, `Array.from(new Set(arr))`)
+      const isOneShotDedup =
+        node.expression.text === "Set" &&
+        node.parent &&
+        (ts.isSpreadElement(node.parent) ||
+          (ts.isCallExpression(node.parent) &&
+            ts.isPropertyAccessExpression(node.parent.expression) &&
+            node.parent.expression.name.text === "from"));
+      // Skip dev-only guards (`if (process.env.NODE_ENV !== 'production')`)
+      let inDevGuard18 = false;
+      let curDev18 = node.parent;
+      while (curDev18 && !ts.isFunctionLike(curDev18) && !ts.isSourceFile(curDev18)) {
+        if (
+          ts.isIfStatement(curDev18) &&
+          /NODE_ENV\s*!==?\s*['"]production['"]/.test(curDev18.expression.getText(sf))
+        ) {
+          inDevGuard18 = true;
+          break;
+        }
+        curDev18 = curDev18.parent;
+      }
+      if (!isOneShotDedup && !inDevGuard18) {
+        push(
+          "unmemoized-map-index-in-render",
+          "medium",
+          node,
+          `\`new ${node.expression.text}(...)\` rebuilt on every React render outside \`useMemo\` — allocates a fresh index and breaks \`React.memo\` on child rows.`,
+          `Wrap \`new ${node.expression.text}(...)\` in \`useMemo(() => new ${node.expression.text}(...), [deps])\`.`,
+        );
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -1570,7 +1593,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             bodyText,
           );
           const buildsForwardAccumulator =
-            /\b\w+\s*\+=|\.\s*(?:push|print|write|emit|append|add|set)\s*\(/.test(bodyText);
+            /\b\w+\s*\+=|\.\s*(?:push|print|write|emit|append|add|set)\s*\(/.test(bodyText) ||
+            /\bwhile\s*\(/.test(bodyText) ||
+            /\b[A-Za-z_$][\w$]*\s*\[[^\]]+\]\s*=/.test(bodyText);
           if (
             !isDeclaredInLoop &&
             !new RegExp(`\\b${varName}\\b`).test(rhs) &&
@@ -1828,7 +1853,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       const iterText = node.expression.getText(sf);
       const bodyText = node.statement.getText(sf);
       const isSmallLiteralIter =
-        ts.isArrayLiteralExpression(node.expression) && node.expression.elements.length <= 4;
+        (ts.isArrayLiteralExpression(node.expression) && node.expression.elements.length <= 4) ||
+        (ts.isConditionalExpression(node.expression) &&
+          ts.isArrayLiteralExpression(node.expression.whenTrue) &&
+          node.expression.whenTrue.elements.length <= 4 &&
+          ts.isArrayLiteralExpression(node.expression.whenFalse) &&
+          node.expression.whenFalse.elements.length <= 4);
       const isBuildEnvironmentsLoop =
         /\.environments\b/.test(iterText) && /\bbuilder\.build\s*\(/.test(bodyText);
       const hasSerialReadOrBuild =
@@ -13863,13 +13893,21 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
     const scanUrlTryCatch = (node, fnHasCanParse) => {
       if (!node) return;
       let hasCanParse = fnHasCanParse;
-      if (
+      if (ts.isIfStatement(node) && node.expression.getText(sf).includes("URL.canParse")) {
+        hasCanParse = true;
+      } else if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        node.left.getText(sf).includes("URL.canParse")
+      ) {
+        hasCanParse = true;
+      } else if (
         ts.isFunctionDeclaration(node) ||
         ts.isFunctionExpression(node) ||
         ts.isArrowFunction(node) ||
         ts.isMethodDeclaration(node)
       ) {
-        hasCanParse = node.getText(sf).includes("URL.canParse");
+        hasCanParse = hasCanParse || node.getText(sf).includes("URL.canParse");
       }
 
       if (!hasCanParse && ts.isTryStatement(node) && node.catchClause) {
@@ -18656,6 +18694,30 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 continue;
               }
             }
+            // Skip fixed-size TypedArrays initialized with a small numeric literal or small const (`const MAX_WAVES = 8; new Float32Array(MAX_WAVES)`)
+            if (ts.isIdentifier(inner)) {
+              const escId = inner.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const taMatch = sourceText.match(
+                new RegExp(
+                  `\\b(?:const|let|var)\\s+${escId}\\s*=\\s*new\\s+(?:Int|Uint|Float|BigInt|BigUint)(?:8|16|32|64)(?:Clamped)?Array\\s*\\(\\s*([^)\\s,]+)\\s*\\)`,
+                ),
+              );
+              if (taMatch) {
+                const lenExpr = taMatch[1];
+                const numLit = Number(lenExpr);
+                if (Number.isFinite(numLit) && numLit > 0 && numLit <= 64) {
+                  continue;
+                }
+                if (/^[A-Za-z_$][\w$]*$/.test(lenExpr)) {
+                  const constMatch = sourceText.match(
+                    new RegExp(`\\bconst\\s+${lenExpr}\\s*=\\s*(\\d+)\\b`),
+                  );
+                  if (constMatch && Number(constMatch[1]) <= 64) {
+                    continue;
+                  }
+                }
+              }
+            }
             // Skip small fixed-tuple returns from same-file math/solver helpers (`const sol = solveQuadratic(...); const xs = sol.filter(...); Math.min(...xs)`)
             if (ts.isIdentifier(inner)) {
               const idName = inner.text;
@@ -19699,13 +19761,23 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // -------------------------------------------------------------------------
   if (sourceText.includes("new RegExp(")) {
     const scanRegexpInLoop = (node, inLoop) => {
-      const nextInLoop =
-        inLoop ||
-        ts.isForStatement(node) ||
-        ts.isForOfStatement(node) ||
-        ts.isForInStatement(node) ||
-        ts.isWhileStatement(node) ||
-        ts.isDoStatement(node);
+      const isSmallForOf =
+        ts.isForOfStatement(node) &&
+        (() => {
+          let expr = node.expression;
+          while (ts.isAsExpression(expr) || ts.isParenthesizedExpression(expr)) {
+            expr = expr.expression;
+          }
+          return ts.isArrayLiteralExpression(expr) && expr.elements.length <= 4;
+        })();
+      const nextInLoop = ts.isFunctionLike(node)
+        ? false
+        : inLoop ||
+          ts.isForStatement(node) ||
+          (ts.isForOfStatement(node) && !isSmallForOf) ||
+          ts.isForInStatement(node) ||
+          ts.isWhileStatement(node) ||
+          ts.isDoStatement(node);
       if (
         inLoop &&
         ts.isNewExpression(node) &&
@@ -25912,32 +25984,34 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // `isWellFormed()` fast-path check in the enclosing function.
   // -------------------------------------------------------------------------
   if (/\\uD800/i.test(sourceText) && /\\uDFFF/i.test(sourceText)) {
-    const scanSurrogateRegex = (node) => {
-      if (
-        (ts.isFunctionDeclaration(node) ||
-          ts.isMethodDeclaration(node) ||
-          ts.isArrowFunction(node)) &&
-        node.body
-      ) {
+    const scanSurrogateRegex = (node, hasGuardInScope) => {
+      let nextHasGuard = hasGuardInScope;
+      if (ts.isFunctionLike(node) && node.body) {
         const bodyText = node.body.getText(sf);
-        const replaceMatch = bodyText.match(
-          /\.replace\s*\(\s*(\/[^/\n]*\\uD800[^/\n]*\\uDFFF[^/\n]*\/[gimsuy]*)/i,
-        );
+        if (
+          bodyText.includes("isWellFormed(") ||
+          bodyText.includes("toWellFormed") ||
+          /\bif\s*\(\s*![A-Z_a-z$][\w$]*\.test\s*\([^)]+\)\s*\)\s*return\b/.test(bodyText)
+        ) {
+          nextHasGuard = true;
+        }
+      }
+      if (
+        !nextHasGuard &&
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "replace" &&
+        node.arguments.length >= 1 &&
+        ts.isRegularExpressionLiteral(node.arguments[0])
+      ) {
+        const rxText = node.arguments[0].getText(sf);
+        const hasSurrogateRange = /\\uD800/i.test(rxText) && /\\uDFFF/i.test(rxText);
         // Skip regexes matching valid well-formed surrogate pairs (`/[\uD800-\uDBFF][\uDC00-\uDFFF]/g`)
         // which intentionally transform valid astral characters (where `isWellFormed()` would skip valid input).
-        const isWellFormedPairRegex =
-          replaceMatch !== null &&
-          /^\/\[\\uD800-\\uDBFF\]\[\\uDC00-\\uDFFF\]\/[gimsuy]*$/i.test(replaceMatch[1]);
-        // Skip regexes guarded by an early-return surrogate pre-check (`if (!SURROGATE.test(str)) return str;`)
-        const hasSurrogateFastGuard =
-          /\bif\s*\(\s*![A-Z_a-z$][\w$]*\.test\s*\([^)]+\)\s*\)\s*return\b/.test(bodyText);
-        if (
-          replaceMatch &&
-          !isWellFormedPairRegex &&
-          !hasSurrogateFastGuard &&
-          !bodyText.includes("isWellFormed(") &&
-          !bodyText.includes("toWellFormed")
-        ) {
+        const isWellFormedPairRegex = /^\/\[\\uD800-\\uDBFF\]\[\\uDC00-\\uDFFF\]\/[gimsuy]*$/i.test(
+          rxText,
+        );
+        if (hasSurrogateRange && !isWellFormedPairRegex) {
           push(
             "surrogate-regex-without-is-well-formed",
             "high",
@@ -25947,9 +26021,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           );
         }
       }
-      ts.forEachChild(node, scanSurrogateRegex);
+      ts.forEachChild(node, (c) => scanSurrogateRegex(c, nextHasGuard));
     };
-    scanSurrogateRegex(sf);
+    scanSurrogateRegex(sf, false);
   }
 
   // -------------------------------------------------------------------------

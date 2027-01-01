@@ -169,7 +169,10 @@ function isGatedByOpenState(node, detailsNode, sf) {
   return false;
 }
 
-function isBooleanGatedJsx(jsxNode) {
+const RESPONSIVE_GATE_RE =
+  /\b(?:isMobile|isDesktop|isTablet|isTouch|isSmallScreen|isCompact|isSSR)\b/i;
+
+function isBooleanGatedJsx(jsxNode, sf) {
   let cur = jsxNode;
   while (cur && cur.parent) {
     const parent = cur.parent;
@@ -179,12 +182,20 @@ function isBooleanGatedJsx(jsxNode) {
       parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken &&
       parent.right === cur
     ) {
+      if (RESPONSIVE_GATE_RE.test(parent.left.getText(sf))) {
+        cur = parent;
+        continue;
+      }
       return true;
     }
     if (
       ts.isConditionalExpression(parent) &&
       (parent.whenTrue === cur || parent.whenFalse === cur)
     ) {
+      if (RESPONSIVE_GATE_RE.test(parent.condition.getText(sf))) {
+        cur = parent;
+        continue;
+      }
       // Skip happy-path error fallbacks (`error ? <ErrorView /> : <MainEditor />`)
       if (
         parent.whenFalse === cur &&
@@ -214,6 +225,10 @@ function isBooleanGatedJsx(jsxNode) {
       ts.isIfStatement(parent) &&
       (parent.thenStatement === cur || parent.elseStatement === cur)
     ) {
+      if (RESPONSIVE_GATE_RE.test(parent.expression.getText(sf))) {
+        cur = parent;
+        continue;
+      }
       // Skip equality-discriminant type switches (`if (typeName === 'array') return <ZodArrayEditor />`),
       // which select between union branches rather than gating a modal behind a boolean open flag.
       if (
@@ -542,7 +557,7 @@ function scanCodeFile(file, relFile, text, findings) {
         const entry = modalImports.get(node.tagName.text);
         if (entry) {
           const jsxNode = ts.isJsxOpeningElement(node) ? node.parent : node;
-          if (isBooleanGatedJsx(jsxNode)) {
+          if (isBooleanGatedJsx(jsxNode, sf)) {
             entry.gatedUsages.push({ line: getLine(sf, node), fn: getEnclosingFnName(node, sf) });
           } else {
             entry.ungatedUsages.push({ line: getLine(sf, node) });
