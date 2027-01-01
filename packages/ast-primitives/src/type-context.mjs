@@ -140,6 +140,14 @@ interface Map<K, V> {
   values(): Iterable<V>;
   entries(): Iterable<[K, V]>;
 }
+interface ReadonlyMap<K, V> {
+  readonly size: number;
+  get(key: K): V | undefined;
+  has(key: K): boolean;
+  keys(): Iterable<K>;
+  values(): Iterable<V>;
+  entries(): Iterable<[K, V]>;
+}
 interface MapConstructor { new<K = any, V = any>(entries?: readonly (readonly [K, V])[] | null): Map<K, V>; }
 declare var Map: MapConstructor;
 interface Set<T> {
@@ -393,6 +401,23 @@ export function isIndexedDbType(sf, node) {
     if (parts.length === 0 || parts.some(isUnknownOrAny)) return null;
     const IDB_NAMES = new Set(["IDBObjectStore", "IDBTransaction", "IDBDatabase"]);
     return parts.some((t) => IDB_NAMES.has(t.symbol?.getName?.() ?? ""));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True if TypeScript proves `node` is an in-memory collection or URLSearchParams
+ * (`Map`, `ReadonlyMap`, `WeakMap`, `URLSearchParams`) rather than a database/SQLite handle.
+ */
+export function isInMemoryMapOrSearchParamsType(sf, node) {
+  const checker = getFileTypeChecker(sf);
+  if (!checker || !node) return null;
+  try {
+    const parts = unwrapNullableUnion(checker.getTypeAtLocation(node));
+    if (parts.length === 0 || parts.some(isUnknownOrAny)) return null;
+    const IN_MEM_NAMES = new Set(["Map", "ReadonlyMap", "WeakMap", "URLSearchParams"]);
+    return parts.every((t) => IN_MEM_NAMES.has(t.symbol?.getName?.() ?? ""));
   } catch {
     return null;
   }

@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import {
+  isInMemoryMapOrSearchParamsType,
+  isInsideOneShotLatch,
+} from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -423,15 +427,19 @@ function detectSink(sf, node) {
 
     if (DB_TERMINAL_METHODS.has(prop)) {
       const recvText = expr.expression.getText(sf);
-      const isUrlSearchParams = recvText === "query" && sf.text.includes("URLSearchParams");
-      // Skip in-memory Map/WeakMap/reactive Store properties (e.g. `db.metadata.get(uid)`, `warnedRules.set(k, v).get(k)`)
+      const isUrlSearchParams =
+        (recvText === "query" && sf.text.includes("URLSearchParams")) ||
+        ts.isNewExpression(expr.expression);
+      // Skip in-memory Map/ReadonlyMap/WeakMap/URLSearchParams via TypeChecker + AST
+      const isTypedInMemoryMap = isInMemoryMapOrSearchParamsType(sf, expr.expression) === true;
       const rootMatch = recvText.match(/^([A-Za-z_$][\w$]*)\b/);
       const isWeakOrMapVar =
         Boolean(rootMatch) &&
         new RegExp(`\\b${rootMatch[1]}\\s*=\\s*new\\s+(?:Weak)?Map\\b`).test(sf.text);
       const isInMemoryMapProp =
+        isTypedInMemoryMap ||
         isWeakOrMapVar ||
-        /\.(?:metadata|cache|map|registry|store|models|schemas|types|lookup|byId|byKey)$/i.test(
+        /\.(?:metadata|cache|map|registry|store|models|schemas|types|lookup|byId|byKey|entrypoints)$/i.test(
           recvText,
         ) ||
         /\bstore\.query\b/i.test(recvText);
@@ -514,6 +522,7 @@ function detectSink(sf, node) {
     }
 
     if (FS_SINKS.has(prop)) {
+      if (isInsideOneShotLatch(node)) return null;
       const recvText = expr.expression.getText(sf);
       const looksLikeFs =
         /^(fs|fsp|fsPromises|promises|nodeFs|fs\.promises)$/.test(recvText) ||
@@ -558,6 +567,7 @@ function detectSink(sf, node) {
       return { category: "CPU", sinkName: name, snippet: node.getText(sf).slice(0, 100) };
     }
     if (FS_SINKS.has(name)) {
+      if (isInsideOneShotLatch(node)) return null;
       // Bare-identifier `access(...)` / `stat(...)` / `open(...)` is only `IO_FS` if this file actually imports `fs`
       if (
         !/(?:from|require\s*\()\s*["'](?:node:)?fs(?:\/promises|-extra)?["']/.test(sf.getText())

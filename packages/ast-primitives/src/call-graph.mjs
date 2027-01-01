@@ -215,6 +215,53 @@ export function getFileCallGraph(sf) {
     return false;
   };
 
+  /**
+   * True if calling `calleeName` (up to 2 hops in the same file) invokes any method/function
+   * named `targetMethod` (e.g. `.cancel(...)` or `cancelReader(...)`).
+   */
+  const doesCalleeInvokeMethod = (calleeName, targetMethod, depth = 0, visited = new Set()) => {
+    if (depth > 2 || visited.has(calleeName)) return false;
+    visited.add(calleeName);
+    if (calleeName === targetMethod) return true;
+    const summaries = functions.get(calleeName);
+    if (!summaries) return false;
+    for (const s of summaries) {
+      if (s.directCallees.has(targetMethod)) return true;
+      for (const next of s.directCallees) {
+        if (doesCalleeInvokeMethod(next, targetMethod, depth + 1, visited)) return true;
+      }
+    }
+    return false;
+  };
+
+  /**
+   * True if any call inside `node` invokes a function/method that (within 2 hops in `sf`)
+   * calls `targetMethod` (e.g. `fail(error)` -> `reader.cancel(error)`).
+   */
+  const doesSubtreeInvokeMethod = (node, targetMethod) => {
+    if (!node) return false;
+    let found = false;
+    const walk = (n) => {
+      if (found || !n) return;
+      if (n !== node && ts.isFunctionLike(n)) return;
+      if (ts.isCallExpression(n)) {
+        const callee = unwrapExpr(n.expression);
+        const name = ts.isIdentifier(callee)
+          ? callee.text
+          : ts.isPropertyAccessExpression(callee)
+            ? callee.name.text
+            : null;
+        if (name && doesCalleeInvokeMethod(name, targetMethod)) {
+          found = true;
+          return;
+        }
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(node);
+    return found;
+  };
+
   const graph = {
     functions,
     fileHasDebounceTimer,
@@ -222,6 +269,8 @@ export function getFileCallGraph(sf) {
     canCalleeMutateVar,
     doesLoopCallMutateVar,
     doesDisposeMethodDeleteField,
+    doesCalleeInvokeMethod,
+    doesSubtreeInvokeMethod,
   };
   CALL_GRAPH_CACHE.set(sf, graph);
   return graph;

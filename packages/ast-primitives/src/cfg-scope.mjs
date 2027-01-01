@@ -442,6 +442,146 @@ export function isOnlyInLoopHeaderIterable(node) {
 }
 
 /**
+ * Pure AST check: true if `node` is inside a one-shot lazy-initialization latch:
+ * `if (!this.flag) { ...; this.flag = ...; }` or `if (!flag) { ...; flag = ...; }`.
+ */
+export function isInsideOneShotLatch(node) {
+  let cur = node?.parent;
+  while (cur && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
+    if (
+      ts.isIfStatement(cur) &&
+      ts.isPrefixUnaryExpression(cur.expression) &&
+      cur.expression.operator === ts.SyntaxKind.ExclamationToken
+    ) {
+      const target = unwrapExpr(cur.expression.operand);
+      const targetKey = ts.isIdentifier(target)
+        ? target.text
+        : ts.isPropertyAccessExpression(target) &&
+            target.expression.kind === ts.SyntaxKind.ThisKeyword
+          ? `this.${target.name.text}`
+          : null;
+      if (targetKey && cur.thenStatement) {
+        let setsTarget = false;
+        const walkThen = (n) => {
+          if (setsTarget || !n || ts.isFunctionLike(n)) return;
+          if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+            const lhs = unwrapExpr(n.left);
+            const lhsKey = ts.isIdentifier(lhs)
+              ? lhs.text
+              : ts.isPropertyAccessExpression(lhs) &&
+                  lhs.expression.kind === ts.SyntaxKind.ThisKeyword
+                ? `this.${lhs.name.text}`
+                : null;
+            if (lhsKey === targetKey) {
+              setsTarget = true;
+              return;
+            }
+          }
+          ts.forEachChild(n, walkThen);
+        };
+        walkThen(cur.thenStatement);
+        if (setsTarget) return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+/**
+ * Pure AST check: true if `identName` is narrowed to `null`, `undefined`, or a primitive
+ * by an enclosing `if (identName === null)` / `if (typeof identName === "string" | "number" | "boolean")`.
+ */
+export function isNullOrPrimitiveNarrowed(node, identName) {
+  if (!identName) return false;
+  let cur = node?.parent;
+  while (cur && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
+    if (ts.isIfStatement(cur) && ts.isBinaryExpression(cur.expression)) {
+      const op = cur.expression.operatorToken.kind;
+      if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
+        const l = unwrapExpr(cur.expression.left);
+        const r = unwrapExpr(cur.expression.right);
+        const isNullishLit = (e) =>
+          e &&
+          (e.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(e) && e.text === "undefined"));
+        if (
+          (ts.isIdentifier(l) && l.text === identName && isNullishLit(r)) ||
+          (ts.isIdentifier(r) && r.text === identName && isNullishLit(l))
+        ) {
+          return true;
+        }
+        const isTypeofPrim = (a, b) =>
+          ts.isTypeOfExpression(a) &&
+          ts.isIdentifier(unwrapExpr(a.expression)) &&
+          unwrapExpr(a.expression).text === identName &&
+          ts.isStringLiteral(b) &&
+          (b.text === "string" ||
+            b.text === "number" ||
+            b.text === "boolean" ||
+            b.text === "undefined");
+        if (isTypeofPrim(l, r) || isTypeofPrim(r, l)) return true;
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+/**
+ * Pure AST check: true if `sf` imports a non-React JSX framework (`solid-js`, `vue`, `@vue/*`)
+ * and does NOT import `react`.
+ */
+export function isNonReactJsxFile(sf) {
+  let hasReact = false;
+  let hasNonReactFramework = false;
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const mod = stmt.moduleSpecifier.text;
+      if (mod === "react" || mod.startsWith("react/")) hasReact = true;
+      if (
+        mod === "solid-js" ||
+        mod.startsWith("solid-js/") ||
+        mod === "vue" ||
+        mod.startsWith("@vue/")
+      ) {
+        hasNonReactFramework = true;
+      }
+    }
+  }
+  return hasNonReactFramework && !hasReact;
+}
+
+/**
+ * Pure AST check: true if `callNode` has an object-literal argument containing
+ * `<propName>: <expectedString>` (case-insensitive string match), e.g. `fetch(url, { method: "HEAD" })`.
+ */
+export function hasObjectArgStringProp(callNode, propName, expectedValue) {
+  if (!callNode || !ts.isCallExpression(callNode)) return false;
+  const target = expectedValue.toLowerCase();
+  for (const arg of callNode.arguments) {
+    const u = unwrapExpr(arg);
+    if (!u || !ts.isObjectLiteralExpression(u)) continue;
+    for (const p of u.properties) {
+      if (
+        ts.isPropertyAssignment(p) &&
+        ((ts.isIdentifier(p.name) && p.name.text === propName) ||
+          (ts.isStringLiteral(p.name) && p.name.text === propName))
+      ) {
+        const val = unwrapExpr(p.initializer);
+        if (
+          val &&
+          (ts.isStringLiteral(val) || ts.isNoSubstitutionTemplateLiteral(val)) &&
+          val.text.toLowerCase() === target
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * Pure AST check: true if `callNode` is the TypeScript CJS dynamic-import escape hatch
  * `eval(\`import(...)\`)` or `eval("import(...)")`.
  */

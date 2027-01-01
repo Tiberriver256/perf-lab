@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isOnlyInLoopHeaderIterable } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -136,6 +137,7 @@ export function analyzeLoopbackDetours(options) {
           RPC_CALL_RE.test(exprText) &&
           !isSyncMapGet &&
           !isClientQueryOrNonBatchFallback &&
+          !isOnlyInLoopHeaderIterable(node) &&
           !/\/health/.test(callText)
         ) {
           findings.push({

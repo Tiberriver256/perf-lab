@@ -8,6 +8,7 @@ import {
   createsStyleTag,
   getFileCallGraph,
   hasAstUnsubscribeOrDispose,
+  hasObjectArgStringProp,
   hasUncaughtAwaitSameFn,
   inspectFileImportsAndClasses,
   isBomStripStatement,
@@ -17,6 +18,7 @@ import {
   isIndexedDbAccessExpr,
   isIndexedDbType,
   isLocalEmptyObjectLiteral,
+  isNonReactJsxFile,
   isOnlyInLoopHeaderIterable,
   isPlainValueOrFallbackExpr,
   isReadBeforeWriteInLoop,
@@ -1440,6 +1442,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ctx.inReactComponent &&
       !ctx.inUseMemo &&
       !ctx.inCallback &&
+      !isNonReactJsxFile(sf) &&
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
       node.expression.name.text === "sort"
@@ -8647,7 +8650,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // -------------------------------------------------------------------------
   if (
     /\b(?:memo|forwardRef|withErrorBoundary|withTheme2?|withRouter)\s*\(/.test(sourceText) &&
-    (relPath.endsWith(".tsx") || relPath.endsWith(".jsx"))
+    (relPath.endsWith(".tsx") || relPath.endsWith(".jsx")) &&
+    !isNonReactJsxFile(sf)
   ) {
     const HOC_FACTORIES = new Set([
       "memo",
@@ -12012,9 +12016,26 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (!hasValueReturn) return;
       }
 
-      // Track if `options` or `options.prop` is reassigned to a local clone before mutation.
+      // Track if `options` or `options.prop` is reassigned to a local clone before mutation,
+      // or if `options` is an explicit caller-owned accumulator bag (mutating a Set via `opts.*.add(...)`).
       const reassignedParams = new Set();
       const reassignedProps = new Set();
+      const accumulatorParams = new Set();
+      const scanAccumulatorSets = (n) => {
+        if (n !== fn && ts.isFunctionLike(n)) return;
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "add" &&
+          ts.isPropertyAccessExpression(n.expression.expression) &&
+          ts.isIdentifier(n.expression.expression.expression) &&
+          optParams.has(n.expression.expression.expression.text)
+        ) {
+          accumulatorParams.add(n.expression.expression.expression.text);
+        }
+        ts.forEachChild(n, scanAccumulatorSets);
+      };
+      scanAccumulatorSets(fn.body);
       const checkNode = (n) => {
         if (n !== fn && ts.isFunctionLike(n)) return;
         if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
@@ -12039,6 +12060,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           const propName = n.expression.expression.name.text;
           if (
             optParams.has(rootName) &&
+            !accumulatorParams.has(rootName) &&
             !reassignedParams.has(rootName) &&
             !reassignedProps.has(`${rootName}.${propName}`)
           ) {
@@ -20176,6 +20198,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       return ts.isIdentifier(cur) ? cur.text : null;
     };
     const scanUnshiftInLoop = (node, loopStack) => {
+      if (ts.isFunctionLike(node)) {
+        ts.forEachChild(node, (c) => scanUnshiftInLoop(c, []));
+        return;
+      }
       const isLoop =
         ts.isForStatement(node) ||
         ts.isForOfStatement(node) ||
@@ -21879,7 +21905,19 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             }
             fnCur221 = fnCur221.parent;
           }
+          const cg221 = getFileCallGraph(sf);
+          const hasTransitiveCancel =
+            Boolean(
+              node.catchClause &&
+              (cg221?.doesSubtreeInvokeMethod(node.catchClause, "cancel") ||
+                cg221?.doesSubtreeInvokeMethod(node.catchClause, "cancelReader")),
+            ) ||
+            Boolean(
+              cg221?.doesSubtreeInvokeMethod(node.tryBlock, "cancel") ||
+              cg221?.doesSubtreeInvokeMethod(node.tryBlock, "cancelReader"),
+            );
           const hasCancel =
+            hasTransitiveCancel ||
             new RegExp(`\\b${esc}\\s*\\.\\s*cancel\\s*\\(`).test(finallyText) ||
             new RegExp(`\\b${esc}\\s*\\.\\s*cancel\\s*\\(`).test(catchText) ||
             new RegExp(`\\b${esc}\\s*\\.\\s*cancel\\s*\\(`).test(tryText) ||
@@ -26169,6 +26207,47 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               new RegExp(`\\b${valName}\\s*<=`).test(bodyText) &&
               !/\bbreak\b/.test(bodyText)
             ) {
+              // Skip throttled periodic sweeps (`if (nowMs >= nextSweepMs) { for (...) ... nextSweepMs = ... }`)
+              let inThrottledSweep = false;
+              let sweepAnc = node.parent;
+              while (sweepAnc && !ts.isFunctionLike(sweepAnc) && !ts.isSourceFile(sweepAnc)) {
+                if (
+                  ts.isIfStatement(sweepAnc) &&
+                  ts.isBinaryExpression(sweepAnc.expression) &&
+                  (sweepAnc.expression.operatorToken.kind ===
+                    ts.SyntaxKind.GreaterThanEqualsToken ||
+                    sweepAnc.expression.operatorToken.kind === ts.SyntaxKind.GreaterThanToken)
+                ) {
+                  const rhs = sweepAnc.expression.right;
+                  if (ts.isIdentifier(rhs)) {
+                    const rhsName = rhs.text;
+                    let updatesThreshold = false;
+                    const checkUpdate = (c) => {
+                      if (updatesThreshold || !c || ts.isFunctionLike(c)) return;
+                      if (
+                        ts.isBinaryExpression(c) &&
+                        c.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                        ts.isIdentifier(c.left) &&
+                        c.left.text === rhsName
+                      ) {
+                        updatesThreshold = true;
+                        return;
+                      }
+                      ts.forEachChild(c, checkUpdate);
+                    };
+                    checkUpdate(sweepAnc.thenStatement);
+                    if (updatesThreshold) {
+                      inThrottledSweep = true;
+                      break;
+                    }
+                  }
+                }
+                sweepAnc = sweepAnc.parent;
+              }
+              if (inThrottledSweep) {
+                ts.forEachChild(node, scanTtlMapSweep);
+                return;
+              }
               push(
                 "ttl-map-full-sweep-missing-break",
                 "high",
@@ -27749,7 +27828,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             (/\.[jt]sx$/i.test(relPath) && /^["'`]\/api\//.test(firstArgText)) ||
             /\/client\//i.test(relPath) ||
             /^["'`]\/__open-in-editor/.test(firstArgText);
-          if (!isBrowserClientRelativeFetch) {
+          // Skip HTTP `HEAD` requests (RFC 9110: HEAD responses carry no body stream to drain/cancel)
+          const isHeadRequest = hasObjectArgStringProp(expr, "method", "HEAD");
+          if (!isBrowserClientRelativeFetch && !isHeadRequest) {
             push(
               "unconsumed-fetch-response-body",
               "high",

@@ -9858,3 +9858,194 @@ export function showActionMenu(doc: Document, actions: Array<{ title: string }>,
     },
   );
 });
+
+test("Blind Wave 53 FPs: workers-sdk, playwright, tanstack-router, better-auth AST primitive fixes", async () => {
+  await withTempRepo(
+    {
+      "src/kv-table.tsx": `
+import React from "react";
+
+function formatValue(value: string | null, maxLength = 100): string {
+  if (value === "") return "(empty)";
+  if (value === null) return JSON.stringify(value);
+  if (value.length > maxLength) return value.slice(0, maxLength) + "...";
+  return value;
+}
+
+export function KVTable({ rows }: { rows: Array<{ id: string; value: string | null }> }) {
+  return (
+    <div>
+      {rows.map((r) => (
+        <span key={r.id}>{formatValue(r.value)}</span>
+      ))}
+    </div>
+  );
+}
+`,
+      "src/git-client.ts": `
+export class GitClient {
+  async git(args: string[]) {
+    return args.join(" ");
+  }
+  async configure(generation: string) {
+    await this.git(["config", "http.receivepack", "true"]);
+    await this.git(["config", "local-artifacts.generation", generation]);
+  }
+}
+`,
+      "src/head-fetch.ts": `
+export async function probePermission(traceURL: string) {
+  await fetch(traceURL, { method: "HEAD", headers: { "x-skip": "1" } });
+}
+`,
+      "src/solid-link.tsx": `
+import * as Solid from "solid-js";
+
+export function SolidLink({ children, routes }: { children: () => any; routes: Array<{ rank: number }> }) {
+  const memo = Solid.createMemo(children);
+  const sorted = [...routes].sort((a, b) => a.rank - b.rank);
+  return <div>{memo()}{sorted.length}</div>;
+}
+`,
+      "src/tanstack-w53.ts": `
+import { mkdirSync } from "node:fs";
+
+export function normalizeChunks(clientBundle: Record<string, string>, query: string) {
+  const chunksByFileName = new Map<string, string>();
+  for (const fileName in clientBundle) {
+    const id = new URLSearchParams(query).get("hydrate");
+    const existing = chunksByFileName.get(fileName);
+    if (id && !existing) chunksByFileName.set(fileName, id);
+  }
+  return chunksByFileName;
+}
+
+export async function consumeStream(reader: ReadableStreamDefaultReader<string>) {
+  const fail = (err: unknown) => {
+    void reader.cancel(err).catch(() => {});
+  };
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) return;
+      JSON.parse(next.value);
+    }
+  } catch (err) {
+    fail(err);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export function createEarlyHintsEvent(opts: {
+  hints: ReadonlyArray<string>;
+  sentLinks: Set<string>;
+  sentHints: Array<string>;
+}) {
+  const nextHints: string[] = [];
+  for (const hint of opts.hints) {
+    if (opts.sentLinks.has(hint)) continue;
+    opts.sentLinks.add(hint);
+    opts.sentHints.push(hint);
+    nextHints.push(hint);
+  }
+  return nextHints;
+}
+
+export class Generator {
+  private sessionId = "";
+  private getTempFileName(filePath: string) {
+    if (!this.sessionId) {
+      mkdirSync("/tmp/gen", { recursive: true });
+      this.sessionId = "abc";
+    }
+    return this.sessionId + filePath;
+  }
+  run(files: string[]) {
+    return files.map((f) => this.getTempFileName(f));
+  }
+}
+`,
+      "src/better-auth-w53.ts": `
+export function buildScopes(items: Array<{ scopes?: string[] }>, isOidc: boolean) {
+  const out = [];
+  for (const c of items) {
+    out.push({
+      scopes: (() => {
+        const merged = [...(c.scopes ?? [])];
+        if (isOidc && !merged.includes("openid")) merged.unshift("openid");
+        return merged;
+      })(),
+    });
+  }
+  return out;
+}
+
+export async function listSubs(client: { subscriptions: { list: (o: any) => AsyncIterable<any> } }) {
+  const ids: string[] = [];
+  for await (const sub of client.subscriptions.list({ limit: 100 })) {
+    ids.push(sub.id);
+  }
+  return ids;
+}
+
+export function createDpopStore() {
+  const reservations = new Map<string, number>();
+  let nextSweepMs = 0;
+  return {
+    reserve(key: string, expiresAtMs: number, nowMs: number) {
+      if (nowMs >= nextSweepMs) {
+        for (const [storedKey, exp] of reservations) {
+          if (exp <= nowMs) reservations.delete(storedKey);
+        }
+        nextSweepMs = nowMs + 60000;
+      }
+      reservations.set(key, expiresAtMs);
+      return true;
+    },
+  };
+}
+
+export function createDrizzleAdapter(db: { transaction: (cb: (tx: any) => any) => any }, enableTx: boolean) {
+  const makeCustom = (tx: any) => ({
+    transaction: enableTx
+      ? (cb: (a: any) => any) => db.transaction((inner: any) => cb(makeCustom(inner)))
+      : false,
+    tx,
+  });
+  return {
+    run(cb: (a: any) => any) {
+      return db.transaction((tx: any) => cb(makeCustom(tx)));
+    },
+  };
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "react-render",
+          "waterfalls",
+          "loopback-detours",
+          "lock-scope",
+          "ast-paths",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 53 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

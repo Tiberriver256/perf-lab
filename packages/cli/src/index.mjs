@@ -1933,6 +1933,11 @@ export async function runFullPerfLabScan(options) {
         (r.predictedCpuMs ?? 0) < 1e9 &&
         (r.globalAlpha ?? 0) >= 1.65 &&
         (r.globalAlpha ?? 0) <= 6 &&
+        !(
+          (r.calN ?? 0) <= 6 &&
+          !r.topHotspot &&
+          (!Array.isArray(r.hotspots) || r.hotspots.length === 0)
+        ) &&
         !isProxyOverheadDominated(r) &&
         !isStubbedDependencyNoise(r) &&
         !isBoundedCurveMath(r) &&

@@ -542,6 +542,24 @@ export function analyzeAsyncWaterfalls(options) {
               /\.\s*forUpdate\s*\(/.test(t) ||
               /\.\s*transacting\s*\(|\(\s*(?:trx|tx)\b|\b(?:trx|tx)\.\w+\s*\(/.test(t) ||
               /\bgit\.(?:fetch|raw|checkout|reset|clean|pull|push|merge|rebase)\s*\(/.test(t) ||
+              info.awaits.some((a) => {
+                const call = unwrapExpr(a.expression);
+                if (!ts.isCallExpression(call)) return false;
+                const callee = call.expression;
+                const isGitCall =
+                  (ts.isIdentifier(callee) && callee.text === "git") ||
+                  (ts.isPropertyAccessExpression(callee) && callee.name.text === "git");
+                if (!isGitCall || call.arguments.length === 0) return false;
+                const arg0 = unwrapExpr(call.arguments[0]);
+                if (!ts.isArrayLiteralExpression(arg0) || arg0.elements.length === 0) return false;
+                const firstEl = unwrapExpr(arg0.elements[0]);
+                return (
+                  ts.isStringLiteral(firstEl) &&
+                  /^(?:config|add|commit|checkout|reset|rm|mv|branch|tag|merge|rebase|pull|push|fetch|clean|remote|init|clone)$/.test(
+                    firstEl.text,
+                  )
+                );
+              }) ||
               /\b(?:serviceRegistry|container|injector)\s*\.\s*get\s*\(/.test(t) ||
               /\b(?:transaction|dbTransaction|SAVEPOINT|ROLLBACK|COMMIT)\b/i.test(t) ||
               (/\bdriver\b/.test(t) && /control-adapter/i.test(relFile)) ||

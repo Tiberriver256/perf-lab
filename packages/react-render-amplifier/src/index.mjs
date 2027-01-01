@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isNullOrPrimitiveNarrowed, isStringType } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -161,8 +162,35 @@ export function analyzeRenderAmplifiers(options) {
           heavyHelpers.set(node.name.text, "storage.getItem");
         } else if (/new\s+RegExp\s*\(/.test(bodyText)) {
           heavyHelpers.set(node.name.text, "new RegExp");
-        } else if (/JSON\.stringify\s*\([^[]/.test(bodyText)) {
-          heavyHelpers.set(node.name.text, "JSON.stringify");
+        } else {
+          // Pure AST check for non-primitive `JSON.stringify(arg)` inside the helper
+          let hasHeavyStringify = false;
+          const scanStringify = (c) => {
+            if (hasHeavyStringify || !c || (c !== node.body && ts.isFunctionLike(c))) return;
+            if (
+              ts.isCallExpression(c) &&
+              ts.isPropertyAccessExpression(c.expression) &&
+              ts.isIdentifier(c.expression.expression) &&
+              c.expression.expression.text === "JSON" &&
+              c.expression.name.text === "stringify" &&
+              c.arguments.length >= 1
+            ) {
+              const arg0 = c.arguments[0];
+              const isArrayLit = ts.isArrayLiteralExpression(arg0);
+              const isNarrowedPrim =
+                ts.isIdentifier(arg0) && isNullOrPrimitiveNarrowed(c, arg0.text);
+              const isStr = isStringType(sf, arg0) === true;
+              if (!isArrayLit && !isNarrowedPrim && !isStr) {
+                hasHeavyStringify = true;
+                return;
+              }
+            }
+            ts.forEachChild(c, scanStringify);
+          };
+          scanStringify(node.body);
+          if (hasHeavyStringify) {
+            heavyHelpers.set(node.name.text, "JSON.stringify");
+          }
         }
       }
       ts.forEachChild(node, (c) => {
