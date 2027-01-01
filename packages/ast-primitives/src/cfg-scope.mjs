@@ -780,8 +780,8 @@ export function isNullOrPrimitiveNarrowed(node, identName) {
 }
 
 /**
- * Pure AST check: true if `sf` imports a non-React JSX framework (`solid-js`, `vue`, `@vue/*`)
- * and does NOT import `react`.
+ * Pure AST check: true if `sf` imports a non-React JSX/reactive framework
+ * (`solid-js`, `vue`, `@vue/*`, `svelte`, `svelte/*`) and does NOT import `react`.
  */
 export function isNonReactJsxFile(sf) {
   let hasReact = false;
@@ -794,13 +794,206 @@ export function isNonReactJsxFile(sf) {
         mod === "solid-js" ||
         mod.startsWith("solid-js/") ||
         mod === "vue" ||
-        mod.startsWith("@vue/")
+        mod.startsWith("@vue/") ||
+        mod === "svelte" ||
+        mod.startsWith("svelte/")
       ) {
         hasNonReactFramework = true;
       }
     }
   }
   return hasNonReactFramework && !hasReact;
+}
+
+/**
+ * Pure AST check: true if `spliceCall` (`queue.splice(0, head + 1)`) is an amortized
+ * O(N) half-compaction inside an `if (... && head * 2 > queue.length) { ...; head = -1; }`.
+ */
+export function isAmortizedQueueCompactionSplice(spliceCall) {
+  if (!spliceCall || !ts.isCallExpression(spliceCall) || spliceCall.arguments.length !== 2) {
+    return false;
+  }
+  const arg0 = unwrapExpr(spliceCall.arguments[0]);
+  if (!arg0 || !ts.isNumericLiteral(arg0) || Number(arg0.text) !== 0) return false;
+  let cur = spliceCall.parent;
+  while (cur && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
+    if (ts.isIfStatement(cur) && cur.thenStatement) {
+      let hasHalfComparison = false;
+      const headVars = new Set();
+      const scanCond = (n) => {
+        if (!n) return;
+        if (
+          ts.isBinaryExpression(n) &&
+          (n.operatorToken.kind === ts.SyntaxKind.GreaterThanToken ||
+            n.operatorToken.kind === ts.SyntaxKind.GreaterThanEqualsToken)
+        ) {
+          const l = unwrapExpr(n.left);
+          const r = unwrapExpr(n.right);
+          // `head * 2 > queue.length`
+          if (
+            l &&
+            ts.isBinaryExpression(l) &&
+            l.operatorToken.kind === ts.SyntaxKind.AsteriskToken &&
+            r &&
+            ts.isPropertyAccessExpression(r) &&
+            r.name.text === "length"
+          ) {
+            hasHalfComparison = true;
+            if (ts.isIdentifier(unwrapExpr(l.left))) headVars.add(unwrapExpr(l.left).text);
+            if (ts.isIdentifier(unwrapExpr(l.right))) headVars.add(unwrapExpr(l.right).text);
+          }
+          // `head > queue.length / 2` or `head > queue.length >> 1`
+          if (
+            l &&
+            ts.isIdentifier(l) &&
+            r &&
+            ts.isBinaryExpression(r) &&
+            (r.operatorToken.kind === ts.SyntaxKind.SlashToken ||
+              r.operatorToken.kind === ts.SyntaxKind.GreaterThanGreaterThanToken)
+          ) {
+            hasHalfComparison = true;
+            headVars.add(l.text);
+          }
+        }
+        ts.forEachChild(n, scanCond);
+      };
+      scanCond(cur.expression);
+      if (hasHalfComparison && headVars.size > 0) {
+        let resetsHead = false;
+        const scanThen = (n) => {
+          if (resetsHead || !n || ts.isFunctionLike(n)) return;
+          if (
+            ts.isBinaryExpression(n) &&
+            n.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+            ts.isIdentifier(n.left) &&
+            headVars.has(n.left.text)
+          ) {
+            const rv = estimateStaticNumberRange(n.right);
+            if (rv && rv.min >= -1 && rv.max <= 0) {
+              resetsHead = true;
+              return;
+            }
+          }
+          ts.forEachChild(n, scanThen);
+        };
+        scanThen(cur.thenStatement);
+        if (resetsHead) return true;
+      }
+    }
+    if (isLoopNode(cur)) break;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+/**
+ * Pure AST check: true if an `.indexOf(...)` / `.lastIndexOf(...)` call's result is used
+ * as the shift amount in a 32-bit bitmask shift (`1 << bit`), mathematically bounding the
+ * scanned array to <= 31 elements.
+ */
+export function isBitmaskShiftIndexUse(callNode) {
+  if (!callNode) return false;
+  // Direct `1 << arr.indexOf(x)`
+  if (
+    callNode.parent &&
+    ts.isBinaryExpression(callNode.parent) &&
+    callNode.parent.operatorToken.kind === ts.SyntaxKind.LessThanLessThanToken &&
+    callNode.parent.right === callNode
+  ) {
+    return true;
+  }
+  // Assigned to a local `const bit = arr.lastIndexOf(x)` and shifted in the same block
+  let varName = null;
+  if (
+    callNode.parent &&
+    ts.isVariableDeclaration(callNode.parent) &&
+    ts.isIdentifier(callNode.parent.name)
+  ) {
+    varName = callNode.parent.name.text;
+  }
+  if (!varName) return false;
+  let block = callNode.parent;
+  while (block && !ts.isBlock(block) && !ts.isFunctionLike(block) && !ts.isSourceFile(block)) {
+    block = block.parent;
+  }
+  if (!block) return false;
+  let usedInShift = false;
+  const walk = (n) => {
+    if (usedInShift || !n || ts.isFunctionLike(n)) return;
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.LessThanLessThanToken &&
+      ts.isIdentifier(unwrapExpr(n.right)) &&
+      unwrapExpr(n.right).text === varName
+    ) {
+      usedInShift = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(block);
+  return usedInShift;
+}
+
+/**
+ * Pure AST check: true if a top-level `ImportDeclaration`'s imported binding is invoked
+ * unconditionally at module top-level (outside any `if`/`switch`/function) AND the module
+ * has no `--help` / `--version` flag check or subcommand `switch` router.
+ */
+export function isImportedBindingUsedUnconditionallyAtTopLevel(sf, importDecl) {
+  if (!sf || !importDecl || !importDecl.importClause) return false;
+  const importedNames = new Set();
+  if (importDecl.importClause.name) importedNames.add(importDecl.importClause.name.text);
+  const nb = importDecl.importClause.namedBindings;
+  if (nb && ts.isNamedImports(nb)) {
+    for (const el of nb.elements) importedNames.add(el.name.text);
+  } else if (nb && ts.isNamespaceImport(nb)) {
+    importedNames.add(nb.name.text);
+  }
+  if (importedNames.size === 0) return false;
+
+  // If the file checks `--help` or `--version`, deferring heavy imports helps those fast paths
+  let hasFastFlagOrRouter = false;
+  const scanFlags = (n) => {
+    if (hasFastFlagOrRouter || !n) return;
+    if (
+      ts.isStringLiteral(n) &&
+      (n.text === "--help" || n.text === "-h" || n.text === "--version" || n.text === "-v")
+    ) {
+      hasFastFlagOrRouter = true;
+      return;
+    }
+    ts.forEachChild(n, scanFlags);
+  };
+  scanFlags(sf);
+  if (hasFastFlagOrRouter) return false;
+
+  let usedAtTopLevel = false;
+  const scanTopLevelStmt = (n) => {
+    if (usedAtTopLevel || !n) return;
+    if (
+      ts.isFunctionLike(n) ||
+      ts.isIfStatement(n) ||
+      ts.isSwitchStatement(n) ||
+      ts.isConditionalExpression(n)
+    ) {
+      return;
+    }
+    if (ts.isIdentifier(n) && importedNames.has(n.text)) {
+      const p = n.parent;
+      if (!(p && ts.isPropertyAccessExpression(p) && p.name === n)) {
+        usedAtTopLevel = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, scanTopLevelStmt);
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt)) continue;
+    scanTopLevelStmt(stmt);
+    if (usedAtTopLevel) return true;
+  }
+  return false;
 }
 
 /**

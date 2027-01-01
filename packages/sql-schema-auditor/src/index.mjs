@@ -570,7 +570,21 @@ function isSqlWriteCallExpr(expr, sf) {
     ) {
       return false;
     }
-    return true;
+    // Positive SQL evidence: either first arg is a SQL string/template literal, or receiver is a DB/SQL handle
+    const arg0 = expr.arguments[0];
+    const arg0IsSqlString =
+      arg0 &&
+      (ts.isStringLiteral(arg0) ||
+        ts.isNoSubstitutionTemplateLiteral(arg0) ||
+        ts.isTemplateExpression(arg0)) &&
+      /\b(?:SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|PRAGMA|BEGIN|COMMIT|ROLLBACK|REPLACE|VACUUM|ATTACH)\b/i.test(
+        arg0.getText(sf),
+      );
+    const recvLooksLikeDb =
+      /(?:^|\.)(?:db|database|sql|sqlite|sqlite3|d1|pg|pool|conn|connection|tx|trx|client|store|storage|stmt|statement|DB|D1)$/i.test(
+        recvText,
+      );
+    return Boolean(arg0IsSqlString || recvLooksLikeDb);
   }
   if (method === "run") {
     // Check chain for `.prepare(...)` (e.g. `db.prepare(...).run()` or `db.prepare(...).bind(...).run()`)

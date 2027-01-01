@@ -12,11 +12,14 @@ import {
   hasObjectArgStringProp,
   hasUncaughtAwaitSameFn,
   inspectFileImportsAndClasses,
+  isAmortizedQueueCompactionSplice,
   isBomStripStatement,
   isBoundedStringProducer,
   isBufferOrTypedArrayType,
+  isFixedTupleType,
   isForOfElementBoundedSmallArray,
   isFullBufferPartitionMapFn,
+  isImportedBindingUsedUnconditionallyAtTopLevel,
   isIndexedDbAccessExpr,
   isIndexedDbType,
   isInsideOneShotLatch,
@@ -1943,11 +1946,36 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         const isOneShotLatch22 =
           latchMatch22 !== null &&
           new RegExp(`\\b${latchMatch22[1]}\\s*(?:\\+=|=(?!=))`).test(bodyText);
+        // Skip loops where every matching `<buf>.slice(...)` call post-dominates a loop exit (`break` / `return` / `throw`)
+        let allSlicesExitLoop = false;
+        if (oneArgSlice.test(bodyText) || prefixSlice.test(bodyText)) {
+          const matchingSlices = [];
+          const findSlices = (n) => {
+            if (!n || ts.isFunctionLike(n)) return;
+            if (
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === "slice" &&
+              n.expression.expression.getText(sf) === bufExpr
+            ) {
+              matchingSlices.push(n);
+            }
+            ts.forEachChild(n, findSlices);
+          };
+          findSlices(node.statement);
+          if (
+            matchingSlices.length > 0 &&
+            matchingSlices.every((s) => postDominatesLoopExit(s, node))
+          ) {
+            allSlicesExitLoop = true;
+          }
+        }
         if (
           looksLikeTextBuf &&
           isIncrementalStep &&
           (oneArgSlice.test(bodyText) || prefixSlice.test(bodyText)) &&
           !isOnlyExitFlush.test(bodyText) &&
+          !allSlicesExitLoop &&
           !isStoredArrayPrefix &&
           !isOneShotLatch22
         ) {
@@ -4517,6 +4545,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           !isSmallCappedEviction &&
           !isLocalTailBookmarkSplice &&
           !isFreshReassignTruncate &&
+          !isAmortizedQueueCompactionSplice(n) &&
           !hasExitInSameBlock(n)
         ) {
           push(
@@ -5204,183 +5233,202 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       sourceText,
     )
   ) {
-    const LIVE_COLLECTION_METHODS = new Set([
-      "getElementsByTagName",
-      "getElementsByClassName",
-      "getElementsByName",
-    ]);
-    const ALL_DOM_COLLECTION_METHODS = new Set([...LIVE_COLLECTION_METHODS, "querySelectorAll"]);
-
-    const domCollectionVars = new Map(); // varName -> loopDepth where declared
-    const domCollectionDeclNodes = new Map(); // varName -> declNode
-    const isLoopStmt = (n) =>
-      ts.isForStatement(n) ||
-      ts.isForOfStatement(n) ||
-      ts.isForInStatement(n) ||
-      ts.isWhileStatement(n) ||
-      ts.isDoStatement(n);
-
-    const lookupOuterDomVarDepth = (node, name) => {
-      let cur = node;
-      while (cur) {
-        if (ts.isFunctionLike(cur) || cur === sf) {
-          const k = `${cur.pos}:${name}`;
-          if (domCollectionVars.has(k)) return domCollectionVars.get(k);
-        }
-        cur = cur.parent;
-      }
-      return undefined;
-    };
-
-    const collectDomVars = (n, depth) => {
-      if (!n) return;
+    // Skip files defining custom plain-JS mock/XML `getElementsByTagName` methods (not browser live HTMLCollection)
+    let definesCustomDomCollectionMethod = false;
+    const scanCustomDomMethod = (n) => {
+      if (definesCustomDomCollectionMethod || !n) return;
       if (
-        ts.isVariableDeclaration(n) &&
+        (ts.isPropertyAssignment(n) || ts.isMethodDeclaration(n)) &&
         ts.isIdentifier(n.name) &&
-        n.initializer &&
-        ts.isCallExpression(n.initializer) &&
-        ts.isPropertyAccessExpression(n.initializer.expression) &&
-        LIVE_COLLECTION_METHODS.has(n.initializer.expression.name.text)
+        (n.name.text === "getElementsByTagName" ||
+          n.name.text === "getElementsByClassName" ||
+          n.name.text === "getElementsByName")
       ) {
-        const ownerFn = (() => {
-          let cur = n?.parent;
-          while (cur) {
-            if (ts.isFunctionLike(cur)) return cur;
-            cur = cur.parent;
-          }
-          return sf;
-        })();
-        const key = `${ownerFn.pos}:${n.name.text}`;
-        domCollectionVars.set(key, depth);
-        domCollectionDeclNodes.set(key, n);
-      }
-      if (isLoopStmt(n)) {
-        ts.forEachChild(n, (c) => collectDomVars(c, depth + 1));
+        definesCustomDomCollectionMethod = true;
         return;
       }
-      if (
-        ts.isCallExpression(n) &&
-        ts.isPropertyAccessExpression(n.expression) &&
-        LOOP_HOFS.has(n.expression.name.text) &&
-        n.arguments.length >= 1 &&
-        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
-      ) {
-        collectDomVars(n.expression.expression, depth);
-        collectDomVars(n.arguments[0].body, depth + 1);
-        return;
-      }
-      ts.forEachChild(n, (c) => collectDomVars(c, depth));
+      ts.forEachChild(n, scanCustomDomMethod);
     };
-    collectDomVars(sf, 0);
+    scanCustomDomMethod(sf);
+    if (!definesCustomDomCollectionMethod) {
+      const LIVE_COLLECTION_METHODS = new Set([
+        "getElementsByTagName",
+        "getElementsByClassName",
+        "getElementsByName",
+      ]);
+      const ALL_DOM_COLLECTION_METHODS = new Set([...LIVE_COLLECTION_METHODS, "querySelectorAll"]);
 
-    const referencesOuterDomVarLength = (node, currentDepth) => {
-      if (!node) return null;
-      let hit = null;
-      const walk = (c) => {
-        if (!c || hit) return;
+      const domCollectionVars = new Map(); // varName -> loopDepth where declared
+      const domCollectionDeclNodes = new Map(); // varName -> declNode
+      const isLoopStmt = (n) =>
+        ts.isForStatement(n) ||
+        ts.isForOfStatement(n) ||
+        ts.isForInStatement(n) ||
+        ts.isWhileStatement(n) ||
+        ts.isDoStatement(n);
+
+      const lookupOuterDomVarDepth = (node, name) => {
+        let cur = node;
+        while (cur) {
+          if (ts.isFunctionLike(cur) || cur === sf) {
+            const k = `${cur.pos}:${name}`;
+            if (domCollectionVars.has(k)) return domCollectionVars.get(k);
+          }
+          cur = cur.parent;
+        }
+        return undefined;
+      };
+
+      const collectDomVars = (n, depth) => {
+        if (!n) return;
         if (
-          ts.isPropertyAccessExpression(c) &&
-          c.name.text === "length" &&
-          ts.isIdentifier(c.expression) &&
-          (() => {
-            const d = lookupOuterDomVarDepth(c, c.expression.text);
-            return d !== undefined && d < currentDepth;
-          })()
+          ts.isVariableDeclaration(n) &&
+          ts.isIdentifier(n.name) &&
+          n.initializer &&
+          ts.isCallExpression(n.initializer) &&
+          ts.isPropertyAccessExpression(n.initializer.expression) &&
+          LIVE_COLLECTION_METHODS.has(n.initializer.expression.name.text)
         ) {
-          hit = c.expression.text;
+          const ownerFn = (() => {
+            let cur = n?.parent;
+            while (cur) {
+              if (ts.isFunctionLike(cur)) return cur;
+              cur = cur.parent;
+            }
+            return sf;
+          })();
+          const key = `${ownerFn.pos}:${n.name.text}`;
+          domCollectionVars.set(key, depth);
+          domCollectionDeclNodes.set(key, n);
+        }
+        if (isLoopStmt(n)) {
+          ts.forEachChild(n, (c) => collectDomVars(c, depth + 1));
           return;
         }
-        ts.forEachChild(c, walk);
-      };
-      walk(node);
-      return hit;
-    };
-
-    const scanDomCollections = (n, loopDepth) => {
-      if (!n) return;
-
-      if (loopDepth >= 1) {
         if (
           ts.isCallExpression(n) &&
           ts.isPropertyAccessExpression(n.expression) &&
-          LIVE_COLLECTION_METHODS.has(n.expression.name.text)
+          LOOP_HOFS.has(n.expression.name.text) &&
+          n.arguments.length >= 1 &&
+          (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
         ) {
-          push(
-            "live-html-collection-scan-in-loop",
-            "high",
-            n,
-            `\`${n.expression.name.text}(...)\` inside a loop repeatedly queries a live HTMLCollection on every iteration.`,
-            "Query the DOM once outside the loop and index the needed attribute (e.g. `href`, `id`) into a `Set` or `Map`.",
-          );
-        } else if (
-          ts.isForOfStatement(n) &&
-          ts.isIdentifier(n.expression) &&
-          (() => {
-            const d = lookupOuterDomVarDepth(n, n.expression.text);
-            return d !== undefined && d < loopDepth;
-          })()
-        ) {
-          push(
-            "live-html-collection-scan-in-loop",
-            "high",
-            n,
-            `Iterating DOM collection \`${n.expression.text}\` inside an enclosing loop causes O(N*M) DOM traversals.`,
-            "Index the DOM collection once into a `Set` or `Map` before the outer loop.",
-          );
+          collectDomVars(n.expression.expression, depth);
+          collectDomVars(n.arguments[0].body, depth + 1);
           return;
-        } else if (ts.isForStatement(n)) {
-          const domVar =
-            referencesOuterDomVarLength(n.initializer, loopDepth) ??
-            referencesOuterDomVarLength(n.condition, loopDepth);
-          if (domVar) {
+        }
+        ts.forEachChild(n, (c) => collectDomVars(c, depth));
+      };
+      collectDomVars(sf, 0);
+
+      const referencesOuterDomVarLength = (node, currentDepth) => {
+        if (!node) return null;
+        let hit = null;
+        const walk = (c) => {
+          if (!c || hit) return;
+          if (
+            ts.isPropertyAccessExpression(c) &&
+            c.name.text === "length" &&
+            ts.isIdentifier(c.expression) &&
+            (() => {
+              const d = lookupOuterDomVarDepth(c, c.expression.text);
+              return d !== undefined && d < currentDepth;
+            })()
+          ) {
+            hit = c.expression.text;
+            return;
+          }
+          ts.forEachChild(c, walk);
+        };
+        walk(node);
+        return hit;
+      };
+
+      const scanDomCollections = (n, loopDepth) => {
+        if (!n) return;
+
+        if (loopDepth >= 1) {
+          if (
+            ts.isCallExpression(n) &&
+            ts.isPropertyAccessExpression(n.expression) &&
+            LIVE_COLLECTION_METHODS.has(n.expression.name.text)
+          ) {
             push(
               "live-html-collection-scan-in-loop",
               "high",
               n,
-              `Scanning DOM collection \`${domVar}\` inside an enclosing loop causes O(N*M) DOM traversals (and re-walks live HTMLCollections after mutations).`,
+              `\`${n.expression.name.text}(...)\` inside a loop repeatedly queries a live HTMLCollection on every iteration.`,
+              "Query the DOM once outside the loop and index the needed attribute (e.g. `href`, `id`) into a `Set` or `Map`.",
+            );
+          } else if (
+            ts.isForOfStatement(n) &&
+            ts.isIdentifier(n.expression) &&
+            (() => {
+              const d = lookupOuterDomVarDepth(n, n.expression.text);
+              return d !== undefined && d < loopDepth;
+            })()
+          ) {
+            push(
+              "live-html-collection-scan-in-loop",
+              "high",
+              n,
+              `Iterating DOM collection \`${n.expression.text}\` inside an enclosing loop causes O(N*M) DOM traversals.`,
               "Index the DOM collection once into a `Set` or `Map` before the outer loop.",
             );
             return;
+          } else if (ts.isForStatement(n)) {
+            const domVar =
+              referencesOuterDomVarLength(n.initializer, loopDepth) ??
+              referencesOuterDomVarLength(n.condition, loopDepth);
+            if (domVar) {
+              push(
+                "live-html-collection-scan-in-loop",
+                "high",
+                n,
+                `Scanning DOM collection \`${domVar}\` inside an enclosing loop causes O(N*M) DOM traversals (and re-walks live HTMLCollections after mutations).`,
+                "Index the DOM collection once into a `Set` or `Map` before the outer loop.",
+              );
+              return;
+            }
           }
         }
-      }
 
-      if (isLoopStmt(n)) {
-        // For `for..of`, the iterable expression executes ONCE before the loop, not per iteration.
-        if (ts.isForOfStatement(n)) {
-          scanDomCollections(n.expression, loopDepth);
-          scanDomCollections(n.statement, loopDepth + 1);
+        if (isLoopStmt(n)) {
+          // For `for..of`, the iterable expression executes ONCE before the loop, not per iteration.
+          if (ts.isForOfStatement(n)) {
+            scanDomCollections(n.expression, loopDepth);
+            scanDomCollections(n.statement, loopDepth + 1);
+            return;
+          }
+          ts.forEachChild(n, (c) => scanDomCollections(c, loopDepth + 1));
           return;
         }
-        ts.forEachChild(n, (c) => scanDomCollections(c, loopDepth + 1));
-        return;
-      }
 
-      if (
-        ts.isCallExpression(n) &&
-        ts.isPropertyAccessExpression(n.expression) &&
-        LOOP_HOFS.has(n.expression.name.text) &&
-        n.arguments.length >= 1 &&
-        (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
-      ) {
-        scanDomCollections(n.expression.expression, loopDepth);
-        scanDomCollections(n.arguments[0].body, loopDepth + 1);
-        return;
-      }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          LOOP_HOFS.has(n.expression.name.text) &&
+          n.arguments.length >= 1 &&
+          (ts.isArrowFunction(n.arguments[0]) || ts.isFunctionExpression(n.arguments[0]))
+        ) {
+          scanDomCollections(n.expression.expression, loopDepth);
+          scanDomCollections(n.arguments[0].body, loopDepth + 1);
+          return;
+        }
 
-      if (
-        ts.isFunctionDeclaration(n) ||
-        ts.isFunctionExpression(n) ||
-        ts.isArrowFunction(n) ||
-        ts.isMethodDeclaration(n)
-      ) {
-        ts.forEachChild(n, (c) => scanDomCollections(c, 0));
-        return;
-      }
+        if (
+          ts.isFunctionDeclaration(n) ||
+          ts.isFunctionExpression(n) ||
+          ts.isArrowFunction(n) ||
+          ts.isMethodDeclaration(n)
+        ) {
+          ts.forEachChild(n, (c) => scanDomCollections(c, 0));
+          return;
+        }
 
-      ts.forEachChild(n, (c) => scanDomCollections(c, loopDepth));
-    };
-    scanDomCollections(sf, 0);
+        ts.forEachChild(n, (c) => scanDomCollections(c, loopDepth));
+      };
+      scanDomCollections(sf, 0);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -19382,6 +19430,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ) {
         const mod = stmt.moduleSpecifier.text;
         if (HEAVY_CLI_SDK_RE.test(mod)) {
+          if (isImportedBindingUsedUnconditionallyAtTopLevel(sf, stmt)) continue;
           push(
             "cli-eager-heavy-sdk-import",
             "high",
@@ -19769,6 +19818,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                 continue;
               }
             }
+            if (isFixedTupleType(sf, inner, filePath)) continue;
             push(
               "math-minmax-spread-array",
               "medium",
@@ -23997,7 +24047,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // properties passed directly to a Context Provider, re-rendering all consumers
   // on every parent render.
   // -------------------------------------------------------------------------
-  if (sourceText.includes("Provider") && sourceText.includes("value={{")) {
+  if (
+    sourceText.includes("Provider") &&
+    sourceText.includes("value={{") &&
+    !isNonReactJsxFile(sf)
+  ) {
     const scanUnmemoizedProvider = (node) => {
       if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
         const tagText = node.tagName.getText(sf);

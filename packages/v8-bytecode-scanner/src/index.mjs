@@ -668,21 +668,23 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
           }
         }
         if (isQueueMicrotask) continue;
-        // Skip dynamic method/API table builders (`proto[method] = fn`), escaping per-item method
-        // wrappers (`plugin.props.decorations = (state) => ...`), Tapable/MCP/router/event registrations
-        // (`hooks.x.for(type).tap(...)`, `server.registerResource(..., (uri) => ...)`), and
-        // non-Promise constructor callback registrations (`new Cron(schedule.cron, async () => ...)`).
+        // Skip dynamic method/API table builders (`proto[method] = fn` or `atoms[key] = createAtom(() => ..., opts)`),
+        // escaping per-item method wrappers (`plugin.props.decorations = (state) => ...`),
+        // Tapable/MCP/router/event registrations (`hooks.x.for(type).tap(...)`, `server.registerResource(..., (uri) => ...)`),
+        // and non-Promise constructor callback registrations (`new Cron(schedule.cron, async () => ...)`).
         let isKeyedMethodInstall = false;
-        for (let k = idx + 1; k <= Math.min(instructions.length - 1, idx + 4); k++) {
-          if (
-            /^(?:SetKeyedProperty|DefineKeyedOwnProperty|SetNamedProperty|DefineNamedOwnProperty)$/.test(
-              instructions[k].mnemonic,
-            )
-          ) {
+        for (let k = idx + 1; k <= Math.min(loop.jumpIdx, idx + 14); k++) {
+          const mn = instructions[k].mnemonic;
+          if (mn === "Return" || mn === "Throw" || mn === "JumpLoop") break;
+          if (k <= idx + 4 && /^(?:SetNamedProperty|DefineNamedOwnProperty)$/.test(mn)) {
             isKeyedMethodInstall = true;
             break;
           }
-          if (instructions[k].mnemonic === "Construct") {
+          if (/^(?:SetKeyedProperty|DefineKeyedOwnProperty)$/.test(mn)) {
+            isKeyedMethodInstall = true;
+            break;
+          }
+          if (k <= idx + 4 && mn === "Construct") {
             let isPromiseCtor = false;
             for (let p = Math.max(startIdx, idx - 12); p < idx; p++) {
               if (
@@ -807,11 +809,17 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
       loopInsts.some(
         ({ inst }) => inst.mnemonic === "JumpIfFalse" || inst.mnemonic === "JumpIfFalseConstant",
       );
+    const isKeyedRegistryBuilderLoop =
+      closureIndices.length > 0 &&
+      loopInsts.some(({ inst }) =>
+        /^(?:SetKeyedProperty|DefineKeyedOwnProperty)$/.test(inst.mnemonic),
+      );
     if (
       !hasSuspendGenerator &&
       !isGuardedOutputPushLoop &&
       !isForInSingleKeyGuard &&
       !isSubscriberRegistrationLoop &&
+      !isKeyedRegistryBuilderLoop &&
       !isDuplicateClosuresOnly &&
       loop.size < 250 &&
       loopingHeavyAllocs.length >= 3

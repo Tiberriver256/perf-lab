@@ -10621,3 +10621,153 @@ export function subscribeTracedChannels(diagnostics, channels) {
     },
   );
 });
+
+test("Blind Wave 61 FPs (date-fns, TanStack/table, xstate, recharts): unconditional CLI import, const call-graph spread, Solid/Svelte/Vue non-React JSX, bitmask 1<<bit indexOf, keyed atom factory bytecode, non-SQL effect.exec, amortized queue splice, mock getElementsByTagName, break loop-slice, imported TupleType Math.min/max", async () => {
+  await withTempRepo(
+    {
+      "src/bin.ts": `#!/usr/bin/env node
+import firebaseAdmin from "firebase-admin";
+firebaseAdmin.initializeApp();
+export async function run() {
+  return firebaseAdmin;
+}
+`,
+      "src/w61-datefns.ts": `
+function extractItems(msg: string): string[] {
+  if (msg.startsWith("fix:")) return [msg];
+  return [];
+}
+export function buildLog(commits: Array<{ body: string }>) {
+  const items: string[] = [];
+  for (const commit of commits) {
+    const commitItems = extractItems(commit.body.trim());
+    items.push(...commitItems);
+  }
+  return items;
+}
+`,
+      "src/w61-solid.tsx": `
+import { createContext } from "solid-js";
+const Ctx = createContext<any>(null);
+export function TableProvider(props: { a: number; b: number }) {
+  return <Ctx.Provider value={{ a: props.a, b: props.b }} />;
+}
+`,
+      "src/w61-svelte.ts": `
+import { readable } from "svelte/store";
+declare function useSelector<T>(a: any, sel: (s: T) => T): any;
+export function useActor(actorRef: any) {
+  const snapshot = useSelector(actorRef, (s: any) => s);
+  return { snapshot, readable };
+}
+`,
+      "src/w61-table-bitmask.ts": `
+export function getFilterFlagsMask(ids: string[], filterIds: string[]): number {
+  let mask = 0;
+  for (let i = 0; i < filterIds.length; i++) {
+    const bit = ids.lastIndexOf(filterIds[i]!);
+    if (bit >= 0) mask |= 1 << bit;
+  }
+  return mask;
+}
+`,
+      "src/w61-table-atoms.mjs": `
+export function constructTable(table, stateKeys, reactivity) {
+  for (let i = 0; i < stateKeys.length; i++) {
+    const key = stateKeys[i];
+    table.baseAtoms[key] = reactivity.createWritableAtom(table.initialState[key], {
+      debugName: "table/baseAtoms/" + key,
+    });
+    table.atoms[key] = reactivity.createReadonlyAtom(
+      () => {
+        const options = table.options;
+        return options.atoms?.[key] ?? table.baseAtoms[key];
+      },
+      { debugName: "table/atoms/" + key },
+    );
+  }
+}
+`,
+      "src/w61-xstate.ts": `
+export async function executeEffects(effects: Array<{ exec: (r: any) => Promise<void> }>, runtime: any) {
+  for (const effect of effects) {
+    await effect.exec(runtime);
+  }
+}
+
+export function bfsCompact(queue: Array<{ nextState: number }>) {
+  const seen: number[] = [];
+  for (let head = 0; head < queue.length; head++) {
+    const item = queue[head]!;
+    seen.push(item.nextState);
+    if (head > 4096 && head * 2 > queue.length) {
+      queue.splice(0, head + 1);
+      head = -1;
+    }
+  }
+  return seen;
+}
+
+export function createScxmlDomElement(element: { name: string; children?: any[] }): any {
+  const children = (element.children ?? []).map(createScxmlDomElement);
+  return {
+    tagName: element.name,
+    getElementsByTagName: (name: string): any[] => [
+      ...(element.name === name ? [createScxmlDomElement(element)] : []),
+      ...children.flatMap((child: any) => child.getElementsByTagName(name)),
+    ],
+  };
+}
+`,
+      "src/w61-recharts-types.ts": `
+export type AxisRange = readonly [number, number];
+export type NumberDomain = readonly [min: number, max: number];
+`,
+      "src/w61-recharts.ts": `
+import type { AxisRange, NumberDomain } from "./w61-recharts-types";
+
+export function trimDashLines(normalizedLines: number[], remainLength: number): number[] {
+  let remainLines = normalizedLines;
+  for (let i = 0, sum = 0; i < normalizedLines.length; sum += normalizedLines[i] ?? 0, ++i) {
+    const lineValue = normalizedLines[i];
+    if (lineValue != null && sum + lineValue > remainLength) {
+      remainLines = [...normalizedLines.slice(0, i), remainLength - sum];
+      break;
+    }
+  }
+  return remainLines;
+}
+
+export function computeRange(range: AxisRange | undefined, dataDomain: NumberDomain | undefined) {
+  if (range == null || dataDomain == null) return 0;
+  return Math.min(...range) + Math.max(...range) + Math.min(...dataDomain) + Math.max(...dataDomain);
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: [
+          "commit-mined",
+          "react-blast-radius",
+          "quadratic-scans",
+          "sql-schema",
+          "v8-bytecode",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 61 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

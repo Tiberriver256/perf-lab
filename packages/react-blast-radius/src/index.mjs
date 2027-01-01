@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isNonReactJsxFile } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -120,6 +121,7 @@ export function analyzeReactBlastRadius(options) {
       text,
       file.endsWith(".tsx") || file.endsWith(".jsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
     );
+    if (isNonReactJsxFile(sf)) continue;
     parsed.push({ file, relFile: path.relative(rootDir, file), sf, text });
   }
 

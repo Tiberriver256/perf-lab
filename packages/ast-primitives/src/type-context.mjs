@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import ts from "typescript";
 
 const TYPE_CTX_KEY = "__perfLabTypeContext";
@@ -547,4 +549,130 @@ export function resolveIdentifierOrigin(sf, identName) {
   }
 
   return { moduleSpecifier, importedName, isLocalClass };
+}
+
+const IMPORTED_SF_CACHE = new Map();
+
+function loadRelativeTsSourceFile(fromFilePath, relSpecifier) {
+  if (!fromFilePath || !relSpecifier || !relSpecifier.startsWith(".")) return null;
+  const base = path.resolve(path.dirname(fromFilePath), relSpecifier);
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.d.ts`,
+    base.replace(/\.[cm]?js$/, ".ts"),
+    base.replace(/\.[cm]?js$/, ".tsx"),
+    path.join(base, "index.ts"),
+    path.join(base, "index.tsx"),
+    path.join(base, "index.d.ts"),
+  ];
+  for (const cand of candidates) {
+    if (IMPORTED_SF_CACHE.has(cand)) {
+      const cached = IMPORTED_SF_CACHE.get(cand);
+      if (cached) return cached;
+      continue;
+    }
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        const text = fs.readFileSync(cand, "utf8");
+        const parsed = ts.createSourceFile(
+          cand,
+          text,
+          ts.ScriptTarget.Latest,
+          true,
+          cand.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+        );
+        IMPORTED_SF_CACHE.set(cand, parsed);
+        return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    IMPORTED_SF_CACHE.set(cand, null);
+  }
+  return null;
+}
+
+function isTupleTypeNode(typeNode, sf, filePath, depth = 0) {
+  if (!typeNode || depth > 3) return false;
+  if (ts.isParenthesizedTypeNode(typeNode)) {
+    return isTupleTypeNode(typeNode.type, sf, filePath, depth);
+  }
+  if (ts.isTypeOperatorNode(typeNode)) {
+    // `readonly [number, number]`
+    return isTupleTypeNode(typeNode.type, sf, filePath, depth);
+  }
+  if (ts.isTupleTypeNode(typeNode)) {
+    // Must have no rest element (`[number, ...number[]]`)
+    return typeNode.elements.every((el) => !ts.isRestTypeNode(el));
+  }
+  if (ts.isUnionTypeNode(typeNode)) {
+    const nonNullish = typeNode.types.filter(
+      (t) =>
+        t.kind !== ts.SyntaxKind.UndefinedKeyword &&
+        t.kind !== ts.SyntaxKind.NullKeyword &&
+        !(ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword),
+    );
+    return (
+      nonNullish.length > 0 && nonNullish.every((t) => isTupleTypeNode(t, sf, filePath, depth))
+    );
+  }
+  if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName)) {
+    const typeName = typeNode.typeName.text;
+    // Check same-file `type Foo = ...`
+    for (const stmt of sf.statements) {
+      if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === typeName) {
+        return isTupleTypeNode(stmt.type, sf, filePath, depth + 1);
+      }
+    }
+    // Check relative-imported `type Foo = ...`
+    if (filePath) {
+      const origin = resolveIdentifierOrigin(sf, typeName);
+      if (origin.moduleSpecifier && origin.importedName && origin.importedName !== "*") {
+        const targetSf = loadRelativeTsSourceFile(filePath, origin.moduleSpecifier);
+        if (targetSf) {
+          for (const stmt of targetSf.statements) {
+            if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === origin.importedName) {
+              return isTupleTypeNode(stmt.type, targetSf, targetSf.fileName, depth + 1);
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Pure AST check: true if `expr` (e.g. `range` in `Math.min(...range)`) is annotated with
+ * a fixed-length tuple type (such as `readonly [number, number]`), either inline, via a
+ * same-file type alias, or via a relative-imported type alias (`AxisRange`, `NumberDomain`).
+ */
+export function isFixedTupleType(sf, expr, filePath = null) {
+  if (!sf || !expr || !ts.isIdentifier(expr)) return false;
+  const targetName = expr.text;
+  let cur = expr.parent;
+  while (cur) {
+    if (ts.isFunctionLike(cur)) {
+      for (const p of cur.parameters ?? []) {
+        if (ts.isIdentifier(p.name) && p.name.text === targetName && p.type) {
+          return isTupleTypeNode(p.type, sf, filePath);
+        }
+      }
+    }
+    if (ts.isBlock(cur) || ts.isSourceFile(cur)) {
+      for (const stmt of cur.statements) {
+        if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(d.name) && d.name.text === targetName && d.type) {
+              return isTupleTypeNode(d.type, sf, filePath);
+            }
+          }
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return false;
 }

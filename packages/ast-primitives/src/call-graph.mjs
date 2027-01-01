@@ -305,6 +305,32 @@ export function getFileCallGraph(sf) {
         estimateExprMaxArrayLen(u.right, depth, visited),
       );
     }
+    if (ts.isIdentifier(u) && depth > 0) {
+      let scope = u.parent;
+      while (scope && !ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) {
+        if (ts.isBlock(scope)) {
+          for (const stmt of scope.statements) {
+            if (
+              ts.isVariableStatement(stmt) &&
+              (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0
+            ) {
+              for (const decl of stmt.declarationList.declarations) {
+                if (
+                  ts.isIdentifier(decl.name) &&
+                  decl.name.text === u.text &&
+                  decl.initializer &&
+                  decl.pos < u.pos
+                ) {
+                  return estimateExprMaxArrayLen(decl.initializer, depth, visited);
+                }
+              }
+            }
+          }
+        }
+        scope = scope.parent;
+      }
+      return Infinity;
+    }
     if (ts.isCallExpression(u)) {
       const callee = unwrapExpr(u.expression);
       if (ts.isPropertyAccessExpression(callee)) {

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import { isStringType } from "../../ast-primitives/src/index.mjs";
+import { isBitmaskShiftIndexUse, isStringType } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 import {
   collectBindingNames,
@@ -1190,7 +1190,15 @@ function analyzeFile(relFile, sf, findings, filePath = null, importCache = null)
                   }
                 }
               }
-              if (!usesLooseEq && !usesNonMembershipPredicate && !exitsLoopAfterScan) {
+              if (
+                !usesLooseEq &&
+                !usesNonMembershipPredicate &&
+                !exitsLoopAfterScan &&
+                !(
+                  (methodName === "indexOf" || methodName === "lastIndexOf") &&
+                  isBitmaskShiftIndexUse(node)
+                )
+              ) {
                 // Skip cold error-event listeners (`emitter.on('connectionError', ...)`, `.on('error', ...)`)
                 let inErrorEventListener = false;
                 let ancFn = node.parent;
