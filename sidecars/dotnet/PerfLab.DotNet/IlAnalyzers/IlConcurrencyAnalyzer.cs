@@ -185,6 +185,7 @@ public static class IlConcurrencyAnalyzer
         public HashSet<int> MethodsWithMemoryBarrier { get; } = [];
         public HashSet<string> TypesWithLockingCctor { get; } = new(StringComparer.Ordinal);
         public HashSet<string> PublicTypes { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> ValueTypes { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, HashSet<string>> TypeExternalReferrers { get; } = new(StringComparer.Ordinal);
         public HashSet<string> SyncTcsFields { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, int> LazyFieldFactories { get; } = new(StringComparer.Ordinal);
@@ -218,10 +219,14 @@ public static class IlConcurrencyAnalyzer
             var typeName = md.GetString(td.Name);
             if (typeName.StartsWith("<Module>", StringComparison.Ordinal)) continue;
             var fullType = IlBytecodeAnalyzer.FormatTypeDef(md, typeHandle);
-            var vis = td.Attributes & TypeAttributes.VisibilityMask;
-            if (vis is TypeAttributes.Public or TypeAttributes.NestedPublic)
+            if (IsExternallyVisibleType(md, typeHandle))
             {
                 idx.PublicTypes.Add(fullType);
+            }
+            if (!td.BaseType.IsNil && td.BaseType.Kind == HandleKind.TypeReference
+                && IlBytecodeAnalyzer.FormatTypeRef(md, (TypeReferenceHandle)td.BaseType) == "System.ValueType")
+            {
+                idx.ValueTypes.Add(fullType);
             }
 
             HashSet<string>? declaredEventNames = null;
@@ -574,14 +579,15 @@ public static class IlConcurrencyAnalyzer
                         (decl, _) = IlBytecodeAnalyzer.ResolveMemberName(md, ins.MetadataToken);
                     }
 
-                    if (decl != null && decl != m.DeclaringType && idx.TypesWithLockingCctor.Contains(decl))
+                    var referrerType = StripCompilerGeneratedNesting(m.DeclaringType);
+                    if (decl != null && decl != referrerType && idx.TypesWithLockingCctor.Contains(decl))
                     {
                         if (!idx.TypeExternalReferrers.TryGetValue(decl, out var refs))
                         {
                             refs = new HashSet<string>(StringComparer.Ordinal);
                             idx.TypeExternalReferrers[decl] = refs;
                         }
-                        refs.Add(m.DeclaringType);
+                        refs.Add(referrerType);
                     }
                 }
             }
@@ -725,6 +731,33 @@ public static class IlConcurrencyAnalyzer
     private static bool IsClosureOrDisplayType(string fullType) =>
         fullType.Contains("<>c", StringComparison.Ordinal)
         || fullType.Contains(">d__", StringComparison.Ordinal);
+
+    private static bool IsExternallyVisibleType(MetadataReader md, TypeDefinitionHandle typeHandle)
+    {
+        var cur = typeHandle;
+        while (!cur.IsNil)
+        {
+            var td = md.GetTypeDefinition(cur);
+            var vis = td.Attributes & TypeAttributes.VisibilityMask;
+            var declaring = td.GetDeclaringType();
+            if (declaring.IsNil)
+            {
+                return vis == TypeAttributes.Public;
+            }
+            if (vis is not (TypeAttributes.NestedPublic or TypeAttributes.NestedFamily or TypeAttributes.NestedFamORAssem))
+            {
+                return false;
+            }
+            cur = declaring;
+        }
+        return false;
+    }
+
+    private static string StripCompilerGeneratedNesting(string fullType)
+    {
+        var idx = fullType.IndexOf("+<", StringComparison.Ordinal);
+        return idx > 0 ? fullType[..idx] : fullType;
+    }
 
     #endregion
 
@@ -1391,6 +1424,7 @@ public static class IlConcurrencyAnalyzer
                             if (!isStaticOp
                                 && fInfo.IsNullableValueType
                                 && !isVolatileField
+                                && !(Index.ValueTypes.Contains(fInfo.DeclaringType) && !Index.PublicTypes.Contains(fInfo.DeclaringType))
                                 && method.IsVirtual && !method.IsStatic
                                 && ((method.Name == "GetHashCode" && method.ParameterCount == 0)
                                     || (method.Name == "ToString" && method.ParameterCount == 0)

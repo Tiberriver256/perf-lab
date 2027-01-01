@@ -1670,6 +1670,62 @@ public sealed class IlConcurrencyAnalyzerTests
 
             public long NextTransactionId() => Interlocked.Increment(ref _lastTransactionId);
         }
+
+        // Pattern 6 (Avalonia Gestures/InputElement): internal static class with capturing lambda only called by InputElement
+        internal static class SafeInternalGestures
+        {
+            private static int s_state;
+            public static event Action<int>? Tapped;
+
+            static SafeInternalGestures()
+            {
+                SafePublicInputElement.RegisterHandler(OnPointer);
+            }
+
+            private static void OnPointer(int arg)
+            {
+                int captured = arg;
+                Action cb = () =>
+                {
+                    s_state = captured;
+                    Tapped?.Invoke(s_state);
+                };
+                cb();
+            }
+        }
+
+        public class SafePublicInputElement
+        {
+            private static Action<int>? s_handler;
+            public static void RegisterHandler(Action<int> handler) => s_handler = handler;
+
+            static SafePublicInputElement()
+            {
+                SafeInternalGestures.Tapped += x => _ = x;
+            }
+        }
+
+        // Pattern 7 (dotnet/runtime Regex.Symbolic.BitVector): internal struct with lazy Nullable<int> GetHashCode
+        internal struct SafeInternalBitVector
+        {
+            private readonly ulong[] _blocks;
+            private int? _hashcode;
+
+            public SafeInternalBitVector(ulong[] blocks)
+            {
+                _blocks = blocks;
+                _hashcode = null;
+            }
+
+            public override int GetHashCode()
+            {
+                if (_hashcode == null)
+                {
+                    _hashcode = _blocks?.Length ?? 0;
+                }
+                return _hashcode.GetValueOrDefault();
+            }
+        }
         """;
 
         var findings = CompileAndAnalyze(src, optLevel).Where(f => ConcurrencyRules.Contains(f.Rule)).ToList();
