@@ -472,49 +472,272 @@ export function isOnlyInLoopHeaderIterable(node) {
 
 /**
  * Pure AST check: true if `node` is inside a one-shot lazy-initialization latch:
- * `if (!this.flag) { ...; this.flag = ...; }` or `if (!flag) { ...; flag = ...; }`.
+ * - `if (!this.flag) { ...; this.flag = ...; }` / `if (!flag) { ...; flag = ...; }`
+ * - `if (... && obj.prop) { ...; obj.prop = false; }`
+ * - `if (... && obj.prop) { ...; obj = { ...obj, prop: false }; }`
  */
 export function isInsideOneShotLatch(node) {
+  const propChainText = (e) => {
+    const u = unwrapExpr(e);
+    if (!u) return null;
+    if (ts.isIdentifier(u)) return u.text;
+    if (u.kind === ts.SyntaxKind.ThisKeyword) return "this";
+    if (ts.isPropertyAccessExpression(u)) {
+      const base = propChainText(u.expression);
+      return base ? `${base}.${u.name.text}` : null;
+    }
+    return null;
+  };
+  const isFalsyResetLiteral = (e) => {
+    const u = unwrapExpr(e);
+    if (!u) return false;
+    return (
+      u.kind === ts.SyntaxKind.FalseKeyword ||
+      u.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(u) && u.text === "undefined") ||
+      (ts.isNumericLiteral(u) && Number(u.text) === 0)
+    );
+  };
+  const collectConjuncts = (expr, out = []) => {
+    const u = unwrapExpr(expr);
+    if (!u) return out;
+    if (
+      ts.isBinaryExpression(u) &&
+      u.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    ) {
+      collectConjuncts(u.left, out);
+      collectConjuncts(u.right, out);
+    } else {
+      out.push(u);
+    }
+    return out;
+  };
+
   let cur = node?.parent;
   while (cur && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
-    if (
-      ts.isIfStatement(cur) &&
-      ts.isPrefixUnaryExpression(cur.expression) &&
-      cur.expression.operator === ts.SyntaxKind.ExclamationToken
-    ) {
-      const target = unwrapExpr(cur.expression.operand);
-      const targetKey = ts.isIdentifier(target)
-        ? target.text
-        : ts.isPropertyAccessExpression(target) &&
-            target.expression.kind === ts.SyntaxKind.ThisKeyword
-          ? `this.${target.name.text}`
-          : null;
-      if (targetKey && cur.thenStatement) {
-        let setsTarget = false;
-        const walkThen = (n) => {
-          if (setsTarget || !n || ts.isFunctionLike(n)) return;
-          if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-            const lhs = unwrapExpr(n.left);
-            const lhsKey = ts.isIdentifier(lhs)
-              ? lhs.text
-              : ts.isPropertyAccessExpression(lhs) &&
-                  lhs.expression.kind === ts.SyntaxKind.ThisKeyword
-                ? `this.${lhs.name.text}`
-                : null;
-            if (lhsKey === targetKey) {
-              setsTarget = true;
-              return;
-            }
+    if (ts.isIfStatement(cur) && cur.thenStatement) {
+      const conjuncts = collectConjuncts(cur.expression);
+      for (const conj of conjuncts) {
+        // Form 1: `!flag` / `!this.flag` -> assigned in then-branch
+        if (ts.isPrefixUnaryExpression(conj) && conj.operator === ts.SyntaxKind.ExclamationToken) {
+          const targetKey = propChainText(conj.operand);
+          if (targetKey) {
+            let setsTarget = false;
+            const walkThen = (n) => {
+              if (setsTarget || !n || ts.isFunctionLike(n)) return;
+              if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+                if (propChainText(n.left) === targetKey) {
+                  setsTarget = true;
+                  return;
+                }
+              }
+              ts.forEachChild(n, walkThen);
+            };
+            walkThen(cur.thenStatement);
+            if (setsTarget) return true;
           }
-          ts.forEachChild(n, walkThen);
-        };
-        walkThen(cur.thenStatement);
-        if (setsTarget) return true;
+        }
+        // Form 2: `obj.prop` (truthy guard) -> reset to false/null/undefined in then-branch
+        // either directly (`obj.prop = false`) or via object-spread replacement (`obj = { ...obj, prop: false }`)
+        if (ts.isPropertyAccessExpression(conj)) {
+          const fullKey = propChainText(conj);
+          const parentKey = propChainText(conj.expression);
+          const propName = conj.name.text;
+          if (fullKey && parentKey) {
+            let resetsTarget = false;
+            const walkThen = (n) => {
+              if (resetsTarget || !n || ts.isFunctionLike(n)) return;
+              if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+                const lhsKey = propChainText(n.left);
+                if (lhsKey === fullKey && isFalsyResetLiteral(n.right)) {
+                  resetsTarget = true;
+                  return;
+                }
+                if (lhsKey === parentKey) {
+                  const rhs = unwrapExpr(n.right);
+                  if (rhs && ts.isObjectLiteralExpression(rhs)) {
+                    for (const p of rhs.properties) {
+                      if (
+                        ts.isPropertyAssignment(p) &&
+                        ts.isIdentifier(p.name) &&
+                        p.name.text === propName &&
+                        isFalsyResetLiteral(p.initializer)
+                      ) {
+                        resetsTarget = true;
+                        return;
+                      }
+                    }
+                  }
+                }
+              }
+              ts.forEachChild(n, walkThen);
+            };
+            walkThen(cur.thenStatement);
+            if (resetsTarget) return true;
+          }
+        }
       }
     }
     cur = cur.parent;
   }
   return false;
+}
+
+/**
+ * Pure AST constant numeric range estimator for literals, unary +/- literals, and
+ * ternary expressions (`cond ? 2 : 3` -> `{ min: 2, max: 3 }`).
+ */
+export function estimateStaticNumberRange(expr) {
+  const u = unwrapExpr(expr);
+  if (!u) return null;
+  if (ts.isNumericLiteral(u)) {
+    const v = Number(u.text);
+    return Number.isFinite(v) ? { min: v, max: v } : null;
+  }
+  if (
+    ts.isPrefixUnaryExpression(u) &&
+    (u.operator === ts.SyntaxKind.MinusToken || u.operator === ts.SyntaxKind.PlusToken) &&
+    ts.isNumericLiteral(u.operand)
+  ) {
+    const raw = Number(u.operand.text);
+    const v = u.operator === ts.SyntaxKind.MinusToken ? -raw : raw;
+    return Number.isFinite(v) ? { min: v, max: v } : null;
+  }
+  if (ts.isConditionalExpression(u)) {
+    const t = estimateStaticNumberRange(u.whenTrue);
+    const f = estimateStaticNumberRange(u.whenFalse);
+    if (!t || !f) return null;
+    return { min: Math.min(t.min, f.min), max: Math.max(t.max, f.max) };
+  }
+  return null;
+}
+
+/**
+ * Pure AST check: true if `identName` is the loop variable of an enclosing `for (const x of iter)`
+ * where every branch of `iter` produces bounded small arrays (e.g. `.map((m) => [m])`, or a
+ * 1-element `[single]` branch when `node` is guarded by `if (existing)` from a fresh local Map).
+ */
+export function isForOfElementBoundedSmallArray(node, identName, maxElemLen = 8) {
+  if (!node || !identName) return false;
+  let loopNode = null;
+  let cur = node.parent;
+  while (cur && !ts.isFunctionLike(cur) && !ts.isSourceFile(cur)) {
+    if (
+      ts.isForOfStatement(cur) &&
+      ts.isVariableDeclarationList(cur.initializer) &&
+      cur.initializer.declarations.length === 1 &&
+      ts.isIdentifier(cur.initializer.declarations[0].name) &&
+      cur.initializer.declarations[0].name.text === identName
+    ) {
+      loopNode = cur;
+      break;
+    }
+    cur = cur.parent;
+  }
+  if (!loopNode) return false;
+
+  // Find enclosing function/file scope to resolve `const iter = ...` and local Maps
+  let scope = loopNode.parent;
+  while (scope && !ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) {
+    scope = scope.parent;
+  }
+  const constInits = new Map();
+  if (scope) {
+    const collectConsts = (n) => {
+      if (!n) return;
+      if (n !== scope && ts.isFunctionLike(n)) return;
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+        constInits.set(n.name.text, unwrapExpr(n.initializer));
+      }
+      ts.forEachChild(n, collectConsts);
+    };
+    collectConsts(scope);
+  }
+
+  // Check if `node` is inside `if (existing)` where `existing = localMap.get(...)` and `localMap = new Map()`
+  const isGuardedByFreshLocalMapHit = () => {
+    let anc = node.parent;
+    while (anc && anc !== loopNode && !ts.isFunctionLike(anc)) {
+      if (ts.isIfStatement(anc)) {
+        const cond = unwrapExpr(anc.expression);
+        if (cond && ts.isIdentifier(cond)) {
+          const condInit = constInits.get(cond.text);
+          if (
+            condInit &&
+            ts.isCallExpression(condInit) &&
+            ts.isPropertyAccessExpression(condInit.expression) &&
+            condInit.expression.name.text === "get" &&
+            ts.isIdentifier(unwrapExpr(condInit.expression.expression))
+          ) {
+            const mapName = unwrapExpr(condInit.expression.expression).text;
+            const mapInit = constInits.get(mapName);
+            if (
+              mapInit &&
+              ts.isNewExpression(mapInit) &&
+              ts.isIdentifier(mapInit.expression) &&
+              mapInit.expression.text === "Map"
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+      anc = anc.parent;
+    }
+    return false;
+  };
+
+  let iterExpr = unwrapExpr(loopNode.expression);
+  if (iterExpr && ts.isIdentifier(iterExpr) && constInits.has(iterExpr.text)) {
+    iterExpr = constInits.get(iterExpr.text);
+  }
+  if (!iterExpr) return false;
+
+  const isSmallNonSpreadArrayLit = (e) => {
+    const u = unwrapExpr(e);
+    return (
+      Boolean(u) &&
+      ts.isArrayLiteralExpression(u) &&
+      u.elements.length <= maxElemLen &&
+      u.elements.every((el) => !ts.isSpreadElement(el))
+    );
+  };
+
+  const isBranchBounded = (expr) => {
+    const u = unwrapExpr(expr);
+    if (!u) return false;
+    if (ts.isConditionalExpression(u)) {
+      return isBranchBounded(u.whenTrue) && isBranchBounded(u.whenFalse);
+    }
+    // `arr.map((x) => [x])`
+    if (
+      ts.isCallExpression(u) &&
+      ts.isPropertyAccessExpression(u.expression) &&
+      u.expression.name.text === "map" &&
+      u.arguments.length >= 1
+    ) {
+      const cb = unwrapExpr(u.arguments[0]);
+      if (cb && ts.isArrowFunction(cb) && !ts.isBlock(cb.body)) {
+        return isSmallNonSpreadArrayLit(cb.body);
+      }
+    }
+    if (ts.isArrayLiteralExpression(u)) {
+      if (u.elements.every((el) => !ts.isSpreadElement(el) && isSmallNonSpreadArrayLit(el))) {
+        return true;
+      }
+      // Single-element outer array `[single]` runs at most 1 iteration -> `if (localMap.get(...))` is unreachable
+      if (
+        u.elements.length === 1 &&
+        !ts.isSpreadElement(u.elements[0]) &&
+        isGuardedByFreshLocalMapHit()
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return isBranchBounded(iterExpr);
 }
 
 /**

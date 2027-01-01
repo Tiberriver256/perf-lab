@@ -212,8 +212,9 @@ else output = formatText(report);
 
 if (opts.outFile) {
   fs.writeFileSync(path.resolve(opts.outFile), output);
+  const totalCount = report.summary.totalFindings;
   progress.notice(
-    `Wrote ${opts.format} report (${report.summary.totalFindings} findings) to ${opts.outFile}`,
+    `Wrote ${opts.format} report (${totalCount} ${totalCount === 1 ? "finding" : "findings"}) to ${opts.outFile}`,
   );
 } else {
   console.log(output);

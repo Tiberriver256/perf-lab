@@ -359,6 +359,57 @@ export function isVarint64DecodeLoop(loopOrFnNode) {
   return has0x7fMask && hasShift7n;
 }
 
+const CLI_FRAMEWORK_PACKAGES = new Set([
+  "citty",
+  "commander",
+  "yargs",
+  "cac",
+  "clipanion",
+  "meow",
+  "@clack/prompts",
+  "inquirer",
+  "prompts",
+  "enquirer",
+  "consola",
+]);
+
+/**
+ * Pure AST check: true if `sf` is a standalone/interactive CLI script or command
+ * (imports a CLI command/prompt library, calls `defineCommand(...)`, starts with `#!`,
+ * or lives under `scripts/`) AND does NOT invoke `Promise.all` / `Promise.allSettled`.
+ */
+export function isInteractiveCliCommandFile(sf, relPath = "") {
+  if (!sf) return false;
+  let hasPromiseAll = false;
+  let hasCliFramework = sf.text.startsWith("#!") || /(?:^|\/)scripts\//.test(relPath);
+
+  const walk = (n) => {
+    if (hasPromiseAll || !n) return;
+    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
+      const mod = n.moduleSpecifier.text;
+      if (CLI_FRAMEWORK_PACKAGES.has(mod) || mod.startsWith("yargs/")) {
+        hasCliFramework = true;
+      }
+    } else if (ts.isCallExpression(n)) {
+      const callee = unwrapExpr(n.expression);
+      if (ts.isIdentifier(callee) && callee.text === "defineCommand") {
+        hasCliFramework = true;
+      } else if (
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === "Promise" &&
+        (callee.name.text === "all" || callee.name.text === "allSettled")
+      ) {
+        hasPromiseAll = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(sf);
+  return hasCliFramework && !hasPromiseAll;
+}
+
 /**
  * Pure AST check: true if `node` (e.g. a `Promise.all` argument) operates on
  * browser IndexedDB (`transaction.objectStore(...)`, `.getAllKeys()`, `.objectStoreNames`).

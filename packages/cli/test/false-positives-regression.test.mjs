@@ -10467,3 +10467,157 @@ export function pickNodeVersion(major: number) {
     },
   );
 });
+
+test("Blind Wave 59 FPs (vuejs/core, floating-ui, unjs/nitro): call-graph bounded spread, mapped tuple for..of spread, tiny ternary slice, one-shot latch useLayoutEffect, stdio inherit execSync, interactive CLI defineCommand, Cron/subscribe bytecode loops", async () => {
+  await withTempRepo(
+    {
+      "src/w59-vue.ts": `
+function formatProp(key: string, value: unknown): any[] {
+  return typeof value === "string" ? [key, value] : [key, value, "extra"];
+}
+function formatProps(props: Record<string, unknown>): any[] {
+  const res: any[] = [];
+  const keys = Object.keys(props);
+  keys.slice(0, 3).forEach((key) => {
+    res.push(...formatProp(key, props[key]));
+  });
+  if (keys.length > 3) {
+    res.push(" ...");
+  }
+  return res;
+}
+function formatTraceEntry(entry: { props?: Record<string, unknown> }): any[] {
+  return entry.props ? ["<Comp", ...formatProps(entry.props), ">"] : ["<Comp>"];
+}
+export function formatTrace(trace: Array<{ props?: Record<string, unknown> }>): any[] {
+  const logs: any[] = [];
+  trace.forEach((entry, i) => {
+    logs.push(...(i === 0 ? [] : ["\\n"]), ...formatTraceEntry(entry));
+  });
+  return logs;
+}
+`,
+      "src/w59-floating.tsx": `
+import { useLayoutEffect } from "react";
+
+export function pickPlacement(
+  placements: Array<{ placement: string; overflows: number[] }>,
+  getAlignment: (p: string) => string | undefined,
+) {
+  return placements.find((d) =>
+    d.overflows.slice(0, getAlignment(d.placement) ? 2 : 3).every((v) => v <= 0),
+  );
+}
+
+export function useFloatingShim(
+  open: boolean | undefined,
+  instance: { data: { isPositioned: boolean }; applied: unknown },
+  setData: (v: { isPositioned: boolean }) => void,
+  config: unknown[],
+  update: () => void,
+  deepEqual: (a: unknown, b: unknown) => boolean,
+) {
+  useLayoutEffect(() => {
+    if (open === false && instance.data.isPositioned) {
+      setData((instance.data = { ...instance.data, isPositioned: false }));
+    }
+    if (instance.applied && !deepEqual(instance.applied, config)) {
+      update();
+    }
+    instance.applied = config;
+  });
+}
+`,
+      "src/w59-nitro-headers.ts": `
+const HTTP_METHODS = ["GET", "POST", "PUT", "DELETE"];
+export function buildScopes(isSplit: boolean, rule: { methods?: string[] }, ids: string[]) {
+  const scopes = new Map<string, { methods: string[] }>();
+  const methodGroups = isSplit
+    ? (rule.methods || [...HTTP_METHODS]).map((method) => [method])
+    : [rule.methods || []];
+  for (const methods of methodGroups) {
+    for (const id of ids) {
+      const scope = scopes.get(id);
+      if (scope) {
+        scope.methods.push(...methods);
+      } else {
+        scopes.set(id, { methods: [...methods] });
+      }
+    }
+  }
+  return scopes;
+}
+`,
+      "src/w59-deploy.ts": `
+import { execSync } from "node:child_process";
+
+export async function deploy(command: string, cwd: string) {
+  execSync(command, { stdio: "inherit", cwd });
+}
+`,
+      "src/w59-cli-create.ts": `
+import { execFileSync } from "node:child_process";
+import { defineCommand } from "citty";
+
+export default defineCommand({
+  async run({ args }: { args: { dir: string } }) {
+    execFileSync("git", ["init"], { cwd: args.dir, stdio: "ignore" });
+  },
+});
+`,
+      "src/w59-bytecode.mjs": `
+class Cron {
+  constructor(spec, cb) {
+    this.spec = spec;
+    this.cb = cb;
+  }
+}
+export function startScheduleRunner(scheduledTasks) {
+  const cronJobs = [];
+  for (const schedule of scheduledTasks) {
+    cronJobs.push(
+      new Cron(schedule.cron, async () => {
+        return schedule.tasks;
+      }),
+    );
+  }
+  return cronJobs;
+}
+
+export function subscribeTracedChannels(diagnostics, channels) {
+  for (const name of Object.keys(channels)) {
+    const describe = channels[name];
+    diagnostics.subscribe("tracing:" + name + ":start", (message) => {
+      return describe(message);
+    });
+    const complete = (message) => {
+      return describe(message);
+    };
+    diagnostics.subscribe("tracing:" + name + ":end", (message) => {
+      return complete(message);
+    });
+  }
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["commit-mined", "starvation", "v8-bytecode"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 59 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

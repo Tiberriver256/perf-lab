@@ -13,10 +13,12 @@ export {
   classifyLoopInduction,
   collectBindingNames,
   collectLoopLocalNames,
+  estimateStaticNumberRange,
   getRootIdentifierName,
   hasObjectArgStringProp,
   hasUncaughtAwaitSameFn,
   isDynamicImportEvalCall,
+  isForOfElementBoundedSmallArray,
   isInsideCatchClause,
   isInsideOneShotLatch,
   isLocalEmptyObjectLiteral,
@@ -41,6 +43,7 @@ export {
   isBoundedStringProducer,
   isFullBufferPartitionMapFn,
   isIndexedDbAccessExpr,
+  isInteractiveCliCommandFile,
   isVarint64DecodeLoop,
 } from "./runtime-context.mjs";
 

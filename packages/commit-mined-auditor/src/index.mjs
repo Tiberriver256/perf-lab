@@ -6,6 +6,7 @@ import {
   classifyLoopInduction,
   collectLoopLocalNames,
   createsStyleTag,
+  estimateStaticNumberRange,
   getFileCallGraph,
   hasAstUnsubscribeOrDispose,
   hasObjectArgStringProp,
@@ -14,9 +15,12 @@ import {
   isBomStripStatement,
   isBoundedStringProducer,
   isBufferOrTypedArrayType,
+  isForOfElementBoundedSmallArray,
   isFullBufferPartitionMapFn,
   isIndexedDbAccessExpr,
   isIndexedDbType,
+  isInsideOneShotLatch,
+  isInteractiveCliCommandFile,
   isLocalEmptyObjectLiteral,
   isNonReactJsxFile,
   isOnlyInLoopHeaderIterable,
@@ -1087,6 +1091,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               sliceAnc = sliceAnc.parent;
             }
           }
+          const isCallGraphBoundedArray =
+            getFileCallGraph(sf).estimateExprMaxArrayLen(arg.expression) <= 32;
+          const isBoundedForOfTupleElem =
+            ts.isIdentifier(unwrappedSpreadArg) &&
+            isForOfElementBoundedSmallArray(node, unwrappedSpreadArg.text);
           if (
             !isTerminalExitOrTinyLoop &&
             !isSmallGeometryIntersection &&
@@ -1095,7 +1104,9 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             !isBoundedBatchOrSmallTupleSpread &&
             !isTinySpliceSpread &&
             !isTinyTernaryLiteralSpread &&
-            !isTinySlicedForEach
+            !isTinySlicedForEach &&
+            !isCallGraphBoundedArray &&
+            !isBoundedForOfTupleElem
           ) {
             const rawArg = arg.expression.getText(sf).replace(/\s+/g, " ");
             const argSnippet = rawArg.length > 60 ? `${rawArg.slice(0, 57)}...` : rawArg;
@@ -17570,9 +17581,25 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             anc = anc.parent;
           }
         }
+        // Skip slices with constant tiny bounds (`arr.slice(0, cond ? 2 : 3).every(...)`), which are O(1)
+        let isTinyConstantSlice = false;
+        if (sliceCall.arguments.length === 2) {
+          const sRange = estimateStaticNumberRange(sliceCall.arguments[0]);
+          const eRange = estimateStaticNumberRange(sliceCall.arguments[1]);
+          if (
+            sRange &&
+            eRange &&
+            sRange.min >= 0 &&
+            eRange.max >= sRange.min &&
+            eRange.max - sRange.min <= 8
+          ) {
+            isTinyConstantSlice = true;
+          }
+        }
         if (
           (isFullCopy || inLoop) &&
           !isOneShotEmptyLatch &&
+          !isTinyConstantSlice &&
           !isBoundedSmallArrayExpr(sliceReceiver, smallConstArrays, 8)
         ) {
           const method = node.expression.name.text;
@@ -22657,9 +22684,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // Flags `spawnSync` / `execSync` / `execFileSync` inside an `async` function,
   // blocking the event loop and serializing concurrent `Promise.all` boot work.
   // -------------------------------------------------------------------------
-  const isStandaloneCliScript =
-    (sourceText.startsWith("#!") || /(?:^|\/)scripts\//.test(relPath)) &&
-    !/\bPromise\.all(?:Settled)?\s*\(/.test(sourceText);
+  const isStandaloneCliScript = isInteractiveCliCommandFile(sf, relPath);
   if (
     !isStandaloneCliScript &&
     /\b(?:spawnSync|execSync|execFileSync)\s*\(/.test(sourceText) &&
@@ -22680,7 +22705,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           : ts.isPropertyAccessExpression(node.expression)
             ? node.expression.name.text
             : "";
-        if (name === "spawnSync" || name === "execSync" || name === "execFileSync") {
+        if (
+          (name === "spawnSync" || name === "execSync" || name === "execFileSync") &&
+          !hasObjectArgStringProp(node, "stdio", "inherit")
+        ) {
           push(
             "sync-subprocess-in-async-prelude",
             "high",
@@ -23824,12 +23852,55 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.expression.text === "useLayoutEffect" &&
         node.arguments.length === 1
       ) {
-        const cbText = node.arguments[0].getText(sf);
-        const hasDomOrSetState =
-          /\b(?:getBoundingClientRect|getComputedStyle|set[A-Z]\w*)\s*\(/.test(cbText);
-        const hasUnguardedRefCall =
-          /\b\w+\.current\s*\(/.test(cbText) && !/\bif\s*\([^)]*\.current\b/.test(cbText);
-        if (hasDomOrSetState || hasUnguardedRefCall) {
+        const cb = node.arguments[0];
+        let hasUnguardedDomOrSetState = false;
+        let hasUnguardedRefCall = false;
+        if (ts.isFunctionLike(cb) && cb.body) {
+          const walkCb = (n) => {
+            if (hasUnguardedDomOrSetState || hasUnguardedRefCall || !n) return;
+            if (n !== cb && ts.isFunctionLike(n)) return;
+            if (ts.isCallExpression(n)) {
+              const callee = n.expression;
+              if (ts.isPropertyAccessExpression(callee)) {
+                const prop = callee.name.text;
+                if (prop === "getBoundingClientRect" || prop === "getComputedStyle") {
+                  hasUnguardedDomOrSetState = true;
+                  return;
+                }
+                if (prop === "current" && ts.isIdentifier(callee.expression)) {
+                  let guarded = false;
+                  let anc = n.parent;
+                  while (anc && anc !== cb) {
+                    if (ts.isIfStatement(anc) && anc.expression.getText(sf).includes(".current")) {
+                      guarded = true;
+                      break;
+                    }
+                    anc = anc.parent;
+                  }
+                  if (!guarded) {
+                    hasUnguardedRefCall = true;
+                    return;
+                  }
+                }
+              } else if (
+                ts.isIdentifier(callee) &&
+                (callee.text === "getComputedStyle" ||
+                  (callee.text.length > 3 &&
+                    callee.text.startsWith("set") &&
+                    callee.text[3] >= "A" &&
+                    callee.text[3] <= "Z"))
+              ) {
+                if (callee.text === "getComputedStyle" || !isInsideOneShotLatch(n)) {
+                  hasUnguardedDomOrSetState = true;
+                  return;
+                }
+              }
+            }
+            ts.forEachChild(n, walkCb);
+          };
+          walkCb(cb.body);
+        }
+        if (hasUnguardedDomOrSetState || hasUnguardedRefCall) {
           push(
             "layout-effect-no-deps-dom-read-write",
             "high",

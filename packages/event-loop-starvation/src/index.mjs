@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import { isStringType } from "../../ast-primitives/src/index.mjs";
+import {
+  hasObjectArgStringProp,
+  isInteractiveCliCommandFile,
+  isStringType,
+} from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -160,6 +164,7 @@ export function analyzeStarvationSpans(options) {
       file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
     );
     const relFile = path.relative(rootDir, file);
+    if (isInteractiveCliCommandFile(sf, relFile)) continue;
 
     function visitFn(fnNode, fnName) {
       if (!fnNode.body || SKIP_FN_RE.test(fnName)) return;
@@ -413,7 +418,10 @@ export function analyzeStarvationSpans(options) {
             : ts.isIdentifier(n.expression)
               ? n.expression.text
               : "";
-          if (SYNC_WEIGHTS[prop]) {
+          const isInteractiveInheritSyncProc =
+            (prop === "execSync" || prop === "spawnSync" || prop === "execFileSync") &&
+            hasObjectArgStringProp(n, "stdio", "inherit");
+          if (SYNC_WEIGHTS[prop] && !isInteractiveInheritSyncProc) {
             const w = SYNC_WEIGHTS[prop] * (loopDepth > 0 ? 1 + loopDepth : 1);
             score += w;
             sinks.push({ sink: prop, line: getLine(sf, n), loopDepth, weight: w });

@@ -633,14 +633,28 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
 
     // Rule: bytecode-loop-closure-alloc (CreateClosure + CreateBlockContext in same loop)
     // Ignore closures whose CFG paths all exit the loop (Return/Throw/break) without reaching JumpLoop,
-    // one-time `#init` / prototype-method installation loops, and `queueMicrotask(() => ...)` error-rethrow loops.
+    // one-time `#init` / prototype-method installation loops, event/channel subscription registration loops
+    // (`diagnostics.subscribe(...)`, `emitter.addEventListener(...)`), and `queueMicrotask(() => ...)` error-rethrow loops.
     const isPrototypeSetupFn =
       /#init\b/.test(fn) ||
       (instructions.some((inst) => /"prototype"/.test(inst.operands)) &&
         instructions
           .slice(loop.startIdx, loop.endIdx + 1)
           .some((inst) => /SetKeyedProperty|DefineKeyedOwnProperty/.test(inst.mnemonic)));
-    if (hasBlockContext && closureIndices.length > 0 && !isPrototypeSetupFn) {
+    const isSubscriberRegistrationLoop = loopInsts.some(
+      ({ inst }) =>
+        inst.mnemonic === "GetNamedProperty" &&
+        /"(?:subscribe|addEventListener|registerResource|registerTool|tap|tapAsync|tapPromise)"/.test(
+          inst.operands,
+        ),
+    );
+    let emittedClosureAllocInLoop = false;
+    if (
+      hasBlockContext &&
+      closureIndices.length > 0 &&
+      !isPrototypeSetupFn &&
+      !isSubscriberRegistrationLoop
+    ) {
       for (const idx of closureIndices) {
         if (!canReachLoopBackEdge(idx)) continue;
         let isQueueMicrotask = false;
@@ -655,8 +669,9 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
         }
         if (isQueueMicrotask) continue;
         // Skip dynamic method/API table builders (`proto[method] = fn`), escaping per-item method
-        // wrappers (`plugin.props.decorations = (state) => ...`), and Tapable/MCP/router registrations
-        // (`hooks.x.for(type).tap(...)`, `server.registerResource(..., (uri) => ...)`).
+        // wrappers (`plugin.props.decorations = (state) => ...`), Tapable/MCP/router/event registrations
+        // (`hooks.x.for(type).tap(...)`, `server.registerResource(..., (uri) => ...)`), and
+        // non-Promise constructor callback registrations (`new Cron(schedule.cron, async () => ...)`).
         let isKeyedMethodInstall = false;
         for (let k = idx + 1; k <= Math.min(instructions.length - 1, idx + 4); k++) {
           if (
@@ -667,12 +682,28 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
             isKeyedMethodInstall = true;
             break;
           }
+          if (instructions[k].mnemonic === "Construct") {
+            let isPromiseCtor = false;
+            for (let p = Math.max(startIdx, idx - 12); p < idx; p++) {
+              if (
+                instructions[p].mnemonic === "LdaGlobal" &&
+                /"Promise"/.test(instructions[p].operands)
+              ) {
+                isPromiseCtor = true;
+                break;
+              }
+            }
+            if (!isPromiseCtor) {
+              isKeyedMethodInstall = true;
+              break;
+            }
+          }
         }
         if (!isKeyedMethodInstall) {
           for (let k = Math.max(startIdx, idx - 28); k < idx; k++) {
             if (
               instructions[k].mnemonic === "GetNamedProperty" &&
-              /"(?:tap|tapAsync|tapPromise|resource|registerResource|tool|registerTool|get|post|put|patch|delete|use|all|route)"/.test(
+              /"(?:tap|tapAsync|tapPromise|resource|registerResource|tool|registerTool|subscribe|addEventListener|on|once|get|post|put|patch|delete|use|all|route)"/.test(
                 instructions[k].operands,
               )
             ) {
@@ -712,6 +743,7 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
             }
           }
         }
+        emittedClosureAllocInLoop = true;
         emit(
           "bytecode-loop-closure-alloc",
           "high",
@@ -751,6 +783,9 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
     const loopingHeavyAllocs = heavyAllocIndices.filter(
       (allocIdx) => canReachLoopBackEdge(allocIdx) && !isErrorPayloadAlloc(allocIdx),
     );
+    const isDuplicateClosuresOnly =
+      emittedClosureAllocInLoop &&
+      loopingHeavyAllocs.every((allocIdx) => instructions[allocIdx]?.mnemonic === "CreateClosure");
     // Skip guarded output-node construction (`if (!open) { open = []; after.push({ type, attrs: { style }, content: open }); }`)
     const isGuardedOutputPushLoop =
       loopInsts.some(({ inst }) => inst.mnemonic === "JumpIfToBooleanTrue") &&
@@ -776,6 +811,8 @@ function analyzeFunction(fnBlock, sourceEntry, findings, dedupKeys) {
       !hasSuspendGenerator &&
       !isGuardedOutputPushLoop &&
       !isForInSingleKeyGuard &&
+      !isSubscriberRegistrationLoop &&
+      !isDuplicateClosuresOnly &&
       loop.size < 250 &&
       loopingHeavyAllocs.length >= 3
     ) {
