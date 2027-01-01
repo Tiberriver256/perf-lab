@@ -641,10 +641,19 @@ function scanCodeFile(file, relFile, text, findings) {
             ts.isJsxElement(jsxNode) &&
             entry.localName.endsWith("Drawer") &&
             jsxNode.children.some((ch) => ts.isJsxElement(ch) || ts.isJsxSelfClosingElement(ch));
+          const isInlinePopoverTrigger =
+            entry.localName.endsWith("Popover") &&
+            !node.attributes.properties.some(
+              (attr) =>
+                ts.isJsxAttribute(attr) && /^(?:open|isOpen|visible)$/i.test(attr.name.getText(sf)),
+            ) &&
+            jsxNode.parent &&
+            ts.isJsxElement(jsxNode.parent);
           if (
             !isRenderPropTrigger &&
             !hasKeepMountedProp &&
             !isInlineTriggerDrawer &&
+            !isInlinePopoverTrigger &&
             isBooleanGatedJsx(jsxNode, sf)
           ) {
             entry.gatedUsages.push({ line: getLine(sf, node), fn: getEnclosingFnName(node, sf) });

@@ -1731,7 +1731,6 @@ export async function runFullPerfLabScan(options) {
     signal: options.signal,
   });
   const symMs = +(performance.now() - t0).toFixed(0);
-  options.onSymbolicDone?.(symResult);
 
   const minSevRank = SEVERITY_RANK[options.minSeverity ?? "low"] ?? 0;
   const baselineSet = new Set(options.baselineFingerprints ?? []);
@@ -1924,6 +1923,9 @@ export async function runFullPerfLabScan(options) {
     .slice(0, 10)
     .map((r, idx) => ({ ...r, rank: idx + 1 }));
 
+  const filteredSuperlinearCount = actionableSymbolic.filter((r) => r.isSuperlinear).length;
+  const filteredSerialWaterfallCount = actionableSymbolic.filter((r) => r.isSerialWaterfall).length;
+
   report.symbolic = {
     filesScanned: symResult.filesScanned,
     targetsDiscovered: symResult.targetsDiscovered,
@@ -1935,14 +1937,23 @@ export async function runFullPerfLabScan(options) {
     aborted: symResult.aborted,
     largeN: symResult.summary.largeN,
     maxTargets: symResult.summary.maxTargets,
-    superlinearCount: symResult.summary.superlinearCount,
-    serialWaterfallCount: symResult.summary.serialWaterfallCount,
+    superlinearCount: filteredSuperlinearCount,
+    serialWaterfallCount: filteredSerialWaterfallCount,
     highRiskCount: symResult.summary.highRiskCount,
     maxGlobalAlpha: symResult.summary.maxGlobalAlpha,
     maxPredictedWallMs: symResult.summary.maxPredictedWallMs,
     totalDurationMs: symResult.summary.totalDurationMs,
     topRanked: filteredTopRanked,
   };
+
+  options.onSymbolicDone?.({
+    ...symResult,
+    summary: {
+      ...symResult.summary,
+      superlinearCount: filteredSuperlinearCount,
+      serialWaterfallCount: filteredSerialWaterfallCount,
+    },
+  });
 
   return report;
 }

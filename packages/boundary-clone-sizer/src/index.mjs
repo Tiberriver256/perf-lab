@@ -333,6 +333,9 @@ export function analyzeBoundaryClones(options) {
           const isRfc2047EmailHeader =
             /=\?UTF-8\?B\?/i.test(enclosingStmtText) ||
             /rfc2047|email-?address|mime-?header/i.test(currentFn + " " + relFile);
+          const isBuildTimeBundlerFallback =
+            /(?:^|\/)(?:bundler|codegen|compiler)\//i.test(relFile) ||
+            /\bisUtf8\s*\(/.test(enclosingStmtText);
           if (
             !isDataUriTemplate &&
             !isCryptoDigest &&
@@ -341,6 +344,7 @@ export function analyzeBoundaryClones(options) {
             !isBase64UrlOrDataUrlValidation &&
             !isInMemoryMapKey &&
             !isRfc2047EmailHeader &&
+            !isBuildTimeBundlerFallback &&
             (inLoop ||
               /readFileSync|dataBuffer|chunk|image|attachment|payload|scrollback/i.test(
                 callText + " " + currentFn,

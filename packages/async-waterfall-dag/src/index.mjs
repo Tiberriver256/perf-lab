@@ -569,7 +569,9 @@ export function analyzeAsyncWaterfalls(options) {
             if (!ts.isExpressionStatement(info.stmt)) return false;
             const stmtText = info.stmt.getText(sf);
             return (
-              /\b(?:load|init|setup|register|configure|prepare)\w*\s*\(/i.test(stmtText) ||
+              /\b(?:load|init|setup|register|configure|prepare|validate)\w*(?:\.\w+)?\s*\(/i.test(
+                stmtText,
+              ) ||
               /\bmethod\s*:\s*["'](?:POST|PUT|PATCH|DELETE)["']/i.test(stmtText) ||
               /\.\s*(?:cancel|invalidate|reset|flush)\s*\(/i.test(stmtText)
             );
@@ -681,12 +683,35 @@ export function analyzeAsyncWaterfalls(options) {
               (/control-adapter/i.test(relFile) || /\bPRAGMA\s+/i.test(bodyText))) ||
             (/(?:dStmnt|statement)\b/i.test(bodyText) &&
               /(?:push|migrate|schema|apply)/i.test(currentFn));
-          let inTransaction = false;
+          let inTransaction =
+            /\bawait\s+trx\s*\(|\btrx\s*[),]|transaction['"]?s?\s+connection/i.test(
+              node.getFullText(sf),
+            );
           let txCur = node.parent;
           while (txCur && !ts.isSourceFile(txCur)) {
+            if (
+              ts.isIfStatement(txCur) &&
+              (/\binTransaction\s*(?:\?\.)?\(/.test(txCur.expression.getText(sf)) ||
+                (txCur.elseStatement &&
+                  /\b(?:Promise\.all|async\.map)\b/.test(txCur.elseStatement.getText(sf))))
+            ) {
+              inTransaction = true;
+              break;
+            }
+            if (
+              ts.isFunctionLike(txCur) &&
+              txCur.parameters?.some((p) => /\b(?:trx|DatabaseTransaction)\b/.test(p.getText(sf)))
+            ) {
+              inTransaction = true;
+              break;
+            }
             if (ts.isBlock(txCur)) {
-              const blkText = txCur.getText(sf);
-              if (/(?:\bbeginTransaction\s*\(|['"`]BEGIN['"`]|\.transaction\s*\()/i.test(blkText)) {
+              const blkText = txCur.getFullText(sf);
+              if (
+                /(?:\bbeginTransaction\s*\(|['"`]BEGIN['"`]|\.transaction\s*\(|transaction['’]?s?\s+connection)/i.test(
+                  blkText,
+                )
+              ) {
                 inTransaction = true;
                 break;
               }

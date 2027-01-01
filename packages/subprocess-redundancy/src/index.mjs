@@ -592,7 +592,12 @@ function analyzeFnDuplicatePathOps(fnNode, fnName, relFile, sf, findings) {
       return;
     }
 
-    // Track reassignment of a path variable: `p = ...`
+    // Track variable redeclaration (`const candidate = ...` in sibling loops) or reassignment (`p = ...`)
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      walk(node.initializer, branchStack);
+      bumpEpoch(node.name.text);
+      return;
+    }
     if (
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&

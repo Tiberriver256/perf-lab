@@ -116,7 +116,7 @@ function isDomWrite(node, sf) {
       const styleProp = leftText.slice(leftText.lastIndexOf(".") + 1);
       // Paint/composite-only CSS properties never invalidate layout geometry or trigger reflow
       if (
-        /^(?:cursor|color|backgroundColor|opacity|pointerEvents|userSelect|visibility|zIndex|outline|outlineColor|boxShadow|caretColor|accentColor|fill|stroke|transform)$/.test(
+        /^(?:cursor|color|backgroundColor|opacity|pointerEvents|userSelect|visibility|zIndex|outline|outlineColor|boxShadow|caretColor|accentColor|fill|stroke|transform|transition|transitionDuration|transitionProperty|transitionTimingFunction|transitionDelay|animation|willChange)$/.test(
           styleProp,
         )
       ) {

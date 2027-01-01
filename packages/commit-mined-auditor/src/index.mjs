@@ -13131,7 +13131,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   if (sourceText.includes(".entries()")) {
     const NON_ARRAY_RECV_RE =
       /(?:^|[_.#])(?:map|set|cache|headers|params|searchParams|formData|form|cookies|dict|store|registry|lookup|entries|buckets|counts|byId|byKey|byName)(?:$|_)/i;
-    const INDEX_VAR_RE = /^(?:i|j|k|idx|index|[a-z][a-zA-Z0-9]*Index)$/;
+    const INDEX_VAR_RE = /^(?:i|j|idx|index|[a-z][a-zA-Z0-9]*Index)$/;
     const NON_ARRAY_TYPES = new Set([
       "Map",
       "ReadonlyMap",

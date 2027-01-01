@@ -256,6 +256,18 @@ function detectSink(sf, node) {
             anc = anc.parent;
           }
         }
+        if (ts.isPropertyAccessExpression(arg0) && arg0.name.text === "source") {
+          let anc = node.parent;
+          while (anc && !ts.isFunctionLike(anc) && !ts.isSourceFile(anc)) {
+            if (
+              ts.isIfStatement(anc) &&
+              /\binstanceof\s+RegExp\b/.test(anc.expression.getText(sf))
+            ) {
+              return null;
+            }
+            anc = anc.parent;
+          }
+        }
       }
       return { category: "CPU", sinkName: "new RegExp", snippet: node.getText(sf).slice(0, 100) };
     }
@@ -446,9 +458,22 @@ function detectSink(sf, node) {
           chainTop = chainTop.parent;
         }
         const chainText = chainTop.getText(sf);
+        let inAsyncFn = false;
+        let fnCur = node.parent;
+        while (fnCur && !ts.isSourceFile(fnCur)) {
+          if (ts.isFunctionLike(fnCur)) {
+            inAsyncFn = Boolean(
+              fnCur.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword),
+            );
+            break;
+          }
+          fnCur = fnCur.parent;
+        }
         if (
           !ts.isAwaitExpression(chainTop.parent) &&
-          (/\.\$dynamic\s*\(|\.\s*as\s*\(/.test(chainText) || ts.isTemplateSpan(chainTop.parent))
+          (/\.\$dynamic\s*\(|\.\s*as\s*\(/.test(chainText) ||
+            ts.isTemplateSpan(chainTop.parent) ||
+            (!inAsyncFn && !/\.(?:all|get|run|execute)\s*\(/.test(chainText)))
         ) {
           isSubqueryBuilder = true;
         }

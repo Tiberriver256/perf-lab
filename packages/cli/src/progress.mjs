@@ -185,14 +185,7 @@ export function createProgressReporter({ quiet = false, stream = process.stderr 
         return;
       }
       if (ev.phase === "target:done") {
-        const entry = ev.entry;
-        if (entry.isSuperlinear || entry.isSerialWaterfall) {
-          const badge = entry.riskTier === "critical" ? c.red("[CRITICAL]") : c.yellow("[HIGH]");
-          const detail = entry.isSuperlinear
-            ? `α=${entry.globalAlpha.toFixed(2)} (${entry.predictedTotalWallMs.toFixed(1)}ms @ N=${entry.largeN})`
-            : `${entry.ioPattern} depth=${entry.serialAwaitDepth} (${entry.predictedTotalWallMs.toFixed(1)}ms @ N=${entry.largeN})`;
-          writeLine(`  ${badge} ${entry.relPath}:${entry.line} (${entry.exportName}) · ${detail}`);
-        } else if (!isTTY) {
+        if (!isTTY) {
           const milestone = ev.total >= 500 ? 100 : ev.total >= 100 ? 25 : 10;
           if (ev.index % milestone === 0 || ev.index === ev.total) {
             const elapsed = formatDuration(performance.now() - symbolicStartMs);

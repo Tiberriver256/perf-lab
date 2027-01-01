@@ -7229,3 +7229,162 @@ export class DisallowedFieldFilter {
     },
   );
 });
+
+test("Blind Wave 41 FPs (Backstage, Strapi, Payload, Medusa)", async () => {
+  await withTempRepo(
+    {
+      "src/backstage-w41.js": `
+import fs from "node:fs";
+import path from "node:path";
+
+// 1. duplicate-path-decode-or-stat: separate const candidate declarations in sibling for-loops
+export function resolveSourcePath(base, exts) {
+  for (const ext of exts) {
+    const candidate = base + ext;
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  for (const ext of exts) {
+    const candidate = path.join(base, "index" + ext);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+`,
+      "src/strapi-w41.ts": `
+// 2. array-entries-destructure-in-for-of: Map [k, v] entries()
+export function cloneMap(existing: any) {
+  const next = new Map();
+  if (existing) {
+    for (const [k, v] of existing.entries()) {
+      next.set(k, new Set(v));
+    }
+  }
+  return next;
+}
+
+// 3. serial-await-loop: inTransaction() guard, trx param, and transaction connection comment
+export async function runGroups(strapi: any, groups: any[], loadGroup: any, asyncLib: any) {
+  if (strapi?.db?.inTransaction?.()) {
+    for (const group of groups) {
+      await loadGroup(group);
+    }
+  } else {
+    await asyncLib.map(groups, loadGroup);
+  }
+}
+
+export async function getExistingSourceIds(trx: any, chunks: string[][]) {
+  const ids = new Set<string>();
+  for (const chunkIds of chunks) {
+    const rows = await trx("items").select("id").whereIn("id", chunkIds);
+    for (const r of rows) ids.add(r.id);
+  }
+  return ids;
+}
+
+export async function readBack(strapi: any, entries: any[]) {
+  // One at a time: a populate issues its own queries on this transaction's connection
+  const result = [];
+  for (const entry of entries) {
+    result.push(await strapi.db.query("t").findOne({ where: { id: entry.id } }));
+  }
+  return result;
+}
+
+// 4. sequential-await-waterfall: throwing validate.query() guard before sanitize.query()
+export async function resolveQuery(validate: any, sanitize: any, query: any) {
+  await validate.query(query);
+  const sanitized = await sanitize.query(query);
+  return sanitized;
+}
+`,
+      "src/payload-w41.ts": `
+// 5. ast-paths/sqlite-db.select: synchronous Drizzle subquery builder
+export function traverseFields(db: any, fields: string[]) {
+  const out: any[] = [];
+  for (const f of fields) {
+    out.push(db.select({ id: f }).from("t").where(f));
+  }
+  return out;
+}
+
+// 6. ast-paths/cpu-new RegExp: cloning arbitrary runtime RegExp in deepCopyObject
+function deepCopyObject(cur: any): any {
+  if (cur instanceof RegExp) {
+    return new RegExp(cur.source, cur.flags);
+  }
+  return cur;
+}
+export function transformUploadFile(pipeline: any[], doc: any) {
+  for (const stage of pipeline) {
+    deepCopyObject(doc);
+  }
+}
+
+// 7. forced-sync-reflow: style.transition does not invalidate layout geometry
+export function animate(container: HTMLElement, content: HTMLElement) {
+  container.style.transition = "height 200ms ease";
+  return content.scrollHeight;
+}
+`,
+      "src/bundler/bundle-backend.ts": `
+import { readFileSync } from "node:fs";
+import { isUtf8 } from "node:buffer";
+
+// 8. base64-over-boundary: build-time bundler with isUtf8() fallback
+export function bundleFiles(paths: string[]) {
+  const files: Record<string, any> = {};
+  for (const file of paths) {
+    const bytes = readFileSync(file);
+    files[file] = isUtf8(bytes) ? bytes.toString("utf8") : { base64: bytes.toString("base64") };
+  }
+  return files;
+}
+`,
+      "src/medusa-popover-w41.tsx": `
+import React from "react";
+import ReturnInfoPopover from "./return-info-popover";
+
+// 9. static-import-gated-modal: inline always-visible Popover icon trigger inside data-presence guard
+export function OrderSummary({ orderReturn }: { orderReturn?: any }) {
+  return (
+    <div>
+      {orderReturn && (
+        <span className="ml-2">
+          <ReturnInfoPopover orderReturn={orderReturn} />
+        </span>
+      )}
+    </div>
+  );
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "low",
+        only: [
+          "subprocess-redundancy",
+          "ast-paths",
+          "react-reflow",
+          "waterfalls",
+          "boundary-clones",
+          "ui-mount-motion",
+          "commit-mined",
+        ],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 41 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});
