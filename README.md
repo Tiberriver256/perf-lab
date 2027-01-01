@@ -96,15 +96,16 @@ npx @tiberriver256/perf-lab . --format markdown --out perf-report.md
 
 ## Documentation
 
-| Guide                                                               | Contents                                                                                                           |
-| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| **[CLI Reference](./docs/cli-reference.md)**                        | Every CLI flag, all 38 analyzer IDs, exit codes, baselines, GitHub Actions SARIF workflow, and per-package scripts |
-| **[.NET / C# Guide](./docs/dotnet.md)**                             | NativeAOT sidecar architecture, all 200 Roslyn/IL/Symbolic rules, and Roslyn IDE Analyzer (`PLAB001`–`PLAB100`)    |
-| **[Python Guide](./docs/python.md)**                                | Zero-dependency Python sidecar, all 197 AST/Bytecode/Symbolic rules, and CPython 3.12 empirical benchmarks         |
-| **[Rust Guide](./docs/rust.md)**                                    | Standalone Tree-sitter AST + Z3 SMT Rust sidecar, all 68 rules, and escalating benchmark audit notes               |
-| **[Cargo Guide](./docs/cargo.md)**                                  | Optional Cargo build-profiling sidecar (`cargo-build`, `cargo-deps`, `cargo-ci-cache`)                             |
-| **[Symbolic & V8 Guide](./docs/symbolic-and-v8.md)**                | Concolic `.cpuprofile` projection, Flow/CJS/ESM/React hardening, V8 Ignition bytecode scanning, and deopt mining   |
-| **[Flywheel Skill](./skills/perf-lab-ecosystem-flywheel/SKILL.md)** | The 4-round ecosystem hardening & commit-mining methodology across TS/JS, .NET, Python, and Rust                   |
+| Guide                                                                      | Contents                                                                                                            |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| **[CLI Reference](./docs/cli-reference.md)**                               | Every CLI flag, all 38 analyzer IDs, exit codes, baselines, GitHub Actions SARIF workflow, and per-package scripts  |
+| **[.NET / C# Guide](./docs/dotnet.md)**                                    | NativeAOT sidecar architecture, all 200 Roslyn/IL/Symbolic rules, and Roslyn IDE Analyzer (`PLAB001`–`PLAB100`)     |
+| **[Python Guide](./docs/python.md)**                                       | Zero-dependency Python sidecar, all 197 AST/Bytecode/Symbolic rules, and CPython 3.12 empirical benchmarks          |
+| **[Rust Guide](./docs/rust.md)**                                           | Standalone Tree-sitter AST + Z3 SMT Rust sidecar, all 68 rules, and escalating benchmark audit notes                |
+| **[Cargo Guide](./docs/cargo.md)**                                         | Optional Cargo build-profiling sidecar (`cargo-build`, `cargo-deps`, `cargo-ci-cache`)                              |
+| **[Symbolic & V8 Guide](./docs/symbolic-and-v8.md)**                       | Concolic `.cpuprofile` projection, Flow/CJS/ESM/React hardening, V8 Ignition bytecode scanning, and deopt mining    |
+| **[Flywheel Skill](./skills/perf-lab-ecosystem-flywheel/SKILL.md)**        | The 4-round ecosystem hardening & commit-mining methodology across TS/JS, .NET, Python, and Rust                    |
+| **[Race Your Ghost Skill](./skills/race-your-ghost-perf-ladder/SKILL.md)** | Multi-round escalating performance audit ladder: re-run the full codebase beating each prior round's measured ghost |
 
 ---
 
