@@ -631,6 +631,49 @@ export function analyzeAsyncWaterfalls(options) {
                 ts.isExpressionStatement(info.stmt) &&
                 /,\s*(?:ctx|tx|trx|transaction)\s*\)/.test(info.stmt.getText(sf)),
             );
+          // Skip waterfalls whose first eligible await is a same-file auth/session gate that throws
+          // UNAUTHORIZED / FORBIDDEN (e.g. `resolveRegistrationUser`), which must fail before subsequent work runs.
+          const firstIsAuthGate =
+            eligible.length >= 2 &&
+            eligible[0].awaits.some((a) => {
+              const call = unwrapExpr(a.expression);
+              if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return false;
+              const calleeName = call.expression.text;
+              let throwsAuth = false;
+              const findFn = (n) => {
+                if (throwsAuth || !n) return;
+                const isMatch =
+                  (ts.isFunctionDeclaration(n) && n.name?.text === calleeName) ||
+                  (ts.isVariableDeclaration(n) &&
+                    ts.isIdentifier(n.name) &&
+                    n.name.text === calleeName &&
+                    n.initializer &&
+                    ts.isFunctionLike(n.initializer));
+                if (isMatch) {
+                  const fnBody = ts.isFunctionDeclaration(n) ? n.body : n.initializer.body;
+                  if (fnBody) {
+                    const scanThrow = (t) => {
+                      if (throwsAuth || !t) return;
+                      if (
+                        ts.isThrowStatement(t) &&
+                        /\b(?:UNAUTHORIZED|FORBIDDEN|SESSION_REQUIRED|UNAUTHENTICATED)\b/.test(
+                          t.getText(sf),
+                        )
+                      ) {
+                        throwsAuth = true;
+                        return;
+                      }
+                      ts.forEachChild(t, scanThrow);
+                    };
+                    scanThrow(fnBody);
+                  }
+                  return;
+                }
+                ts.forEachChild(n, findFn);
+              };
+              findFn(sf);
+              return throwsAuth;
+            });
           if (
             eligible.length >= minIndependentAwaits &&
             !hasOrderedDbBarrier &&
@@ -638,7 +681,8 @@ export function analyzeAsyncWaterfalls(options) {
             !isWrappedInTransaction &&
             !allConditionalTernaries &&
             !hasVoidSetupExpr &&
-            !hasSharedTxContextWrites
+            !hasSharedTxContextWrites &&
+            !firstIsAuthGate
           ) {
             const anyMut = eligible.some((e) => e.isMutating);
             const isLocalFsMetaPair =

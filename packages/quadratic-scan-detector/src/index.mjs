@@ -21,6 +21,7 @@ export const DEFAULT_IGNORE_DIRS = new Set([
   "__pycache__",
   "test",
   "tests",
+  "scripts",
   "bench",
   "evals",
   "vendor",

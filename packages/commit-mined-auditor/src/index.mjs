@@ -28581,20 +28581,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
   // the entire string N times instead of a single compiled regex pass.
   // -------------------------------------------------------------------------
   if (sourceText.includes(".replaceAll(")) {
-    const collectLoopLocals = (lp) => {
-      const locals = new Set();
-      const walkL = (n) => {
-        if (n !== lp && ts.isFunctionLike(n)) return;
-        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) locals.add(n.name.text);
-        ts.forEachChild(n, walkL);
-      };
-      walkL(lp.statement);
-      return locals;
-    };
     const scanReplaceAllLoop = (node, loopLocalsStack) => {
       const isLoop =
         ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isWhileStatement(node);
-      const nextStack = isLoop ? [...loopLocalsStack, collectLoopLocals(node)] : loopLocalsStack;
+      const nextStack = isLoop
+        ? [...loopLocalsStack, collectLoopLocalNames(node)]
+        : loopLocalsStack;
       if (
         nextStack.length > 0 &&
         ts.isBinaryExpression(node) &&
@@ -28605,8 +28597,15 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         node.left.getText(sf) === node.right.expression.expression.getText(sf)
       ) {
         const targetName = ts.isIdentifier(node.left) ? node.left.text : null;
+        // Skip per-key indexed property updates (`for (const key of Object.keys(params)) params[key] = params[key].replaceAll(...)`)
+        // where each iteration updates a distinct key at most once.
+        const isDistinctLoopIndexedProp =
+          ts.isElementAccessExpression(node.left) &&
+          ts.isIdentifier(node.left.argumentExpression) &&
+          nextStack.some((set) => set.has(node.left.argumentExpression.text));
         const isFreshPerIteration =
-          targetName !== null && nextStack.some((set) => set.has(targetName));
+          (targetName !== null && nextStack.some((set) => set.has(targetName))) ||
+          isDistinctLoopIndexedProp;
         if (!isFreshPerIteration) {
           push(
             "chained-replaceall-in-loop",

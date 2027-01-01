@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isStringType } from "../../ast-primitives/src/index.mjs";
 import { getCachedSourceFile } from "../../cli/src/source-cache.mjs";
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -438,6 +439,9 @@ export function analyzeStarvationSpans(options) {
               (ts.isStringLiteral(arg0) ||
                 ts.isTemplateExpression(arg0) ||
                 ts.isNoSubstitutionTemplateLiteral(arg0) ||
+                isStringType(sf, arg0) === true ||
+                (ts.isBinaryExpression(arg0) &&
+                  arg0.operatorToken.kind === ts.SyntaxKind.PlusToken) ||
                 ((isStringConcatContext || isCodegenMethod) &&
                   (/(?:^|[._])(?:name|names|usedName|url|path|id|key|title|label|tag|type|kind|slug|prefix|suffix|file|src|href|module|specifier|export|value|range|entry|localIdentName|glyph|line|word|got|expected|actual|char|token|text)$/i.test(
                     arg0.getText(sf),

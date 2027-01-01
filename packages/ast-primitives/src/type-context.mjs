@@ -12,6 +12,17 @@ const TYPE_CTX_KEY = "__perfLabTypeContext";
 const AMBIENT_LIB_NAME = "__perf_lab_ambient__.d.ts";
 const AMBIENT_LIB_TEXT = `
 interface Object { toString(): string; valueOf(): Object; hasOwnProperty(v: PropertyKey): boolean; }
+interface ObjectConstructor {
+  keys(o: object): string[];
+  entries<T>(o: { [s: string]: T } | ArrayLike<T>): [string, T][];
+  entries(o: {}): [string, any][];
+  values<T>(o: { [s: string]: T } | ArrayLike<T>): T[];
+  values(o: {}): any[];
+  assign<T extends {}, U>(target: T, source: U): T & U;
+  create(o: object | null): any;
+  freeze<T>(o: T): Readonly<T>;
+}
+declare var Object: ObjectConstructor;
 interface Function { call(thisArg: any, ...argArray: any[]): any; apply(thisArg: any, argArray?: any): any; bind(thisArg: any, ...argArray: any[]): any; }
 interface String {
   readonly length: number;

@@ -1145,7 +1145,7 @@ export function analyzeRepo(options) {
         const isRetryLoop =
           Boolean(
             n.initializer && /\b(?:attempt|retry|retries|tries)\b/i.test(n.initializer.getText(sf)),
-          ) && /\bbreak\b/.test(n.statement.getText(sf));
+          ) && /\b(?:break|return)\b/.test(n.statement.getText(sf));
         if (n.initializer) walkBody(n.initializer, ctx);
         const nextCtx = isRetryLoop
           ? ctx

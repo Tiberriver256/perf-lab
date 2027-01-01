@@ -10213,3 +10213,93 @@ export async function readContextState(
     },
   );
 });
+
+test("Blind Wave 56 FPs: scripts dir, distinct loop-indexed replaceAll, string JSON.stringify quoting, CAS retry return, auth-gate waterfall", async () => {
+  await withTempRepo(
+    {
+      "packages/utils/scripts/fileUtils.ts": `
+export function filterFiles(files: string[], extensions: string[]) {
+  const out: string[] = [];
+  for (const f of files) {
+    if (extensions.includes(f)) out.push(f);
+  }
+  return out;
+}
+`,
+      "src/w56.ts": `
+export function preserveEncodedSlashes(params: Record<string, string>) {
+  for (const key of Object.keys(params)) {
+    if (params[key].includes("/")) {
+      params[key] = params[key].replaceAll("/", "%2F");
+    }
+  }
+  return params;
+}
+
+export function composeGeneralHandler(router: Record<string, Record<string, number>>) {
+  let switchMap = "";
+  for (const [routePath, methods] of Object.entries(router)) {
+    switchMap += \`case \${JSON.stringify(routePath)}:\`;
+    for (const [method] of Object.entries(methods)) {
+      switchMap += \`case \${JSON.stringify(method)}:break;\`;
+      switchMap += \`const k = \${JSON.stringify("body." + method)};\`;
+    }
+  }
+  return switchMap;
+}
+
+async function rotateCred(db: { update: (q: any) => Promise<boolean> }) {
+  return await db.update({ where: { id: 1 } });
+}
+
+export async function rotateWithCasRetry(db: { update: (q: any) => Promise<boolean> }) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const ok = await rotateCred(db);
+    if (!ok) continue;
+    return { ok: true };
+  }
+  return { ok: false };
+}
+
+const resolveRegistrationUser = async (ctx: { session?: { user?: { id: string } } }) => {
+  if (!ctx.session?.user?.id) {
+    throw new Error("UNAUTHORIZED");
+  }
+  return ctx.session.user;
+};
+
+export async function registerPasskey(
+  ctx: { session?: { user?: { id: string } }; adapter: { findMany: (q: any) => Promise<any[]> } },
+  resolveExtensions: () => Promise<any>,
+) {
+  const user = await resolveRegistrationUser(ctx);
+  const passkeys = await ctx.adapter.findMany({ userId: user.id });
+  const extensions = await resolveExtensions();
+  return { passkeys, extensions };
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["quadratic-scans", "starvation", "ast-paths", "waterfalls", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      const unexpected = report.findings.filter(
+        (f) => !(f.file === "src/w56.ts" && f.rule === "serial-independent-awaits"),
+      );
+      assert.deepEqual(
+        unexpected.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 56 repros, got:\n${JSON.stringify(unexpected, null, 2)}`,
+      );
+    },
+  );
+});
