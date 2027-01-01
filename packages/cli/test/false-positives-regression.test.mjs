@@ -8607,3 +8607,179 @@ export async function initModules(
     },
   );
 });
+
+test("Blind Wave 47 FPs (SvelteKit, Vercel AI, n8n): escaping spread snapshot in loop, test-d.ts exclusion, config/batchWrite & SAVEPOINT waterfalls, streaming TextDecoder, to-json-schema regexes, cleanup-cancelled reader lock release, amortized cursor rescan, URLSearchParams helper Buffer.from, try-return Ajv fallback, create*Client factory", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "blind-wave-47-repro",
+        private: true,
+      }),
+      "src/schema.test-d.ts": `
+export function makeTool() {
+  return {
+    async *execute() {
+      yield 1;
+    },
+  };
+}
+`,
+      "src/sveltekit-w47.ts": `
+export function buildTree(branch: { data: Record<string, unknown> }[], root: { data: Record<string, unknown>; child?: any }) {
+  let current_node = root;
+  let data = root.data;
+  for (let i = 0; i < branch.length; i += 1) {
+    data = { ...data, ...branch[i].data };
+    current_node.data = data;
+    current_node = current_node.child ?? current_node;
+  }
+  return root;
+}
+`,
+      "src/to-json-schema/string.ts": `
+export const zodPatterns = {
+  base64: /^([0-9a-zA-Z+/]{4})*(([0-9a-zA-Z+/]{2}==)|([0-9a-zA-Z+/]{3}=))?$/,
+  base64url: /^([0-9a-zA-Z-_]{4})*(([0-9a-zA-Z-_]{2}(==)?)|([0-9a-zA-Z-_]{3}(=)?))?$/,
+};
+export function stringifyRegExpWithFlags(r: RegExp) {
+  return r.source;
+}
+`,
+      "src/vercel-ai-w47.ts": `
+export async function hydrateSandbox(
+  sandboxSession: { writeTextFile: (o: unknown) => Promise<void> },
+  server: { request: (o: unknown) => Promise<void> },
+  listSkills: () => Promise<{ enabled: boolean }[]>,
+) {
+  await sandboxSession.writeTextFile({ path: "config.toml", content: "" });
+  await server.request({ method: "config/batchWrite", params: { reloadUserConfig: true } });
+  return (await listSkills()).find((s) => s.enabled);
+}
+
+export async function watchStream(
+  signal: AbortSignal,
+  openStream: () => Promise<ReadableStream<Uint8Array>>,
+) {
+  let out = "";
+  while (!signal.aborted) {
+    const reader = (await openStream()).getReader();
+    const hintDecoder = new TextDecoder();
+    while (!signal.aborted) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      out += hintDecoder.decode(chunk.value, { stream: true });
+    }
+    reader.releaseLock();
+  }
+  return out;
+}
+
+export async function streamWithCleanup(audio: ReadableStream<Uint8Array>) {
+  let audioReader: ReadableStreamDefaultReader<Uint8Array> | undefined = audio.getReader();
+  const cleanup = () => {
+    if (audioReader != null) void audioReader.cancel().catch(() => {});
+    else void audio.cancel().catch(() => {});
+  };
+  try {
+    while (true) {
+      const { done, value } = await audioReader.read();
+      if (done) return value;
+    }
+  } finally {
+    audioReader.releaseLock();
+    audioReader = undefined;
+  }
+}
+`,
+      "src/n8n-w47.ts": `
+import Ajv from "ajv";
+
+function findMatching(source: string, i: number) {
+  return source.indexOf(")", i);
+}
+export function findOpenBrace(source: string, start: number) {
+  let i = start;
+  for (let steps = 0; i < source.length && steps < 2048; steps++) {
+    if (source[i] === "{") return i;
+    if (source[i] === "(") {
+      const end = findMatching(source, i);
+      if (end < 0) return undefined;
+      i = end + 1;
+      continue;
+    }
+    i++;
+  }
+  return undefined;
+}
+
+function endOfString(text: string, at: number) {
+  return text.indexOf('"', at + 1);
+}
+export function endOfContainer(text: string, at: number) {
+  for (let index = at; index < text.length; index++) {
+    if (text[index] === '"') {
+      index = endOfString(text, index);
+      if (index === -1) return -1;
+    }
+  }
+  return -1;
+}
+
+function formEncoded(body: Record<string, string>): URLSearchParams {
+  return new URLSearchParams(body);
+}
+export function encodeForm(body: Record<string, string>) {
+  return Buffer.from(formEncoded(body).toString());
+}
+
+export async function rollbackLease(manager: { query: (s: string) => Promise<void> }) {
+  await manager.query("ROLLBACK TO SAVEPOINT lease_mark");
+  await manager.query("RELEASE SAVEPOINT lease_mark");
+}
+
+export function compileWithDialectFallback(dialects: string[], schema: object) {
+  for (const _dialect of dialects) {
+    for (const unicodeRegExp of [true, false]) {
+      try {
+        const ajv = new Ajv({ strict: false, unicodeRegExp });
+        return ajv.compile(schema);
+      } catch {
+        // try next
+      }
+    }
+  }
+  return null;
+}
+
+class BedrockRuntimeClient {
+  constructor(_cfg: object) {}
+}
+export async function createBedrockRuntimeClient(cfg: object): Promise<BedrockRuntimeClient> {
+  return new BedrockRuntimeClient(cfg);
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["waterfalls", "loop-hoist", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      const unexpected = report.findings.filter(
+        (f) => !(f.file === "src/n8n-w47.ts" && f.rule === "ajv-compile-in-function"),
+      );
+      assert.deepEqual(
+        unexpected.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 47 repros, got:\n${JSON.stringify(unexpected, null, 2)}`,
+      );
+    },
+  );
+});

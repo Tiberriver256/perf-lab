@@ -5600,6 +5600,14 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (spreadsSelf && growsKeySet) {
           const declaredInLoop = loopStack.some((lp) => collectLoopDecls(lp).has(accName));
           const exprStmt = n.parent && ts.isExpressionStatement(n.parent) ? n.parent : null;
+          // Skip when each iteration's snapshot escapes to a distinct object/node/collection
+          // (e.g. `data = { ...data, ...node.data }; current_node.data = data;`) where mutating in place would corrupt earlier snapshots.
+          const topLp59 = loopStack[loopStack.length - 1];
+          const topLpText59 = topLp59 ? topLp59.getText(sf) : "";
+          const escAcc59 = accName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const snapshotEscapesPerIter =
+            new RegExp(`\\.[A-Za-z_$][\\w$]*\\s*=\\s*${escAcc59}\\b`).test(topLpText59) ||
+            new RegExp(`\\.(?:push|set|add)\\s*\\([^)]*\\b${escAcc59}\\b`).test(topLpText59);
           const allSmallConstLoops = loopStack.every((lp) => {
             if (!ts.isForOfStatement(lp)) return false;
             const it = unwrapExpr(lp.expression);
@@ -5608,7 +5616,12 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               (ts.isIdentifier(it) && smallConstArrays.has(it.text))
             );
           });
-          if (!declaredInLoop && !isSingleShotBranch(exprStmt) && !allSmallConstLoops) {
+          if (
+            !declaredInLoop &&
+            !snapshotEscapesPerIter &&
+            !isSingleShotBranch(exprStmt) &&
+            !allSmallConstLoops
+          ) {
             push(
               "object-spread-accumulate-in-loop",
               "high",
@@ -14634,8 +14647,11 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       return null;
     };
 
+    const isJsonSchemaRegexSerializer =
+      /to-json-schema/i.test(relPath) ||
+      (/\bstringifyRegExp/i.test(sourceText) && /\.source\b/.test(sourceText));
     const scanRegexFixedRepeat = (node) => {
-      if (!node) return;
+      if (!node || isJsonSchemaRegexSerializer) return;
       if (ts.isRegularExpressionLiteral(node)) {
         const raw = node.text;
         const lastSlash = raw.lastIndexOf("/");
@@ -20707,22 +20723,34 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                     break;
                   }
                 }
-                if (
-                  ts.isForStatement(lpAnc) &&
-                  lpAnc.initializer &&
-                  ts.isVariableDeclarationList(lpAnc.initializer)
-                ) {
-                  const idxDecl = lpAnc.initializer.declarations[0];
-                  if (idxDecl && ts.isIdentifier(idxDecl.name)) {
-                    const idxName = idxDecl.name.text;
-                    const loopBodyText = lpAnc.statement.getText(sf);
-                    const assignedResVar =
-                      node.parent &&
-                      ts.isVariableDeclaration(node.parent) &&
-                      ts.isIdentifier(node.parent.name)
-                        ? node.parent.name.text
-                        : null;
+                if (ts.isForStatement(lpAnc)) {
+                  const loopBodyText = lpAnc.statement.getText(sf);
+                  const condText = lpAnc.condition ? lpAnc.condition.getText(sf) : "";
+                  const idxNames = new Set();
+                  if (lpAnc.initializer && ts.isVariableDeclarationList(lpAnc.initializer)) {
+                    const idxDecl = lpAnc.initializer.declarations[0];
+                    if (idxDecl && ts.isIdentifier(idxDecl.name)) idxNames.add(idxDecl.name.text);
+                  }
+                  const condCursorMatch = condText.match(
+                    /\b([A-Za-z_$][\w$]*)\s*<\s*[A-Za-z_$][\w$.]*\.length\b/,
+                  );
+                  if (condCursorMatch) idxNames.add(condCursorMatch[1]);
+                  const assignedResVar =
+                    node.parent &&
+                    ts.isVariableDeclaration(node.parent) &&
+                    ts.isIdentifier(node.parent.name)
+                      ? node.parent.name.text
+                      : null;
+                  const directAssignTarget =
+                    node.parent &&
+                    ts.isBinaryExpression(node.parent) &&
+                    node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                    ts.isIdentifier(node.parent.left)
+                      ? node.parent.left.text
+                      : null;
+                  for (const idxName of idxNames) {
                     if (
+                      directAssignTarget === idxName ||
                       new RegExp(`\\b${idxName}\\s*=\\s*[A-Za-z_$][\\w$]*\\.index\\b`).test(
                         loopBodyText,
                       ) ||
@@ -20730,6 +20758,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
                         new RegExp(`\\b${idxName}\\s*=\\s*${assignedResVar}\\b`).test(loopBodyText))
                     ) {
                       isAmortizedScan = true;
+                      break;
                     }
                   }
                   break;
@@ -21698,6 +21727,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(tryText) ||
             (new RegExp(`\\b${esc}\\.cancel\\s*\\(`).test(enclosingFnText221) &&
               /\bcancel\s*\(\s*\)/.test(tryText)) ||
+            (new RegExp(`\\b${esc}\\s*=\\s*undefined\\b`).test(finallyText) &&
+              /\.cancel\s*\(\s*\)/.test(sourceText)) ||
             /\.body\??\.cancel\s*\(/.test(finallyText);
           if (hasEarlyExit && !hasCancel && new RegExp(`\\b${esc}\\.read\\s*\\(`).test(tryText)) {
             push(
@@ -22739,13 +22770,23 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         (node.arguments.length === 1 ||
           (ts.isStringLiteral(node.arguments[1]) && /^utf-?8$/i.test(node.arguments[1].text)))
       ) {
-        // Skip non-Buffer primitives like `bigint` / `number` or `URLSearchParams` (e.g. `Buffer.from(body.toString())`)
-        const innerRecv = node.arguments[0].expression.expression.getText(sf);
+        // Skip non-Buffer primitives like `bigint` / `number` or `URLSearchParams` (e.g. `Buffer.from(body.toString())` or `Buffer.from(formEncoded(body).toString())`)
+        const innerRecvNode = node.arguments[0].expression.expression;
+        const innerRecv = innerRecvNode.getText(sf);
         const escInner247 = innerRecv.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const innerCalleeName =
+          ts.isCallExpression(innerRecvNode) && ts.isIdentifier(innerRecvNode.expression)
+            ? innerRecvNode.expression.text
+            : null;
         const isNonBufferPrimitive =
           new RegExp(`\\b${escInner247}\\s*:\\s*(?:bigint|number|boolean|URLSearchParams)\\b`).test(
             sourceText,
-          ) || new RegExp(`\\b${escInner247}\\s+instanceof\\s+URLSearchParams\\b`).test(sourceText);
+          ) ||
+          new RegExp(`\\b${escInner247}\\s+instanceof\\s+URLSearchParams\\b`).test(sourceText) ||
+          (innerCalleeName !== null &&
+            new RegExp(
+              `\\bfunction\\s+${innerCalleeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\([^)]*\\)\\s*:\\s*URLSearchParams\\b`,
+            ).test(sourceText));
         if (!isNonBufferPrimitive) {
           push(
             "ws-relay-redundant-buffer-transcode",
@@ -24176,13 +24217,29 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             node.expression.text === "MarkdownIt" ||
             node.expression.text === "DOMParser");
         if (isFromSchema || isHeavyNew) {
-          push(
-            "parser-from-schema-in-loop",
-            "high",
-            node,
-            `Constructing \`${node.expression.getText(sf)}(...)\` inside a loop rebuilds parser tables and regex rules on every iteration.`,
-            "Hoist the parser instance outside the loop (or memoize it in a `WeakMap` keyed by schema).",
-          );
+          // Skip retry-fallback construction inside a `try { const ajv = new Ajv(...); return ...; } catch` block
+          let inTryReturnFallback = false;
+          let anc274 = node.parent;
+          while (anc274 && !ts.isFunctionLike(anc274) && !ts.isSourceFile(anc274)) {
+            if (
+              ts.isTryStatement(anc274) &&
+              anc274.catchClause &&
+              /\breturn\b/.test(anc274.tryBlock.getText(sf))
+            ) {
+              inTryReturnFallback = true;
+              break;
+            }
+            anc274 = anc274.parent;
+          }
+          if (!inTryReturnFallback) {
+            push(
+              "parser-from-schema-in-loop",
+              "high",
+              node,
+              `Constructing \`${node.expression.getText(sf)}(...)\` inside a loop rebuilds parser tables and regex rules on every iteration.`,
+              "Hoist the parser instance outside the loop (or memoize it in a `WeakMap` keyed by schema).",
+            );
+          }
         }
       }
       ts.forEachChild(node, (child) => scanParserInLoop(child, nextInLoop));
@@ -25390,6 +25447,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
         if (
           m &&
           !/constructor|init|singleton|pool|cache|fromConfig|fromEnv/i.test(fnName) &&
+          !(
+            /^(?:create|make|build)\w*Client$/i.test(fnName) &&
+            new RegExp(`\\breturn\\s+new\\s+${m[1]}\\s*\\(`).test(bodyText)
+          ) &&
           !(
             ts.isMethodDeclaration(node) &&
             node.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword) &&

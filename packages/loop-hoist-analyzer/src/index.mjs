@@ -740,6 +740,27 @@ function checkBuiltinNewExpr(newExpr, variantVars, sf, relFile, findings, report
     }
   }
 
+  // Skip stateful streaming `new TextDecoder()` instances decoded with `{ stream: true }`,
+  // which buffer incomplete multi-byte UTF-8 sequences per stream/connection and cannot be hoisted.
+  if (
+    builtinName === "TextDecoder" &&
+    newExpr.parent &&
+    ts.isVariableDeclaration(newExpr.parent) &&
+    ts.isIdentifier(newExpr.parent.name)
+  ) {
+    const decVar = newExpr.parent.name.text;
+    let blk = newExpr.parent.parent;
+    while (blk && !ts.isBlock(blk) && !ts.isSourceFile(blk)) blk = blk.parent;
+    if (
+      blk &&
+      new RegExp(
+        `\\b${decVar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.decode\\s*\\([^)]*\\bstream\\s*:\\s*true\\b`,
+      ).test(blk.getText(sf))
+    ) {
+      return;
+    }
+  }
+
   // All constructor arguments must be loop-invariant
   const args = newExpr.arguments ?? [];
   for (const arg of args) {
