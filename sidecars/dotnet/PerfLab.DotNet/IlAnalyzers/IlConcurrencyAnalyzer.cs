@@ -487,13 +487,14 @@ public static class IlConcurrencyAnalyzer
         public HashSet<string> AsyncContinuationUnits { get; } = new(StringComparer.Ordinal);
         public HashSet<string> SpawnedUnits { get; } = new(StringComparer.Ordinal);
         public HashSet<string> LoopAllocatedAllocs { get; } = new(StringComparer.Ordinal);
-        public HashSet<string> RootsWithUnmodeledSignaling { get; } = new(StringComparer.Ordinal);
+        public HashSet<int> RootsWithUnmodeledSignaling { get; } = [];
         public Dictionary<string, string> UnitToEntryRoot { get; } = new(StringComparer.Ordinal);
         public Dictionary<(string UnitId, string FieldFullName), int> EarliestCasStep { get; } = [];
         public int TotalRemainingSteps { get; private set; } = MaxTotalStepsPerAssembly;
 
         private int _nextAllocId;
         private int _nextUnitId;
+        private int _nextEntryRunId;
         private readonly Dictionary<int, List<(int Offset, string File, int Line)>> _seqPointCache = [];
 
         public AnalysisSession(AssemblyIndex index, MetadataReader md, MetadataReader? pdb, string rootDir, string relDll)
@@ -560,6 +561,7 @@ public static class IlConcurrencyAnalyzer
         {
             if (TotalRemainingSteps <= 0) return;
 
+            var entryRunId = ++_nextEntryRunId;
             var rootUnit = NextUnit($"U_{entry.Name}", entry.FullName);
             var heap = new Dictionary<string, Dictionary<string, SymVal>>(StringComparer.Ordinal);
             var args = new SymVal[entry.ParameterCount + (entry.IsStatic ? 0 : 1)];
@@ -578,6 +580,7 @@ public static class IlConcurrencyAnalyzer
             var execBudget = new EntryBudget(stepCap, MaxBranchesPerEntry);
             var state = new ExecState(
                 UnitId: rootUnit,
+                EntryRunId: entryRunId,
                 EntryRootName: entry.FullName,
                 Heap: heap,
                 HeldLocks: [],
@@ -606,6 +609,7 @@ public static class IlConcurrencyAnalyzer
 
         private sealed class ExecState(
             string UnitId,
+            int EntryRunId,
             string EntryRootName,
             Dictionary<string, Dictionary<string, SymVal>> Heap,
             List<HeldLockEntry> HeldLocks,
@@ -616,6 +620,7 @@ public static class IlConcurrencyAnalyzer
             bool IsOpenWorldUnit)
         {
             public string UnitId { get; } = UnitId;
+            public int EntryRunId { get; } = EntryRunId;
             public string EntryRootName { get; } = EntryRootName;
             public Dictionary<string, Dictionary<string, SymVal>> Heap { get; } = Heap;
             public List<HeldLockEntry> HeldLocks { get; } = HeldLocks;
@@ -631,6 +636,7 @@ public static class IlConcurrencyAnalyzer
                 if (extraGuard.HasValue) nextGuards.Add(extraGuard.Value);
                 return new ExecState(
                     UnitId,
+                    EntryRunId,
                     EntryRootName,
                     Heap,
                     new List<HeldLockEntry>(HeldLocks),
@@ -644,6 +650,7 @@ public static class IlConcurrencyAnalyzer
             public ExecState SpawnChildUnit(string childUnitId) =>
                 new(
                     childUnitId,
+                    EntryRunId,
                     EntryRootName,
                     Heap,
                     [],
@@ -672,7 +679,7 @@ public static class IlConcurrencyAnalyzer
             if (method.HasUnmodeledSignaling)
             {
                 state.EnclosingHasUnmodeledSignaling = true;
-                RootsWithUnmodeledSignaling.Add(state.EntryRootName);
+                RootsWithUnmodeledSignaling.Add(state.EntryRunId);
             }
 
             // Acquire implicit lock for [MethodImpl(MethodImplOptions.Synchronized)]
@@ -979,7 +986,8 @@ public static class IlConcurrencyAnalyzer
                                     curState, method, ins.Offset, targetKey, fFullName, fFullName,
                                     isVolatileField ? FieldAccessMode.AtomicWrite : FieldAccessMode.PlainWrite,
                                     isVolatileField, loopOffsets.Contains(ins.Offset),
-                                    IsClosureOrDisplayType(fInfo.DeclaringType));
+                                    IsClosureOrDisplayType(fInfo.DeclaringType),
+                                    isConstantOrNullWrite: val.Kind is SymValKind.ConstInt or SymValKind.Null);
                             }
                         }
 
@@ -1472,7 +1480,8 @@ public static class IlConcurrencyAnalyzer
             // Interlocked & Volatile
             if (decl == "System.Threading.Interlocked" && callArgs.Length >= 1)
             {
-                RecordByRefAtomicAccess(callArgs[0], name == "Read" ? FieldAccessMode.AtomicRead : FieldAccessMode.AtomicRmw, caller, ins.Offset, isInLoop, state);
+                var isArithRmw = name is "Increment" or "Decrement" or "Add" or "And" or "Or";
+                RecordByRefAtomicAccess(callArgs[0], name == "Read" ? FieldAccessMode.AtomicRead : FieldAccessMode.AtomicRmw, caller, ins.Offset, isInLoop, state, isArithRmw);
                 if (name is "CompareExchange" or "Exchange" && callArgs[0].Kind == SymValKind.ByRefField && !string.IsNullOrEmpty(callArgs[0].Id))
                 {
                     var key = (state.UnitId, callArgs[0].Id);
@@ -1723,6 +1732,7 @@ public static class IlConcurrencyAnalyzer
                         if (awaitedTask != null && awaitedTask.Kind == SymValKind.TaskObj)
                         {
                             AddTaskNeed(currentTaskUnitId, awaitedTask.Id);
+                            HbEdges.Add(new HbEdge(awaitedTask.Id, int.MaxValue / 2, currentTaskUnitId, 0));
                         }
                     }
                     if (stopAtFirstAwait)
@@ -2012,25 +2022,28 @@ public static class IlConcurrencyAnalyzer
             FieldAccessMode mode,
             bool isVolatile,
             bool isInLoop,
-            bool isClosureField)
+            bool isClosureField,
+            bool isArithmeticRmw = false,
+            bool isConstantOrNullWrite = false)
         {
             var step = state.StepCounter.Next();
             var excl = state.HeldLocks.Where(h => h.IsExclusive).Select(h => h.LockKey).Distinct(StringComparer.Ordinal).ToList();
             var read = state.HeldLocks.Where(h => h.Kind == LockKind.ReaderWriterRead).Select(h => h.LockKey).Distinct(StringComparer.Ordinal).ToList();
 
             FieldAccesses.Add(new FieldAccessEvent(
-                state.UnitId, step, state.EntryRootName, method.Handle, ilOffset,
+                state.UnitId, step, state.EntryRunId, state.EntryRootName, method.Handle, ilOffset,
                 targetKey, targetDisplay, fieldFullName, mode, isVolatile, isInLoop,
-                excl, read, [.. state.Guards], state.EnclosingHasUnmodeledSignaling, isClosureField));
+                excl, read, [.. state.Guards], state.EnclosingHasUnmodeledSignaling, isClosureField,
+                isArithmeticRmw, isConstantOrNullWrite));
         }
 
-        private void RecordByRefAtomicAccess(SymVal byRef, FieldAccessMode mode, MethodMetadataInfo method, int ilOffset, bool isInLoop, ExecState state)
+        private void RecordByRefAtomicAccess(SymVal byRef, FieldAccessMode mode, MethodMetadataInfo method, int ilOffset, bool isInLoop, ExecState state, bool isArithmeticRmw = false)
         {
             if (byRef.Kind != SymValKind.ByRefField) return;
             var isStatic = byRef.BaseVal == null;
             var targetKey = BuildFieldTargetKey(isStatic, byRef.BaseVal, byRef.Id);
             if (string.IsNullOrEmpty(targetKey)) return;
-            RecordFieldAccess(state, method, ilOffset, targetKey, byRef.Id, byRef.Id, mode, isVolatile: true, isInLoop, isClosureField: false);
+            RecordFieldAccess(state, method, ilOffset, targetKey, byRef.Id, byRef.Id, mode, isVolatile: true, isInLoop, isClosureField: false, isArithmeticRmw: isArithmeticRmw);
         }
 
         private static bool IsInfiniteTimeoutTryEnter(SymVal[] callArgs)
@@ -2464,6 +2477,25 @@ public static class IlConcurrencyAnalyzer
                     {
                         continue;
                     }
+
+                    // For instance fields across unrelated non-concurrent methods, idiomatic C# classes combine
+                    // lazy CompareExchange/Volatile cache publication (or idempotent TryClose) with plain writes
+                    // during single-owner lifecycle phases (Initialize/Start/Reset/Dispose). Require either:
+                    //   (1) explicit concurrency within the same entry run,
+                    //   (2) a process-wide static field, or
+                    //   (3) an arithmetic Interlocked counter RMW paired with a non-constant plain write.
+                    var isExplicitConcurrent = atom.EntryRunId == plain.EntryRunId
+                        && (ctx.SpawnedUnits.Contains(atom.UnitId)
+                            || ctx.SpawnedUnits.Contains(plain.UnitId)
+                            || ctx.AsyncContinuationUnits.Contains(atom.UnitId)
+                            || ctx.AsyncContinuationUnits.Contains(plain.UnitId));
+                    var isStaticField = atom.TargetKey.StartsWith("static:", StringComparison.Ordinal);
+                    var isArithCounterRmw = atom.IsArithmeticRmw && !plain.IsConstantOrNullWrite;
+                    if (!isExplicitConcurrent && !isStaticField && !isArithCounterRmw)
+                    {
+                        continue;
+                    }
+
                     if (HasIntersection(atom.HeldExclusiveLocks, plain.HeldExclusiveLocks)) continue;
                     if (IsOrderedByHb(hb, atom, plain) || IsOrderedByHb(hb, plain, atom)) continue;
                     if (!GuardRefuter.AreJointlySatisfiable(atom.PathGuards.Concat(plain.PathGuards))) continue;
@@ -2520,8 +2552,10 @@ public static class IlConcurrencyAnalyzer
                     var a2 = accesses[j];
                     if (a1.UnitId == a2.UnitId) continue;
 
-                    // Require both units to belong to the same enclosing concurrency root AND at least one spawned/async unit
-                    if (a1.RootMethodName != a2.RootMethodName) continue;
+                    // Require both units to belong to the exact same entrypoint invocation (EntryRunId,
+                    // preventing overloaded methods with identical names from cross-comparing units)
+                    // AND at least one spawned/async unit.
+                    if (a1.EntryRunId != a2.EntryRunId) continue;
                     var involvesSpawned = ctx.SpawnedUnits.Contains(a1.UnitId)
                         || ctx.SpawnedUnits.Contains(a2.UnitId)
                         || ctx.AsyncContinuationUnits.Contains(a1.UnitId)
@@ -2532,7 +2566,7 @@ public static class IlConcurrencyAnalyzer
                     // `Monitor.Pulse`, P/Invoke syscalls, or volatile spin-wait) exists anywhere in the enclosing root
                     if (a1.EnclosingHasUnmodeledSignaling
                         || a2.EnclosingHasUnmodeledSignaling
-                        || ctx.RootsWithUnmodeledSignaling.Contains(a1.RootMethodName))
+                        || ctx.RootsWithUnmodeledSignaling.Contains(a1.EntryRunId))
                     {
                         continue;
                     }

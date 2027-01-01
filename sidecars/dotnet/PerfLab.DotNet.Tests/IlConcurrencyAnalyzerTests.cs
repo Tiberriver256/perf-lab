@@ -592,6 +592,44 @@ public sealed class IlConcurrencyAnalyzerTests
                 Thread.MemoryBarrier();
             }
         }
+
+        // FP24: Overloaded methods with identical names spawning work after safe publication (BackgroundWorker.RunWorkerAsync)
+        public sealed class FP24_OverloadedSafePublish
+        {
+            private SafeBox? _op;
+
+            public void RunAsync() => RunAsync(null);
+
+            public void RunAsync(object? arg)
+            {
+                _op = new SafeBox { Value = 1 };
+                Task.Factory.StartNew(() => _ = _op?.Value);
+            }
+        }
+
+        // FP25: Single-owner pooled/lifecycle plain reset vs lazy CompareExchange/Exchange (Http3Stream._isClosed / Activity._spanId)
+        public sealed class FP25_LifecycleResetAndLazyCache
+        {
+            private int _isClosed;
+            private string? _cachedId;
+
+            public void Initialize()
+            {
+                _isClosed = 0;
+                _cachedId = "initial";
+            }
+
+            public bool TryClose() => Interlocked.Exchange(ref _isClosed, 1) == 0;
+
+            public string GetOrInitId()
+            {
+                if (_cachedId is null)
+                {
+                    Interlocked.CompareExchange(ref _cachedId, "computed", null);
+                }
+                return _cachedId;
+            }
+        }
         """;
 
         var findings = CompileAndAnalyze(src, optLevel);

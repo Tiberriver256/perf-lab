@@ -253,6 +253,7 @@ internal enum FieldAccessMode
 internal sealed record FieldAccessEvent(
     string UnitId,
     int StepIndex,
+    int EntryRunId,
     string RootMethodName,
     MethodDefinitionHandle MethodHandle,
     int IlOffset,
@@ -266,7 +267,9 @@ internal sealed record FieldAccessEvent(
     IReadOnlyList<string> HeldReadLocks,
     IReadOnlyList<GuardAtom> PathGuards,
     bool EnclosingHasUnmodeledSignaling,
-    bool IsClosureField);
+    bool IsClosureField,
+    bool IsArithmeticRmw = false,
+    bool IsConstantOrNullWrite = false);
 
 internal sealed record HbEdge(
     string FromUnitId,
