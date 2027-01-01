@@ -1531,11 +1531,36 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       node.expression.expression.text === "JSON" &&
       node.expression.name.text === "stringify"
     ) {
-      // Skip dev-only guards (`if (process.env.NODE_ENV !== 'production')`) and cold `throw new Error(...)` branches
-      let inDevGuard = false;
+      // Skip dev-only guards (`if (process.env.NODE_ENV !== 'production')`), cold `throw new Error(...)` branches,
+      // SSR-only server files (`server.tsx`, `server.ssr.tsx`), `<script dangerouslySetInnerHTML={...}>` hydration payloads,
+      // and error-boundary fallback serialization (`error instanceof Error ? ... : JSON.stringify(error)`).
+      let inDevGuard = /(?:^|\/)(?:server(?:\.ssr)?|errorBoundaries)\.[jt]sx?$/i.test(relPath);
       let curDev = node.parent;
-      while (curDev && !ts.isSourceFile(curDev)) {
+      while (!inDevGuard && curDev && !ts.isSourceFile(curDev)) {
         if (ts.isThrowStatement(curDev)) {
+          inDevGuard = true;
+          break;
+        }
+        if (
+          ts.isJsxAttribute(curDev) &&
+          ts.isIdentifier(curDev.name) &&
+          curDev.name.text === "dangerouslySetInnerHTML"
+        ) {
+          inDevGuard = true;
+          break;
+        }
+        if (
+          ts.isConditionalExpression(curDev) &&
+          /\binstanceof\s+Error\b/.test(curDev.condition.getText(sf))
+        ) {
+          inDevGuard = true;
+          break;
+        }
+        if (
+          ts.isFunctionLike(curDev) &&
+          curDev.name &&
+          /Error(?:Boundary|Component|Fallback)/i.test(curDev.name.getText(sf))
+        ) {
           inDevGuard = true;
           break;
         }
@@ -4150,7 +4175,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           ? n
           : fnNode;
 
-      let nextLoop = loopNode;
+      let nextLoop = ts.isFunctionLike(n) ? null : loopNode;
       if (isLoopStatement(n)) {
         nextLoop = n;
       } else if (
@@ -4162,7 +4187,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ) {
         // Scan the callback body with `n` as the enclosing loop
         ts.forEachChild(n.expression, (c) => scanDecodeInLoop(c, loopNode, nextFn));
-        scanDecodeInLoop(n.arguments[0], n, nextFn);
+        scanDecodeInLoop(n.arguments[0].body, n, n.arguments[0]);
         for (let a = 1; a < n.arguments.length; a++) {
           scanDecodeInLoop(n.arguments[a], loopNode, nextFn);
         }
@@ -19817,7 +19842,8 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
             const isArrayCollection =
               isSmallConstLitArr200 ||
               /^[A-Z][A-Z0-9_]+$/.test(incRecv) ||
-              /(?:^|[._])(?:keys|items|list|arr|array|entries|modifiers|values|tags|names|ids|fields|props|attrs|tokens|nodes|elements|children|args|params|options|types|kinds|roles|events|handlers|results|errors|warnings|existing)$/i.test(
+              /\bprocess\.listeners\s*\(/.test(sourceText) ||
+              /(?:^|[._])(?:keys|items|list|arr|array|entries|modifiers|values|tags|names|ids|fields|props|attrs|tokens|nodes|elements|children|args|params|options|types|kinds|roles|events|handlers|listeners|results|errors|warnings|existing)$/i.test(
                 incRecv,
               ) ||
               (incRecv !== "" && new RegExp(`\\b${escRecv}\\.push\\s*\\(`).test(bodyText));
@@ -20818,6 +20844,7 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               const esc = propName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
               const isLiveSocketRegistry =
                 /\bWebSocket\b/.test(memberText) ||
+                /Map\s*<[^,>]+,\s*\w*Client\b/.test(memberText) ||
                 /(?:ToWs|Sockets?)$/i.test(propName) ||
                 (/^_?pending/i.test(propName) &&
                   new RegExp(`this\\.${esc}\\.delete\\s*\\(`).test(classText));
@@ -22925,10 +22952,18 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
               ts.isObjectLiteralExpression(attr.initializer.expression) &&
               attr.initializer.expression.properties.length >= 2
             ) {
-              // Skip imperative top-level `root.render(<Provider value={{ ... }}>)` / `hydrateRoot(...)` / `renderToDOM(...)` calls where `useMemo` is invalid
-              let insideImperativeRender = false;
+              // Skip imperative top-level `root.render(...)`, SSR-only server files (`server.tsx`, `server.ssr.tsx`),
+              // and `async` React Server Components (where `useMemo` cannot be called).
+              let insideImperativeRender = /(?:^|\/)server(?:\.ssr)?\.tsx$/i.test(relPath);
               let curP = node.parent;
-              while (curP && !ts.isSourceFile(curP)) {
+              while (!insideImperativeRender && curP && !ts.isSourceFile(curP)) {
+                if (
+                  ts.isFunctionLike(curP) &&
+                  (ts.getCombinedModifierFlags(curP) & ts.ModifierFlags.Async) !== 0
+                ) {
+                  insideImperativeRender = true;
+                  break;
+                }
                 if (
                   ts.isCallExpression(curP) &&
                   ((ts.isPropertyAccessExpression(curP.expression) &&
@@ -23054,8 +23089,10 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
           }
           if (ts.isFunctionLike(cur)) {
             const fnTxt = cur.getText(sf);
+            const fnName265 = cur.name ? cur.name.getText(sf) : "";
             if (
               /\bstructuredClone\b/.test(fnTxt) ||
+              (/^cloneJson$/i.test(fnName265) && /\bdiffersFromJson\b/.test(sourceText)) ||
               (ts.isConstructorDeclaration(cur) && /\.serialize\s*\(\s*\)/.test(fnTxt))
             ) {
               isPolyfillOrCtorSchema = true;
@@ -27621,6 +27658,17 @@ function analyzeCodeFile(sourceText, filePath, relPath) {
       ) {
         const paramsText = node.parameters.map((p) => p.getText(sf)).join(", ");
         if (!/\b(?:request|req)\s*:\s*(?:Request|HonoRequest)\b/.test(paramsText)) {
+          ts.forEachChild(node, scanUnboundedHttpBody);
+          return;
+        }
+        // Skip outgoing client RequestInit builders and build-time Vite prerender fetch helpers
+        const returnTypeText = node.type ? node.type.getText(sf) : "";
+        const fnName365 = node.name ? node.name.getText(sf) : "";
+        if (
+          /\bRequestInit\b/.test(returnTypeText) ||
+          /^nodeHttpFetch$/i.test(fnName365) ||
+          /prerender/i.test(relPath)
+        ) {
           ts.forEachChild(node, scanUnboundedHttpBody);
           return;
         }

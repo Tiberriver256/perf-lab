@@ -109,12 +109,30 @@ export function analyzeIoSizing(options) {
           fnText,
         );
         const readVar = readAssign?.[1] ?? null;
+        // Strip `catch (...) { ... }` error-formatting blocks using the AST (handles nested `${...}` braces)
+        const catchRanges = [];
+        const collectCatchRanges = (n) => {
+          if (ts.isCatchClause(n)) {
+            catchRanges.push([
+              n.getStart(sf) - fnNode.getStart(sf),
+              n.getEnd() - fnNode.getStart(sf),
+            ]);
+            return;
+          }
+          ts.forEachChild(n, collectCatchRanges);
+        };
+        collectCatchRanges(fnNode);
+        let fnTextNoCatch = fnText;
+        for (let ci = catchRanges.length - 1; ci >= 0; ci--) {
+          const [s, e] = catchRanges[ci];
+          fnTextNoCatch = fnTextNoCatch.slice(0, s) + fnTextNoCatch.slice(e);
+        }
         const hasPostReadCap = readVar
           ? new RegExp(
               `\\b${readVar}\\.(?:slice|subarray)\\s*\\(\\s*[^,)]+,|\\b${readVar}\\.length\\s*(?:>|<=)\\s*[A-Z0-9_]{3,}`,
-            ).test(fnText)
+            ).test(fnTextNoCatch)
           : /(?:readFileSync?|response\.text)\([^)]*\)(?:\.toString\([^)]*\))?\.(?:slice|subarray)\s*\(\s*[^,)]+,/.test(
-              fnText,
+              fnTextNoCatch,
             );
         const hasPreStatCap =
           /\b(stat|statSync|fstat|content-length)\b/i.test(fnText) ||

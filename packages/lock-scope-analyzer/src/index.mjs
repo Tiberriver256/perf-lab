@@ -106,11 +106,24 @@ function classifyCrossing(sf, node, isSqliteTx) {
   // Nested lock — skip serializer helpers (`serializeLazy`), bare calls to a callback param (`transaction(tx)`),
   // conditional reuse (`knex.isTransaction ? fn(knex) : knex.transaction(fn)`),
   // and synchronous in-memory AST/editor transactions (`csf.transaction(...)`) whose receiver is not a DB/store
-  const isIsTransactionGuarded =
+  let isIsTransactionGuarded =
     prop === "transaction" &&
     node.parent &&
     ts.isConditionalExpression(node.parent) &&
     /\.isTransaction\b/.test(node.parent.condition.getText(sf));
+  if (prop === "transaction" && !isIsTransactionGuarded) {
+    let curTx = node.parent;
+    while (curTx && !ts.isSourceFile(curTx)) {
+      if (
+        ts.isIfStatement(curTx) &&
+        /!\s*[\w$.]+\.isTransaction\b/.test(curTx.expression.getText(sf))
+      ) {
+        isIsTransactionGuarded = true;
+        break;
+      }
+      curTx = curTx.parent;
+    }
+  }
   const isNonDbTransaction =
     prop === "transaction" &&
     ts.isPropertyAccessExpression(node.expression) &&

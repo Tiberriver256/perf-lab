@@ -6092,3 +6092,179 @@ export async function syncPostgres(knex: any, id: string) {
     },
   );
 });
+
+test("Blind Wave 35 FPs (adobe/react-spectrum, backstage/backstage, remix-run/react-router)", async () => {
+  await withTempRepo(
+    {
+      "package.json": JSON.stringify({
+        name: "wave35-fp-test",
+        dependencies: { react: "^19.0.0" },
+      }),
+      "src/react-spectrum-w35.tsx": `
+import React from "react";
+import fs from "node:fs/promises";
+import { FileProvider } from "./CodePlatter";
+
+// 1. unmemoized-context-provider-object-literal in async React Server Component
+export async function ExampleApp({ dir }: { dir: string }) {
+  const files = await fs.readdir(dir);
+  return (
+    <FileProvider value={{ files, dir }}>
+      <div />
+    </FileProvider>
+  );
+}
+`,
+      "src/backstage-w35.ts": `
+// 2. lock-scope/nested-lock guarded by if (!knex.isTransaction)
+export async function deleteWithEagerPruning(options: { knex: any }) {
+  const { knex } = options;
+  if (!knex.isTransaction) {
+    return knex.transaction((tx: any) => deleteWithEagerPruning({ knex: tx }));
+  }
+  return knex.raw("SELECT 1");
+}
+
+// 3. io-sizing/unbounded-read-then-slice where .slice(0, 10) is only in catch error formatter
+const GERRIT_BODY_PREFIX = ")]}'\\n";
+export async function parseGerritJsonResponse(response: Response) {
+  const responseBody = await response.text();
+  if (responseBody.startsWith(GERRIT_BODY_PREFIX)) {
+    try {
+      return JSON.parse(responseBody.slice(GERRIT_BODY_PREFIX.length));
+    } catch (ex) {
+      throw new Error(\`Invalid response: \${responseBody.slice(0, 10)} - \${ex}\`);
+    }
+  }
+  return null;
+}
+
+// 4. json-parse-stringify-deep-clone in dedicated cloneJson helper guarded by differsFromJson
+function differsFromJson(v: unknown) {
+  return v !== null && typeof v === "object";
+}
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value));
+}
+export function validateData(data: unknown) {
+  return differsFromJson(data) ? cloneJson(data) : data;
+}
+
+// 5. ttl-map-no-global-eviction on Map<string, JwksClient> registry
+interface JwksClient {
+  getKey(id: string): string;
+}
+export class DefaultPluginTokenHandler {
+  private jwksMap = new Map<string, JwksClient>();
+  getClient(pluginId: string, expiresAt: number, client: JwksClient) {
+    if (expiresAt > 0 && !this.jwksMap.has(pluginId)) {
+      this.jwksMap.set(pluginId, client);
+    }
+    return this.jwksMap.get(pluginId);
+  }
+}
+
+// 6. base64-over-boundary on explicit base64Content & encoding: 'base64' API contracts
+export function formatDirectoryContents(files: { path: string; content: Buffer }[]) {
+  return files.map((file) => ({
+    path: file.path,
+    base64Content: file.content.toString("base64"),
+  }));
+}
+export function formatGitlabCommit(files: { path: string; content: Buffer }[]) {
+  return files.map((file) => ({
+    encoding: "base64",
+    content: file.content.toString("base64"),
+  }));
+}
+`,
+      "src/react-router-w35.ts": `
+// 7. unconditional-decode-uri-in-loop inside deferred async loader closure built in .map()
+export function buildRoutes(routes: { id: string }[]) {
+  return routes.map((route) => ({
+    id: route.id,
+    loader: async (args: { header?: string }) => {
+      const preRendered = args.header;
+      return preRendered ? decodeURI(preRendered) : preRendered;
+    },
+  }));
+}
+
+// 8. nested-string-includes-over-collection on process.listeners() Function[] array
+export function installSignalLock(signals: NodeJS.Signals[]) {
+  const listeners = signals.map((signal) => [signal, process.listeners(signal)] as const);
+  for (const [signal, previous] of listeners) {
+    for (const listener of process.listeners(signal)) {
+      if (!previous.includes(listener)) {
+        process.off(signal, listener);
+      }
+    }
+  }
+}
+
+// 9. http-unbounded-request-body-read on outgoing client RequestInit builder & nodeHttpFetch
+export async function createRequestInit(request: Request): Promise<RequestInit> {
+  const init: RequestInit = { signal: request.signal };
+  if (request.method !== "GET") {
+    init.body = JSON.stringify(await request.json());
+  }
+  return init;
+}
+export async function nodeHttpFetch(request: Request): Promise<Response> {
+  const body = request.method === "GET" ? undefined : Buffer.from(await request.arrayBuffer());
+  return new Response(body);
+}
+`,
+      "src/server.tsx": `
+import React from "react";
+const FrameworkContext = React.createContext<any>(null);
+
+// 10. SSR-only server.tsx: hot-render-param-serialization & unmemoized-context-provider-object-literal
+export function ServerRouter({ context, manifest }: any) {
+  const json = JSON.stringify(context);
+  return (
+    <FrameworkContext.Provider value={{ manifest, context }}>
+      <script dangerouslySetInnerHTML={{ __html: \`window.__data = \${json};\` }} />
+    </FrameworkContext.Provider>
+  );
+}
+`,
+      "src/components-w35.tsx": `
+import React from "react";
+
+// 11. hot-render-param-serialization in <script dangerouslySetInnerHTML> & ErrorComponent fallback
+export function Scripts({ sri }: { sri: Record<string, string> }) {
+  return (
+    <script
+      type="importmap"
+      dangerouslySetInnerHTML={{ __html: JSON.stringify({ integrity: sri }) }}
+    />
+  );
+}
+export function DefaultErrorComponent({ error }: { error: unknown }) {
+  const message = error instanceof Error ? error.message : JSON.stringify(error);
+  return <div>{message}</div>;
+}
+`,
+    },
+    async (dir) => {
+      const report = await runFullPerfLabScan({
+        rootDir: dir,
+        symbolic: false,
+        minSeverity: "medium",
+        only: ["boundary-clones", "io-sizing", "lock-scope", "react-blast-radius", "commit-mined"],
+      });
+      const erroredRuns = report.runs.filter((r) => r.status === "error");
+      assert.deepEqual(
+        erroredRuns,
+        [],
+        `Expected 0 analyzer errors, got:\n${JSON.stringify(erroredRuns, null, 2)}`,
+      );
+      assert.deepEqual(
+        report.findings.map((f) => `${f.file}:${f.tool}/${f.rule}:${f.fn ?? ""}`),
+        [],
+        `Expected 0 false positives across Blind Wave 35 repros, got:\n${JSON.stringify(report.findings, null, 2)}`,
+      );
+    },
+  );
+});

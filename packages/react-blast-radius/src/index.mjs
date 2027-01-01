@@ -188,8 +188,11 @@ export function analyzeReactBlastRadius(options) {
 
   // Pass 3: inspect Providers, useSyncExternalStore, useSelector, and allocating derived atoms
   for (const { relFile, sf } of parsed) {
+    const isSsrOnlyFile = /(?:^|\/)server(?:\.ssr)?\.tsx$/i.test(relFile);
     // Track local variable initializers per function to resolve value={ctxValue}
     function inspectFn(fnNode, fnName) {
+      const isAsyncServerComponent =
+        (ts.getCombinedModifierFlags(fnNode) & ts.ModifierFlags.Async) !== 0;
       const localVars = new Map();
       function collectVars(n) {
         if (n !== fnNode && ts.isFunctionLike(n)) return;
@@ -243,8 +246,14 @@ export function analyzeReactBlastRadius(options) {
                 }
               }
 
-              // Unmemoized object literal provider value
-              if (!isMemoized && ts.isObjectLiteralExpression(resolved) && fanout >= minFanout) {
+              // Unmemoized object literal provider value (skip SSR-only server files and async RSCs)
+              if (
+                !isMemoized &&
+                !isSsrOnlyFile &&
+                !isAsyncServerComponent &&
+                ts.isObjectLiteralExpression(resolved) &&
+                fanout >= minFanout
+              ) {
                 const capturesProps = /\bprops\./.test(resolved.getText(sf));
                 if (!compilerEnabled || capturesProps) {
                   findings.push({

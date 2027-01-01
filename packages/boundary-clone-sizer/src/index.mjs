@@ -314,10 +314,10 @@ export function analyzeBoundaryClones(options) {
             curStmt = curStmt.parent;
           }
           const isApiBase64Payload =
-            /(?:media_type|mimeType|mime_type|inlineData|image_url|ChecksumSHA256|CodeSha256|type:\s*["']base64["'])/i.test(
+            /(?:media_type|mimeType|mime_type|inlineData|image_url|ChecksumSHA256|CodeSha256|base64Content\s*:|(?:type|encoding):\s*["']base64["'])/i.test(
               enclosingStmtText,
             ) ||
-            /(?:anthropic|openai|bedrock|ollama|gemini|google|vertex|mistral|xai|cohere|groq|content_?part|message_?input)/i.test(
+            /(?:anthropic|openai|bedrock|ollama|gemini|google|vertex|mistral|xai|cohere|groq|github|gitlab|content_?part|message_?input)/i.test(
               relFile,
             );
           const isBase64UrlOrDataUrlValidation =
