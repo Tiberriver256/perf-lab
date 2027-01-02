@@ -39,6 +39,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "-v" || a === "--version") opts.version = true;
   else if (a === "--list") opts.listTools = true;
   else if (a === "--no-download" || a === "--offline") opts.allowDownload = false;
+  else if (a === "--detectors") opts.detectors = true;
   else if (a === "--include" && argv[i + 1])
     opts.include.push(...argv[++i].split(",").filter(Boolean));
   else if (a.startsWith("--include="))
@@ -80,6 +81,7 @@ Options:
   --baseline <file>         Ignore findings present in a saved baseline JSON file
   --write-baseline <file>   Save current finding fingerprints to a baseline JSON file
   --no-download, --offline  Disable on-demand sidecar downloads from GitHub Releases
+  --detectors               Enable all 10 deep symbolic performance detectors (heap, repeat cost, cliffs, IC, abort, etc.)
   --list                    List all available analyzers
   -v, --version             Show version
   -h, --help                Show help`);
@@ -187,6 +189,7 @@ try {
     baselineFingerprints,
     symbolic: runSymbolic,
     symbolicOnly: isSymbolicOnly,
+    symbolicDetectors: Boolean(opts.detectors),
     allowDownload: opts.allowDownload,
     signal: controller.signal,
     onStaticProgress: (ev) => progress.onStaticProgress(ev),

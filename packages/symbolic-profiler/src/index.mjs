@@ -726,6 +726,7 @@ async function prepareAndSearchTarget({
   checkerInferred = null,
   checkerCtorInferred = null,
   useTypeChecker = false,
+  detectors = false,
 }) {
   const resolvedSource =
     sourceText !== undefined ? sourceText : file ? fs.readFileSync(file, "utf8") : undefined;
@@ -1729,6 +1730,7 @@ export async function profileTarget({
   checkerInferred = null,
   checkerCtorInferred = null,
   useTypeChecker = false,
+  detectors = false,
 }) {
   const prepared = await prepareAndSearchTarget({
     file,
@@ -1795,12 +1797,33 @@ export async function profileTarget({
 
     const seedCost = search.discovered[0]?.cost ?? 0;
     const bestCost = search.best?.cost ?? 0;
+    let singleCallIoOps = [];
+    if (detectors && prepared.instFn && prepared.instIoBoundary?.getStats) {
+      const beforeOps = prepared.instIoBoundary.getStats().ops.length;
+      try {
+        const ret = prepared.resolvedInvoke(prepared.instFn, bestInput);
+        if (ret && typeof ret.then === "function") await ret;
+        singleCallIoOps = prepared.instIoBoundary.getStats().ops.slice(beforeOps);
+      } catch {
+        singleCallIoOps = [];
+      }
+    }
+    const detectorFindings = detectors
+      ? await runSymbolicDetectors({
+          rawFn: prepared.rawFn,
+          invoke: prepared.resolvedInvoke,
+          scaleInput: prepared.resolvedScale,
+          bestInput,
+          ioOps: singleCallIoOps,
+        })
+      : [];
 
     return {
       filename: resolvedFilename,
       exportName,
       bundle: bundleSummary,
       synthesis: synthesisSummary,
+      ...(detectorFindings.length > 0 ? { detectorFindings } : {}),
       concolic: {
         pathsExplored: search.discovered.length,
         solverSolved: search.solverSolved ?? 0,
@@ -2097,3 +2120,33 @@ export async function profileMultiPath({
     cpuProfile: composed.cpuProfile,
   };
 }
+
+import {
+  SYMBOLIC_DETECTOR_RULES,
+  detectAllocationAmplification,
+  detectDuplicateIo,
+  detectEventLoopBlocking,
+  detectMonotonicHeapRetention,
+  detectOutputDisproportionateWork,
+  detectPostAbortWork,
+  detectSlowPathCliff,
+  detectSubscriberFanout,
+  detectUnamortizedRepeatCost,
+  detectV8DeoptIcThrash,
+  runSymbolicDetectors,
+} from "./symbolic-detectors.mjs";
+
+export {
+  SYMBOLIC_DETECTOR_RULES,
+  detectAllocationAmplification,
+  detectDuplicateIo,
+  detectEventLoopBlocking,
+  detectMonotonicHeapRetention,
+  detectOutputDisproportionateWork,
+  detectPostAbortWork,
+  detectSlowPathCliff,
+  detectSubscriberFanout,
+  detectUnamortizedRepeatCost,
+  detectV8DeoptIcThrash,
+  runSymbolicDetectors,
+};

@@ -895,6 +895,7 @@ async function runTargetsInWorkerPool({
   resolvedRepoRoot,
   bundle,
   fastSweep,
+  detectors,
   external,
   smallNs,
   largeN,
@@ -970,12 +971,19 @@ async function runTargetsInWorkerPool({
     }
     workerExecArgv.push(arg);
   }
+  if (detectors && !workerExecArgv.includes("--expose-gc")) {
+    workerExecArgv.push("--expose-gc");
+  }
 
   const spawnWorker = () => {
     const w = fork(WORKER_PATH, [], {
       execArgv: workerExecArgv,
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      // Use dedicated pipes for stdin/stdout/stderr so fd 0/1/2 never collide with the IPC fd
+      // if a profiled target spawns a child process that writes to stderr.
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
+    w.stdout?.resume();
+    w.stderr?.resume();
     activeWorkers.add(w);
     return w;
   };
@@ -1045,6 +1053,7 @@ async function runTargetsInWorkerPool({
           platform: targetPlatform,
           bundle,
           fastSweep,
+          detectors: Boolean(detectors),
           external,
           smallNs,
           largeN,
@@ -1191,6 +1200,7 @@ export async function scanDirectory({
   testSearchRoot = null,
   maxTestSeedFiles = 6,
   fastSweep = true,
+  detectors = false,
   concurrency = 1,
   priorityFiles = [],
   onProgress = null,
@@ -1376,6 +1386,7 @@ export async function scanDirectory({
       resolvedRepoRoot,
       bundle,
       fastSweep,
+      detectors,
       external,
       smallNs: effectiveSmallNs,
       largeN,
@@ -1437,6 +1448,7 @@ export async function scanDirectory({
                 calibrationDurationMs,
                 checkerInferred: target.checkerInferred ?? null,
                 checkerCtorInferred: target.checkerCtorInferred ?? null,
+                detectors: Boolean(detectors),
               }),
             perTargetTimeoutMs,
           );
@@ -1453,6 +1465,7 @@ export async function scanDirectory({
             complexityScore: target.complexityScore ?? 0,
             riskScore: risk.riskScore,
             riskTier: risk.riskTier,
+            detectorFindings: result.detectorFindings ?? [],
             isSuperlinear: risk.isSuperlinear,
             isSerialWaterfall: risk.isSerialWaterfall,
             reasons: risk.reasons,

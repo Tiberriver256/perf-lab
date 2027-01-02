@@ -461,7 +461,8 @@ export function createIoBoundary(options = {}) {
     open(filePath) {
       const entry = recordOp("fs", "fs.open", filePath, config.defaultDiskMs);
       const handle = {
-        fd: 3,
+        // Never return fd 3: in forked profile-worker processes, fd 3 is Node's IPC channel!
+        fd: 999,
         read: async (buf, offset = 0, length = 0) => ({
           bytesRead: Math.min(length, 64),
           buffer: buf,

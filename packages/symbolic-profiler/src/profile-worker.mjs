@@ -4,6 +4,11 @@ import path from "node:path";
 import { computeBottleneckRiskScore } from "./directory-scanner.mjs";
 import { profileTarget } from "./index.mjs";
 
+// Prevent any child process spawned by a profiled target from inheriting the
+// worker's IPC channel fd and writing non-JSON output into parent parseChannelMessages.
+delete process.env.NODE_CHANNEL_FD;
+delete process.env.NODE_CHANNEL_SERIALIZATION_MODE;
+
 // Isolate each worker's cwd inside an empty temp dir so no target can ever mutate the host repo.
 let workerSandboxDir = null;
 function cleanupWorkerSandbox() {
@@ -64,6 +69,7 @@ process.on("message", async (msg) => {
       calibrationDurationMs: options.calibrationDurationMs,
       checkerInferred: target.checkerInferred ?? null,
       checkerCtorInferred: target.checkerCtorInferred ?? null,
+      detectors: Boolean(options.detectors),
     });
 
     const risk = computeBottleneckRiskScore(result);
@@ -97,6 +103,7 @@ process.on("message", async (msg) => {
       hotspots,
       pathsExplored: result.concolic?.pathsExplored ?? 0,
       slowPathGain: result.concolic?.slowPathGain ?? 0,
+      detectorFindings: result.detectorFindings ?? [],
       durationMs: +(performance.now() - t0).toFixed(1),
     };
     process.send?.({ id, ok: true, entry });

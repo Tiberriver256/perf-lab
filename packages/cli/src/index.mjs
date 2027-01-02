@@ -212,6 +212,26 @@ const RULE_FIX_HINTS = {
     "Batch independent awaited I/O calls with `Promise.all` or bounded concurrency instead of serializing them one by one.",
   "symbolic-high-latency":
     "Profile the dominant frame and hoist allocations, memoize repeated work, or reduce per-item work on this hot path.",
+  "symbolic-monotonic-heap-retention":
+    "Bound module/instance Maps and Sets with an LRU capacity cap and prune expired entries or detach listeners on teardown.",
+  "symbolic-unamortized-repeat-cost":
+    "Reuse expensive instances (Ajv, Intl.DateTimeFormat, RegExp, compiled schemas) at module scope or memoize by canonical input key.",
+  "symbolic-allocation-amplification":
+    "Avoid O(N^2) intermediate buffer/array copies (`Buffer.concat`, `.slice()` in loops) — accumulate chunks and merge once.",
+  "symbolic-output-disproportionate-work":
+    "Slice, paginate, or locate the earliest match anchor before normalizing, sorting, or transforming the full input.",
+  "symbolic-event-loop-blocking":
+    "Break up long synchronous CPU/SQLite/FS work (>16ms) with async I/O, chunked yielding, or indexed queries.",
+  "symbolic-duplicate-io":
+    "Hoist or deduplicate repeated identical I/O operations (`fs`, SQLite, `git`, `fetch`) within a single call or request.",
+  "symbolic-slow-path-cliff":
+    "Audit fallback branches (Unicode NFD, regex backtracking, unindexed scans) so edge-case inputs stay O(N).",
+  "symbolic-v8-deopt-ic-thrash":
+    "Keep hot-loop object shapes monomorphic (initialize optional fields to `null`/`undefined` in consistent order; avoid `delete`).",
+  "symbolic-subscriber-fanout":
+    "Key store/context subscriptions by item ID (or use React 19 conditional `use()`) so O(1) mutations wake O(1) listeners.",
+  "symbolic-post-abort-work":
+    "Check `signal?.aborted` at loop boundaries and forward `signal` to child I/O calls so cancelled work stops immediately.",
 };
 
 function getFixHint(tool, rule) {
@@ -1727,6 +1747,7 @@ export async function runFullPerfLabScan(options) {
     maxTargets: options.symbolicMaxTargets ?? 0,
     perTargetTimeoutMs: options.symbolicTimeoutMs ?? 5000,
     largeN: options.symbolicLargeN ?? 200,
+    detectors: Boolean(options.symbolicDetectors),
     priorityFiles,
     onProgress: options.onSymbolicProgress,
     signal: options.signal,
@@ -1956,6 +1977,37 @@ export async function runFullPerfLabScan(options) {
     }
     report.findings.push(f);
     symAdded++;
+  }
+
+  for (const r of symResult.ranked) {
+    const dets = Array.isArray(r.detectorFindings) ? r.detectorFindings : [];
+    for (const det of dets) {
+      if (!det?.detected) continue;
+      const severity = det.severity ?? "high";
+      if (SEVERITY_RANK[severity] < minSevRank) continue;
+      const rawFinding = {
+        tool: "symbolic-profiler",
+        rule: det.rule,
+        severity,
+        score: det.score ?? 85,
+        file: r.relPath,
+        line: r.line,
+        fn: r.exportName,
+        message: det.message,
+      };
+      const fp = fingerprint(rawFinding);
+      if (baselineSet.has(fp)) {
+        symBaselined++;
+        continue;
+      }
+      report.findings.push({
+        ...rawFinding,
+        fingerprint: fp,
+        codeLine: readSourceLine(rootDir, r.relPath, r.line),
+        fix: getFixHint("symbolic-profiler", det.rule),
+      });
+      symAdded++;
+    }
   }
 
   report.runs.push({
